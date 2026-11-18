@@ -84,3 +84,15 @@ Rewritten to match the built behaviour exactly:
 - The stack writes `stack.json` and per-service logs under `MOCK_STATE_DIR`; children are detached and unref'd, so the CLI exits while the services keep running.
 - The web runner reuses the same run lock as Maestro (now path-configurable via `MOCK_LOCK_FILE`): the browser and the devices share one machine.
 
+## Phase 2C
+
+- **Five baseline fixes** (Task 0; the filters one was a real baseline bug found in the running app): the home filter state moved from `Home.tsx` to `App.tsx` so it survives navigating to a product and back; an empty result shows `list-empty-text` "No products found"; the quantity is validated at click time (string state, "Quantity must be at least 1") instead of being clamped on input; the campaign error is cleared at the start of every apply (this one was already correct); the pay button ignores a second click through a synchronous ref, not just the disabled state.
+- **Flag design:** the backend's flag list is now *every id in the bug registry* (read through `control/registry.ts`), whatever its surface, and scenario boot also switches on `surfaces.web.bugs` and `surfaces.mobile.bugs`. One registry, one source of flag ids; adding a bug to the registry makes it switchable without touching the backend.
+- **`classifier_guess`** records what the automatic classifier will say (`WEB-pay-button-hidden`: truth `app`, guess `selector`). It exists so the scorecard can tell "the classifier was fooled by a bug that looks like a selector problem" from "the classifier is broken" - the truth stays in `expected_failure_class`.
+- **Error texts are always rendered (empty when unset) on the product screen**, so a swallowed error fails a spec as a wrong *value* (class `app`) rather than a missing element (class `selector`); probed in a real browser before writing the specs.
+- The specs assert a visible element before clicking where a hidden control is the planted bug (`checkout-001` checks `pay-button` is visible first), so that failure really is a missing-element failure; Playwright's terse "Test timeout" from a click on nothing would otherwise classify as `test`.
+
+## Phase 2C addendum (found by the gate)
+
+- **Keep-alive hardening:** the backend and the payment service now keep idle sockets for 60 s (`server.keepAliveTimeout`). The gate's fetch client pools connections; a failing spec runs ~6 s, past Node's default 5 s server keep-alive, so the server closed the pooled socket mid-test and the next `POST /admin/flags` died with ECONNRESET (deterministic, twice). Holding sockets open removes the race; behaviour is unchanged.
+

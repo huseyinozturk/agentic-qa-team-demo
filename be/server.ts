@@ -180,6 +180,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.keepAliveTimeout = 60_000; // test drivers (undici fetch pools) reuse sockets across spec runs; closing them after the 5 s default races into ECONNRESET
 server.listen(port, '127.0.0.1', () => {
   console.log(`be listening on http://127.0.0.1:${port} (db: ${dbFile()})`);
 });

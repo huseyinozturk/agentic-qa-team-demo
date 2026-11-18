@@ -1,11 +1,12 @@
-// Root component: header, hash routing, session and cart state.
-// The flags are loaded once at start (in main.tsx) and passed down; no web flag
-// is used yet (phase 2C adds them).
+// Root component: header, hash routing, session, cart state and the home
+// filters (kept here so they survive navigating to a product and back).
+// The flags are loaded once at start (in main.tsx) and passed down.
 import { useCallback, useEffect, useState } from 'react';
 import type { Api, Cart } from './api.ts';
 import { cartBadgeCount } from './format.ts';
+import { isFlagOn } from './flags.ts';
 import SignIn from './screens/SignIn.tsx';
-import Home from './screens/Home.tsx';
+import Home, { EMPTY_FILTERS, type HomeFilters } from './screens/Home.tsx';
 import Product from './screens/Product.tsx';
 import CartScreen from './screens/Cart.tsx';
 import Checkout from './screens/Checkout.tsx';
@@ -23,13 +24,22 @@ export default function App({ api, flags, buildId }: { api: Api; flags: Record<s
   const [session, setSession] = useState<Session | null>(() =>
     api.getToken() ? { email: localStorage.getItem('tm-email') ?? '' } : null,
   );
+  // the home filters live here, so they survive navigation inside the session
+  const [filters, setFilters] = useState<HomeFilters>(EMPTY_FILTERS);
 
   // Re-render on hashchange (the whole "router").
   useEffect(() => {
-    const onHash = () => setHash(currentHash());
+    const onHash = () => {
+      const h = currentHash();
+      if (isFlagOn(flags, 'WEB-filter-resets-on-back') && h === '#/') {
+        // SEEDED BUG WEB-filter-resets-on-back: when ON going back to the list resets the filters instead of keeping them
+        setFilters(EMPTY_FILTERS);
+      }
+      setHash(h);
+    };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
-  }, []);
+  }, [flags]);
 
   // The badge follows the cart; load it once per session.
   useEffect(() => {
@@ -63,11 +73,14 @@ export default function App({ api, flags, buildId }: { api: Api; flags: Record<s
 
   let screen = <p>Loading...</p>;
   if (hash === '#/signin') screen = <SignIn api={api} onAuth={onAuth} />;
-  else if (hash.startsWith('#/product/')) screen = <Product api={api} id={hash.slice('#/product/'.length)} onCartChange={onCartChange} onUnauthorized={onUnauthorized} />;
-  else if (hash === '#/cart') screen = <CartScreen api={api} cart={cart} onCartChange={onCartChange} onUnauthorized={onUnauthorized} />;
-  else if (hash === '#/checkout') screen = <Checkout api={api} cart={cart} onCartChange={onCartChange} onUnauthorized={onUnauthorized} />;
+  else if (hash.startsWith('#/product/'))
+    screen = <Product api={api} flags={flags} id={hash.slice('#/product/'.length)} onCartChange={onCartChange} onUnauthorized={onUnauthorized} />;
+  else if (hash === '#/cart')
+    screen = <CartScreen api={api} flags={flags} cart={cart} onCartChange={onCartChange} onUnauthorized={onUnauthorized} />;
+  else if (hash === '#/checkout')
+    screen = <Checkout api={api} flags={flags} cart={cart} onCartChange={onCartChange} onUnauthorized={onUnauthorized} />;
   else if (hash.startsWith('#/order/')) screen = <Order api={api} id={hash.slice('#/order/'.length)} onUnauthorized={onUnauthorized} />;
-  else screen = <Home api={api} />;
+  else screen = <Home api={api} flags={flags} filters={filters} setFilters={setFilters} />;
 
   return (
     <div>

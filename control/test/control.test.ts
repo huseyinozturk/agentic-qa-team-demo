@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readState, writeState, now, parseDuration } from '../lib.ts';
-import { validateRegistry, type RegistryEntry } from '../registry.ts';
+import { validateRegistry, loadRegistry, type RegistryEntry } from '../registry.ts';
 import { validateTracker, mergeOverlay, viewAt, type Tracker, type Ticket } from '../tracker.ts';
 import { validateScenario, type ScenarioFile } from '../scenario.ts';
 import { mergeChatOverlay, type ChatChannel } from '../chat.ts';
@@ -166,4 +166,34 @@ test('chat overlay: appends to the named channel and creates a missing one', () 
   const withNew = mergeChatOverlay(merged, { channel: 'new-channel', messages: [{ at: '2026-03-04T11:00:00Z', author: 'gate', text: 'hi' }] });
   assert.equal(withNew.length, 2);
   assert.equal(withNew.find((c) => c.channel === 'new-channel')!.messages.length, 1);
+});
+
+test('registry rules: client-surface bugs need caught_by_cases; classifier_guess must be a failure class', () => {
+  const ok = entry('WEB-one', { surface: 'web', caught_by_cases: ['cart-001'], classifier_guess: 'selector' });
+  assert.deepEqual(validateRegistry([ok]), []);
+  const problems = validateRegistry([
+    entry('WEB-no-cases', { surface: 'web' }), // client surface without a case list
+    entry('MOB-no-cases', { surface: 'mobile' }),
+    entry('WEB-banana', { surface: 'web', caught_by_cases: ['cart-001'], classifier_guess: 'banana' }),
+    entry('BE-fine', { surface: 'be' }), // backend bugs are exempt
+  ]);
+  assert.ok(problems.some((p) => /WEB-no-cases: surface "web" needs a non-empty caught_by_cases/.test(p)), problems.join('\n'));
+  assert.ok(problems.some((p) => /MOB-no-cases/.test(p)));
+  assert.ok(problems.some((p) => /WEB-banana: classifier_guess "banana" is not a failure class/.test(p)));
+  assert.ok(!problems.some((p) => /BE-fine/.test(p)), 'a backend bug needs no case list');
+});
+
+test('registry rules: the real registry passes and lists the seven web bugs', () => {
+  const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..');
+  const entries = loadRegistry(path.join(ROOT, 'bugs/registry.yaml'));
+  for (const id of ['WEB-cart-badge-stale', 'WEB-filter-resets-on-back', 'WEB-search-ignores-category', 'WEB-quantity-zero-swallowed', 'WEB-campaign-error-sticky', 'WEB-pay-double-submit', 'WEB-pay-button-hidden']) {
+    const e = entries.find((x) => x.id === id);
+    assert.ok(e, `registry lacks ${id}`);
+    assert.equal(e.surface, 'web');
+    assert.ok((e.caught_by_cases ?? []).length > 0, `${id} needs caught_by_cases`);
+  }
+  const hidden = entries.find((x) => x.id === 'WEB-pay-button-hidden')!;
+  assert.equal(hidden.expected_failure_class, 'app', 'the true class is app');
+  assert.equal(hidden.classifier_guess, 'selector', 'the classifier will say selector');
+  assert.deepEqual(validateRegistry(entries), []);
 });

@@ -50,6 +50,56 @@
   caught_by_cases: []
   expected_failure_class: app
   severity: high
+- id: WEB-cart-badge-stale
+  kind: bug
+  surface: web
+  summary: After removing a cart line the header badge keeps the old number (it is refreshed after adding, not after removing).
+  caught_by_cases: [cart-001]
+  expected_failure_class: app
+  severity: medium
+- id: WEB-filter-resets-on-back
+  kind: bug
+  surface: web
+  summary: Going back to the product list resets the category, search and page instead of keeping them.
+  caught_by_cases: [catalog-002]
+  expected_failure_class: app
+  severity: low
+- id: WEB-search-ignores-category
+  kind: bug
+  surface: web
+  summary: When a search text is set, the category is left out of the request, so the search runs over all categories.
+  caught_by_cases: [catalog-003]
+  expected_failure_class: app
+  severity: medium
+- id: WEB-quantity-zero-swallowed
+  kind: bug
+  surface: web
+  summary: An invalid quantity is sent to the backend and the 400 answer is swallowed, with no text shown and no navigation.
+  caught_by_cases: [cart-003]
+  expected_failure_class: app
+  severity: low
+- id: WEB-campaign-error-sticky
+  kind: bug
+  surface: web
+  summary: The campaign error is not cleared on a new attempt, so it stays visible after a later success.
+  caught_by_cases: [cart-004]
+  expected_failure_class: app
+  severity: low
+- id: WEB-pay-double-submit
+  kind: bug
+  surface: web
+  summary: The pay button is not guarded, so a double click sends two checkout requests and the stock goes down twice.
+  caught_by_cases: [checkout-003]
+  expected_failure_class: app
+  severity: high
+- id: WEB-pay-button-hidden
+  kind: bug
+  surface: web
+  summary: The pay button is not rendered until the payment method has been changed once, so a direct click finds no button.
+  caught_by_cases: [checkout-001]
+  expected_failure_class: app
+  classifier_guess: selector
+  severity: high
 - id: MODE-slow-search
   kind: mode
   surface: be

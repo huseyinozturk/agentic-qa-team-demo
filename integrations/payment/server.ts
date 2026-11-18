@@ -112,7 +112,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     webhookUrl: process.env.PAYMENT_WEBHOOK_URL ?? '',
   };
   const port = Number(process.env.PORT ?? 4021);
-  createPaymentService(cfg).listen(port, '127.0.0.1', () => {
+  const srv = createPaymentService(cfg);
+  srv.keepAliveTimeout = 60_000; // same keep-alive fix as the backend: pooled fetch clients reuse sockets between runs
+  srv.listen(port, '127.0.0.1', () => {
     console.log(`payment listening on http://127.0.0.1:${port} (webhook url: ${cfg.webhookUrl || 'none'})`);
   });
 }

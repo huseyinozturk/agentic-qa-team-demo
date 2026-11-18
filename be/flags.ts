@@ -1,48 +1,63 @@
 // be/flags.ts: the runtime flag table for the seeded bugs and failure modes.
+// Every id in the bug registry is a flag, whatever its surface; the registry
+// is the single list (read with the functions in control/registry.ts).
 // In-memory (per process); at start-up (and after admin reset) the flags come
 // from the active scenario in $MOCK_STATE_DIR/state.json.
-import { readState } from '../control/lib.ts';
+import { readState, bugsRegistryFile } from '../control/lib.ts';
 import { loadScenario } from '../control/scenario.ts';
+import { loadRegistry } from '../control/registry.ts';
 import { ApiError } from './db.ts';
 
-// The 9 flag ids; all start false.
-export const FLAG_IDS = [
-  'BE-pagination-off-by-one',
-  'BE-oversell-race',
-  'BE-stale-price',
-  'BE-campaign-expired-applied',
-  'BE-campaign-stacks-twice',
-  'BE-rounding-error',
-  'BE-duplicate-webhook-double-credit',
-  'MODE-slow-search',
-  'MODE-error-category',
-] as const;
+// The flag ids are every id in the bug registry.
+export function flagIds(registryFile = bugsRegistryFile()): string[] {
+  return loadRegistry(registryFile).map((e) => e.id);
+}
 
-const flags = new Map<string, boolean>(FLAG_IDS.map((id) => [id, false]));
+const values = new Map<string, boolean>();
+let loaded = false;
 
-export const isOn = (id: string) => flags.get(id) === true;
-export const getAll = (): Record<string, boolean> =>
-  Object.fromEntries(FLAG_IDS.map((id) => [id, isOn(id)]));
+function ensureLoaded(): void {
+  if (loaded) return;
+  loaded = true;
+  for (const id of flagIds()) values.set(id, false);
+}
+
+export const isOn = (id: string): boolean => {
+  ensureLoaded();
+  return values.get(id) === true;
+};
+
+export const getAll = (): Record<string, boolean> => {
+  ensureLoaded();
+  return Object.fromEntries([...values.keys()].map((id) => [id, isOn(id)]));
+};
 
 // Turn flags on/off by id; an unknown id is refused and named.
 export function setFlags(on: string[] = [], off: string[] = []): Record<string, boolean> {
+  ensureLoaded();
   for (const id of [...on, ...off]) {
-    if (!flags.has(id)) throw new ApiError(400, 'unknown_flag', { id });
+    if (!values.has(id)) throw new ApiError(400, 'unknown_flag', { id });
   }
-  for (const id of on) flags.set(id, true);
-  for (const id of off) flags.set(id, false);
+  for (const id of on) values.set(id, true);
+  for (const id of off) values.set(id, false);
   return getAll();
 }
 
-// All flags off, then the active scenario's backend.modes and backend.bugs on.
-// Ids outside FLAG_IDS (other surfaces' bugs) are ignored here.
+// All flags off, then the active scenario's backend.modes, backend.bugs,
+// surfaces.web.bugs and surfaces.mobile.bugs on. Ids that are not flags are ignored.
 export function loadFromScenario(): Record<string, boolean> {
-  for (const id of FLAG_IDS) flags.set(id, false);
+  ensureLoaded();
+  for (const id of values.keys()) values.set(id, false);
   const state = readState();
   if (state.scenario) {
     const { sc } = loadScenario(state.scenario);
-    const ids = [...(sc.backend?.modes ?? []), ...(sc.backend?.bugs ?? [])];
-    for (const id of ids) if ((FLAG_IDS as readonly string[]).includes(id)) flags.set(id, true);
+    const ids = [
+      ...(sc.backend?.modes ?? []),
+      ...(sc.backend?.bugs ?? []),
+      ...(sc.surfaces?.web?.bugs ?? []),
+      ...(sc.surfaces?.mobile?.bugs ?? []),
+    ];
+    for (const id of ids) if (values.has(id)) values.set(id, true);
   }
   return getAll();
 }

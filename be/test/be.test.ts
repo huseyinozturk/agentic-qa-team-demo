@@ -10,11 +10,11 @@ import {
   openDb, resetDb, listCategories, requireProduct, updateProductPrice, productById,
   listProducts, campaignByCode, requestOtp, verifyOtp, userByToken, ApiError, ensureCart, cartRow,
 } from '../db.ts';
-import { FLAG_IDS, isOn, getAll, setFlags, loadFromScenario } from '../flags.ts';
+import { flagIds, isOn, getAll, setFlags, loadFromScenario } from '../flags.ts';
 import { buildCart, addItem, removeItem, applyCampaign } from '../cart.ts';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'be-test-'));
-const clearFlags = () => setFlags([], [...FLAG_IDS]);
+const clearFlags = () => setFlags([], flagIds());
 const newUser = (db: DatabaseSync, email = 't@example.test'): number => {
   requestOtp(db, email);
   return userByToken(db, verifyOtp(db, email, '123456'))!.id;
@@ -51,14 +51,16 @@ test('resetDb reseeds and clears users, sessions and carts', () => {
 
 test('flags: default off, set on and off, unknown id refused and named', () => {
   clearFlags();
-  for (const id of FLAG_IDS) assert.equal(isOn(id), false, `${id} should default to false`);
+  const all = flagIds();
+  assert.ok(all.length >= 9, 'the registry should drive the flag list');
+  for (const id of all) assert.equal(isOn(id), false, `${id} should default to false`);
   setFlags(['BE-stale-price', 'MODE-slow-search']);
   assert.equal(isOn('BE-stale-price'), true);
   assert.equal(isOn('MODE-slow-search'), true);
   setFlags([], ['BE-stale-price']);
   assert.equal(isOn('BE-stale-price'), false);
   assert.throws(() => setFlags(['no-such-flag']), (e: ApiError) => e.status === 400 && e.code === 'unknown_flag' && e.extra.id === 'no-such-flag');
-  assert.equal(Object.keys(getAll()).length, 9);
+  assert.equal(Object.keys(getAll()).length, all.length);
 });
 
 test('loadFromScenario: the scenario flags come on, others stay off, unknown ids ignored', () => {

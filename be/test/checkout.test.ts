@@ -8,13 +8,13 @@ import path from 'node:path';
 import net from 'node:net';
 import type { DatabaseSync } from 'node:sqlite';
 import { openDb, requestOtp, verifyOtp, userByToken, requireProduct, resetDb } from '../db.ts';
-import { setFlags, FLAG_IDS } from '../flags.ts';
+import { setFlags, flagIds } from '../flags.ts';
 import { addItem } from '../cart.ts';
 import { checkout, handlePaymentWebhook, getOrder, orderRow, createOrder } from '../checkout.ts';
 import { createPaymentService } from '../../integrations/payment/server.ts';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'be-checkout-'));
-const clearFlags = () => setFlags([], [...FLAG_IDS]);
+const clearFlags = () => setFlags([], flagIds());
 const newUser = (db: DatabaseSync, email = 't@example.test'): number => {
   requestOtp(db, email);
   return userByToken(db, verifyOtp(db, email, '123456'))!.id;

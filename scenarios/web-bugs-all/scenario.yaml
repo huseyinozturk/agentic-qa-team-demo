@@ -1,0 +1,9 @@
+name: web-bugs-all
+description: "All seven seeded web bugs switched on at once - every catching spec fails."
+clock: "2026-03-16T08:00:00Z"
+backend:
+  modes: []
+  bugs: []
+surfaces:
+  web:
+    bugs: [WEB-cart-badge-stale, WEB-filter-resets-on-back, WEB-search-ignores-category, WEB-quantity-zero-swallowed, WEB-campaign-error-sticky, WEB-pay-double-submit, WEB-pay-button-hidden]

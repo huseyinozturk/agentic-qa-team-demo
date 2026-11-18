@@ -12,6 +12,7 @@ test('pay for one Desk Lamp', async ({ page }) => {
 
   await page.getByTestId('go-to-checkout-button').click();
   await expect(page.getByTestId('checkout-total-text')).toHaveText('Total USD 10.83');
+  await expect(page.getByTestId('pay-button')).toBeVisible();
 
   await page.getByTestId('pay-button').click();
   await expect(page).toHaveURL(/#\/order\//);
