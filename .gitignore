@@ -10,6 +10,7 @@ docs/cases/drafts/
 e2e/flows/*/*.yaml
 node_modules/
 .mock-state/
+web/dist/
 .DS_Store
 .expo/
 .privacy-terms.local

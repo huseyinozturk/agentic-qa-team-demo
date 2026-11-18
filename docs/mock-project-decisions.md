@@ -69,3 +69,10 @@ Rewritten to match the built behaviour exactly:
 - Order storage lives in SQLite (`orders`, `order_lines`, `webhook_events` tables) so paid amounts and de-duplicated event ids survive a restart, like sessions and carts.
 - The backend marks an order `paid` and empties the cart only on an approved payment; the payment client call uses `AbortSignal.timeout` so an unreachable or slow provider becomes `payment_timeout` without a retry.
 
+## Phase 2A implementation decisions
+
+- The signed-in e-mail is stored in localStorage next to the token (`tm-email`), so the header can show it after a reload; the phase only mandated the token key (`tm-token`), and api.ts stays free of browser code.
+- `web/tsconfig.json` includes `src` only: the phase's allowed dependency list has no `@types/node`, so the Node-run test files (`web/test/*.test.ts`) are executed by `node --test` directly and are not type-checked; `src` is fully strict.
+- Dependencies were resolved by `npm install` inside `web/` (vite 8, react 19, typescript 5, matching type packages); nothing beyond the allowed list was added.
+- The cart state lives in `App.tsx` and is updated after every cart-affecting call, so the header badge follows every change; a 401 from any screen clears the session and routes to `#/signin`.
+

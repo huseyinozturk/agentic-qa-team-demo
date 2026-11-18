@@ -1,0 +1,62 @@
+/* TokenMart: plain CSS, small on purpose. */
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  color: #1a1a1a;
+  background: #fafafa;
+}
+.app-header {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  padding: 12px 20px;
+  background: #123;
+  color: #fff;
+}
+.app-header a {
+  color: #fff;
+  text-decoration: none;
+  font-weight: 600;
+}
+.app-header span {
+  font-size: 14px;
+}
+main {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 20px;
+}
+button {
+  margin: 4px 4px 4px 0;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+input,
+select {
+  margin: 4px 4px 4px 0;
+  padding: 6px 8px;
+}
+.product-card {
+  display: flex;
+  gap: 12px;
+  padding: 10px;
+  margin: 6px 0;
+  background: #fff;
+  border: 1px solid #ddd;
+  color: #1a1a1a;
+  text-decoration: none;
+}
+.cart-line {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 8px 0;
+  border-bottom: 1px solid #eee;
+}
+.error-text {
+  color: #a00;
+}

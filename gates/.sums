@@ -17,6 +17,7 @@
   "phase-1a.test.ts": "a9613e8cebd3fd0bfeeac2c0a751442e0fb9820ee839f2a20bc10f54b4a8afd6",
   "phase-1b.test.ts": "2d75b6723f3714919786441cb685eb62b99db412d9e551a5bd282c072b546626",
   "phase-1c.test.ts": "7d99dd0948e9bd72af258aee46e2c4e003708d86fcd51cebe2575d14d3de871a",
+  "phase-2a.test.ts": "bcc735bd9e401ce5bac892d119280fe87aa3fdf4537ae77706c203d32a304489",
   "run.sh": "1cefbb360e93baf26efc3ca63c9e3c13702b475d4fdadfc77a8df6a1c133ce9c",
   "verify.mjs": "c92aec15291675655cb2357d22d5f7a4f7e064964f7f4f9353be05485201a0c6",
   "verify.sh": "4a260cb2e2ed5c9dd5e20e7a81640886de2ae853d8ef6734942dc0dbd72edb56"

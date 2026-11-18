@@ -24,7 +24,7 @@ const cfg: PaymentConfig = {
 };
 
 const send = (res: http.ServerResponse, status: number, body: unknown) => {
-  res.writeHead(status, { 'content-type': 'application/json' });
+  res.writeHead(status, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
   res.end(JSON.stringify(body));
 };
 
@@ -61,6 +61,16 @@ const server = http.createServer(async (req, res) => {
     const p = u.pathname;
     const method = req.method ?? 'GET';
     const q = u.searchParams;
+
+    // CORS preflight: the browser app runs on another port
+    if (method === 'OPTIONS') {
+      res.writeHead(204, {
+        'access-control-allow-origin': '*',
+        'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+        'access-control-allow-headers': 'authorization, content-type',
+      });
+      return res.end();
+    }
 
     if (method === 'GET' && p === '/health') return send(res, 200, { ok: true });
 
