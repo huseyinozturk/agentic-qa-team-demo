@@ -1,5 +1,6 @@
 // e2e runner CLI. Usage: node runner/src/cli.ts <lint|list|run|report|lock> [options]
-// --surface web selects the Playwright specs; without it everything is Maestro, as before.
+// --surface web selects the Playwright specs, --surface ios|android the mobile Maestro flows;
+// without it everything is Maestro (the old demo), as before.
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, loadFlows, arg } from './lib.ts';
@@ -8,19 +9,30 @@ import { run } from './run.ts';
 import { runWeb } from './webrun.ts';
 import { lintWeb } from './weblint.ts';
 import { loadWebFlows } from './webflows.ts';
+import { runMobile } from './mobilerun.ts';
+import { lintMobile } from './mobilelint.ts';
+import { loadMobileFlows } from './mobileflows.ts';
 import { nightlyReport, latestTable } from './report.ts';
 import { acquire, release, lockStatus } from './lock.ts';
 import { testIdReport } from './testids.ts';
 import { readJson } from './lib.ts';
 
 const [cmd, ...args] = process.argv.slice(2);
+const surface = () => arg(args, 'surface');
+const isMobile = () => surface() === 'ios' || surface() === 'android';
 
 switch (cmd) {
   case 'lint': {
-    if (arg(args, 'surface') === 'web') {
+    if (surface() === 'web') {
       const r = lintWeb();
       r.errors.forEach((e) => console.error(e));
       console.log(`lint: ${r.specs} specs, ${r.ids} web test ids checked, ${r.errors.length} errors`);
+      process.exit(r.errors.length ? 1 : 0);
+    }
+    if (isMobile()) {
+      const r = lintMobile();
+      r.errors.forEach((e) => console.error(e));
+      console.log(`lint: ${r.checked} flows, ${r.ids} testIDs checked, ${r.errors.length} errors`);
       process.exit(r.errors.length ? 1 : 0);
     }
     const r = lint();
@@ -30,15 +42,20 @@ switch (cmd) {
   }
   // falls through only if process.exit is mocked; never reached
   case 'list': {
-    if (arg(args, 'surface') === 'web') {
+    if (surface() === 'web') {
       for (const f of loadWebFlows()) console.log(`${f.caseId.padEnd(14)} ${f.tags.join(',').padEnd(11)} ${f.tickets.join(',').padEnd(14)} ${f.name}`);
+      break;
+    }
+    if (isMobile()) {
+      for (const f of loadMobileFlows()) console.log(`${f.caseId.padEnd(14)} ${f.tags.join(',').padEnd(11)} ${f.tickets.join(',').padEnd(14)} ${f.name}`);
       break;
     }
     for (const f of loadFlows()) console.log(`${f.caseId.padEnd(14)} ${f.tags.join(',').padEnd(11)} ${f.tickets.join(',').padEnd(8)} ${f.name}`);
     break;
   }
   case 'run':
-    if (arg(args, 'surface') === 'web') process.exit(await runWeb(args));
+    if (surface() === 'web') process.exit(await runWeb(args));
+    if (isMobile()) process.exit(await runMobile(args));
     process.exit(await run(args));
   case 'report': {
     if (args.includes('--nightly')) {

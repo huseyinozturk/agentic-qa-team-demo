@@ -1,0 +1,43 @@
+# case: checkout-002
+# tickets: [TM-106]
+appId: com.example.tokenmart
+name: A declined payment stays on the checkout
+tags:
+  - regression
+---
+- launchApp:
+    clearState: true
+- runScript:
+    when:
+      visible:
+        id: "nav-signin-link"
+    file: ../scripts/set-payment-mode.js
+    env:
+      PAYMENT_URL: "${PAYMENT_URL}"
+      MODE: "decline"
+- runFlow: ../subflows/sign-in.yaml
+- runFlow: ../subflows/add-lamp.yaml
+- tapOn:
+    id: "go-to-checkout-button"
+- extendedWaitUntil:
+    visible:
+      id: "checkout-total-text"
+      text: "Total USD 10.83"
+    timeout: 5000
+- tapOn:
+    id: "pay-button"
+- extendedWaitUntil:
+    visible:
+      id: "checkout-error-text"
+      text: "Payment declined"
+    timeout: 10000
+- assertVisible:
+    id: "pay-button"
+- runScript:
+    when:
+      visible:
+        id: "checkout-error-text"
+    file: ../scripts/set-payment-mode.js
+    env:
+      PAYMENT_URL: "${PAYMENT_URL}"
+      MODE: "none"

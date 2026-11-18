@@ -1,0 +1,19 @@
+# Shared subflow: sign in with the mock OTP. Not a test case (no header required).
+appId: com.example.tokenmart
+---
+- tapOn:
+    id: "nav-signin-link"
+- tapOn:
+    id: "email-input"
+- inputText: "${EMAIL}"
+- tapOn:
+    id: "send-code-button"
+- tapOn:
+    id: "code-input"
+- inputText: "123456"
+- tapOn:
+    id: "verify-code-button"
+- extendedWaitUntil:
+    visible:
+      id: "signed-in-email-text"
+    timeout: 10000

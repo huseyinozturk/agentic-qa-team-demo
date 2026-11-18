@@ -1,0 +1,33 @@
+# case: checkout-001
+# tickets: [TM-106]
+appId: com.example.tokenmart
+name: Pay for one Desk Lamp
+tags:
+  - regression
+---
+- launchApp:
+    clearState: true
+- runFlow: ../subflows/sign-in.yaml
+- runFlow: ../subflows/add-lamp.yaml
+- tapOn:
+    id: "go-to-checkout-button"
+- extendedWaitUntil:
+    visible:
+      id: "checkout-total-text"
+      text: "Total USD 10.83"
+    timeout: 5000
+- tapOn:
+    id: "pay-button"
+- extendedWaitUntil:
+    visible:
+      id: "order-status-text"
+      text: "Status: paid"
+    timeout: 10000
+- assertVisible:
+    id: "order-total-text"
+    text: "Total USD 10.83"
+- extendedWaitUntil:
+    visible:
+      id: "order-paid-text"
+      text: "Paid USD 10.83"
+    timeout: 10000

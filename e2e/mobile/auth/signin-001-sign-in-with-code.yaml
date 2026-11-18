@@ -1,0 +1,39 @@
+# case: signin-001
+# tickets: [TM-101]
+appId: com.example.tokenmart
+name: Sign in with a one-time code
+tags:
+  - regression
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "nav-signin-link"
+- tapOn:
+    id: "email-input"
+- inputText: "${EMAIL}"
+- tapOn:
+    id: "send-code-button"
+- tapOn:
+    id: "code-input"
+- inputText: "000000"
+- tapOn:
+    id: "verify-code-button"
+- extendedWaitUntil:
+    visible:
+      id: "signin-error-text"
+    timeout: 5000
+- assertVisible:
+    id: "signin-error-text"
+    text: "Invalid code"
+- tapOn:
+    id: "code-input"
+- eraseText
+- inputText: "123456"
+- tapOn:
+    id: "verify-code-button"
+- extendedWaitUntil:
+    visible:
+      id: "signed-in-email-text"
+      text: "${EMAIL}"
+    timeout: 10000

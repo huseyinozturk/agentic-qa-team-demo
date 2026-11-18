@@ -1,0 +1,47 @@
+# case: cart-002
+# tickets: [TM-104, TM-105]
+appId: com.example.tokenmart
+name: Cart totals, campaign code and expired code
+tags:
+  - regression
+---
+- launchApp:
+    clearState: true
+- runFlow: ../subflows/sign-in.yaml
+- runFlow: ../subflows/add-lamp.yaml
+- assertVisible:
+    id: "cart-subtotal-text"
+    text: "Subtotal USD 10.00"
+- assertVisible:
+    id: "cart-tax-text"
+    text: "Tax USD 0.83"
+- assertVisible:
+    id: "cart-total-text"
+    text: "Total USD 10.83"
+- tapOn:
+    id: "campaign-input"
+- inputText: "SAVE10"
+- tapOn:
+    id: "apply-campaign-button"
+- extendedWaitUntil:
+    visible:
+      id: "cart-discount-text"
+      text: "Discount USD 1.00"
+    timeout: 5000
+- assertVisible:
+    id: "cart-tax-text"
+    text: "Tax USD 0.74"
+- assertVisible:
+    id: "cart-total-text"
+    text: "Total USD 9.74"
+- tapOn:
+    id: "campaign-input"
+- eraseText
+- inputText: "OLD20"
+- tapOn:
+    id: "apply-campaign-button"
+- extendedWaitUntil:
+    visible:
+      id: "campaign-error-text"
+      text: "This campaign has expired"
+    timeout: 5000

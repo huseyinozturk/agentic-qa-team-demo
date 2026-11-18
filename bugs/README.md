@@ -41,6 +41,10 @@ or at runtime with `POST /admin/flags` (`{"on":["BE-sync-accepts-stale-feed"]}`)
 
 An ordinary backend flag too: `backend.bugs` in a scenario, or `POST /admin/flags`.
 
+**Mobile bugs come in phase 3D.** The mobile app (`mobile/`) is the clean
+baseline in phase 3C; its seeded bugs (iOS-only, Android-only and shared) will
+be added behind flags in the registry, like the web ones.
+
 ## Integration modes in scenarios
 
 A scenario can set the failure mode of each integration service; the stack

@@ -1,0 +1,19 @@
+# Shared subflow: open the Desk Lamp through the product list and add one to
+# the cart (default quantity 1). Not a test case.
+appId: com.example.tokenmart
+---
+- tapOn:
+    id: "search-input"
+- inputText: "lamp"
+- extendedWaitUntil:
+    visible:
+      id: "product-card-p-1003"
+    timeout: 5000
+- tapOn:
+    id: "product-card-p-1003"
+- tapOn:
+    id: "add-to-cart-button"
+- extendedWaitUntil:
+    visible:
+      id: "cart-subtotal-text"
+    timeout: 5000

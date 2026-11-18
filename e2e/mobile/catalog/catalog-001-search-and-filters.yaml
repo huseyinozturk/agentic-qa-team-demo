@@ -1,0 +1,40 @@
+# case: catalog-001
+# tickets: [TM-102]
+appId: com.example.tokenmart
+name: Search, category chips and pagination
+tags:
+  - regression
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "search-input"
+- inputText: "lamp"
+- extendedWaitUntil:
+    visible:
+      id: "product-card-p-1003"
+    timeout: 5000
+- tapOn:
+    id: "search-input"
+- eraseText
+- tapOn:
+    id: "category-chip-outdoor"
+- extendedWaitUntil:
+    visible:
+      id: "product-card-p-1001"
+    timeout: 5000
+- assertNotVisible:
+    id: "product-card-p-1003"
+- tapOn:
+    id: "category-chip-all"
+- extendedWaitUntil:
+    visible:
+      id: "product-card-p-1003"
+    timeout: 5000
+- tapOn:
+    id: "page-next-button"
+- extendedWaitUntil:
+    visible:
+      id: "page-indicator-text"
+      textRegex: ".*Page 2 of.*"
+    timeout: 5000

@@ -112,3 +112,12 @@ Rewritten to match the built behaviour exactly:
 - **Forward-only tracking:** statuses rank created < in_transit < delivered; `lost` applies from created/in_transit; delivered and lost are final. `BE-tracking-accepts-regression` (an ordinary registry flag) skips the rule. `getOrder` asks the carrier with the same client timeout and falls back to the stored status when it cannot be reached.
 - **Shipments live in their own table** (`shipments`), keyed by order id - no columns were added to existing tables, so old database files keep working (verified by the 1c/3a gates, which run with no shipping service at all: checkout records `shipping_unavailable` and stays `paid`).
 
+## Phase 3C
+
+- **The shared files are byte-identical copies** (`cp web/src/{api,format,flags}.ts mobile/src/`), as ordered: one source of truth for the API client, the money maths and the flag loading. If one ever needs a change, the question goes to `docs/mock-project-questions.md`.
+- **The token lives in memory only** (no storage library): the api client closure holds it; an app restart signs in again, which matches "no seeded behaviour in memory" testing.
+- **Chips instead of a picker** (`category-chip-all`, `category-chip-<id>`) and a `Switch` for in-stock: Maestro taps chips more reliably than native pickers, and the ids stay the same as the web's ids wherever one element maps.
+- **New surfaces `ios` and `android`** use `E2E_MOBILE_DIR` (default `e2e/mobile`), their own flows, and scan the testIDs from `mobile/` - the old `--surface mobile` (the first demo) is untouched, and so is `app/`.
+- **A committed `metro.config.js` works around an upstream Expo quirk** (reproduced against the official SDK 52 blank template with exactly this dependency set): npm nests `expo-asset` under `node_modules/expo`, where `@expo/metro-config` cannot resolve it from the project root, and every `expo export` fails with "The required package `expo-asset` cannot be found". The config hoists a symlink to the copy expo already ships before the default config resolves the asset plugin. No new package is added; the fix is reproducible from the repo.
+- **Screens were built before `App.tsx`** (each `npm run typecheck` stayed green); `App.tsx` wires them last. The flag store is loaded once at start and passed down; no flag is used yet.
+

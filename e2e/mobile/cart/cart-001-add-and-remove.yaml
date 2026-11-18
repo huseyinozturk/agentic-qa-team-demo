@@ -1,0 +1,40 @@
+# case: cart-001
+# tickets: [TM-104]
+appId: com.example.tokenmart
+name: Add to cart, badge count and remove
+tags:
+  - regression
+---
+- launchApp:
+    clearState: true
+- runFlow: ../subflows/sign-in.yaml
+- tapOn:
+    id: "search-input"
+- inputText: "lamp"
+- extendedWaitUntil:
+    visible:
+      id: "product-card-p-1003"
+    timeout: 5000
+- tapOn:
+    id: "product-card-p-1003"
+- tapOn:
+    id: "quantity-input"
+- eraseText
+- inputText: "2"
+- tapOn:
+    id: "add-to-cart-button"
+- extendedWaitUntil:
+    visible:
+      id: "cart-badge"
+      text: "2"
+    timeout: 5000
+- tapOn:
+    id: "cart-line-remove-p-1003"
+- extendedWaitUntil:
+    visible:
+      id: "cart-empty-text"
+      text: "Your cart is empty"
+    timeout: 5000
+- assertVisible:
+    id: "cart-badge"
+    text: "0"

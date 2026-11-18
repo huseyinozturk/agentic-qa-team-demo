@@ -1,6 +1,71 @@
-# mobile/
+# TokenMart mobile (Expo / React Native)
 
-The iOS and Android apps of the mock shop, one Expo / React Native codebase
-(every interactive element has a kebab-case `testID`). The existing `app/` moves
-here in phase 3, reworked to the new domain; `app/` keeps working until then.
-Filled in phase 3. Described in docs/mock-project-brief.md sections 3, 4 and 7.
+The TokenMart app for iOS and Android, one codebase. It behaves like the web
+app: the same screens, texts, numbers and test ids (`testID` instead of
+`data-testid`). The shared logic files (`src/api.ts`, `src/format.ts`,
+`src/flags.ts`) are byte-identical copies of `web/src/`.
+
+## Install and check
+
+```bash
+cd mobile
+npm install
+npm run typecheck
+```
+
+## Run the services and the app
+
+The app talks to the backend of the mock project. Start the whole service
+stack first (backend, payment, sellers, shipping, web preview):
+
+```bash
+node control/cli.ts stack start      # from the repository root
+```
+
+- iOS simulator: `cd mobile && npx expo run:ios`
+- Android emulator: `cd mobile && npx expo run:android` (start the emulator
+  first; the emulator reaches the host as `10.0.2.2`, the app picks that
+  address by platform - see `src/config.ts`)
+- Override the address with `EXPO_PUBLIC_API_URL` and the build id with
+  `EXPO_PUBLIC_BUILD_ID`.
+
+The token lives in memory only: after an app restart the user signs in again
+(e-mail + code `123456`, as in every mock of this project).
+
+## Run a flow with Maestro
+
+```bash
+node runner/src/cli.ts list --surface ios
+node runner/src/cli.ts lint --surface ios
+node runner/src/cli.ts run --surface ios --mode live --suite regression --env local
+# one device at a time: the run lock is shared with the web runner
+IOS_UDID=<simulator id> node runner/src/cli.ts run --surface ios --mode live --flow cart-002
+ANDROID_SERIAL=<emulator id> node runner/src/cli.ts run --surface android --mode live --flow cart-002
+```
+
+Recorded mode replays a recording file without a device:
+`--mode recorded --recording <file>`. A failing flow is a result, not a runner
+error.
+
+## Test id convention
+
+Every interactive element has a kebab-case `testID` as its **first** prop
+(`testID="pay-button"`, dynamic: `testID={\`cart-line-remove-${id}\`}`). The web
+picks become chips (`category-chip-all`, `category-chip-<id>`) and a switch
+(`in-stock-switch`); the payment select becomes `payment-method-card`. The
+lint checks that every `id:` selector in a flow exists as a `testID` here.
+
+## The six flows (e2e/mobile/)
+
+| case | what it checks |
+|---|---|
+| `signin-001` | wrong code refused, right code signs in |
+| `catalog-001` | search, category chips, pagination |
+| `cart-001` | quantity 2, badge count, remove the line |
+| `cart-002` | totals, SAVE10, expired OLD20 |
+| `checkout-001` | pay, order paid, webhook-confirmed paid amount |
+| `checkout-002` | declined payment stays on the checkout, mode reset in a final step |
+
+Subflows live in `e2e/mobile/subflows/` (`sign-in.yaml`, `add-lamp.yaml`),
+the payment-mode script in `e2e/mobile/scripts/set-payment-mode.js`.
+Seeded mobile bugs come in phase 3D; this app is the clean baseline.

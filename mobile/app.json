@@ -1,0 +1,13 @@
+{
+  "expo": {
+    "name": "TokenMart",
+    "slug": "tokenmart",
+    "version": "0.1.0",
+    "ios": {
+      "bundleIdentifier": "com.example.tokenmart"
+    },
+    "android": {
+      "package": "com.example.tokenmart"
+    }
+  }
+}
