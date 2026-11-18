@@ -1,0 +1,52 @@
+{
+  "startedAt": "2026-03-05T08:00:00Z",
+  "platform": "android",
+  "flows": {
+    "signin-001": {
+      "ok": true,
+      "durationMs": 25000
+    },
+    "catalog-001": {
+      "ok": true,
+      "durationMs": 26000
+    },
+    "catalog-002": {
+      "ok": true,
+      "durationMs": 27000
+    },
+    "catalog-003": {
+      "ok": true,
+      "durationMs": 28000
+    },
+    "cart-001": {
+      "ok": false,
+      "durationMs": 34000,
+      "error": "Element not found: Id matching regex: cart-badge"
+    },
+    "cart-002": {
+      "ok": true,
+      "durationMs": 30000
+    },
+    "cart-003": {
+      "ok": true,
+      "durationMs": 31000
+    },
+    "cart-004": {
+      "ok": true,
+      "durationMs": 32000
+    },
+    "checkout-001": {
+      "ok": true,
+      "durationMs": 33000
+    },
+    "checkout-002": {
+      "ok": true,
+      "durationMs": 34000
+    },
+    "checkout-003": {
+      "ok": false,
+      "durationMs": 40000,
+      "error": "Assertion is false: id: cart-subtotal-text is visible (the app was closed)"
+    }
+  }
+}

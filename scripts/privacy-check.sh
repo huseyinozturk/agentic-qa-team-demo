@@ -42,7 +42,7 @@ done
 # 3. URLs and e-mail addresses: only placeholder or well-known documentation hosts
 url_hits=$(files | xargs grep -I -n -o -E "https?://[A-Za-z0-9._~:/?#@!$&*+,;=%-]+" 2>/dev/null \
   | grep -v '^scripts/privacy-check.sh:' \
-  | grep -v -E '://(localhost|127\.0\.0\.1|[a-z.-]*example\.(test|com)|docs\.expo\.dev|expo\.dev|docs\.maestro\.dev|maestro\.mobile\.dev|docs\.claude\.com|code\.claude\.com|claude\.com|www\.anthropic\.com|nodejs\.org|github\.com|[a-z0-9-]+\.github\.io|mermaid\.js\.org|www\.w3\.org)' | head -5)
+  | grep -v -E '://(localhost|127\.0\.0\.1|10\.0\.2\.2|[a-z.-]*example\.(test|com)|docs\.expo\.dev|expo\.dev|docs\.maestro\.dev|maestro\.mobile\.dev|docs\.claude\.com|code\.claude\.com|claude\.com|www\.anthropic\.com|nodejs\.org|github\.com|[a-z0-9-]+\.github\.io|mermaid\.js\.org|www\.w3\.org)' | head -5)
 [ -n "$url_hits" ] && { echo "$url_hits"; report "URL outside the allowlist"; }
 mail_hits=$(files | xargs grep -I -n -o -E "[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z.]+" 2>/dev/null | grep -v -E '@(example\.(test|com)|users\.noreply\.github\.com)' | grep -v -e '^scripts/privacy-check.sh:' -e 'noreply@anthropic.com' | head -5)
 [ -n "$mail_hits" ] && { echo "$mail_hits"; report "e-mail address outside example.test"; }

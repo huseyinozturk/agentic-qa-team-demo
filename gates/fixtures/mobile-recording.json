@@ -1,0 +1,12 @@
+{
+  "startedAt": "2026-03-05T08:00:00Z",
+  "platform": "ios",
+  "flows": {
+    "signin-001": { "ok": true, "durationMs": 21000 },
+    "catalog-001": { "ok": true, "durationMs": 34000 },
+    "cart-001": { "ok": true, "durationMs": 29000 },
+    "cart-002": { "ok": false, "durationMs": 31000, "error": "Assertion is false: id: cart-tax-text, text: \"Tax USD 0.83\" is visible (found \"Tax USD 0.82\")" },
+    "checkout-001": { "ok": true, "durationMs": 40000 },
+    "checkout-002": { "ok": true, "durationMs": 38000 }
+  }
+}

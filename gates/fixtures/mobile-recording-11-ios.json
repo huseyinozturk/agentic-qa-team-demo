@@ -1,0 +1,52 @@
+{
+  "startedAt": "2026-03-05T08:00:00Z",
+  "platform": "ios",
+  "flows": {
+    "signin-001": {
+      "ok": false,
+      "durationMs": 30000,
+      "error": "Assertion is false: id: signed-in-email-text is visible with the signed-in address (the app shows it in upper case)"
+    },
+    "catalog-001": {
+      "ok": true,
+      "durationMs": 26000
+    },
+    "catalog-002": {
+      "ok": false,
+      "durationMs": 32000,
+      "error": "Assertion is false: id: product-card-p-1003 is not visible (found it)"
+    },
+    "catalog-003": {
+      "ok": true,
+      "durationMs": 28000
+    },
+    "cart-001": {
+      "ok": true,
+      "durationMs": 29000
+    },
+    "cart-002": {
+      "ok": true,
+      "durationMs": 30000
+    },
+    "cart-003": {
+      "ok": true,
+      "durationMs": 31000
+    },
+    "cart-004": {
+      "ok": true,
+      "durationMs": 32000
+    },
+    "checkout-001": {
+      "ok": true,
+      "durationMs": 33000
+    },
+    "checkout-002": {
+      "ok": true,
+      "durationMs": 34000
+    },
+    "checkout-003": {
+      "ok": true,
+      "durationMs": 35000
+    }
+  }
+}

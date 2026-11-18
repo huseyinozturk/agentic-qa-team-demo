@@ -1,0 +1,13 @@
+name: mobile-bug-demo
+description: "Gate fixture - mobile bugs switched on through the three surface keys"
+clock: "2026-03-05T08:00:00Z"
+backend:
+  modes: []
+  bugs: []
+surfaces:
+  mobile:
+    bugs: [MOB-cart-badge-stale]
+  ios:
+    bugs: [MOB-ios-email-shown-uppercase]
+  android:
+    bugs: [MOB-android-badge-hidden-when-zero]

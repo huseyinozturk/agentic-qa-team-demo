@@ -1,0 +1,8 @@
+appId: com.example.tokenmart
+name: A bad mobile flow
+tags:
+  - smoke
+---
+- tapOn:
+    id: "does-not-exist-button"
+    optional: true
