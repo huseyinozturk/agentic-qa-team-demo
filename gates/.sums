@@ -1,6 +1,7 @@
 {
   "fixtures/bugs/registry.yaml": "672fd62bc2cfb99250d26c47f5eb02e996ba90f644395776f6842d66365a8ab7",
   "fixtures/scenarios-be/be-demo/scenario.yaml": "6cfe6dbe01a394bc52acd55adda38f65cf1ab0f82b76f49b0f73037bf146b02c",
+  "fixtures/scenarios-web/web-rounding/scenario.yaml": "3507db650a2551d1b962762a529575f1a8b4fb9ad660ac1544751a6c0b90e908",
   "fixtures/scenarios/alpha/overlays/chat.yaml": "7e9772af5023dcd07d7b93677ed29557cd076789d876644e34b4cc73a295cfdf",
   "fixtures/scenarios/alpha/overlays/tracker.yaml": "107238eb9d486ac4158821e27c67ba179fb8ca60bd2748e2488ccd09a7a04c7b",
   "fixtures/scenarios/alpha/scenario.yaml": "f7c1ce4780dcc452d45fef88e4c2551803ba03ddb8aa93ba4d70ed385fda4d0e",
@@ -12,13 +13,16 @@
   "fixtures/tools-invalid/tracker/project.yaml": "a512fd046816fef407a59c7259344840699f1ed8da359251b283f229908e2e9c",
   "fixtures/tools/chat/general.yaml": "375661cb815442efd4f77f0410976d5707d92cd7e4566533595dafbe11659ef5",
   "fixtures/tools/tracker/project.yaml": "04a6ae5595abe7340ced8c8ee9b16b6d3eb04e2ca0cb7befbe29c2f7ecdeeda7",
+  "fixtures/web-bad/bad-001.spec.ts": "043290ea8254dbaae71a090c484e473de30530f42af558f10b6811a1a7d83427",
+  "fixtures/web-recording-min.json": "01657361be69a08dd205d56eb7179aa3d1baaa96c8257173fd764a9161cbd0ea",
   "lib.ts": "8cc481973a2039ccf7a99f958fca44d87f108f0f298658ea70b78b57f5f05b32",
   "phase-0.test.ts": "4f514e9019a001bb15f47e1ffba1d283b020d8994a1ec1405026995128f623db",
   "phase-1a.test.ts": "a9613e8cebd3fd0bfeeac2c0a751442e0fb9820ee839f2a20bc10f54b4a8afd6",
   "phase-1b.test.ts": "2d75b6723f3714919786441cb685eb62b99db412d9e551a5bd282c072b546626",
   "phase-1c.test.ts": "7d99dd0948e9bd72af258aee46e2c4e003708d86fcd51cebe2575d14d3de871a",
   "phase-2a.test.ts": "bcc735bd9e401ce5bac892d119280fe87aa3fdf4537ae77706c203d32a304489",
-  "run.sh": "1cefbb360e93baf26efc3ca63c9e3c13702b475d4fdadfc77a8df6a1c133ce9c",
+  "phase-2b.test.ts": "e4596631034bf029c725d03c387ee0845db78883b1f66f8bb62a1fc7a3810aa9",
+  "run.sh": "4038bd6a9cb121086454933386119f8409ed327b2dfc13ff6c0dbfa56514ed1d",
   "verify.mjs": "c92aec15291675655cb2357d22d5f7a4f7e064964f7f4f9353be05485201a0c6",
   "verify.sh": "4a260cb2e2ed5c9dd5e20e7a81640886de2ae853d8ef6734942dc0dbd72edb56"
 }

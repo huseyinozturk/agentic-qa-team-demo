@@ -1,0 +1,7 @@
+{
+  "startedAt": "2026-03-05T08:00:00Z",
+  "platform": "web-chromium",
+  "flows": {
+    "signin-001": { "ok": true, "durationMs": 1000 }
+  }
+}
