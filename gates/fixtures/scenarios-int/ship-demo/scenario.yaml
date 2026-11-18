@@ -1,0 +1,8 @@
+name: ship-demo
+description: "Gate fixture - the carrier loses packages"
+clock: "2026-03-05T08:00:00Z"
+backend:
+  modes: []
+  bugs: []
+integrations:
+  shipping: { mode: lost-package }
