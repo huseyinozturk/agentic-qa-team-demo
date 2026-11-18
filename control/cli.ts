@@ -8,6 +8,7 @@ import { readState, writeState, now, parseDuration, isDate, loadYaml } from './l
 import { loadRegistry, validateRegistry } from './registry.ts';
 import { loadTracker, validateTracker, mergeOverlay, viewAt } from './tracker.ts';
 import { listScenarios, loadScenario, applyScenario } from './scenario.ts';
+import { stackStart, stackStatus, stackStop } from './stack.ts';
 
 const [cmd, ...rest] = process.argv.slice(2);
 const fail = (msg: string): never => {
@@ -62,6 +63,12 @@ if (cmd === 'clock') {
   } else {
     fail('usage: control/cli.ts scenario list | apply <name> | status | reset');
   }
+} else if (cmd === 'stack') {
+  const sub = rest[0];
+  if (sub === 'start') process.exit(await stackStart());
+  else if (sub === 'status') process.exit(await stackStatus());
+  else if (sub === 'stop') process.exit(await stackStop());
+  else fail('usage: control/cli.ts stack start | status | stop');
 } else if (cmd === 'tracker') {
   const sub = rest[0];
   if (sub === 'validate') {

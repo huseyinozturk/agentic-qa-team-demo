@@ -1,8 +1,14 @@
 // Order: status, total and the webhook-confirmed paid amount.
+// paidCents is filled by the payment webhook, which can arrive a moment after
+// this page loaded: re-fetch until paidCents >= totalCents (every 500 ms, at
+// most 20 times), so a browser test never sees a half-updated order.
 import { useEffect, useState } from 'react';
 import type { Api, Order } from '../api.ts';
 import { ApiError } from '../api.ts';
 import { formatCents } from '../format.ts';
+
+const POLL_MS = 500;
+const MAX_POLLS = 20;
 
 export default function Order({
   api,
@@ -18,18 +24,29 @@ export default function Order({
 
   useEffect(() => {
     let live = true;
-    api
-      .getOrder(id)
-      .then((o) => {
-        if (live) setOrder(o);
-      })
-      .catch((e) => {
+    let polls = 0;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+
+    const fetchOrder = async () => {
+      try {
+        const o = await api.getOrder(id);
+        if (!live) return;
+        setOrder(o);
+        if (o.paidCents < o.totalCents && polls < MAX_POLLS) {
+          polls += 1;
+          timers.push(setTimeout(fetchOrder, POLL_MS));
+        }
+      } catch (e) {
         if (!live) return;
         if (e instanceof ApiError && e.status === 401) return onUnauthorized();
         setMissing(true);
-      });
+      }
+    };
+
+    fetchOrder();
     return () => {
       live = false;
+      timers.forEach((t) => clearTimeout(t));
     };
   }, [api, id]); // eslint-disable-line react-hooks/exhaustive-deps
 

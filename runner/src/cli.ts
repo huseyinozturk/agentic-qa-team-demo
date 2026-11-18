@@ -1,9 +1,13 @@
 // e2e runner CLI. Usage: node runner/src/cli.ts <lint|list|run|report|lock> [options]
+// --surface web selects the Playwright specs; without it everything is Maestro, as before.
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, loadFlows, arg } from './lib.ts';
 import { lint } from './lint.ts';
 import { run } from './run.ts';
+import { runWeb } from './webrun.ts';
+import { lintWeb } from './weblint.ts';
+import { loadWebFlows } from './webflows.ts';
 import { nightlyReport, latestTable } from './report.ts';
 import { acquire, release, lockStatus } from './lock.ts';
 import { testIdReport } from './testids.ts';
@@ -13,6 +17,12 @@ const [cmd, ...args] = process.argv.slice(2);
 
 switch (cmd) {
   case 'lint': {
+    if (arg(args, 'surface') === 'web') {
+      const r = lintWeb();
+      r.errors.forEach((e) => console.error(e));
+      console.log(`lint: ${r.specs} specs, ${r.ids} web test ids checked, ${r.errors.length} errors`);
+      process.exit(r.errors.length ? 1 : 0);
+    }
     const r = lint();
     r.errors.forEach((e) => console.error(`error: ${e}`));
     console.log(`lint: ${r.checked} flows, ${r.ids} app testIDs checked, ${r.errors.length} errors`);
@@ -20,10 +30,15 @@ switch (cmd) {
   }
   // falls through only if process.exit is mocked; never reached
   case 'list': {
+    if (arg(args, 'surface') === 'web') {
+      for (const f of loadWebFlows()) console.log(`${f.caseId.padEnd(14)} ${f.tags.join(',').padEnd(11)} ${f.tickets.join(',').padEnd(14)} ${f.name}`);
+      break;
+    }
     for (const f of loadFlows()) console.log(`${f.caseId.padEnd(14)} ${f.tags.join(',').padEnd(11)} ${f.tickets.join(',').padEnd(8)} ${f.name}`);
     break;
   }
   case 'run':
+    if (arg(args, 'surface') === 'web') process.exit(await runWeb(args));
     process.exit(await run(args));
   case 'report': {
     if (args.includes('--nightly')) {

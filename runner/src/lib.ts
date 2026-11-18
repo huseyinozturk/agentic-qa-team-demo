@@ -5,9 +5,11 @@ import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const E2E_DIR = path.join(ROOT, 'e2e');
-export const RESULTS_DIR = path.join(ROOT, 'results');
+// MOCK_RESULTS_DIR / MOCK_LOCK_FILE are read when the program starts; relative values resolve from the repo root.
+const fromRoot = (p: string) => (path.isAbsolute(p) ? p : path.join(ROOT, p));
+export const RESULTS_DIR = fromRoot(process.env.MOCK_RESULTS_DIR ?? 'results');
 export const RUNS_FILE = path.join(RESULTS_DIR, 'runs.jsonl');
-export const LOCK_FILE = path.join(ROOT, 'docs/qa-team/run.lock');
+export const LOCK_FILE = fromRoot(process.env.MOCK_LOCK_FILE ?? 'docs/qa-team/run.lock');
 
 export const FAILURE_CLASSES = ['app', 'selector', 'env', 'test', 'driver'] as const;
 export type FailureClass = (typeof FAILURE_CLASSES)[number];
@@ -31,6 +33,8 @@ export type RunRecord = {
   caseId: string;
   flow: string;
   platform: string;
+  surface: 'web' | 'mobile';
+  build: string;
   ok: boolean;
   durationMs: number;
   failureClass: FailureClass | null;
@@ -41,6 +45,9 @@ export type RunRecord = {
   env: string;
   host?: HostMetrics;
 };
+
+// The build a run executed against (from BUILD_ID, default "dev").
+export const BUILD_ID = process.env.BUILD_ID ?? 'dev';
 
 export type HostMetrics = { peakCpuPct: number; minFreeMemMb: number; swapGb: number; diskFreeGb: number };
 

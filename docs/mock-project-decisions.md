@@ -76,3 +76,11 @@ Rewritten to match the built behaviour exactly:
 - Dependencies were resolved by `npm install` inside `web/` (vite 8, react 19, typescript 5, matching type packages); nothing beyond the allowed list was added.
 - The cart state lives in `App.tsx` and is updated after every cart-affecting call, so the header badge follows every change; a 401 from any screen clears the session and routes to `#/signin`.
 
+## Phase 2B
+
+- **Playwright is the web e2e framework** (brief section 4: two "selected frameworks", Maestro for mobile + Playwright for web, which is realistic for the Automation engineer). `@playwright/test` is a devDependency at the repository root; Chromium is downloaded once into the user's Playwright cache (`npx playwright install chromium`, about 150 MB) and is not stored in the repo.
+- Commands that drive everything: `node control/cli.ts stack start|status|stop` (BE_PORT/PAYMENT_PORT/WEB_PORT, defaults 4010/4021/5173) starts backend + payment + `vite preview` of a fresh `VITE_API_URL`-pointed build; `npx playwright test e2e/web/<spec> --config e2e/web/playwright.config.ts` runs one spec against a running stack; `node runner/src/cli.ts run --surface web --suite regression [--mode live|recorded]` is the team's runner entry, with `--save-recording` to turn a live run into a recording.
+- The Order page polls `paidCents` (500 ms, max 20 times) because the payment webhook can land after the page; chosen over a backend wait so the page also works when webhooks never arrive.
+- The stack writes `stack.json` and per-service logs under `MOCK_STATE_DIR`; children are detached and unref'd, so the CLI exits while the services keep running.
+- The web runner reuses the same run lock as Maestro (now path-configurable via `MOCK_LOCK_FILE`): the browser and the devices share one machine.
+

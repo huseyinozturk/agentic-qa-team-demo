@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { ROOT, RESULTS_DIR, E2E_DIR, loadConfig, loadFlows, suiteFlows, appendRun, readJson, arg, type Flow, type RunRecord, type HostMetrics } from './lib.ts';
+import { ROOT, RESULTS_DIR, E2E_DIR, loadConfig, loadFlows, suiteFlows, appendRun, readJson, arg, BUILD_ID, type Flow, type RunRecord, type HostMetrics } from './lib.ts';
 import { classify, type Hints } from './classify.ts';
 import { acquire, release } from './lock.ts';
 
@@ -65,6 +65,7 @@ export async function run(args: string[]): Promise<number> {
       fs.writeFileSync(path.join(ROOT, logPath), `flow: ${f.file}\nbackend-mode: ${f.backendMode}\nresult: ${ok ? 'PASSED' : 'FAILED'}\n${error ? `error: ${error}\n` : ''}`);
       const record: RunRecord = {
         runId, batchId, startedAt, suite: label, caseId: f.caseId, flow: path.basename(f.file), platform,
+        surface: 'mobile', build: BUILD_ID,
         ok, durationMs, failureClass, error, logPath, backendMode: f.backendMode, mode, env, host: rec?.host,
       };
       appendRun(record);
