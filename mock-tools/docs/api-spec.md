@@ -43,3 +43,10 @@ Owner: Backend team (Sam Rivera, a fake role). Second in the source hierarchy: i
 §7.2 A feed older than 24 hours is refused with HTTP 409 `feed_stale`; an unreachable or failing sellers service gives HTTP 502 `sellers_unavailable`.
 §7.3 A record is skipped when its name is missing, its price is not a non-negative whole number of cents, its stock is not a non-negative whole number, its currency is not USD, its category is unknown, or its SKU repeats within the same seller's feed; the first record wins.
 §7.4 The seller's description is shown as plain text, exactly as delivered; it is never cleaned or shortened.
+
+### §8 Shipments and tracking
+
+§8.1 After a payment the backend asks the shipping carrier for a shipment; the order object carries `shipment` (`{ trackingCode, status }` or `null`) and `shipmentError`.
+§8.2 The tracking status shown only moves forward: a backwards status from the carrier is ignored; `delivered` and `lost` are final. If the carrier cannot be reached, the stored status is shown.
+§8.3 An order that was not paid never gets a shipment: `shipment` and `shipmentError` are `null`.
+§8.4 A carrier error (rejected address, timeout, outage, unreachable) never fails a checkout: the order stays `paid` and the error is recorded in `shipmentError`.

@@ -5,6 +5,8 @@ import { expect, type Page } from '@playwright/test';
 export const WEB_URL = process.env.WEB_URL ?? 'http://127.0.0.1:5173';
 export const API_URL = process.env.API_URL ?? 'http://127.0.0.1:4010';
 export const PAYMENT_URL = process.env.PAYMENT_URL ?? 'http://127.0.0.1:4021';
+export const SELLERS_URL = process.env.SELLERS_URL ?? 'http://127.0.0.1:4022';
+export const SHIPPING_URL = process.env.SHIPPING_URL ?? 'http://127.0.0.1:4023';
 
 export function uniqueEmail(prefix = 'user'): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.test`;
@@ -34,4 +36,10 @@ export async function setPaymentMode(mode: string): Promise<void> {
     body: JSON.stringify({ mode }),
   });
   if (!res.ok) throw new Error(`setPaymentMode(${mode}) failed: HTTP ${res.status}`);
+}
+
+// Move every shipment one scan forward on the carrier (nothing moves by itself).
+export async function advanceShipments(): Promise<void> {
+  const res = await fetch(`${SHIPPING_URL}/admin/advance`, { method: 'POST' });
+  if (!res.ok) throw new Error(`advanceShipments() failed: HTTP ${res.status}`);
 }

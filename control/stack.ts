@@ -13,13 +13,14 @@ import { loadScenario } from './scenario.ts';
 
 export type StackJson = {
   startedAt: string;
-  ports: { be: number; payment: number; sellers: number; web: number };
-  pids: { be: number; payment: number; sellers: number; web: number };
+  ports: { be: number; payment: number; sellers: number; shipping: number; web: number };
+  pids: { be: number; payment: number; sellers: number; shipping: number; web: number };
 };
 
 const bePort = () => Number(process.env.BE_PORT ?? 4010);
 const paymentPort = () => Number(process.env.PAYMENT_PORT ?? 4021);
 const sellersPort = () => Number(process.env.SELLERS_PORT ?? 4022);
+const shippingPort = () => Number(process.env.SHIPPING_PORT ?? 4023);
 const webPort = () => Number(process.env.WEB_PORT ?? 5173);
 const stackFile = () => path.join(stateDir(), 'stack.json');
 const logsDir = () => path.join(stateDir(), 'logs');
@@ -40,12 +41,13 @@ function readStack(): StackJson | null {
   }
 }
 
-// All four services answer?
+// All five services answer?
 async function stackAlive(s: StackJson): Promise<boolean> {
   const ok = await Promise.all([
     up(`http://127.0.0.1:${s.ports.be}/health`),
     up(`http://127.0.0.1:${s.ports.payment}/health`),
     up(`http://127.0.0.1:${s.ports.sellers}/health`),
+    up(`http://127.0.0.1:${s.ports.shipping}/health`),
     up(`http://127.0.0.1:${s.ports.web}/`),
   ]);
   return ok.every(Boolean);
@@ -70,12 +72,14 @@ export async function stackStart(): Promise<number> {
   const be = bePort();
   const payment = paymentPort();
   const sellers = sellersPort();
+  const shipping = shippingPort();
   const web = webPort();
   const webDir = path.join(ROOT, 'web');
   const logs = logsDir();
   const beLog = path.join(logs, 'be.log');
   const payLog = path.join(logs, 'payment.log');
   const sellersLog = path.join(logs, 'sellers.log');
+  const shippingLog = path.join(logs, 'shipping.log');
   const webLog = path.join(logs, 'web.log');
 
   // (1) build the web app pointing at this stack's backend
@@ -103,6 +107,7 @@ export async function stackStart(): Promise<number> {
         BE_DB: path.join(stateDir(), 'be.sqlite'),
         PAYMENT_URL: `http://127.0.0.1:${payment}`,
         SELLERS_URL: `http://127.0.0.1:${sellers}`,
+        SHIPPING_URL: `http://127.0.0.1:${shipping}`,
       },
     );
     started.push({ name: 'be', child: beChild });
@@ -127,6 +132,14 @@ export async function stackStart(): Promise<number> {
     );
     started.push({ name: 'sellers', child: sellersChild });
 
+    const shippingChild = startDetached(
+      process.execPath,
+      ['integrations/shipping/server.ts'],
+      shippingLog,
+      { ...process.env, PORT: String(shipping) },
+    );
+    started.push({ name: 'shipping', child: shippingChild });
+
     const webChild = startDetached(
       process.execPath,
       [path.join('node_modules', 'vite', 'bin', 'vite.js'), 'preview', '--port', String(web), '--strictPort', '--host', '127.0.0.1'],
@@ -136,7 +149,7 @@ export async function stackStart(): Promise<number> {
     );
     started.push({ name: 'web', child: webChild });
 
-    // (3) wait until all four answer (at most 90 s)
+    // (3) wait until all five answer (at most 90 s)
     const deadline = Date.now() + 90_000;
     let ready = false;
     while (Date.now() < deadline) {
@@ -144,6 +157,7 @@ export async function stackStart(): Promise<number> {
         (await up(`http://127.0.0.1:${be}/health`)) &&
         (await up(`http://127.0.0.1:${payment}/health`)) &&
         (await up(`http://127.0.0.1:${sellers}/health`)) &&
+        (await up(`http://127.0.0.1:${shipping}/health`)) &&
         (await up(`http://127.0.0.1:${web}/`));
       if (ready) break;
       if (started.some((s) => s.child.exitCode !== null)) break; // a child died: stop waiting
@@ -153,7 +167,7 @@ export async function stackStart(): Promise<number> {
 
     // (4) apply the active scenario's integration modes, then run the catalog sync
     const state = readState();
-    let integrations: { payment?: { mode?: string }; sellers?: { mode?: string } } | undefined;
+    let integrations: { payment?: { mode?: string }; sellers?: { mode?: string }; shipping?: { mode?: string } } | undefined;
     if (state.scenario) integrations = loadScenario(state.scenario).sc.integrations;
     const setMode = async (url: string, mode: string) => {
       try {
@@ -164,6 +178,7 @@ export async function stackStart(): Promise<number> {
     };
     await setMode(`http://127.0.0.1:${payment}/admin/mode`, integrations?.payment?.mode ?? 'none');
     await setMode(`http://127.0.0.1:${sellers}/admin/mode`, integrations?.sellers?.mode ?? 'none');
+    await setMode(`http://127.0.0.1:${shipping}/admin/mode`, integrations?.shipping?.mode ?? 'none');
 
     // the catalog sync waits for its answer; a refused or failed sync is not fatal
     try {
@@ -178,12 +193,12 @@ export async function stackStart(): Promise<number> {
     // (5) record the stack
     const stack: StackJson = {
       startedAt: new Date().toISOString(),
-      ports: { be, payment, sellers, web },
-      pids: { be: beChild.pid!, payment: payChild.pid!, sellers: sellersChild.pid!, web: webChild.pid! },
+      ports: { be, payment, sellers, shipping, web },
+      pids: { be: beChild.pid!, payment: payChild.pid!, sellers: sellersChild.pid!, shipping: shippingChild.pid!, web: webChild.pid! },
     };
     fs.mkdirSync(stateDir(), { recursive: true });
     fs.writeFileSync(stackFile(), JSON.stringify(stack, null, 2) + '\n');
-    console.log(`stack up: be=${be} payment=${payment} sellers=${sellers} web=${web}`);
+    console.log(`stack up: be=${be} payment=${payment} sellers=${sellers} shipping=${shipping} web=${web}`);
     return 0;
   } catch (e) {
     // stop what was started, print the last 20 lines of each log, exit 1
@@ -195,7 +210,7 @@ export async function stackStart(): Promise<number> {
       }
     }
     console.error(`stack start failed: ${(e as Error).message}`);
-    for (const [name, log] of [['be', beLog], ['payment', payLog], ['sellers', sellersLog], ['web', webLog]] as const) {
+    for (const [name, log] of [['be', beLog], ['payment', payLog], ['sellers', sellersLog], ['shipping', shippingLog], ['web', webLog]] as const) {
       if (!fs.existsSync(log)) continue;
       const tail = fs.readFileSync(log, 'utf8').split('\n').slice(-20).join('\n');
       if (tail.trim()) console.error(`--- last lines of ${name} log (${log}):\n${tail}`);

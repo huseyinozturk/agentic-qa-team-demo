@@ -23,3 +23,4 @@ Owner: Design (Riley Chen, a fake role). Third in the source hierarchy: it must 
 ### §5 Order view
 
 §5.1 The order view shows the payment status (pending, paid, payment_declined, payment_timeout, requires_action), the lines and the total.
+§5.2 The order view shows "Tracking: <code> (<status>)" with the status in words (created, in transit, delivered, lost); without a shipment it shows "Tracking: not available".

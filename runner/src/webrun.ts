@@ -112,13 +112,15 @@ export async function runWeb(args: string[]): Promise<number> {
 async function runSpecLive(f: WebFlow): Promise<{ ok: boolean; error: string | null; durationMs: number }> {
   const be = process.env.BE_PORT ?? '4010';
   const payment = process.env.PAYMENT_PORT ?? '4021';
+  const sellers = process.env.SELLERS_PORT ?? '4022';
+  const shipping = process.env.SHIPPING_PORT ?? '4023';
   const web = process.env.WEB_PORT ?? '5173';
   const outFile = path.join(os.tmpdir(), `pw-${f.caseId}-${Date.now()}.json`);
   const t0 = Date.now();
   const res = spawnSync(
     'npx',
     ['playwright', 'test', path.join(ROOT, f.file), '--config', path.join(webDir(), 'playwright.config.ts'), '--reporter=json'],
-    { cwd: ROOT, encoding: 'utf8', timeout: 180_000, env: { ...process.env, WEB_URL: `http://127.0.0.1:${web}`, API_URL: `http://127.0.0.1:${be}`, PAYMENT_URL: `http://127.0.0.1:${payment}`, PLAYWRIGHT_JSON_OUTPUT_NAME: outFile } },
+    { cwd: ROOT, encoding: 'utf8', timeout: 180_000, env: { ...process.env, WEB_URL: `http://127.0.0.1:${web}`, API_URL: `http://127.0.0.1:${be}`, PAYMENT_URL: `http://127.0.0.1:${payment}`, SELLERS_URL: `http://127.0.0.1:${sellers}`, SHIPPING_URL: `http://127.0.0.1:${shipping}`, PLAYWRIGHT_JSON_OUTPUT_NAME: outFile } },
   );
   const durationMs = Date.now() - t0;
 

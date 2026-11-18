@@ -64,6 +64,13 @@
   caught_by_cases: []
   expected_failure_class: app
   severity: medium
+- id: BE-tracking-accepts-regression
+  kind: bug
+  surface: be
+  summary: The order's tracking status accepts a backwards report from the carrier instead of ignoring it.
+  caught_by_cases: []
+  expected_failure_class: app
+  severity: medium
 - id: WEB-cart-badge-stale
   kind: bug
   surface: web

@@ -8,7 +8,7 @@ import {
 } from './db.ts';
 import { isOn, getAll, setFlags, loadFromScenario } from './flags.ts';
 import { buildCart, addItem, removeItem, applyCampaign } from './cart.ts';
-import { checkout, handlePaymentWebhook, getOrder, type PaymentConfig } from './checkout.ts';
+import { checkout, handlePaymentWebhook, getOrder, type PaymentConfig, type ShipConfig } from './checkout.ts';
 import { syncCatalog } from './sync.ts';
 import { readState, servicePort } from '../control/lib.ts';
 
@@ -18,11 +18,13 @@ const port = servicePort(4010);
 const slowMs = () => Number(process.env.SLOW_SEARCH_MS ?? 1500);
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// payment + sellers settings, changeable at runtime via POST /admin/config
-const cfg: PaymentConfig & { sellersUrl: string } = {
+// payment + sellers + shipping settings, changeable at runtime via POST /admin/config
+const cfg: PaymentConfig & { sellersUrl: string } & ShipConfig = {
   paymentUrl: process.env.PAYMENT_URL ?? 'http://127.0.0.1:4021',
   paymentClientTimeoutMs: Number(process.env.PAYMENT_CLIENT_TIMEOUT_MS ?? 3000),
   sellersUrl: process.env.SELLERS_URL ?? 'http://127.0.0.1:4022',
+  shippingUrl: process.env.SHIPPING_URL ?? 'http://127.0.0.1:4023',
+  shippingClientTimeoutMs: Number(process.env.SHIPPING_CLIENT_TIMEOUT_MS ?? 2000),
 };
 
 const send = (res: http.ServerResponse, status: number, body: unknown) => {
@@ -146,6 +148,14 @@ const server = http.createServer(async (req, res) => {
         if (typeof b.sellersUrl !== 'string' || !/^https?:\/\//.test(b.sellersUrl)) throw new ApiError(400, 'bad_request');
         cfg.sellersUrl = b.sellersUrl;
       }
+      if (b.shippingUrl !== undefined) {
+        if (typeof b.shippingUrl !== 'string' || !/^https?:\/\//.test(b.shippingUrl)) throw new ApiError(400, 'bad_request');
+        cfg.shippingUrl = b.shippingUrl;
+      }
+      if (b.shippingClientTimeoutMs !== undefined) {
+        if (!Number.isInteger(b.shippingClientTimeoutMs) || (b.shippingClientTimeoutMs as number) <= 0) throw new ApiError(400, 'bad_request');
+        cfg.shippingClientTimeoutMs = b.shippingClientTimeoutMs as number;
+      }
       return send(res, 200, { ok: true });
     }
     if (method === 'POST' && p === '/admin/sync') {
@@ -162,7 +172,7 @@ const server = http.createServer(async (req, res) => {
       const user = auth(req);
       const key = decodeURIComponent(om[1]);
       if (!/^o-\d+$/.test(key)) throw new ApiError(404, 'not_found');
-      return send(res, 200, getOrder(db, user.id, Number(key.slice(2))));
+      return send(res, 200, await getOrder(db, user.id, Number(key.slice(2)), cfg));
     }
     if (method === 'POST' && p === '/webhooks/payment') {
       const b = await readBody(req);

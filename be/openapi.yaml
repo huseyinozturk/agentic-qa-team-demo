@@ -192,12 +192,22 @@ components:
         totalCents: { type: integer }
     Order:
       type: object
-      required: [id, status, totalCents, paidCents, lines]
+      required: [id, status, totalCents, paidCents, lines, shipment, shipmentError]
       properties:
         id: { type: string, description: o-<number> }
         status: { type: string, enum: [pending, paid, payment_declined, payment_timeout, requires_action] }
         totalCents: { type: integer }
         paidCents: { type: integer, description: counts only money confirmed by payment webhooks }
+        shipment: { description: null for unpaid orders and when the carrier failed; then shipmentError carries the code
+          anyOf:
+            - type: 'null'
+            - type: object
+              required: [trackingCode, status]
+              properties:
+                trackingCode: { type: string, description: 'TRK-...' }
+                status: { type: string, enum: [created, in_transit, delivered, lost], description: only moves forward }
+        }
+        shipmentError: { type: [string, 'null'], enum: [address_rejected, shipping_timeout, shipping_unavailable, 'null'], description: a carrier error never fails a checkout }
         lines:
           type: array
           items:

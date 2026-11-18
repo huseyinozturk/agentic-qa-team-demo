@@ -104,3 +104,11 @@ Rewritten to match the built behaviour exactly:
 - **Payment event ids are now unique per process boot** (`evt-<boot>-<paymentId>`): the old `evt-pay-<n>` restarted with every service start, so a fresh stack against a reused database sent "already seen" events and the backend correctly de-duplicated them - `paidCents` stayed 0 and `checkout-001` failed. Found while hand-running the suite against the default `.mock-state` database; the gate uses fresh state dirs, but repeated owner runs hit it too.
 - **Scenario validation** now knows the payment and sellers mode lists; other integration names (shipping) are not validated yet - that comes with phase 3B.
 
+## Phase 3B
+
+- **No shipping fee** by design: every earlier total (cart, checkout, order, all six web specs and the gates behind them) depends on the exact numbers, so a fee would have invalidated the whole ground truth built so far. Shipping adds data (tracking), never arithmetic. If a fee is wanted later it should come with its own phase and its own expected values.
+- **The shipping carrier** follows the other services' shape, with one twist learned from the hand check: in `outage` the admin plane (`state`, `mode`, `reset`) and `/health` keep answering - only the business endpoints (`/shipments`, `/admin/advance`) answer 503 - otherwise the mode could never be switched back (the sellers service already worked this way).
+- **Nothing moves by the clock**: only `POST /admin/advance` advances scans, so a scenario can freeze a package at any stage deterministically.
+- **Forward-only tracking:** statuses rank created < in_transit < delivered; `lost` applies from created/in_transit; delivered and lost are final. `BE-tracking-accepts-regression` (an ordinary registry flag) skips the rule. `getOrder` asks the carrier with the same client timeout and falls back to the stored status when it cannot be reached.
+- **Shipments live in their own table** (`shipments`), keyed by order id - no columns were added to existing tables, so old database files keep working (verified by the 1c/3a gates, which run with no shipping service at all: checkout records `shipping_unavailable` and stays `paid`).
+

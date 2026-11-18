@@ -61,7 +61,7 @@ test('approved: order paid, stock down, cart emptied; the answer itself never ad
     assert.deepEqual(order.lines.map((l) => [l.productId, l.qty, l.unitPriceCents, l.lineCents]), [['p-1003', 1, 1000, 1000]]);
     assert.equal(requireProduct(s.db, 'p-1003').stock, 49);
     assert.equal(s.db.prepare('SELECT count(*) AS n FROM cart_lines').get().n, 0, 'the cart is emptied');
-    const again = getOrder(s.db, uid, Number(order.id.slice(2)));
+    const again = await getOrder(s.db, uid, Number(order.id.slice(2)));
     assert.equal(again.status, 'paid');
   } finally { await s.stop(); }
 });
@@ -130,7 +130,7 @@ test('webhook: the first event pays; a repeated eventId is ignored; the bug flag
   } finally { db.close(); }
 });
 
-test('webhook: unknown order 404; another customer order 404 via getOrder; bad body 400', () => {
+test('webhook: unknown order 404; another customer order 404 via getOrder; bad body 400', async () => {
   const file = path.join(tmp(), 'be.sqlite');
   const db = openDb(file);
   try {
@@ -142,7 +142,7 @@ test('webhook: unknown order 404; another customer order 404 via getOrder; bad b
     addItem(db, uid, 'p-1003', 1);
     const other = newUser(db, 'other@example.test');
     const order = checkoutSyncPlace(db, uid);
-    assert.throws(() => getOrder(db, other, Number(order.id.slice(2))), (e: Error & { status: number }) => e.status === 404);
+    await assert.rejects(getOrder(db, other, Number(order.id.slice(2))), (e: Error & { status: number }) => e.status === 404);
   } finally { db.close(); }
 });
 

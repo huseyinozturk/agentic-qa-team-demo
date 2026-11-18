@@ -36,9 +36,10 @@ CREATE TABLE IF NOT EXISTS cart_lines (cartId INTEGER NOT NULL, productId TEXT N
 CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, userId INTEGER NOT NULL, status TEXT NOT NULL, totalCents INTEGER NOT NULL, paidCents INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS order_lines (orderId INTEGER NOT NULL, productId TEXT NOT NULL, qty INTEGER NOT NULL, unitPriceCents INTEGER NOT NULL, lineCents INTEGER NOT NULL, PRIMARY KEY (orderId, productId));
 CREATE TABLE IF NOT EXISTS webhook_events (eventId TEXT PRIMARY KEY, orderId INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS seller_products (sellerId TEXT NOT NULL, sku TEXT NOT NULL, productId TEXT NOT NULL, PRIMARY KEY (sellerId, sku));`;
+CREATE TABLE IF NOT EXISTS seller_products (sellerId TEXT NOT NULL, sku TEXT NOT NULL, productId TEXT NOT NULL, PRIMARY KEY (sellerId, sku));
+CREATE TABLE IF NOT EXISTS shipments (orderId INTEGER PRIMARY KEY, trackingCode TEXT, status TEXT, error TEXT);`;
 
-const TABLE_NAMES = ['webhook_events', 'seller_products', 'order_lines', 'orders', 'cart_lines', 'carts', 'otp_requests', 'sessions', 'users', 'campaigns', 'products', 'categories'];
+const TABLE_NAMES = ['webhook_events', 'seller_products', 'shipments', 'order_lines', 'orders', 'cart_lines', 'carts', 'otp_requests', 'sessions', 'users', 'campaigns', 'products', 'categories'];
 
 export function openDb(file = dbFile()): DatabaseSync {
   fs.mkdirSync(path.dirname(file), { recursive: true });

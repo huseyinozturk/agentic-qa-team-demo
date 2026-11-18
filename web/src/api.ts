@@ -29,7 +29,15 @@ export type Cart = {
   taxCents: number;
   totalCents: number;
 };
-export type Order = { id: string; status: string; totalCents: number; paidCents: number; lines: CartLine[] };
+export type Order = {
+  id: string;
+  status: string;
+  totalCents: number;
+  paidCents: number;
+  lines: CartLine[];
+  shipment: { trackingCode: string; status: string } | null;
+  shipmentError: string | null;
+};
 
 export type ListProductsParams = {
   category?: string;

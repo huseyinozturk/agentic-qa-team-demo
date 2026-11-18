@@ -10,7 +10,7 @@ export type ScenarioFile = {
   description?: string;
   clock?: string;
   backend?: { modes?: string[]; bugs?: string[] };
-  integrations?: { payment?: { mode?: string }; sellers?: { mode?: string }; [key: string]: unknown };
+  integrations?: { payment?: { mode?: string }; sellers?: { mode?: string }; shipping?: { mode?: string }; [key: string]: unknown };
   surfaces?: Record<string, { bugs?: string[] }>;
   tracker?: string;
   chat?: string;
@@ -18,10 +18,10 @@ export type ScenarioFile = {
   docs?: string;
 };
 
-// The modes each integration accepts (phase 3A: payment and sellers; other
-// integration names are not validated yet - shipping comes later).
+// The modes each integration accepts (phase 3A: payment and sellers; phase 3B adds shipping).
 export const PAYMENT_MODES = ['none', 'decline', 'timeout', 'duplicate-webhook', 'delayed-webhook', 'three-ds-required', 'refund-fails'];
 export const SELLERS_MODES = ['none', 'stale-feed', 'malformed-record', 'wrong-currency', 'duplicate-sku', 'injected-description', 'outage'];
+export const SHIPPING_MODES = ['none', 'delayed-scans', 'lost-package', 'tracking-regression', 'address-rejected', 'create-timeout', 'outage'];
 
 export function listScenarios(dir = scenariosDir()): string[] {
   if (!fs.existsSync(dir)) return [];
@@ -69,6 +69,9 @@ export function validateScenario(
   const sellersMode = sc.integrations?.sellers?.mode;
   if (sellersMode !== undefined && !SELLERS_MODES.includes(sellersMode))
     problems.push(`integrations.sellers.mode "${sellersMode}" is not a sellers mode`);
+  const shippingMode = sc.integrations?.shipping?.mode;
+  if (shippingMode !== undefined && !SHIPPING_MODES.includes(shippingMode))
+    problems.push(`integrations.shipping.mode "${shippingMode}" is not a shipping mode`);
   for (const key of ['tracker', 'chat'] as const) {
     const rel = sc[key];
     if (rel !== undefined && !fs.existsSync(path.join(path.dirname(file), rel)))

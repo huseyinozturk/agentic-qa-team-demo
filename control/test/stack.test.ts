@@ -116,6 +116,58 @@ test('the stack starts the sellers service, lists it in status, and syncs the ca
   assert.equal(await up(`http://127.0.0.1:${sellers}/health`), false, 'sellers still running after stop');
 });
 
+test('the stack starts the shipping service, lists it in status, and stops it', { timeout: 240_000 }, async () => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-'));
+  const be = await freePort();
+  const payment = await freePort();
+  const sellers = await freePort();
+  const shipping = await freePort();
+  const web = await freePort();
+  const env = { MOCK_STATE_DIR: state, BE_PORT: String(be), PAYMENT_PORT: String(payment), SELLERS_PORT: String(sellers), SHIPPING_PORT: String(shipping), WEB_PORT: String(web) };
+  const start = cli(['stack', 'start'], env);
+  assert.equal(start.status, 0, `${start.stdout}\n${start.stderr}`);
+  try {
+    const st = JSON.parse(cli(['stack', 'status'], env).stdout);
+    assert.equal(st.ports.shipping, shipping);
+    assert.ok(st.pids.shipping > 0);
+    assert.ok(await up(`http://127.0.0.1:${shipping}/health`), 'shipping service not healthy');
+    assert.equal((await (await fetch(`http://127.0.0.1:${shipping}/admin/state`)).json()).mode, 'none', 'no scenario: shipping mode none');
+  } finally {
+    assert.equal(cli(['stack', 'stop'], env).status, 0);
+  }
+  assert.equal(await up(`http://127.0.0.1:${shipping}/health`), false, 'shipping still running after stop');
+});
+
+test('a scenario sets the shipping mode, applied before the catalog sync', { timeout: 240_000 }, async () => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-'));
+  const scenarios = path.join(state, 'scenarios', 'lost');
+  fs.mkdirSync(scenarios, { recursive: true });
+  fs.writeFileSync(
+    path.join(scenarios, 'scenario.yaml'),
+    'name: lost\ndescription: t\nclock: "2026-03-05T08:00:00Z"\nbackend:\n  modes: []\n  bugs: []\nintegrations:\n  payment: { mode: none }\n  sellers: { mode: none }\n  shipping: { mode: lost-package }\n',
+  );
+  const be = await freePort();
+  const payment = await freePort();
+  const sellers = await freePort();
+  const shipping = await freePort();
+  const web = await freePort();
+  const env = {
+    MOCK_STATE_DIR: state, SCENARIOS_DIR: path.join(state, 'scenarios'), BUGS_REGISTRY: path.join(ROOT, 'bugs/registry.yaml'), MOCK_TOOLS_DIR: path.join(ROOT, 'mock-tools'),
+    BE_PORT: String(be), PAYMENT_PORT: String(payment), SELLERS_PORT: String(sellers), SHIPPING_PORT: String(shipping), WEB_PORT: String(web),
+  };
+  assert.equal(cli(['scenario', 'apply', 'lost'], env).status, 0);
+  const start = cli(['stack', 'start'], env);
+  assert.equal(start.status, 0, `${start.stdout}\n${start.stderr}`);
+  try {
+    assert.equal((await (await fetch(`http://127.0.0.1:${shipping}/admin/state`)).json()).mode, 'lost-package', 'shipping mode from the scenario');
+    assert.equal((await (await fetch(`http://127.0.0.1:${payment}/admin/state`)).json()).mode, 'none');
+    // the catalog sync still ran (the mode application happens before it)
+    assert.match(start.stdout, /catalog sync: imported 6/);
+  } finally {
+    assert.equal(cli(['stack', 'stop'], env).status, 0);
+  }
+});
+
 test('a scenario sets integration modes and the stack start reports a refused sync', { timeout: 240_000 }, async () => {
   const state = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-'));
   const scenarios = path.join(state, 'scenarios', 'stale');

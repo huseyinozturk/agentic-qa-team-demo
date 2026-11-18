@@ -33,6 +33,14 @@ app`) and the guess (`classifier_guess: selector`).
 They are ordinary backend flags: switch them in a scenario under `backend.bugs`
 or at runtime with `POST /admin/flags` (`{"on":["BE-sync-accepts-stale-feed"]}`).
 
+## The seeded tracking bug (backend)
+
+| id | What is wrong | True class |
+|---|---|---|
+| `BE-tracking-accepts-regression` | The order's tracking status accepts a backwards report from the carrier (e.g. back to "created") instead of ignoring it. | app |
+
+An ordinary backend flag too: `backend.bugs` in a scenario, or `POST /admin/flags`.
+
 ## Integration modes in scenarios
 
 A scenario can set the failure mode of each integration service; the stack
@@ -44,6 +52,8 @@ integrations:
                                  # delayed-webhook, three-ds-required, refund-fails
   sellers:  { mode: none }       # none, stale-feed, malformed-record, wrong-currency,
                                  # duplicate-sku, injected-description, outage
+  shipping: { mode: none }       # none, delayed-scans, lost-package, tracking-regression,
+                                 # address-rejected, create-timeout, outage
 ```
 
 A bad mode is refused by `control scenario apply` with the integration and the

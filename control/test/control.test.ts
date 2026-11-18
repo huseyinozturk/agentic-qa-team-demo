@@ -195,14 +195,14 @@ test('scenario validation: integration modes are checked and named', () => {
   write('good', 'name: good\ndescription: t\nclock: "2026-03-05T08:00:00Z"\nintegrations:\n  payment: { mode: none }\n  sellers: { mode: stale-feed }\n');
   write('badpay', 'name: badpay\ndescription: t\nclock: "2026-03-05T08:00:00Z"\nintegrations:\n  payment: { mode: banana }\n');
   write('badsell', 'name: badsell\ndescription: t\nclock: "2026-03-05T08:00:00Z"\nintegrations:\n  sellers: { mode: banana }\n');
-  write('other', 'name: other\ndescription: t\nclock: "2026-03-05T08:00:00Z"\nintegrations:\n  shipping: { mode: whatever }\n');
+  write('other', 'name: other\ndescription: t\nclock: "2026-03-05T08:00:00Z"\nintegrations:\n  giftwrap: { mode: whatever }\n');
   assert.deepEqual(validateScenario({ name: 'good', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { payment: { mode: 'none' }, sellers: { mode: 'stale-feed' } } }, 'good', fileOf('good'), registry), []);
   const pay = validateScenario({ name: 'badpay', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { payment: { mode: 'banana' } } }, 'badpay', fileOf('badpay'), registry);
   assert.ok(pay.some((p) => /integrations\.payment\.mode "banana" is not a payment mode/.test(p)), pay.join('\n'));
   const sell = validateScenario({ name: 'badsell', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { sellers: { mode: 'banana' } } }, 'badsell', fileOf('badsell'), registry);
   assert.ok(sell.some((p) => /integrations\.sellers\.mode "banana" is not a sellers mode/.test(p)), sell.join('\n'));
-  // other integration names are not validated yet (shipping comes in phase 3B)
-  assert.deepEqual(validateScenario({ name: 'other', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { shipping: { mode: 'whatever' } } }, 'other', fileOf('other'), registry), []);
+  // integration names other than payment/sellers/shipping are not validated yet
+  assert.deepEqual(validateScenario({ name: 'other', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { giftwrap: { mode: 'whatever' } } }, 'other', fileOf('other'), registry), []);
 });
 
 test('scenario validation: all valid payment and sellers modes are accepted', () => {
@@ -215,6 +215,44 @@ test('scenario validation: all valid payment and sellers modes are accepted', ()
     assert.deepEqual(validateScenario({ name: 'modes', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { payment: { mode: m } } }, 'modes', file, registry), [], `payment mode ${m}`);
   for (const m of ['none', 'stale-feed', 'malformed-record', 'wrong-currency', 'duplicate-sku', 'injected-description', 'outage'])
     assert.deepEqual(validateScenario({ name: 'modes', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { sellers: { mode: m } } }, 'modes', file, registry), [], `sellers mode ${m}`);
+});
+
+test('scenario validation: shipping modes are checked and named', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'scenarios', 'ship'), { recursive: true });
+  const file = path.join(dir, 'scenarios', 'ship', 'scenario.yaml');
+  const registry = [entry('TEST-bug-one')];
+  const bad = validateScenario(
+    { name: 'ship', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { shipping: { mode: 'banana' } } },
+    'ship', file, registry,
+  );
+  assert.ok(bad.some((p) => /integrations\.shipping\.mode "banana" is not a shipping mode/.test(p)), bad.join('\n'));
+  // all seven shipping modes are accepted
+  for (const m of ['none', 'delayed-scans', 'lost-package', 'tracking-regression', 'address-rejected', 'create-timeout', 'outage'])
+    assert.deepEqual(
+      validateScenario({ name: 'ship', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { shipping: { mode: m } } }, 'ship', file, registry),
+      [],
+      `shipping mode ${m}`,
+    );
+});
+
+test('scenario validation: the three integrations can be set together', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'scenarios', 'all'), { recursive: true });
+  const file = path.join(dir, 'scenarios', 'all', 'scenario.yaml');
+  const registry = [entry('TEST-bug-one')];
+  const sc = {
+    name: 'all', description: 't', clock: '2026-03-05T08:00:00Z',
+    integrations: { payment: { mode: 'timeout' }, sellers: { mode: 'outage' }, shipping: { mode: 'lost-package' } },
+  };
+  assert.deepEqual(validateScenario(sc, 'all', file, registry), []);
+  // a bad mode in one integration still names the others' errors independently
+  const mixed = validateScenario(
+    { ...sc, integrations: { payment: { mode: 'banana' }, sellers: { mode: 'outage' }, shipping: { mode: 'lost-package' } } },
+    'all', file, registry,
+  );
+  assert.ok(mixed.some((p) => /payment\.mode "banana"/.test(p)));
+  assert.ok(!mixed.some((p) => /sellers|shipping/.test(p)), 'the valid modes must not be flagged');
 });
 
 test('registry rules: the real registry passes and lists the seven web bugs', () => {

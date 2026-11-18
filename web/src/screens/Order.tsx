@@ -10,6 +10,14 @@ import { formatCents } from '../format.ts';
 const POLL_MS = 500;
 const MAX_POLLS = 20;
 
+// The tracking status in words: "in transit", not "in_transit".
+const statusWords: Record<string, string> = { created: 'created', in_transit: 'in transit', delivered: 'delivered', lost: 'lost' };
+const trackingText = (o: Order): string => {
+  if (!o.shipment) return 'Tracking: not available';
+  const words = statusWords[o.shipment.status] ?? o.shipment.status;
+  return `Tracking: ${o.shipment.trackingCode} (${words})`;
+};
+
 export default function Order({
   api,
   id,
@@ -58,6 +66,7 @@ export default function Order({
           <p data-testid="order-status-text">Status: {order.status}</p>
           <p data-testid="order-total-text">Total {formatCents(order.totalCents)}</p>
           <p data-testid="order-paid-text">Paid {formatCents(order.paidCents)}</p>
+          <p data-testid="order-tracking-text">{trackingText(order)}</p>
         </>
       ) : missing ? (
         <p>Order not found.</p>
