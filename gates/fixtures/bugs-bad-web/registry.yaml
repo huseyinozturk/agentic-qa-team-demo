@@ -1,0 +1,3 @@
+- { id: WEB-no-case, kind: bug, surface: web, summary: A web bug that no case catches, expected_failure_class: app, severity: low }
+- { id: WEB-bad-guess, kind: bug, surface: web, summary: A web bug with a classifier guess that is not a class, caught_by_cases: [cart-001], expected_failure_class: app, classifier_guess: banana, severity: low }
+- { id: BE-fine, kind: bug, surface: be, summary: A backend bug needs no case list, expected_failure_class: app, severity: low }
