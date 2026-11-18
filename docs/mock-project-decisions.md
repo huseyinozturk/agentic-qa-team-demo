@@ -24,3 +24,11 @@ here with the phase that made them.
 | Daily analysis | A plan entry `watch-daily` (08:30) in `e2e/test-plan.json`, run by cron or by `control clock advance` in the bench | Reuses the plan mechanism |
 | Environments | `local` (all services on this machine) and `staging` (same code, different seed and data volume), selected by `--env`; the run lock covers every device or browser the Runner drives | Reuses the runner's env and lock concepts |
 | YAML parser dependency | We add the **`yaml` npm package**: Node has no built-in YAML parser and the tracker, chat, scenarios and bug registry are YAML. It is the only new dependency in phases 0 to 1C | Parsing YAML by hand would be error-prone; `yaml` is pure JavaScript, offline, no native code |
+
+## Phase 1A implementation decisions
+
+- **Relative env-var paths resolve from the repo root**, not the current directory, so every tool behaves the same from any cwd.
+- **Chat threads are flattened** in the fetch output: a thread reply is a message like any other, with its own `at` time.
+- **The effective view normalizes optional fields** (`sprint: null`, `labels: []`, empty `description`) so consumers always see the documented keys.
+- **`scenario apply` stores the clock normalized** (`toISOString()`), so `scenario status` and `clock now` agree exactly.
+

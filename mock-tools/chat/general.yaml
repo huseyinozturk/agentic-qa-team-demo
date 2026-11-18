@@ -1,0 +1,13 @@
+# Chat channel (Slack-like). The owner edits this file by hand; agents never write here.
+channel: general
+messages:
+  - { at: 2026-03-02T09:15:00Z, author: riley, text: "Sprint 12 board is up. Sign-in and catalog stories are in scope." }
+  - { at: 2026-03-03T09:00:00Z, author: casey, text: "Reminder: builds land on the test track every morning." }
+  - { at: 2026-03-04T09:00:00Z, author: riley, text: "Build 12 is on the test track." }
+  - { at: 2026-03-04T09:10:00Z, author: casey, text: "Question on TM-105: do campaign codes stack with the sale price?", thread: [ { at: 2026-03-04T09:20:00Z, author: riley, text: "No, one campaign per order, applied to the listed price." } ] }
+  - { at: 2026-03-05T08:45:00Z, author: sam, text: "Staging restarts tonight at 22:00 for the catalog index update." }
+  - { at: 2026-03-06T10:05:00Z, author: casey, text: "TM-107 failed its QA pass, the cart total stays stale after removing a line." }
+  - { at: 2026-03-09T09:00:00Z, author: riley, text: "Build 15 includes the product detail fixes from Sprint 12." }
+  - { at: 2026-03-10T14:30:00Z, author: jordan, text: "Planning for Sprint 13 on Thursday; returns and order tracking are the focus." }
+  - { at: 2026-03-11T09:10:00Z, author: sam, text: "Catalog index finished; search latency is back to normal." }
+  - { at: 2026-03-12T16:00:00Z, author: casey, text: "Release cut from build 17 tomorrow, smoke before it." }

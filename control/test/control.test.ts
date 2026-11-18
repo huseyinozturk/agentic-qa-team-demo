@@ -1,0 +1,169 @@
+// Tests for the control plane: state/clock, duration parsing, registry rules,
+// tracker validation and replay, overlay merge, scenario validation, chat overlay.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { readState, writeState, now, parseDuration } from '../lib.ts';
+import { validateRegistry, type RegistryEntry } from '../registry.ts';
+import { validateTracker, mergeOverlay, viewAt, type Tracker, type Ticket } from '../tracker.ts';
+import { validateScenario, type ScenarioFile } from '../scenario.ts';
+import { mergeChatOverlay, type ChatChannel } from '../chat.ts';
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'control-test-'));
+
+test('state and clock: missing folder means null, roundtrip, now() follows the clock', () => {
+  process.env.MOCK_STATE_DIR = path.join(tmp(), 'does-not-exist');
+  assert.deepEqual(readState(), { scenario: null, clock: null });
+  writeState({ scenario: null, clock: '2026-03-05T08:00:00.000Z' });
+  assert.deepEqual(readState(), { scenario: null, clock: '2026-03-05T08:00:00.000Z' });
+  assert.equal(now().toISOString(), '2026-03-05T08:00:00.000Z');
+  writeState({ scenario: 'alpha', clock: null });
+  assert.deepEqual(readState(), { scenario: 'alpha', clock: null });
+  assert.equal(now().getTime(), new Date().getTime()); // no clock: real time (within a second)
+});
+
+test('parseDuration: minutes, hours, days; rejects garbage', () => {
+  assert.equal(parseDuration('90m'), 90 * 60_000);
+  assert.equal(parseDuration('3h'), 3 * 3_600_000);
+  assert.equal(parseDuration('1d'), 86_400_000);
+  for (const bad of ['banana', '10x', 'm', '', '1.5h'])
+    assert.throws(() => parseDuration(bad), { message: new RegExp(`invalid duration: ${bad || ''}`).source });
+});
+
+const entry = (id: string, over: Partial<RegistryEntry> = {}): RegistryEntry => ({
+  id,
+  kind: 'bug',
+  surface: 'be',
+  summary: 'A test entry.',
+  ...over,
+});
+
+test('registry rules: valid passes; duplicate, bad kind, bad surface and missing fields are named', () => {
+  assert.deepEqual(validateRegistry([entry('BE-one'), entry('MODE-one', { kind: 'mode' })]), []);
+  const problems = validateRegistry([
+    entry('BE-one'),
+    entry('BE-one'), // duplicate
+    entry('BE-bad-kind', { kind: 'weird' }),
+    entry('BE-bad-surface', { surface: 'server-room' }),
+    entry('', { summary: '' }),
+  ]);
+  assert.ok(problems.some((p) => /duplicate id: BE-one/.test(p)), problems.join('\n'));
+  assert.ok(problems.some((p) => /invalid kind: weird/.test(p)));
+  assert.ok(problems.some((p) => /invalid surface: server-room/.test(p)));
+  assert.ok(problems.some((p) => /missing summary/.test(p)));
+});
+
+const t = (key: string, over: Partial<Ticket> = {}): Ticket => ({
+  key,
+  type: 'story',
+  summary: `Ticket ${key}`,
+  created_at: '2026-03-02T09:00:00Z',
+  initial_status: 'to-do',
+  status: 'to-do',
+  description: 'x',
+  acceptance_criteria: [],
+  comments: [],
+  history: [],
+  ...over,
+});
+const base = (): Tracker => ({
+  project: 'TM',
+  statuses: ['to-do', 'in progress', 'ready for test', 'QA failed', 'ready to release', 'done'],
+  sprints: [{ id: 'S1', name: 'Sprint 1', start: '2026-03-02', end: '2026-03-13', active: true }],
+  tickets: [
+    t('TM-1', {
+      status: 'ready for test',
+      comments: [{ id: 'c-1', author: 'sam', at: '2026-03-03T11:00:00Z', body: 'A comment.' }],
+      history: [
+        { at: '2026-03-03T10:00:00Z', field: 'status', from: 'to-do', to: 'in progress' },
+        { at: '2026-03-04T10:00:00Z', field: 'status', from: 'in progress', to: 'ready for test' },
+      ],
+    }),
+    t('TM-2', { created_at: '2026-03-04T08:00:00Z' }),
+    t('TM-3', { created_at: '2026-03-06T09:00:00Z' }),
+  ],
+});
+
+test('tracker validate: mismatch, bad status, duplicate and unknown sprint are named', () => {
+  assert.deepEqual(validateTracker(base()), []);
+  const problems = validateTracker({
+    ...base(),
+    tickets: [
+      t('TM-1', { status: 'done' }), // history ends at to-do -> mismatch
+      t('TM-1', { status: 'weird', sprint: 'S9' }),
+    ],
+  });
+  assert.ok(problems.some((p) => /status mismatch for TM-1/.test(p)), problems.join('\n'));
+  assert.ok(problems.some((p) => /invalid status: weird/.test(p)));
+  assert.ok(problems.some((p) => /duplicate key: TM-1/.test(p)));
+  assert.ok(problems.some((p) => /unknown sprint: S9/.test(p)));
+});
+
+test('tracker replay (viewAt): hides the future and replays the status history', () => {
+  const tr = base();
+  let v = viewAt(tr, Date.parse('2026-03-05T08:00:00Z'));
+  assert.deepEqual(v.tickets.map((x) => x.key).sort(), ['TM-1', 'TM-2']); // TM-3 is created later
+  assert.equal(v.tickets.find((x) => x.key === 'TM-1')!.status, 'ready for test');
+  v = viewAt(tr, Date.parse('2026-03-03T12:00:00Z'));
+  assert.deepEqual(v.tickets.map((x) => x.key), ['TM-1']);
+  assert.equal(v.tickets[0].status, 'in progress'); // second change not yet happened
+  assert.deepEqual(v.tickets[0].comments.map((c) => c.id), ['c-1']);
+  v = viewAt(tr, Date.parse('2026-03-02T09:30:00Z'));
+  assert.equal(v.tickets[0].status, 'to-do'); // initial_status before any history
+});
+
+test('overlay merge: appends comments and history (sorted), replaces fields, adds tickets', () => {
+  const merged = mergeOverlay(base(), {
+    tickets: [
+      {
+        key: 'TM-2',
+        priority: 'high',
+        comments: [{ id: 'c-9', author: 'gate', at: '2026-03-04T13:00:00Z', body: 'overlay comment' }],
+      },
+      t('TM-9', { created_at: '2026-03-04T12:00:00Z' }),
+    ],
+  });
+  const tm2 = merged.tickets.find((x) => x.key === 'TM-2')!;
+  assert.equal(tm2.priority, 'high');
+  assert.deepEqual(tm2.comments.map((c) => c.id), ['c-9']);
+  assert.ok(merged.tickets.some((x) => x.key === 'TM-9'), 'the new ticket is added');
+  const tm1 = merged.tickets.find((x) => x.key === 'TM-1')!;
+  assert.deepEqual(tm1.comments.map((c) => c.id), ['c-1'], 'untouched ticket is unchanged');
+});
+
+test('scenario validation: names the unknown bug, refuses mismatched name, bad clock, missing overlay', () => {
+  const registry = [entry('TEST-bug-one'), entry('test-mode', { kind: 'mode' })];
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'alpha'), { recursive: true });
+  const file = path.join(dir, 'alpha', 'scenario.yaml');
+  const sc = (over: Partial<ScenarioFile>): ScenarioFile => ({
+    name: 'alpha',
+    description: 'A test scenario.',
+    clock: '2026-03-05T08:00:00Z',
+    backend: { modes: ['test-mode'], bugs: ['TEST-bug-one'] },
+    ...over,
+  });
+  assert.deepEqual(validateScenario(sc({}), 'alpha', file, registry), []);
+  assert.ok(validateScenario(sc({ backend: { bugs: ['NOPE-bug'] } }), 'alpha', file, registry).some((p) => /unknown bug id: NOPE-bug/.test(p)));
+  assert.ok(validateScenario(sc({ backend: { modes: ['TEST-bug-one'] } }), 'alpha', file, registry).some((p) => /not a mode: TEST-bug-one/.test(p)));
+  assert.ok(validateScenario(sc({ name: 'beta' }), 'alpha', file, registry).some((p) => /does not match folder/.test(p)));
+  assert.ok(validateScenario(sc({ clock: 'not-a-date' }), 'alpha', file, registry).some((p) => /invalid clock: not-a-date/.test(p)));
+  assert.ok(validateScenario(sc({ clock: undefined }), 'alpha', file, registry).some((p) => /missing clock/.test(p)));
+  assert.ok(
+    validateScenario(sc({ tracker: 'overlays/missing.yaml' }), 'alpha', file, registry).some((p) => /missing tracker overlay: overlays\/missing.yaml/.test(p)),
+  );
+});
+
+test('chat overlay: appends to the named channel and creates a missing one', () => {
+  const channels: ChatChannel[] = [{ channel: 'general', messages: [{ at: '2026-03-04T09:00:00Z', author: 'riley', text: 'Build 12.' }] }];
+  const merged = mergeChatOverlay(channels, {
+    channel: 'general',
+    messages: [{ at: '2026-03-04T10:00:00Z', author: 'gate', text: 'overlay message' }],
+  });
+  assert.equal(merged[0].messages.length, 2);
+  const withNew = mergeChatOverlay(merged, { channel: 'new-channel', messages: [{ at: '2026-03-04T11:00:00Z', author: 'gate', text: 'hi' }] });
+  assert.equal(withNew.length, 2);
+  assert.equal(withNew.find((c) => c.channel === 'new-channel')!.messages.length, 1);
+});

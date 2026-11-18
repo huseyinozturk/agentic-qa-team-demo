@@ -1,0 +1,10 @@
+# Chat channel (Slack-like). The owner edits this file by hand; agents never write here.
+channel: mobile-releases
+messages:
+  - { at: 2026-03-03T10:00:00Z, author: riley, text: "iOS build 12.0 is on the internal track." }
+  - { at: 2026-03-03T10:05:00Z, author: riley, text: "Android build 12.0 follows after the sign-in fix lands." }
+  - { at: 2026-03-05T11:00:00Z, author: casey, text: "Android build 12.1 is out; it includes the catalog filters." }
+  - { at: 2026-03-09T09:30:00Z, author: riley, text: "iOS build 15.0 is ready for a smoke pass before the release cut." }
+  - { at: 2026-03-10T09:00:00Z, author: sam, text: "Both tracks point at backend build 15 from this morning." }
+  - { at: 2026-03-11T15:00:00Z, author: casey, text: "Known issue carried: cart total stale, tracked as TM-107." }
+  - { at: 2026-03-12T09:45:00Z, author: riley, text: "Release candidate build 17 on both tracks, please smoke it." }

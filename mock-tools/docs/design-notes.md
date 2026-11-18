@@ -1,0 +1,24 @@
+# TokenMart: Design notes (fake, for the demo)
+
+Owner: Design (Riley Chen, a fake role). Third in the source hierarchy: it must follow the product requirements and the API specification.
+
+### §1 Catalog screen
+
+§1.1 Products are listed as cards with name, price and stock state; category chips sit above the list.
+§1.2 The search field is at the top; the price-range and in-stock filters open in a panel.
+
+### §2 Product detail screen
+
+§2.1 The detail page shows name, price, stock, seller and category, with an "Add to cart" button that is disabled when the product is out of stock.
+
+### §3 Cart screen
+
+§3.1 Each line shows name, unit price, quantity stepper and line total; the cart total sits at the bottom and is always visible.
+
+### §4 Checkout screen
+
+§4.1 The checkout shows the cart total, the campaign field, the delivery address form and a "Pay now" button; the button is disabled until a payment method is chosen.
+
+### §5 Order tracking screen
+
+§5.1 The order view shows the status as a stepped list (placed, shipped, delivered) and the tracking code once the order is shipped.

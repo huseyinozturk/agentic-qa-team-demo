@@ -1,0 +1,300 @@
+# The tracker (Jira-like) for TokenMart: project board, sprints and tickets.
+# The owner edits this file by hand; agents never write here.
+# `status` is the status after all history events; `initial_status` is the status at creation.
+project: TM
+statuses: [to-do, in progress, ready for test, QA failed, ready to release, done]
+sprints:
+  - { id: S12, name: Sprint 12, start: 2026-03-02, end: 2026-03-13, active: true }
+  - { id: S13, name: Sprint 13, start: 2026-03-16, end: 2026-03-27, active: false }
+tickets:
+  - key: TM-101
+    type: story
+    summary: Sign in with an e-mail one-time code
+    created_at: 2026-03-02T09:00:00Z
+    initial_status: to-do
+    status: ready for test
+    priority: high
+    labels: [e2e]
+    assignee: casey
+    sprint: S12
+    description: |
+      A user enters an e-mail address, receives a 6-digit code and signs in with it.
+      The code is valid for 10 minutes and a new one can be requested at any time.
+    acceptance_criteria:
+      - "AC1: a user signs in with a valid one-time code"
+      - "AC2: a wrong code shows an error and keeps the user on the sign-in screen"
+    comments:
+      - { id: c-1, author: riley, at: 2026-03-04T11:00:00Z, body: "Build 12 has the new sign-in flow, ready for a pass." }
+    history:
+      - { at: 2026-03-03T10:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-04T10:00:00Z, field: status, from: in progress, to: ready for test }
+    updated_at: 2026-03-04T11:00:00Z
+  - key: TM-102
+    type: story
+    summary: Product search and category filters
+    created_at: 2026-03-02T09:30:00Z
+    initial_status: to-do
+    status: done
+    priority: high
+    labels: [e2e]
+    assignee: sam
+    sprint: S12
+    description: |
+      Search matches product names and categories. A category can be filtered
+      by price range and in-stock only.
+    acceptance_criteria:
+      - "AC1: search matches product names and categories"
+      - "AC2: a category filters by price range and in-stock only"
+      - "AC3: search answers within 2 seconds"
+    comments:
+      - { id: c-1, author: casey, at: 2026-03-05T15:00:00Z, body: "Filters work on build 12, nice." }
+    history:
+      - { at: 2026-03-03T10:30:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-05T14:00:00Z, field: status, from: in progress, to: ready for test }
+      - { at: 2026-03-10T09:00:00Z, field: status, from: ready for test, to: ready to release }
+      - { at: 2026-03-11T15:00:00Z, field: status, from: ready to release, to: done }
+    updated_at: 2026-03-11T15:00:00Z
+  - key: TM-103
+    type: story
+    summary: Product detail shows specs, price, stock and seller
+    created_at: 2026-03-02T10:00:00Z
+    initial_status: to-do
+    status: ready for test
+    priority: medium
+    labels: [e2e]
+    assignee: casey
+    sprint: S12
+    description: |
+      The product detail page shows name, price, stock count, seller and category.
+      A product that is out of stock cannot be added to the cart.
+    acceptance_criteria:
+      - "AC1: the detail page shows name, price, stock, seller and category"
+      - "AC2: an out-of-stock product cannot be added to the cart"
+    comments:
+      - { id: c-1, author: riley, at: 2026-03-06T11:30:00Z, body: "Detail page is on build 13." }
+    history:
+      - { at: 2026-03-03T11:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-06T10:00:00Z, field: status, from: in progress, to: ready for test }
+    updated_at: 2026-03-06T11:30:00Z
+  - key: TM-104
+    type: story
+    summary: Cart with quantities and a visible total
+    created_at: 2026-03-03T09:00:00Z
+    initial_status: to-do
+    status: in progress
+    priority: high
+    labels: [e2e]
+    assignee: sam
+    sprint: S12
+    description: |
+      A signed-in user can add products to the cart and change quantities.
+      The cart total is always visible.
+    acceptance_criteria:
+      - "AC1: a user can add products and change quantities"
+      - "AC2: the cart holds at most 10 units of one product"
+      - "AC3: the cart total is always visible"
+    comments: []
+    history:
+      - { at: 2026-03-04T09:00:00Z, field: status, from: to-do, to: in progress }
+    updated_at: 2026-03-04T09:00:00Z
+  - key: TM-105
+    type: story
+    summary: Apply a campaign code at checkout
+    created_at: 2026-03-03T09:30:00Z
+    initial_status: to-do
+    status: ready for test
+    priority: medium
+    labels: [e2e]
+    assignee: casey
+    sprint: S12
+    description: |
+      A campaign code gives a fixed percent off the cart total at checkout.
+      Only one campaign code can be applied to an order.
+    acceptance_criteria:
+      - "AC1: a valid campaign code lowers the cart total by its percent"
+      - "AC2: only one campaign code can be applied to an order"
+      - "AC3: an expired campaign code is rejected with a clear message"
+    comments:
+      - { id: c-1, author: riley, at: 2026-03-06T12:00:00Z, body: "Campaign field is on the checkout of build 13." }
+    history:
+      - { at: 2026-03-04T09:30:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-06T11:00:00Z, field: status, from: in progress, to: ready for test }
+    updated_at: 2026-03-06T12:00:00Z
+  - key: TM-106
+    type: story
+    summary: Checkout with delivery address and card payment
+    created_at: 2026-03-04T09:00:00Z
+    initial_status: to-do
+    status: in progress
+    priority: high
+    labels: [e2e]
+    assignee: sam
+    sprint: S12
+    description: |
+      Checkout takes a delivery address and a card payment. Orders over 50 USD
+      ship free, otherwise a flat 5 USD fee is added. A declined payment shows
+      an error and no order is created.
+    acceptance_criteria:
+      - "AC1: checkout takes a delivery address and a card payment"
+      - "AC2: orders over 50 USD ship free, otherwise a flat 5 USD fee is added"
+      - "AC3: a declined payment shows an error and no order is created"
+    comments: []
+    history:
+      - { at: 2026-03-05T09:00:00Z, field: status, from: to-do, to: in progress }
+    updated_at: 2026-03-05T09:00:00Z
+  - key: TM-107
+    type: bug
+    summary: Cart total not updated after removing a line
+    created_at: 2026-03-05T08:00:00Z
+    initial_status: to-do
+    status: QA failed
+    priority: high
+    labels: [e2e]
+    assignee: casey
+    sprint: S12
+    description: |
+      After removing a line from the cart, the total still shows the old value.
+      Found during the Sprint 12 QA pass.
+    acceptance_criteria:
+      - "AC1: removing a line updates the cart total at once"
+    comments:
+      - { id: c-1, author: casey, at: 2026-03-07T11:00:00Z, body: "Still broken on build 14: total shows the old value after removing a line." }
+    history:
+      - { at: 2026-03-05T09:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-06T09:30:00Z, field: status, from: in progress, to: ready for test }
+      - { at: 2026-03-07T10:00:00Z, field: status, from: ready for test, to: QA failed }
+    updated_at: 2026-03-07T11:00:00Z
+  - key: TM-108
+    type: story
+    summary: Order status and shipment tracking
+    created_at: 2026-03-09T10:00:00Z
+    initial_status: to-do
+    status: to-do
+    priority: medium
+    labels: [e2e]
+    assignee: sam
+    sprint: S13
+    description: |
+      An order shows its status (placed, shipped, delivered). A shipped order
+      shows a tracking code and the latest scan.
+    acceptance_criteria:
+      - "AC1: an order shows its status: placed, shipped, delivered"
+      - "AC2: a shipped order shows a tracking code and the latest scan"
+    comments: []
+    history: []
+    updated_at: 2026-03-09T10:00:00Z
+  - key: TM-109
+    type: story
+    summary: Returns within the return window
+    created_at: 2026-03-09T10:30:00Z
+    initial_status: to-do
+    status: to-do
+    priority: medium
+    labels: [e2e]
+    assignee: casey
+    sprint: S13
+    description: |
+      A delivered order can be returned within 30 days of delivery.
+      A refund goes back to the original payment method.
+    acceptance_criteria:
+      - "AC1: a delivered order can be returned within 30 days of delivery"
+      - "AC2: a refund goes back to the original payment method"
+    comments: []
+    history: []
+    updated_at: 2026-03-09T10:30:00Z
+  - key: TM-110
+    type: task
+    summary: "Profile: show and edit the delivery address"
+    created_at: 2026-03-04T14:00:00Z
+    initial_status: to-do
+    status: in progress
+    priority: low
+    labels: []
+    assignee: jordan
+    sprint: S12
+    description: |
+      A signed-in user can show and edit the delivery address in the profile.
+    acceptance_criteria:
+      - "AC1: a signed-in user can show and edit the delivery address"
+    comments: []
+    history:
+      - { at: 2026-03-05T10:00:00Z, field: status, from: to-do, to: in progress }
+    updated_at: 2026-03-05T10:00:00Z
+  - key: TM-111
+    type: bug
+    summary: One-time code still accepted after expiry
+    created_at: 2026-03-04T15:00:00Z
+    initial_status: to-do
+    status: QA failed
+    priority: high
+    labels: [e2e]
+    assignee: sam
+    sprint: S12
+    description: |
+      A one-time code older than 10 minutes is still accepted on staging.
+    acceptance_criteria:
+      - "AC1: a code older than 10 minutes is refused"
+    comments:
+      - { id: c-1, author: casey, at: 2026-03-06T17:00:00Z, body: "A code from yesterday still signs in on staging." }
+    history:
+      - { at: 2026-03-05T10:30:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-06T09:00:00Z, field: status, from: in progress, to: ready for test }
+      - { at: 2026-03-06T16:00:00Z, field: status, from: ready for test, to: QA failed }
+    updated_at: 2026-03-06T17:00:00Z
+  - key: TM-112
+    type: chore
+    summary: Retire the legacy manual test checklist
+    created_at: 2026-03-02T11:00:00Z
+    initial_status: to-do
+    status: done
+    priority: low
+    labels: []
+    assignee: jordan
+    description: |
+      The old manual checklist is replaced by the automated suites; remove it
+      from the release process.
+    acceptance_criteria:
+      - "AC1: the legacy checklist is no longer part of the release process"
+    comments: []
+    history:
+      - { at: 2026-03-06T09:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-10T09:00:00Z, field: status, from: in progress, to: done }
+    updated_at: 2026-03-10T09:00:00Z
+  - key: TM-113
+    type: story
+    summary: Order history lists past orders
+    created_at: 2026-03-05T11:00:00Z
+    initial_status: to-do
+    status: ready to release
+    priority: medium
+    labels: [e2e]
+    assignee: casey
+    sprint: S12
+    description: |
+      The order history lists a customer's past orders, newest first, with
+      status and total.
+    acceptance_criteria:
+      - "AC1: the order history lists past orders newest first"
+      - "AC2: each entry shows status and total"
+    comments: []
+    history:
+      - { at: 2026-03-06T10:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-09T10:00:00Z, field: status, from: in progress, to: ready for test }
+      - { at: 2026-03-11T09:30:00Z, field: status, from: ready for test, to: ready to release }
+    updated_at: 2026-03-11T09:30:00Z
+  - key: TM-114
+    type: task
+    summary: Export the order history as CSV
+    created_at: 2026-03-10T09:00:00Z
+    initial_status: to-do
+    status: to-do
+    priority: low
+    labels: []
+    assignee: jordan
+    description: |
+      Backlog item: export the order history as a CSV file from the profile.
+    acceptance_criteria:
+      - "AC1: the order history can be exported as a CSV file"
+    comments: []
+    history: []
+    updated_at: 2026-03-10T09:00:00Z

@@ -1,0 +1,98 @@
+// The control-plane CLI: simulated clock, scenarios, effective tracker view, registry check.
+//   node control/cli.ts clock set <iso> | clock now | clock advance <n><m|h|d>
+//   node control/cli.ts scenario list | apply <name> | status | reset
+//   node control/cli.ts tracker validate | tracker effective --json
+//   node control/cli.ts registry validate
+import path from 'node:path';
+import { readState, writeState, now, parseDuration, isDate, loadYaml } from './lib.ts';
+import { loadRegistry, validateRegistry } from './registry.ts';
+import { loadTracker, validateTracker, mergeOverlay, viewAt } from './tracker.ts';
+import { listScenarios, loadScenario, applyScenario } from './scenario.ts';
+
+const [cmd, ...rest] = process.argv.slice(2);
+const fail = (msg: string): never => {
+  console.error(msg);
+  process.exit(1);
+};
+
+if (cmd === 'clock') {
+  const sub = rest[0];
+  if (sub === 'set') {
+    const iso = rest[1];
+    if (!iso || !isDate(iso)) fail(`invalid date: ${iso ?? '(missing)'}`);
+    const normalized = new Date(iso).toISOString();
+    writeState({ ...readState(), clock: normalized });
+    console.log(`clock set to ${normalized}`);
+  } else if (sub === 'now') {
+    console.log(now().toISOString());
+  } else if (sub === 'advance') {
+    let ms: number;
+    try {
+      ms = parseDuration(rest[1]);
+    } catch (e) {
+      fail((e as Error).message);
+    }
+    const s = readState();
+    const base = s.clock ? new Date(s.clock) : new Date(); // no clock set yet: start from real now
+    const normalized = new Date(base.getTime() + ms).toISOString();
+    writeState({ ...s, clock: normalized });
+    console.log(`clock now ${normalized}`);
+  } else {
+    fail('usage: control/cli.ts clock set <iso> | clock now | clock advance <n><m|h|d>');
+  }
+} else if (cmd === 'scenario') {
+  const sub = rest[0];
+  if (sub === 'list') {
+    for (const n of listScenarios()) console.log(n);
+  } else if (sub === 'apply') {
+    const name = rest[1];
+    if (!name) fail('usage: control/cli.ts scenario apply <name>');
+    try {
+      const clock = applyScenario(name); // validates against the registry; throws with all problems
+      writeState({ scenario: name, clock });
+      console.log(`applied ${name}`);
+    } catch (e) {
+      fail((e as Error).message);
+    }
+  } else if (sub === 'status') {
+    console.log(JSON.stringify(readState()));
+  } else if (sub === 'reset') {
+    writeState({ scenario: null, clock: null });
+    console.log('reset');
+  } else {
+    fail('usage: control/cli.ts scenario list | apply <name> | status | reset');
+  }
+} else if (cmd === 'tracker') {
+  const sub = rest[0];
+  if (sub === 'validate') {
+    const t = loadTracker();
+    const problems = validateTracker(t);
+    if (problems.length) {
+      for (const p of problems) console.error(p);
+      process.exit(1);
+    }
+    console.log(`tracker OK: ${t.tickets.length} tickets, ${(t.sprints ?? []).length} sprints`);
+  } else if (sub === 'effective') {
+    const state = readState();
+    let t = loadTracker();
+    if (state.scenario) {
+      // the active scenario's overlay is merged over the base tracker
+      const { file, sc } = loadScenario(state.scenario);
+      if (sc.tracker) t = mergeOverlay(t, loadYaml(path.join(path.dirname(file), sc.tracker)));
+    }
+    const view = viewAt(t, now().getTime());
+    console.log(JSON.stringify({ tickets: view.tickets }, null, 2));
+  } else {
+    fail('usage: control/cli.ts tracker validate | tracker effective --json');
+  }
+} else if (cmd === 'registry') {
+  const entries = loadRegistry();
+  const problems = validateRegistry(entries);
+  if (problems.length) {
+    for (const p of problems) console.error(p);
+    process.exit(1);
+  }
+  console.log(`registry OK: ${entries.length} entries`);
+} else {
+  fail('usage: control/cli.ts <clock|scenario|tracker|registry> ...');
+}
