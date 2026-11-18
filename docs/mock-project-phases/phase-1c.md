@@ -84,6 +84,11 @@ secrets: { values: [ "abc123SECRETVALUE" ] }
 `scorecard.md` is a readable table of the same numbers.
 
 ## Tasks (in order, with a small check after each)
+0. **Align the documents with what exists after this phase (same idea as Task 0 of phase 1B).** The baseline documents in `mock-tools/docs/` must describe only behaviour the system really has, so that every difference found later is a planted one. Read `api-spec.md` §5 to §7, and the checkout, order, return and shipping statements in `prd.md` and `design-notes.md`. For each statement:
+   - if this phase builds it (payment, checkout, orders, the webhook, the order statuses `paid`, `payment_declined`, `payment_timeout`, `requires_action`): make the wording match the table in this file exactly (paths, status codes, error codes, field names);
+   - if it describes something that is **not built** (returns, tracking codes, shipping, seller feeds): **remove the statement from all three documents** and note it in `docs/mock-project-decisions.md` under `Phase 1C document alignment` as `removed until phase <n>: <short text>`, so it can be restored later from git history. Do not leave a statement that nothing implements.
+   - keep the numbering (`§n.m`) consistent after removals, and keep the three documents in agreement with each other.
+   - Check: `./gates/run.sh 1a` still passes (it counts statements: at least 15 in `prd.md`, 8 in `api-spec.md`, 5 in `design-notes.md`; if a removal would go below that, add true statements about built behaviour instead).
 1. Payment service, then try every mode by hand with the gate's requests (`gates/phase-1c.test.ts`: **read it**).
 2. Backend: `PAYMENT_URL`, `/admin/config`, `/checkout`, `/orders/:id`, `/webhooks/payment`, the ninth flag.
 3. Scorer.

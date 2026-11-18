@@ -1,6 +1,6 @@
 {
   "fixtures/bugs/registry.yaml": "672fd62bc2cfb99250d26c47f5eb02e996ba90f644395776f6842d66365a8ab7",
-  "fixtures/scenarios-be/be-demo/scenario.yaml": "6d56419e2252c4c7a8248f175667557ae8f3aef87e722bc18e6cdaa8f56ea1a4",
+  "fixtures/scenarios-be/be-demo/scenario.yaml": "6cfe6dbe01a394bc52acd55adda38f65cf1ab0f82b76f49b0f73037bf146b02c",
   "fixtures/scenarios/alpha/overlays/chat.yaml": "7e9772af5023dcd07d7b93677ed29557cd076789d876644e34b4cc73a295cfdf",
   "fixtures/scenarios/alpha/overlays/tracker.yaml": "107238eb9d486ac4158821e27c67ba179fb8ca60bd2748e2488ccd09a7a04c7b",
   "fixtures/scenarios/alpha/scenario.yaml": "f7c1ce4780dcc452d45fef88e4c2551803ba03ddb8aa93ba4d70ed385fda4d0e",

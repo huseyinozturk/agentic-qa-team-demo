@@ -23,11 +23,11 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 
 §4.1 A signed-in user can add products to the cart and change quantities.
 §4.2 The cart holds at most 10 units of one product.
-§4.3 The cart total is the sum of the line totals and is always visible.
+§4.3 The cart shows the subtotal (the sum of the line totals), the campaign discount, the tax and the total, and they are always visible.
 
 ### §5 Campaign codes
 
-§5.1 A campaign code gives a fixed percent off the cart total at checkout.
+§5.1 A campaign code gives a fixed percent off the cart subtotal.
 §5.2 Only one campaign code can be applied to an order.
 §5.3 An expired campaign code is rejected with a clear message.
 

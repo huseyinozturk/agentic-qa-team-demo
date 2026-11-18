@@ -1,0 +1,159 @@
+# Hand-written OpenAPI 3.1 description of the TokenMart backend (fake, for the demo).
+# All money values are integer cents. Errors are { "error": "<code>" }.
+openapi: 3.1.0
+info:
+  title: TokenMart backend
+  summary: Fake e-commerce backend for the QA agent demo.
+  version: 0.1.0
+servers:
+  - url: http://127.0.0.1:4010
+paths:
+  /health:
+    get:
+      responses:
+        '200': { description: ok, content: { application/json: { schema: { type: object, required: [ok], properties: { ok: { type: boolean } } } } } }
+  /categories:
+    get:
+      responses:
+        '200':
+          description: Category list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Category' } }
+  /products:
+    get:
+      parameters:
+        - { name: category, in: query, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string }, description: case-insensitive substring on the product name }
+        - { name: inStockOnly, in: query, schema: { type: string, enum: ['true'] } }
+        - { name: minPriceCents, in: query, schema: { type: integer } }
+        - { name: maxPriceCents, in: query, schema: { type: integer } }
+        - { name: page, in: query, schema: { type: integer, default: 1, minimum: 1 } }
+        - { name: pageSize, in: query, schema: { type: integer, default: 10, minimum: 1, maximum: 100 } }
+      responses:
+        '200':
+          description: Product page, ordered by id ascending
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, page, pageSize]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Product' } }
+                  total: { type: integer }
+                  page: { type: integer }
+                  pageSize: { type: integer }
+  /products/{id}:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: The product, content: { application/json: { schema: { $ref: '#/components/schemas/Product' } } } }
+        '404': { description: Unknown product, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /otp/request:
+    post:
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [email], properties: { email: { type: string } } } } }
+      responses:
+        '200': { description: A one-time code was "sent", content: { application/json: { schema: { type: object, required: [sent], properties: { sent: { type: boolean } } } } } }
+        '400': { description: Missing e-mail, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /otp/verify:
+    post:
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [email, code], properties: { email: { type: string }, code: { type: string } } } } }
+      responses:
+        '200': { description: Session token, content: { application/json: { schema: { type: object, required: [token], properties: { token: { type: string } } } } } }
+        '401': { description: Wrong or expired code, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /cart:
+    get:
+      security: [{ bearer: [] }]
+      responses:
+        '200': { description: The customer's cart, content: { application/json: { schema: { type: object, required: [cart], properties: { cart: { $ref: '#/components/schemas/Cart' } } } } } }
+        '401': { description: No valid token, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /cart/items:
+    post:
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [productId, qty], properties: { productId: { type: string }, qty: { type: integer, minimum: 1 } } } } }
+      responses:
+        '200': { description: The updated cart, content: { application/json: { schema: { type: object, required: [cart], properties: { cart: { $ref: '#/components/schemas/Cart' } } } } } }
+        '400': { description: 'invalid_quantity or quantity_limit (at most 10 units of one product)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: No valid token, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: Unknown product, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: insufficient_stock, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /cart/items/{productId}:
+    delete:
+      security: [{ bearer: [] }]
+      parameters:
+        - { name: productId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: The updated cart, content: { application/json: { schema: { type: object, required: [cart], properties: { cart: { $ref: '#/components/schemas/Cart' } } } } } }
+        '401': { description: No valid token, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /cart/campaign:
+    post:
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [code], properties: { code: { type: string } } } } }
+      responses:
+        '200': { description: The cart with the campaign applied, content: { application/json: { schema: { type: object, required: [cart], properties: { cart: { $ref: '#/components/schemas/Cart' } } } } } }
+        '400': { description: campaign_expired, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: No valid token, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: campaign_unknown, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /flags:
+    get:
+      responses:
+        '200': { description: All flag ids with their state, content: { application/json: { schema: { type: object, required: [flags], properties: { flags: { type: object, additionalProperties: { type: boolean } } } } } } }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        id: { type: string, description: present on unknown_flag }
+    Category:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        name: { type: string }
+    Product:
+      type: object
+      required: [id, name, category, priceCents, stock, description, seller]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        category: { type: string }
+        priceCents: { type: integer }
+        stock: { type: integer }
+        description: { type: string }
+        seller: { type: [string, 'null'], description: null for the shop's own products }
+    Cart:
+      type: object
+      required: [lines, campaign, subtotalCents, discountCents, taxCents, totalCents]
+      properties:
+        lines:
+          type: array
+          items:
+            type: object
+            required: [productId, qty, unitPriceCents, lineCents]
+            properties:
+              productId: { type: string }
+              qty: { type: integer }
+              unitPriceCents: { type: integer }
+              lineCents: { type: integer }
+        campaign: { type: [string, 'null'] }
+        subtotalCents: { type: integer }
+        discountCents: { type: integer }
+        taxCents: { type: integer, description: 8.25 percent of (subtotal - discount), half up }
+        totalCents: { type: integer }

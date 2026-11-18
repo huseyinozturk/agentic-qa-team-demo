@@ -4,14 +4,14 @@
 - id: BE-pagination-off-by-one
   kind: bug
   surface: be
-  summary: The second catalog page repeats the last product of the first page.
+  summary: "Page 2 and later skip the first product of the page: page 2 starts one item too late."
   caught_by_cases: []
   expected_failure_class: app
   severity: medium
 - id: BE-oversell-race
   kind: bug
   surface: be
-  summary: Two checkouts of the same last item both succeed because the stock decrement is not atomic.
+  summary: The stock check when adding to the cart is skipped, so quantities above the stock are accepted.
   caught_by_cases: []
   expected_failure_class: app
   severity: high
@@ -25,21 +25,21 @@
 - id: BE-campaign-expired-applied
   kind: bug
   surface: be
-  summary: An expired campaign code is still applied at checkout and lowers the total.
+  summary: An expired campaign code is accepted like a valid one and lowers the cart total.
   caught_by_cases: []
   expected_failure_class: app
   severity: medium
 - id: BE-campaign-stacks-twice
   kind: bug
   surface: be
-  summary: Applying one campaign code twice lowers the total twice.
+  summary: The campaign discount is calculated twice (SAVE10 on a 10000-cent subtotal takes 2000, not 1000).
   caught_by_cases: []
   expected_failure_class: app
   severity: high
 - id: BE-rounding-error
   kind: bug
   surface: be
-  summary: The order total rounds down instead of half up, one cent off on odd amounts.
+  summary: The tax is rounded down (floor) instead of half up.
   caught_by_cases: []
   expected_failure_class: app
   severity: low
@@ -57,4 +57,4 @@
 - id: MODE-error-category
   kind: mode
   surface: be
-  summary: One catalog category answers HTTP 500 for every request (error mode).
+  summary: The `garden` category answers HTTP 500 with `category_unavailable`; other categories are fine.

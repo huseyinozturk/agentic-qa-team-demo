@@ -32,3 +32,20 @@ here with the phase that made them.
 - **The effective view normalizes optional fields** (`sprint: null`, `labels: []`, empty `description`) so consumers always see the documented keys.
 - **`scenario apply` stores the clock normalized** (`toISOString()`), so `scenario status` and `clock now` agree exactly.
 
+## Phase 1B document alignment
+
+- api-spec §2.1/§2.2: search results are ordered by product id ascending (not by name), default page size 10, maximum 100; the full parameter list and the response shape are recorded.
+- api-spec §3.1: there is no `PATCH /cart/items/<id>`; `POST /cart/items` adds up per product and `DELETE /cart/items/<productId>` removes the line.
+- api-spec §3.2: the exact error codes are named: 400 `quantity_limit` first, then 409 `insufficient_stock`.
+- api-spec §4.1: there is no `DELETE /cart/campaign` in this build; only `POST /cart/campaign` applies a code.
+- api-spec §4.2: an expired campaign is HTTP 400 `campaign_expired` (was written as 404); unknown stays 404 `campaign_unknown`.
+- prd §4.3: the cart shows subtotal, discount, tax and total (once tax exists, the total is not just the sum of the line totals).
+- prd §5.1: the campaign percent comes off the cart subtotal, not "the cart total at checkout".
+- registry: summaries now say what each flag really does (pagination: page 2+ skips the first product of the page; oversell: the cart stock check is skipped; campaign flags worded to the cart; rounding: the tax is floored; error-category: the garden category).
+- design-notes: checked against the backend table; no backend-behaviour claims, no change needed.
+- api-spec §5-§7 (checkout, orders, returns): kept; they describe the endpoints phase 1C adds.
+
+## Phase 1B implementation decisions
+
+- **One-time codes expire after 10 minutes.** PRD §1.2 and api-spec §1.2 both say so, and the phase table is silent on lifetime (it fixes the code value `123456` only), so the backend implements the documented window with wall-clock time; an expired code returns the same 401 `invalid_code` as a wrong one. Alternative rejected: deleting the 10-minute sentence from both documents, which would have orphaned the tracker ticket TM-111.
+
