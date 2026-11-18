@@ -33,20 +33,13 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 
 ### §6 Checkout and payment
 
-§6.1 Checkout takes a delivery address and a card payment.
-§6.2 Orders over 50 USD ship free; below that a flat 5 USD shipping fee is added.
-§6.3 A declined payment shows an error and no order is created.
+§6.1 Checkout takes a card payment method and creates the order from the cart's lines and total.
+§6.2 An approved payment pays the order, lowers the stock by the bought quantities and empties the cart.
+§6.3 A declined payment leaves the order unpaid (status payment_declined) and the cart is kept.
+§6.4 When the payment provider cannot be reached in time, the order stays unpaid (status payment_timeout) and the cart is kept.
+§6.5 A payment that needs extra confirmation leaves the order in status requires_action and the cart is kept.
 
-### §7 Orders and shipment tracking
+### §7 Orders
 
-§7.1 An order shows its status: placed, shipped, delivered.
-§7.2 A shipped order shows a tracking code and the latest scan.
-
-### §8 Returns
-
-§8.1 A delivered order can be returned within 30 days of delivery.
-§8.2 A refund goes back to the original payment method.
-
-### §9 Profile
-
-§9.1 A signed-in user can sign out. After signing out, the previous session cannot read order data.
+§7.1 An order shows its payment status: pending, paid, payment_declined, payment_timeout, requires_action.
+§7.2 The paid amount on an order counts only money confirmed by a payment webhook; a repeated confirmation is ignored.

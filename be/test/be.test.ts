@@ -58,7 +58,7 @@ test('flags: default off, set on and off, unknown id refused and named', () => {
   setFlags([], ['BE-stale-price']);
   assert.equal(isOn('BE-stale-price'), false);
   assert.throws(() => setFlags(['no-such-flag']), (e: ApiError) => e.status === 400 && e.code === 'unknown_flag' && e.extra.id === 'no-such-flag');
-  assert.equal(Object.keys(getAll()).length, 8);
+  assert.equal(Object.keys(getAll()).length, 9);
 });
 
 test('loadFromScenario: the scenario flags come on, others stay off, unknown ids ignored', () => {

@@ -5,7 +5,7 @@ import { readState } from '../control/lib.ts';
 import { loadScenario } from '../control/scenario.ts';
 import { ApiError } from './db.ts';
 
-// The 8 flag ids; all start false.
+// The 9 flag ids; all start false.
 export const FLAG_IDS = [
   'BE-pagination-off-by-one',
   'BE-oversell-race',
@@ -13,6 +13,7 @@ export const FLAG_IDS = [
   'BE-campaign-expired-applied',
   'BE-campaign-stacks-twice',
   'BE-rounding-error',
+  'BE-duplicate-webhook-double-credit',
   'MODE-slow-search',
   'MODE-error-category',
 ] as const;

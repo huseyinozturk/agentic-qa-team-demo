@@ -26,15 +26,13 @@ Owner: Backend team (Sam Rivera, a fake role). Second in the source hierarchy: i
 
 ### §5 Checkout
 
-§5.1 `POST /checkout` creates an order when the payment provider approves the charge.
-§5.2 Orders over 50 USD get shipping fee 0; otherwise the fee is 500 cents.
-§5.3 A declined payment returns HTTP 402 and no order is created.
+§5.1 `POST /checkout` takes `{ paymentMethod }` and answers 200 `{ order }`; an empty cart returns HTTP 400 with `cart_empty`.
+§5.2 An approved payment sets the order to `paid`, lowers the stock by each line quantity and empties the cart. Declined, unreachable and extra-confirmation cases leave the stock and the cart alone (order statuses `payment_declined`, `payment_timeout`, `requires_action`).
+§5.3 The order object is `{ id, status, totalCents, paidCents, lines }` and `id` has the form `o-<number>`.
+§5.4 `POST /admin/config` sets the payment provider URL and the payment client timeout at runtime.
 
-### §6 Orders
+### §6 Orders and payment webhooks
 
-§6.1 `GET /orders` lists a customer's orders, newest first.
-§6.2 `GET /orders/<id>` returns status, items, totals and, once shipped, the tracking code.
-
-### §7 Returns
-
-§7.1 `POST /orders/<id>/return` starts a return within 30 days of delivery; a later request returns HTTP 400.
+§6.1 `GET /orders/<id>` returns the order; an unknown id or another customer's order returns HTTP 404.
+§6.2 `POST /webhooks/payment` takes `{ eventId, orderId, amountCents }`: the first time an event id is seen it adds `amountCents` to the order's `paidCents` and sets the order `paid`; a repeated event id is ignored (still 200). An unknown order returns HTTP 404.
+§6.3 `paidCents` counts only money confirmed by payment webhooks; the checkout answer itself never adds to it.

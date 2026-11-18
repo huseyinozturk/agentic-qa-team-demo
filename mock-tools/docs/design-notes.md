@@ -17,8 +17,8 @@ Owner: Design (Riley Chen, a fake role). Third in the source hierarchy: it must 
 
 ### §4 Checkout screen
 
-§4.1 The checkout shows the cart total, the campaign field, the delivery address form and a "Pay now" button; the button is disabled until a payment method is chosen.
+§4.1 The checkout shows the cart total, the campaign field and a "Pay now" button; the button is disabled until a payment method is chosen.
 
-### §5 Order tracking screen
+### §5 Order view
 
-§5.1 The order view shows the status as a stepped list (placed, shipped, delivered) and the tracking code once the order is shipped.
+§5.1 The order view shows the payment status (pending, paid, payment_declined, payment_timeout, requires_action), the lines and the total.

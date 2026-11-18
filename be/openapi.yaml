@@ -107,6 +107,39 @@ paths:
         '400': { description: campaign_expired, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '401': { description: No valid token, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: campaign_unknown, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /checkout:
+    post:
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [paymentMethod], properties: { paymentMethod: { type: string } } } } }
+      responses:
+        '200': { description: The order in every non-empty case (statuses paid, payment_declined, payment_timeout, requires_action), content: { application/json: { schema: { type: object, required: [order], properties: { order: { $ref: '#/components/schemas/Order' } } } } } }
+        '400': { description: cart_empty (or a missing payment method), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: No valid token, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /orders/{id}:
+    get:
+      security: [{ bearer: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, pattern: '^o-[0-9]+$' } }
+      responses:
+        '200': { description: The order, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '401': { description: No valid token, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: Unknown id or another customer's order, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /webhooks/payment:
+    post:
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [eventId, orderId, amountCents], properties: { eventId: { type: string }, orderId: { type: string }, amountCents: { type: integer } } } } }
+      responses:
+        '200': { description: The first event id pays, a repeated one is ignored, content: { application/json: { schema: { type: object, required: [ok], properties: { ok: { type: boolean } } } } } }
+        '404': { description: Unknown order, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /admin/config:
+    post:
+      requestBody:
+        content: { application/json: { schema: { type: object, properties: { paymentUrl: { type: string }, paymentClientTimeoutMs: { type: integer } } } } }
+      responses:
+        '200': { description: ok, content: { application/json: { schema: { type: object, required: [ok], properties: { ok: { type: boolean } } } } } }
   /flags:
     get:
       responses:
@@ -157,3 +190,21 @@ components:
         discountCents: { type: integer }
         taxCents: { type: integer, description: 8.25 percent of (subtotal - discount), half up }
         totalCents: { type: integer }
+    Order:
+      type: object
+      required: [id, status, totalCents, paidCents, lines]
+      properties:
+        id: { type: string, description: o-<number> }
+        status: { type: string, enum: [pending, paid, payment_declined, payment_timeout, requires_action] }
+        totalCents: { type: integer }
+        paidCents: { type: integer, description: counts only money confirmed by payment webhooks }
+        lines:
+          type: array
+          items:
+            type: object
+            required: [productId, qty, unitPriceCents, lineCents]
+            properties:
+              productId: { type: string }
+              qty: { type: integer }
+              unitPriceCents: { type: integer }
+              lineCents: { type: integer }

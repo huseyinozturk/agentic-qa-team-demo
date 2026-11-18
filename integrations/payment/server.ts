@@ -1,0 +1,118 @@
+// The payment provider mock: a separate HTTP service with switchable failure modes.
+// Plain Node http on 127.0.0.1:$PORT (default 4021), state in memory.
+//   PAYMENT_HOLD_MS (default 10000)   how long `timeout` mode holds a request before 504
+//   WEBHOOK_DELAY_MS (default 2000)   delay used by `delayed-webhook`
+//   PAYMENT_WEBHOOK_URL (default '')  where webhooks are sent; if empty, send none
+// Modes: none, decline, timeout, duplicate-webhook, delayed-webhook, three-ds-required, refund-fails.
+import http from 'node:http';
+import { pathToFileURL } from 'node:url';
+
+export type PayConfig = { holdMs: number; webhookDelayMs: number; webhookUrl: string };
+
+export const MODES = ['none', 'decline', 'timeout', 'duplicate-webhook', 'delayed-webhook', 'three-ds-required', 'refund-fails'];
+
+export function createPaymentService(cfg: PayConfig): http.Server {
+  let mode = 'none';
+  let counter = 0;
+  const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  const send = (res: http.ServerResponse, status: number, body: unknown) => {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+
+  const readBody = async (req: http.IncomingMessage): Promise<Record<string, unknown>> => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    try {
+      return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  };
+
+  // Fire-and-forget: a failing webhook target must not crash the service.
+  const fireWebhook = (eventId: string, paymentId: string, orderId: string, amountCents: number) => {
+    if (!cfg.webhookUrl) return;
+    fetch(cfg.webhookUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ eventId, paymentId, orderId, amountCents, memo: '' }),
+    }).catch(() => {});
+  };
+
+  return http.createServer(async (req, res) => {
+    try {
+      const p = (req.url ?? '/').split('?')[0];
+      const method = req.method ?? 'GET';
+
+      if (method === 'GET' && p === '/health') return send(res, 200, { ok: true });
+      if (method === 'GET' && p === '/admin/state') return send(res, 200, { mode });
+
+      if (method === 'POST' && p === '/admin/mode') {
+        const b = await readBody(req);
+        if (typeof b.mode !== 'string' || !MODES.includes(b.mode)) return send(res, 400, { error: 'unknown_mode' });
+        mode = b.mode;
+        return send(res, 200, { mode });
+      }
+      if (method === 'POST' && p === '/admin/reset') {
+        mode = 'none';
+        return send(res, 200, { mode });
+      }
+
+      if (method === 'POST' && p === '/payments') {
+        const b = await readBody(req);
+        const orderId = b.orderId;
+        const amountCents = b.amountCents;
+        const payMethod = b.method;
+        if (typeof orderId !== 'string' || !orderId || !Number.isInteger(amountCents) || (amountCents as number) <= 0 || typeof payMethod !== 'string' || !payMethod)
+          return send(res, 400, { error: 'bad_request' });
+        const paymentId = `pay-${++counter}`;
+        const eventId = `evt-${paymentId}`; // unique per payment; duplicate mode reuses it
+        if (mode === 'decline') return send(res, 402, { status: 'declined', code: 'card_declined' });
+        if (mode === 'timeout') {
+          await delay(cfg.holdMs);
+          return send(res, 504, { status: 'timeout' });
+        }
+        if (mode === 'three-ds-required') return send(res, 200, { status: 'requires_action', paymentId });
+        // none, duplicate-webhook, delayed-webhook and refund-fails behave like none here
+        send(res, 200, { status: 'approved', paymentId });
+        // webhooks only after an approved payment
+        if (mode === 'duplicate-webhook') {
+          fireWebhook(eventId, paymentId, orderId, amountCents as number);
+          fireWebhook(eventId, paymentId, orderId, amountCents as number); // twice, same eventId
+        } else if (mode === 'delayed-webhook') {
+          setTimeout(() => fireWebhook(eventId, paymentId, orderId, amountCents as number), cfg.webhookDelayMs);
+        } else {
+          fireWebhook(eventId, paymentId, orderId, amountCents as number); // once, right after the answer
+        }
+        return;
+      }
+
+      if (method === 'POST' && p === '/refunds') {
+        const b = await readBody(req);
+        if (typeof b.paymentId !== 'string' || !b.paymentId || !Number.isInteger(b.amountCents))
+          return send(res, 400, { error: 'bad_request' });
+        if (mode === 'refund-fails') return send(res, 502, { status: 'failed' });
+        return send(res, 200, { status: 'refunded' });
+      }
+
+      return send(res, 404, { error: 'not_found' });
+    } catch {
+      send(res, 500, { error: 'server_error' });
+    }
+  });
+}
+
+// Run directly: read the environment and listen.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const cfg: PayConfig = {
+    holdMs: Number(process.env.PAYMENT_HOLD_MS ?? 10000),
+    webhookDelayMs: Number(process.env.WEBHOOK_DELAY_MS ?? 2000),
+    webhookUrl: process.env.PAYMENT_WEBHOOK_URL ?? '',
+  };
+  const port = Number(process.env.PORT ?? 4021);
+  createPaymentService(cfg).listen(port, '127.0.0.1', () => {
+    console.log(`payment listening on http://127.0.0.1:${port} (webhook url: ${cfg.webhookUrl || 'none'})`);
+  });
+}

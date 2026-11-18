@@ -8,6 +8,7 @@ import {
 } from './db.ts';
 import { isOn, getAll, setFlags, loadFromScenario } from './flags.ts';
 import { buildCart, addItem, removeItem, applyCampaign } from './cart.ts';
+import { checkout, handlePaymentWebhook, getOrder, type PaymentConfig } from './checkout.ts';
 import { readState, servicePort } from '../control/lib.ts';
 
 const db = openDb();
@@ -15,6 +16,12 @@ loadFromScenario(); // the active scenario's backend.modes and backend.bugs star
 const port = servicePort(4010);
 const slowMs = () => Number(process.env.SLOW_SEARCH_MS ?? 1500);
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// payment provider settings, changeable at runtime via POST /admin/config
+const cfg: PaymentConfig = {
+  paymentUrl: process.env.PAYMENT_URL ?? 'http://127.0.0.1:4021',
+  paymentClientTimeoutMs: Number(process.env.PAYMENT_CLIENT_TIMEOUT_MS ?? 3000),
+};
 
 const send = (res: http.ServerResponse, status: number, body: unknown) => {
   res.writeHead(status, { 'content-type': 'application/json' });
@@ -112,6 +119,34 @@ const server = http.createServer(async (req, res) => {
       const on = Array.isArray(b.on) ? (b.on as string[]) : [];
       const off = Array.isArray(b.off) ? (b.off as string[]) : [];
       return send(res, 200, { flags: setFlags(on, off) });
+    }
+    if (method === 'POST' && p === '/admin/config') {
+      const b = await readBody(req);
+      if (b.paymentUrl !== undefined) {
+        if (typeof b.paymentUrl !== 'string' || !/^https?:\/\//.test(b.paymentUrl)) throw new ApiError(400, 'bad_request');
+        cfg.paymentUrl = b.paymentUrl;
+      }
+      if (b.paymentClientTimeoutMs !== undefined) {
+        if (!Number.isInteger(b.paymentClientTimeoutMs) || (b.paymentClientTimeoutMs as number) <= 0) throw new ApiError(400, 'bad_request');
+        cfg.paymentClientTimeoutMs = b.paymentClientTimeoutMs as number;
+      }
+      return send(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/checkout') {
+      const user = auth(req);
+      const b = await readBody(req);
+      return send(res, 200, { order: await checkout(db, user.id, b.paymentMethod, cfg) });
+    }
+    const om = p.match(/^\/orders\/([^/]+)$/);
+    if (method === 'GET' && om) {
+      const user = auth(req);
+      const key = decodeURIComponent(om[1]);
+      if (!/^o-\d+$/.test(key)) throw new ApiError(404, 'not_found');
+      return send(res, 200, getOrder(db, user.id, Number(key.slice(2))));
+    }
+    if (method === 'POST' && p === '/webhooks/payment') {
+      const b = await readBody(req);
+      return send(res, 200, handlePaymentWebhook(db, b.eventId, b.orderId, b.amountCents));
     }
     if (method === 'POST' && p === '/admin/reset') {
       resetDb(db);
