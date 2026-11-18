@@ -4,7 +4,9 @@
   "private": true,
   "description": "A runnable demo of an agentic QA team (five Claude agents) testing a mock mobile app.",
   "type": "module",
-  "engines": { "node": ">=22.18" },
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
     "backend": "node mock-backend/server.mjs",
     "lint:flows": "node runner/src/cli.ts lint",
@@ -12,5 +14,8 @@
     "test": "node --test \"mock-backend/test/*.test.mjs\" \"runner/test/*.test.ts\"",
     "demo": "./scripts/demo.sh",
     "privacy": "./scripts/privacy-check.sh"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
   }
 }

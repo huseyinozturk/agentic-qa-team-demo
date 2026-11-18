@@ -9,6 +9,7 @@ docs/qa-team/lead/tasks/20*.md
 docs/cases/drafts/
 e2e/flows/*/*.yaml
 node_modules/
+.mock-state/
 .DS_Store
 .expo/
 .privacy-terms.local
