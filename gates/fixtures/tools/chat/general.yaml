@@ -1,0 +1,5 @@
+channel: general
+messages:
+  - { at: 2026-03-04T09:00:00Z, author: riley, text: "Build 12 is on the test track." }
+  - { at: 2026-03-04T14:00:00Z, author: sam, text: "Staging restarts tonight." }
+  - { at: 2026-03-06T09:00:00Z, author: riley, text: "A message from the future, must stay invisible." }

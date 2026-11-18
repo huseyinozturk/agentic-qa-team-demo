@@ -1,0 +1,4 @@
+{"runId":"r1","batchId":"b","caseId":"checkout-002","ok":false,"failureClass":"env"}
+{"runId":"r2","batchId":"b","caseId":"cart-004","ok":false,"failureClass":"app"}
+{"runId":"r3","batchId":"b","caseId":"cart-005","ok":false,"failureClass":"app"}
+{"runId":"r4","batchId":"b","caseId":"cart-001","ok":true,"failureClass":null}
