@@ -88,6 +88,7 @@ export default function Product({
           <h1 data-testid="product-name-text">{product.name}</h1>
           <p data-testid="product-price-text">{formatCents(product.priceCents)}</p>
           <p data-testid="product-stock-text">{product.stock} in stock</p>
+          <p data-testid="product-seller-text">Sold by {product.seller ?? 'TokenMart'}</p>
           <p>{product.description}</p>
           <input data-testid="quantity-input" type="number" min={1} value={qty} onChange={(e) => setQty(e.target.value)} />
           <button data-testid="add-to-cart-button" type="button" onClick={add} disabled={busy || product.stock === 0}>Add to cart</button>

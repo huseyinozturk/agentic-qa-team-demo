@@ -18,6 +18,8 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 
 §3.1 A product detail shows name, price, stock count, seller and category.
 §3.2 A product that is out of stock cannot be added to the cart.
+§3.3 Some products are sold by third-party sellers; the catalog imports them from the sellers' feeds.
+§3.4 The product page says who sells a product: "Sold by <seller>"; products sold by the shop itself say "Sold by TokenMart".
 
 ### §4 Cart
 

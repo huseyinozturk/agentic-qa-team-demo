@@ -5,6 +5,7 @@
 //   PAYMENT_WEBHOOK_URL (default '')  where webhooks are sent; if empty, send none
 // Modes: none, decline, timeout, duplicate-webhook, delayed-webhook, three-ds-required, refund-fails.
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 export type PayConfig = { holdMs: number; webhookDelayMs: number; webhookUrl: string };
@@ -14,6 +15,10 @@ export const MODES = ['none', 'decline', 'timeout', 'duplicate-webhook', 'delaye
 export function createPaymentService(cfg: PayConfig): http.Server {
   let mode = 'none';
   let counter = 0;
+  // a fresh id space per process start, so two payments from different boots never
+  // share an event id (the backend de-duplicates by event id, and the database
+  // can survive many service restarts)
+  const boot = crypto.randomBytes(4).toString('hex');
   const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
   const send = (res: http.ServerResponse, status: number, body: unknown) => {
@@ -68,7 +73,7 @@ export function createPaymentService(cfg: PayConfig): http.Server {
         if (typeof orderId !== 'string' || !orderId || !Number.isInteger(amountCents) || (amountCents as number) <= 0 || typeof payMethod !== 'string' || !payMethod)
           return send(res, 400, { error: 'bad_request' });
         const paymentId = `pay-${++counter}`;
-        const eventId = `evt-${paymentId}`; // unique per payment; duplicate mode reuses it
+        const eventId = `evt-${boot}-${paymentId}`; // unique per payment; duplicate mode reuses it
         if (mode === 'decline') return send(res, 402, { status: 'declined', code: 'card_declined' });
         if (mode === 'timeout') {
           await delay(cfg.holdMs);

@@ -23,6 +23,34 @@ but the failure looks like a missing element, so the automatic classifier will
 say `selector`. The registry records both: the truth (`expected_failure_class:
 app`) and the guess (`classifier_guess: selector`).
 
+## The seeded catalog-sync bugs (backend)
+
+| id | What is wrong | True class |
+|---|---|---|
+| `BE-sync-accepts-stale-feed` | The catalog sync accepts a sellers feed older than 24 hours instead of refusing it with 409 `feed_stale`. | app |
+| `BE-sync-accepts-wrong-currency` | The catalog sync imports a seller record whose currency is not USD instead of skipping it. | app |
+
+They are ordinary backend flags: switch them in a scenario under `backend.bugs`
+or at runtime with `POST /admin/flags` (`{"on":["BE-sync-accepts-stale-feed"]}`).
+
+## Integration modes in scenarios
+
+A scenario can set the failure mode of each integration service; the stack
+applies them (and then runs the catalog sync) when it starts:
+
+```yaml
+integrations:
+  payment: { mode: none }        # none, decline, timeout, duplicate-webhook,
+                                 # delayed-webhook, three-ds-required, refund-fails
+  sellers:  { mode: none }       # none, stale-feed, malformed-record, wrong-currency,
+                                 # duplicate-sku, injected-description, outage
+```
+
+A bad mode is refused by `control scenario apply` with the integration and the
+value named. `stack start` prints one line `catalog sync: <error code>` when the
+sync is refused (a stale feed, an outage) and continues; a clean stack imports
+the seller products before it reports `stack up`.
+
 ## How to switch a bug
 
 1. **In a scenario** (`scenarios/<name>/scenario.yaml`), list the ids under

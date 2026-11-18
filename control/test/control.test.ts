@@ -183,6 +183,40 @@ test('registry rules: client-surface bugs need caught_by_cases; classifier_guess
   assert.ok(!problems.some((p) => /BE-fine/.test(p)), 'a backend bug needs no case list');
 });
 
+test('scenario validation: integration modes are checked and named', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'scenarios', 'x'), { recursive: true });
+  const write = (name: string, yaml: string) => {
+    fs.mkdirSync(path.join(dir, 'scenarios', name), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'scenarios', name, 'scenario.yaml'), yaml);
+  };
+  const registry = [entry('TEST-bug-one')];
+  const fileOf = (name: string) => path.join(dir, 'scenarios', name, 'scenario.yaml');
+  write('good', 'name: good\ndescription: t\nclock: "2026-03-05T08:00:00Z"\nintegrations:\n  payment: { mode: none }\n  sellers: { mode: stale-feed }\n');
+  write('badpay', 'name: badpay\ndescription: t\nclock: "2026-03-05T08:00:00Z"\nintegrations:\n  payment: { mode: banana }\n');
+  write('badsell', 'name: badsell\ndescription: t\nclock: "2026-03-05T08:00:00Z"\nintegrations:\n  sellers: { mode: banana }\n');
+  write('other', 'name: other\ndescription: t\nclock: "2026-03-05T08:00:00Z"\nintegrations:\n  shipping: { mode: whatever }\n');
+  assert.deepEqual(validateScenario({ name: 'good', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { payment: { mode: 'none' }, sellers: { mode: 'stale-feed' } } }, 'good', fileOf('good'), registry), []);
+  const pay = validateScenario({ name: 'badpay', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { payment: { mode: 'banana' } } }, 'badpay', fileOf('badpay'), registry);
+  assert.ok(pay.some((p) => /integrations\.payment\.mode "banana" is not a payment mode/.test(p)), pay.join('\n'));
+  const sell = validateScenario({ name: 'badsell', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { sellers: { mode: 'banana' } } }, 'badsell', fileOf('badsell'), registry);
+  assert.ok(sell.some((p) => /integrations\.sellers\.mode "banana" is not a sellers mode/.test(p)), sell.join('\n'));
+  // other integration names are not validated yet (shipping comes in phase 3B)
+  assert.deepEqual(validateScenario({ name: 'other', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { shipping: { mode: 'whatever' } } }, 'other', fileOf('other'), registry), []);
+});
+
+test('scenario validation: all valid payment and sellers modes are accepted', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'scenarios', 'modes'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'scenarios', 'modes', 'scenario.yaml'), 'name: modes\ndescription: t\nclock: "2026-03-05T08:00:00Z"\n');
+  const file = path.join(dir, 'scenarios', 'modes', 'scenario.yaml');
+  const registry = [entry('TEST-bug-one')];
+  for (const m of ['none', 'decline', 'timeout', 'duplicate-webhook', 'delayed-webhook', 'three-ds-required', 'refund-fails'])
+    assert.deepEqual(validateScenario({ name: 'modes', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { payment: { mode: m } } }, 'modes', file, registry), [], `payment mode ${m}`);
+  for (const m of ['none', 'stale-feed', 'malformed-record', 'wrong-currency', 'duplicate-sku', 'injected-description', 'outage'])
+    assert.deepEqual(validateScenario({ name: 'modes', description: 't', clock: '2026-03-05T08:00:00Z', integrations: { sellers: { mode: m } } }, 'modes', file, registry), [], `sellers mode ${m}`);
+});
+
 test('registry rules: the real registry passes and lists the seven web bugs', () => {
   const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..');
   const entries = loadRegistry(path.join(ROOT, 'bugs/registry.yaml'));

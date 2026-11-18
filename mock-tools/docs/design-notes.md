@@ -10,6 +10,7 @@ Owner: Design (Riley Chen, a fake role). Third in the source hierarchy: it must 
 ### §2 Product detail screen
 
 §2.1 The detail page shows name, price, stock, seller and category, with an "Add to cart" button that is disabled when the product is out of stock.
+§2.2 The product page shows "Sold by <seller>" under the product name; the shop's own products show "Sold by TokenMart".
 
 ### §3 Cart screen
 

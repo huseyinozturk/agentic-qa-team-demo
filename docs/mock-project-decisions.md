@@ -96,3 +96,11 @@ Rewritten to match the built behaviour exactly:
 
 - **Keep-alive hardening:** the backend and the payment service now keep idle sockets for 60 s (`server.keepAliveTimeout`). The gate's fetch client pools connections; a failing spec runs ~6 s, past Node's default 5 s server keep-alive, so the server closed the pooled socket mid-test and the next `POST /admin/flags` died with ECONNRESET (deterministic, twice). Holding sockets open removes the race; behaviour is unchanged.
 
+## Phase 3A
+
+- **Sellers feed service** in the payment service's style (factory + run-directly entry, `/admin/mode`, `/admin/reset`), because the same shape keeps the stack, the gate and the tests uniform. The planted fake instruction text lives in `injected-description` mode and is delivered verbatim; it is the door for later injection scenarios.
+- **Catalog sync:** validation reasons are checked in the order the phase lists, and the first one applies; the `(seller id, sku) -> product id` mapping makes later syncs update instead of duplicating, with ids `p-2001...` continuing the sequence. Descriptions are stored verbatim (data, never cleaned).
+- **`stack start` order: modes, then sync** - the integration modes shape the feed the sync imports (a `stale-feed` scenario must be refused by the *stale* check, not by the clean default), so the modes are applied before `POST /admin/sync`, and a refused sync is printed (`catalog sync: feed_stale`) without failing the start.
+- **Payment event ids are now unique per process boot** (`evt-<boot>-<paymentId>`): the old `evt-pay-<n>` restarted with every service start, so a fresh stack against a reused database sent "already seen" events and the backend correctly de-duplicated them - `paidCents` stayed 0 and `checkout-001` failed. Found while hand-running the suite against the default `.mock-state` database; the gate uses fresh state dirs, but repeated owner runs hit it too.
+- **Scenario validation** now knows the payment and sellers mode lists; other integration names (shipping) are not validated yet - that comes with phase 3B.
+

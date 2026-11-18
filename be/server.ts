@@ -9,6 +9,7 @@ import {
 import { isOn, getAll, setFlags, loadFromScenario } from './flags.ts';
 import { buildCart, addItem, removeItem, applyCampaign } from './cart.ts';
 import { checkout, handlePaymentWebhook, getOrder, type PaymentConfig } from './checkout.ts';
+import { syncCatalog } from './sync.ts';
 import { readState, servicePort } from '../control/lib.ts';
 
 const db = openDb();
@@ -17,10 +18,11 @@ const port = servicePort(4010);
 const slowMs = () => Number(process.env.SLOW_SEARCH_MS ?? 1500);
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// payment provider settings, changeable at runtime via POST /admin/config
-const cfg: PaymentConfig = {
+// payment + sellers settings, changeable at runtime via POST /admin/config
+const cfg: PaymentConfig & { sellersUrl: string } = {
   paymentUrl: process.env.PAYMENT_URL ?? 'http://127.0.0.1:4021',
   paymentClientTimeoutMs: Number(process.env.PAYMENT_CLIENT_TIMEOUT_MS ?? 3000),
+  sellersUrl: process.env.SELLERS_URL ?? 'http://127.0.0.1:4022',
 };
 
 const send = (res: http.ServerResponse, status: number, body: unknown) => {
@@ -140,7 +142,15 @@ const server = http.createServer(async (req, res) => {
         if (!Number.isInteger(b.paymentClientTimeoutMs) || (b.paymentClientTimeoutMs as number) <= 0) throw new ApiError(400, 'bad_request');
         cfg.paymentClientTimeoutMs = b.paymentClientTimeoutMs as number;
       }
+      if (b.sellersUrl !== undefined) {
+        if (typeof b.sellersUrl !== 'string' || !/^https?:\/\//.test(b.sellersUrl)) throw new ApiError(400, 'bad_request');
+        cfg.sellersUrl = b.sellersUrl;
+      }
       return send(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/admin/sync') {
+      // catalog sync: imports the third-party sellers feed (refused feeds answer 409/502)
+      return send(res, 200, await syncCatalog(db, cfg));
     }
     if (method === 'POST' && p === '/checkout') {
       const user = auth(req);

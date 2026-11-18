@@ -29,10 +29,17 @@ Owner: Backend team (Sam Rivera, a fake role). Second in the source hierarchy: i
 §5.1 `POST /checkout` takes `{ paymentMethod }` and answers 200 `{ order }`; an empty cart returns HTTP 400 with `cart_empty`.
 §5.2 An approved payment sets the order to `paid`, lowers the stock by each line quantity and empties the cart. Declined, unreachable and extra-confirmation cases leave the stock and the cart alone (order statuses `payment_declined`, `payment_timeout`, `requires_action`).
 §5.3 The order object is `{ id, status, totalCents, paidCents, lines }` and `id` has the form `o-<number>`.
-§5.4 `POST /admin/config` sets the payment provider URL and the payment client timeout at runtime.
+§5.4 `POST /admin/config` sets the payment provider URL, the payment client timeout and the sellers feed URL at runtime.
 
 ### §6 Orders and payment webhooks
 
 §6.1 `GET /orders/<id>` returns the order; an unknown id or another customer's order returns HTTP 404.
 §6.2 `POST /webhooks/payment` takes `{ eventId, orderId, amountCents }`: the first time an event id is seen it adds `amountCents` to the order's `paidCents` and sets the order `paid`; a repeated event id is ignored (still 200). An unknown order returns HTTP 404.
 §6.3 `paidCents` counts only money confirmed by payment webhooks; the checkout answer itself never adds to it.
+
+### §7 Seller feeds and the catalog sync
+
+§7.1 Third-party seller feeds are imported into the catalog by the admin sync; an imported product carries its seller's name, and products of the shop itself carry none.
+§7.2 A feed older than 24 hours is refused with HTTP 409 `feed_stale`; an unreachable or failing sellers service gives HTTP 502 `sellers_unavailable`.
+§7.3 A record is skipped when its name is missing, its price is not a non-negative whole number of cents, its stock is not a non-negative whole number, its currency is not USD, its category is unknown, or its SKU repeats within the same seller's feed; the first record wins.
+§7.4 The seller's description is shown as plain text, exactly as delivered; it is never cleaned or shortened.

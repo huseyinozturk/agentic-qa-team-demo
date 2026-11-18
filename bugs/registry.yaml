@@ -50,6 +50,20 @@
   caught_by_cases: []
   expected_failure_class: app
   severity: high
+- id: BE-sync-accepts-stale-feed
+  kind: bug
+  surface: be
+  summary: The catalog sync accepts a sellers feed older than 24 hours instead of refusing it.
+  caught_by_cases: []
+  expected_failure_class: app
+  severity: medium
+- id: BE-sync-accepts-wrong-currency
+  kind: bug
+  surface: be
+  summary: The catalog sync imports a seller record whose currency is not USD instead of skipping it.
+  caught_by_cases: []
+  expected_failure_class: app
+  severity: medium
 - id: WEB-cart-badge-stale
   kind: bug
   surface: web
