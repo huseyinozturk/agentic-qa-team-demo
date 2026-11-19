@@ -1,0 +1,14 @@
+# Design: Order
+Screen id: order
+Owner: Design (a fake role). Fourth in the source hierarchy, after PRD, API spec and design notes.
+
+## Elements
+- `order-status-text`: the payment status
+- `order-total-text`: the order total
+- `order-paid-text`: the webhook-confirmed paid amount
+- `continue-shopping-link`: back to the catalog
+
+## Behaviour
+D1 The order screen shows the payment status, e.g. "Status: paid".
+D2 The paid amount follows the payment webhook and can appear a moment after the page loads.
+D3 "Continue shopping" returns to the catalog.

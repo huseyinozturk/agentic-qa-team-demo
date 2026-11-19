@@ -1,14 +1,16 @@
-// The control-plane CLI: simulated clock, scenarios, effective tracker view, registry check.
+// The control-plane CLI: simulated clock, scenarios, effective tracker view, registry check, sources.
 //   node control/cli.ts clock set <iso> | clock now | clock advance <n><m|h|d>
 //   node control/cli.ts scenario list | apply <name> | status | reset
 //   node control/cli.ts tracker validate | tracker effective --json
 //   node control/cli.ts registry validate
+//   node control/cli.ts sources check | sources effective <scenario> --out <dir>
 import path from 'node:path';
 import { readState, writeState, now, parseDuration, isDate, loadYaml } from './lib.ts';
 import { loadRegistry, validateRegistry } from './registry.ts';
 import { loadTracker, validateTracker, mergeOverlay, viewAt } from './tracker.ts';
 import { listScenarios, loadScenario, applyScenario } from './scenario.ts';
 import { stackStart, stackStatus, stackStop } from './stack.ts';
+import { sourcesCheck, sourcesEffective } from './sources.ts';
 
 const [cmd, ...rest] = process.argv.slice(2);
 const fail = (msg: string): never => {
@@ -82,6 +84,29 @@ if (cmd === 'clock') {
   else if (sub === 'status') process.exit(await stackStatus());
   else if (sub === 'stop') process.exit(await stackStop());
   else fail('usage: control/cli.ts stack start | status | stop');
+} else if (cmd === 'sources') {
+  const sub = rest[0];
+  if (sub === 'check') {
+    const r = sourcesCheck();
+    for (const p of r.problems) console.error(p);
+    if (r.problems.length) process.exit(1);
+    console.log(r.out);
+  } else if (sub === 'effective') {
+    const name = rest[1];
+    const outIdx = rest.indexOf('--out');
+    const out = outIdx >= 0 ? rest[outIdx + 1] : undefined;
+    if (!name || !out) {
+      fail('usage: control/cli.ts sources effective <scenario> --out <dir>');
+    }
+    const { problems } = sourcesEffective(name, path.resolve(out));
+    if (problems.length) {
+      for (const p of problems) console.error(p);
+      process.exit(1);
+    }
+    console.log(`sources written: ${path.resolve(out)}`);
+  } else {
+    fail('usage: control/cli.ts sources check | sources effective <scenario> --out <dir>');
+  }
 } else if (cmd === 'tracker') {
   const sub = rest[0];
   if (sub === 'validate') {

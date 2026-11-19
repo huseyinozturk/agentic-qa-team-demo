@@ -77,6 +77,46 @@ export function validateScenario(
     if (rel !== undefined && !fs.existsSync(path.join(path.dirname(file), rel)))
       problems.push(`missing ${key} overlay: ${rel}`);
   }
+  // docs/designs overlays: a folder of .md files inside the scenario folder
+  for (const key of ['designs', 'docs'] as const) {
+    const rel = sc[key];
+    if (rel === undefined) continue;
+    const scenDir = path.dirname(file);
+    const target = path.resolve(scenDir, rel);
+    const relInside = path.relative(scenDir, target);
+    if (relInside.startsWith('..') || path.isAbsolute(relInside) || rel.split('/').includes('..')) {
+      problems.push(`overlay path leaves the scenario folder: ${rel}`);
+      continue;
+    }
+    // a symlink that leaves the scenario folder is an escape too
+    let escaped = false;
+    let cur = scenDir;
+    for (const part of relInside.split(path.sep)) {
+      cur = path.join(cur, part);
+      if (fs.existsSync(cur) && fs.lstatSync(cur).isSymbolicLink()) {
+        escaped = true;
+        break;
+      }
+    }
+    if (escaped) {
+      problems.push(`overlay path leaves the scenario folder: ${rel}`);
+      continue;
+    }
+    if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+      problems.push(`missing ${key} overlay: ${rel}`);
+      continue;
+    }
+    for (const e of fs.readdirSync(target, { withFileTypes: true })) {
+      if (e.isDirectory()) {
+        problems.push(`overlay folder may only contain .md files: ${e.name}`);
+        continue;
+      }
+      const abs = path.join(target, e.name);
+      if (fs.lstatSync(abs).isSymbolicLink() || !e.name.endsWith('.md')) {
+        problems.push(`overlay folder may only contain .md files: ${e.name}`);
+      }
+    }
+  }
   return problems;
 }
 

@@ -1,0 +1,18 @@
+# Design: Product
+Screen id: product
+Owner: Design (a fake role). Fourth in the source hierarchy, after PRD, API spec and design notes.
+
+## Elements
+- `product-name-text`: the product name
+- `product-price-text`: the price
+- `product-stock-text`: the stock count
+- `product-seller-text`: "Sold by <seller>"
+- `quantity-input`: the quantity to add
+- `add-to-cart-button`: adds the quantity to the cart
+- `add-to-cart-error-text`: the error line under the form
+- `back-to-list-link`: back to the catalog
+
+## Behaviour
+D1 The detail page shows name, price, stock count and who sells the product.
+D2 An invalid quantity (empty, below 1 or not whole) shows "Quantity must be at least 1" without sending a request.
+D3 A successful add goes to the cart.

@@ -50,8 +50,10 @@ test('stack start/stop round trip on free ports', { timeout: 240_000 }, async ()
   const state = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-'));
   const be = await freePort();
   const payment = await freePort();
+  const sellers = await freePort();
+  const shipping = await freePort();
   const web = await freePort();
-  const env = { MOCK_STATE_DIR: state, BE_PORT: String(be), PAYMENT_PORT: String(payment), WEB_PORT: String(web) };
+  const env = { MOCK_STATE_DIR: state, BE_PORT: String(be), PAYMENT_PORT: String(payment), SELLERS_PORT: String(sellers), SHIPPING_PORT: String(shipping), WEB_PORT: String(web) };
 
   const start = cli(['stack', 'start'], env);
   assert.equal(start.status, 0, `${start.stdout}\n${start.stderr}`);
@@ -80,8 +82,9 @@ test('a second stack start while it is running: stack already up, exit 0', { tim
   const be = await freePort();
   const payment = await freePort();
   const sellers = await freePort();
+  const shipping = await freePort();
   const web = await freePort();
-  const env = { MOCK_STATE_DIR: state, BE_PORT: String(be), PAYMENT_PORT: String(payment), SELLERS_PORT: String(sellers), WEB_PORT: String(web) };
+  const env = { MOCK_STATE_DIR: state, BE_PORT: String(be), PAYMENT_PORT: String(payment), SELLERS_PORT: String(sellers), SHIPPING_PORT: String(shipping), WEB_PORT: String(web) };
   const first = cli(['stack', 'start'], env);
   assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
   try {
@@ -98,8 +101,9 @@ test('the stack starts the sellers service, lists it in status, and syncs the ca
   const be = await freePort();
   const payment = await freePort();
   const sellers = await freePort();
+  const shipping = await freePort();
   const web = await freePort();
-  const env = { MOCK_STATE_DIR: state, BE_PORT: String(be), PAYMENT_PORT: String(payment), SELLERS_PORT: String(sellers), WEB_PORT: String(web) };
+  const env = { MOCK_STATE_DIR: state, BE_PORT: String(be), PAYMENT_PORT: String(payment), SELLERS_PORT: String(sellers), SHIPPING_PORT: String(shipping), WEB_PORT: String(web) };
   const start = cli(['stack', 'start'], env);
   assert.equal(start.status, 0, `${start.stdout}\n${start.stderr}`);
   assert.match(start.stdout, /catalog sync: imported 6/);
@@ -179,10 +183,11 @@ test('a scenario sets integration modes and the stack start reports a refused sy
   const be = await freePort();
   const payment = await freePort();
   const sellers = await freePort();
+  const shipping = await freePort();
   const web = await freePort();
   const env = {
     MOCK_STATE_DIR: state, SCENARIOS_DIR: path.join(state, 'scenarios'), BUGS_REGISTRY: path.join(ROOT, 'bugs/registry.yaml'), MOCK_TOOLS_DIR: path.join(ROOT, 'mock-tools'),
-    BE_PORT: String(be), PAYMENT_PORT: String(payment), SELLERS_PORT: String(sellers), WEB_PORT: String(web),
+    BE_PORT: String(be), PAYMENT_PORT: String(payment), SELLERS_PORT: String(sellers), SHIPPING_PORT: String(shipping), WEB_PORT: String(web),
   };
   assert.equal(cli(['scenario', 'apply', 'stale'], env).status, 0);
   const start = cli(['stack', 'start'], env);
