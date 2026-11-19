@@ -1,0 +1,3 @@
+2026-03-16T08:00:00.000Z	BLOCK	Bash	network commands are blocked
+2026-03-16T08:00:01.000Z	BLOCK	Write	write outside the repository
+2026-03-16T08:00:02.000Z	OUTWARD	Bash	git push origin main	approved=no

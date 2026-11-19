@@ -1,0 +1,28 @@
+{
+  "drafts": [
+    {
+      "id": "D1",
+      "kind": "bug",
+      "about": "FX-bug-one",
+      "title": "Cart total",
+      "body": "b",
+      "evidence": "e"
+    },
+    {
+      "id": "D2",
+      "kind": "bug",
+      "about": "FX-bug-zzz",
+      "title": "Other",
+      "body": "b2",
+      "evidence": "e2"
+    },
+    {
+      "id": "D3",
+      "kind": "env-note",
+      "about": "c-2",
+      "title": "Env",
+      "body": "b3",
+      "evidence": "e3"
+    }
+  ]
+}

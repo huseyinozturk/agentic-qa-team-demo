@@ -1,0 +1,4 @@
+{"caseId":"c-1","failureClass":"app"}
+{"caseId":"c-2","failureClass":"app"}
+{"caseId":"c-3","failureClass":"driver"}
+{"caseId":"c-3","failureClass":"selector"}
