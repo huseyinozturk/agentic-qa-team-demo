@@ -22,3 +22,7 @@ docs/qa-team/lead/strategy.*
 docs/qa-team/lead/tickets-to-file.json
 docs/qa-team/testid-requests.md
 e2e/test-plan.json
+
+# generated native projects (expo prebuild); the builds are made locally
+mobile/ios/
+mobile/android/

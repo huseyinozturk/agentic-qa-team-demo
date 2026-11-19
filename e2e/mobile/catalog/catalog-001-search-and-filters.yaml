@@ -31,10 +31,11 @@ tags:
     visible:
       id: "product-card-p-1003"
     timeout: 5000
+- pressKey: Enter
 - tapOn:
     id: "page-next-button"
 - extendedWaitUntil:
     visible:
       id: "page-indicator-text"
-      textRegex: ".*Page 2 of.*"
+      text: ".*Page 2 of.*"
     timeout: 5000

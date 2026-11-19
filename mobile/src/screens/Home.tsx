@@ -95,7 +95,7 @@ export default function Home({
   return (
     <View style={styles.screen}>
       <Text style={styles.h1}>Products</Text>
-      <TextInput testID="search-input" style={styles.input} value={typed} placeholder="Search products" onChangeText={setTyped} />
+      <TextInput testID="search-input" autoCorrect={false} autoCapitalize="none" spellCheck={false} style={styles.input} value={typed} placeholder="Search products" onChangeText={setTyped} />
       <View style={styles.row}>
         <TouchableOpacity testID="category-chip-all" style={styles.chip} onPress={() => setFilters((f) => ({ ...f, category: '', page: 1 }))}>
           <Text style={category === '' ? styles.chipOn : styles.chipOff}>All categories</Text>
@@ -118,6 +118,16 @@ export default function Home({
       {failed ? <Text testID="list-error-text" style={styles.error}>Could not load products</Text> : null}
       {!failed && data !== null && data.items.length === 0 ? <Text testID="list-empty-text">No products found</Text> : null}
 
+      <View style={styles.row}>
+        <TouchableOpacity testID="page-prev-button" style={styles.button} onPress={() => setFilters((f) => ({ ...f, page: Math.max(1, f.page - 1) }))} disabled={data === null || page <= 1}>
+          <Text style={styles.buttonText}>Previous</Text>
+        </TouchableOpacity>
+        <Text testID="page-indicator-text">Page {page} of {lastPage}</Text>
+        <TouchableOpacity testID="page-next-button" style={styles.button} onPress={() => setFilters((f) => ({ ...f, page: f.page + 1 }))} disabled={data === null || page >= lastPage}>
+          <Text style={styles.buttonText}>Next</Text>
+        </TouchableOpacity>
+      </View>
+
       <View testID="product-list">
         {(data?.items ?? []).map((p: Product) => (
           <TouchableOpacity testID={`product-card-${p.id}`} style={styles.card} key={p.id} onPress={() => onProduct(p.id)}>
@@ -128,15 +138,6 @@ export default function Home({
         ))}
       </View>
 
-      <View style={styles.row}>
-        <TouchableOpacity testID="page-prev-button" style={styles.button} onPress={() => setFilters((f) => ({ ...f, page: Math.max(1, f.page - 1) }))} disabled={data === null || page <= 1}>
-          <Text style={styles.buttonText}>Previous</Text>
-        </TouchableOpacity>
-        <Text testID="page-indicator-text">Page {page} of {lastPage}</Text>
-        <TouchableOpacity testID="page-next-button" style={styles.button} onPress={() => setFilters((f) => ({ ...f, page: f.page + 1 }))} disabled={data === null || page >= lastPage}>
-          <Text style={styles.buttonText}>Next</Text>
-        </TouchableOpacity>
-      </View>
     </View>
   );
 }

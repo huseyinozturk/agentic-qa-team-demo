@@ -79,7 +79,7 @@ export function createApi(baseUrl: string) {
     if (p.maxPriceCents !== undefined) params.set('maxPriceCents', String(p.maxPriceCents));
     if (p.page !== undefined) params.set('page', String(p.page));
     if (p.pageSize !== undefined) params.set('pageSize', String(p.pageSize));
-    const qs = params.size > 0 ? `?${params.toString()}` : '';
+    const qs = params.toString() !== '' ? `?${params.toString()}` : '';
     return (await request('GET', `/products${qs}`)) as ProductPage;
   };
 

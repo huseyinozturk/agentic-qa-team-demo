@@ -35,5 +35,5 @@ tags:
 - extendedWaitUntil:
     visible:
       id: "signed-in-email-text"
-      text: "${EMAIL}"
+      text: "(?-i)${EMAIL}"
     timeout: 10000

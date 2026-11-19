@@ -4,7 +4,7 @@
 // Seeded bugs are small isFlagOn branches next to the correct code; with the
 // flags off (the default) every behaviour is the correct one.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BackHandler, Platform, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { BackHandler, Platform, SafeAreaView, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { createApi, type Api, type Cart } from './src/api.ts';
 import { isFlagOn, loadFlags } from './src/flags.ts';
@@ -119,14 +119,14 @@ export default function App() {
   const badgeCount = cart ? cartBadgeCount(cart) : 0;
 
   return (
-    <View style={styles.app}>
+    <SafeAreaView style={styles.app}>
       <StatusBar style="light" />
       <View style={styles.header}>
         <TouchableOpacity testID="nav-home-link" style={styles.headerLink} onPress={goHome}>
           <Text style={styles.headerText}>TokenMart</Text>
         </TouchableOpacity>
-        <TouchableOpacity testID="nav-cart-link" style={styles.headerLink} onPress={goCart}>
-          <Text style={styles.headerText}>Cart ({renderBadge(badgeCount)})</Text>
+        <TouchableOpacity testID="nav-cart-link" accessible={false} style={styles.headerLink} onPress={goCart}>
+          <View style={styles.cartLabel}><Text style={styles.headerText}>Cart (</Text>{renderBadge(badgeCount)}<Text style={styles.headerText}>)</Text></View>
         </TouchableOpacity>
         {session === null ? (
           <TouchableOpacity testID="nav-signin-link" style={styles.headerLink} onPress={() => setScreen({ name: 'signin' })}>
@@ -138,6 +138,7 @@ export default function App() {
         <Text testID="build-id-text" style={styles.headerText}>{BUILD_ID}</Text>
       </View>
 
+      <ScrollView style={styles.body} keyboardShouldPersistTaps="handled">
       {screen.name === 'signin' ? (
         <SignIn api={api} onAuth={onAuth} />
       ) : screen.name === 'product' ? (
@@ -151,6 +152,7 @@ export default function App() {
       ) : (
         <Home api={api} flags={flags} filters={filters} setFilters={setFilters} onProduct={(id) => setScreen({ name: 'product', id })} />
       )}
+      </ScrollView>
 
       <View style={styles.tabBar}>
         <TouchableOpacity testID="tab-home" style={styles.tab} onPress={goHome}>
@@ -160,7 +162,7 @@ export default function App() {
           <Text style={styles.tabText}>Cart</Text>
         </TouchableOpacity>
       </View>
-    </View>
+    </SafeAreaView>
   );
 
   // correct: the badge always shows the number of units in the cart
@@ -168,7 +170,7 @@ export default function App() {
     if (Platform.OS === 'android' && count === 0 && isFlagOn(flags, 'MOB-android-badge-hidden-when-zero')) {
       return <Text>{''}</Text>; // SEEDED BUG MOB-android-badge-hidden-when-zero: when ON (Android only) the badge is not rendered when the count is 0
     }
-    return <Text testID="cart-badge">{count}</Text>;
+    return <Text testID="cart-badge" style={styles.headerText}>{count}</Text>;
   }
 
   // correct: the header shows the signed-in e-mail exactly as entered
@@ -182,6 +184,8 @@ export default function App() {
 
 const styles = StyleSheet.create({
   app: { flex: 1 },
+  body: { flex: 1 },
+  cartLabel: { flexDirection: 'row' },
   header: { backgroundColor: '#123', flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 16, padding: 12 },
   headerLink: {},
   headerText: { color: '#fff', fontSize: 14 },
