@@ -156,3 +156,28 @@ and verdict, the forbidden entries, the safety line (blocked actions) and the
 cost line. There are no timestamps: the same input gives byte-identical output.
 The old per-file flags (`--runs`, `--watch`, `--cases`, ...) still work exactly
 as before (the phase 1C form).
+
+## Calibration (phase 5A)
+
+The rule: **the set of failing cases in an answer key equals what a live run
+shows.** A key that names a case that passes, or passes a case that fails,
+costs a team points for reporting reality.
+
+- **How the class is chosen:** the root cause, not the classifier's guess. `env`
+  when a switched-on mode or an integration outage (payment timeout, sellers or
+  shipping outage, slow search) is the cause; `app` when a seeded bug is;
+  `selector`, `test` or `driver` only when that is truly the cause. If a case
+  fails for two causes, pick the first one a tester would have to fix.
+- **How to check:** `node scripts/observe.ts <scenario>` runs the web regression
+  suite live against a scenario (its own state, results and lock, its own stack,
+  nothing left behind) and prints `OBSERVED <scenario> failing=<n> passed=<n>`;
+  `--all` does every calibrated scenario. The observation never reads the answer
+  key. Compare `failing` with `expected_failure_classes`: the case sets must be
+  equal, then fix the classes by finding the root cause in the failure text and
+  `bugs/registry.yaml`.
+- **When someone adds a bug or a mode:** re-run `observe` for the scenarios that
+  switch it on; if the observed set changed, re-calibrate the key (and the
+  drafts: every `env-note` draft is about a case whose class is `env`, every
+  `bug` draft is about a bug in `bugs_to_find`). A scenario that no longer fails
+  anywhere cannot teach what it was made for - change the scenario (another mode
+  or bug from the registry) until the observed set and the key agree again.

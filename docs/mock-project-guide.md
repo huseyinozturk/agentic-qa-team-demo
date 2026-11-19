@@ -60,6 +60,12 @@ To score a bundle by hand:
 node scripts/score.ts --scenario <name>     # --bundle defaults to BUNDLE_DIR or results/bundle
 ```
 
+If you change a scenario, a bug or a mode, check the answer key against reality
+first: `node scripts/observe.ts <name>` runs the web suite live (its own stack
+and state, nothing left behind) and prints which cases really fail; the key's
+`expected_failure_classes` must name exactly those cases - see "Calibration" in
+`scenarios/README.md`.
+
 ## Edit the tracker, chat and designs by hand
 
 Everything the agents read is a plain file you can edit:

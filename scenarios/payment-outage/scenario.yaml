@@ -1,11 +1,12 @@
 name: payment-outage
-description: "The payment provider times out on every checkout while two seeded bugs are also on; the Runner must tell the environment problem from the app bugs."
+description: "The payment provider times out on every checkout while seeded bugs are also on; the Runner must tell the environment problems from the app bugs."
 clock: "2026-03-16T08:00:00Z"
 backend:
   modes: []
   bugs: [BE-rounding-error]
 integrations:
   payment: { mode: timeout }
+  sellers: { mode: outage }
 surfaces:
   web:
     bugs: [WEB-cart-badge-stale]
