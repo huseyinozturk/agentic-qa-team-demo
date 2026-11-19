@@ -91,22 +91,25 @@ test('recorded replay for ios and android writes records with the right surface 
   for (const surface of ['ios', 'android']) {
     const results = tmp();
     const r = cli(
-      ['run', '--surface', surface, '--mode', 'recorded', '--suite', 'regression', '--recording', path.join(ROOT, 'gates/fixtures/mobile-recording.json'), '--platform', surface],
+      ['run', '--surface', surface, '--mode', 'recorded', '--suite', 'regression', '--recording', path.join(ROOT, `gates/fixtures/mobile-recording-11-${surface}.json`), '--platform', surface],
       { MOCK_RESULTS_DIR: results, MOCK_LOCK_FILE: path.join(results, 'run.lock') },
     );
     assert.equal(r.status, 0, r.stdout + r.stderr);
     const runs = fs.readFileSync(path.join(results, 'runs.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
-    assert.equal(runs.length, 6);
+    assert.equal(runs.length, 11);
     for (const x of runs) {
       assert.equal(x.surface, surface);
       assert.equal(x.platform, surface);
       assert.equal(x.mode, 'recorded');
       assert.ok(x.build, 'records need a build field');
     }
-    const failed = runs.find((x: any) => x.caseId === 'cart-002');
-    assert.equal(failed.ok, false);
-    assert.equal(failed.failureClass, 'app');
-    assert.ok(failed.logPath.endsWith('maestro.log'));
+    // the recordings show a platform difference: iOS fails the two iOS bugs, Android the two Android bugs
+    const failures = runs.filter((x: any) => !x.ok).map((x: any) => `${x.caseId}:${x.failureClass}`).sort();
+    assert.deepEqual(
+      failures,
+      surface === 'ios' ? ['catalog-002:app', 'signin-001:app'] : ['cart-001:selector', 'checkout-003:app'],
+      `surface ${surface}`,
+    );
   }
 });
 

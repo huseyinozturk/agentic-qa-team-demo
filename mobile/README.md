@@ -68,4 +68,16 @@ lint checks that every `id:` selector in a flow exists as a `testID` here.
 
 Subflows live in `e2e/mobile/subflows/` (`sign-in.yaml`, `add-lamp.yaml`),
 the payment-mode script in `e2e/mobile/scripts/set-payment-mode.js`.
-Seeded mobile bugs come in phase 3D; this app is the clean baseline.
+
+## Bug flags and platform guards (phase 3D)
+
+Eight seeded bugs live behind backend flags (`MOB-*` in `bugs/registry.yaml`);
+with every flag off (the default, and `scenarios/mobile-clean`) the app is the
+correct baseline. Four appear on both platforms, two on iOS only, two on
+Android only - the platform-only ones carry a `Platform.OS === 'ios'` or
+`Platform.OS === 'android'` guard next to their flag check, so a flag can be
+switched on for both platforms while only the named one misbehaves. Switch them
+in a scenario (`surfaces.mobile.bugs`, `surfaces.ios.bugs`,
+`surfaces.android.bugs`, see `scenarios/mobile-bugs-all`) or at runtime with
+`POST /admin/flags` on the backend; the app reads the flags at start. The
+flows that catch them are listed in `bugs/README.md`.

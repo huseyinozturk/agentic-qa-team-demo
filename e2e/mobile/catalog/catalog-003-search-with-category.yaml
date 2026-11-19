@@ -1,0 +1,25 @@
+# case: catalog-003
+# tickets: [TM-102]
+appId: com.example.tokenmart
+name: A search keeps the category chip
+tags:
+  - regression
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "category-chip-outdoor"
+- extendedWaitUntil:
+    visible:
+      id: "product-card-p-1001"
+    timeout: 5000
+- tapOn:
+    id: "search-input"
+- inputText: "lamp"
+- extendedWaitUntil:
+    visible:
+      id: "list-empty-text"
+      text: "No products found"
+    timeout: 5000
+- assertNotVisible:
+    id: "product-card-p-1003"

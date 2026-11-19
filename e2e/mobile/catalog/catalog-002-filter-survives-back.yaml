@@ -1,0 +1,31 @@
+# case: catalog-002
+# tickets: [TM-102]
+appId: com.example.tokenmart
+name: The category survives back-to-products
+tags:
+  - regression
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "category-chip-outdoor"
+- extendedWaitUntil:
+    visible:
+      id: "product-card-p-1001"
+    timeout: 5000
+- tapOn:
+    id: "product-card-p-1001"
+- extendedWaitUntil:
+    visible:
+      id: "product-name-text"
+    timeout: 5000
+- tapOn:
+    id: "back-to-list-link"
+- extendedWaitUntil:
+    visible:
+      id: "product-card-p-1001"
+    timeout: 5000
+- assertVisible:
+    id: "product-card-p-1001"
+- assertNotVisible:
+    id: "product-card-p-1003"

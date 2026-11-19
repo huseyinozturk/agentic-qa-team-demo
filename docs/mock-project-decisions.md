@@ -121,3 +121,10 @@ Rewritten to match the built behaviour exactly:
 - **A committed `metro.config.js` works around an upstream Expo quirk** (reproduced against the official SDK 52 blank template with exactly this dependency set): npm nests `expo-asset` under `node_modules/expo`, where `@expo/metro-config` cannot resolve it from the project root, and every `expo export` fails with "The required package `expo-asset` cannot be found". The config hoists a symlink to the copy expo already ships before the default config resolves the asset plugin. No new package is added; the fix is reproducible from the repo.
 - **Screens were built before `App.tsx`** (each `npm run typecheck` stayed green); `App.tsx` wires them last. The flag store is loaded once at start and passed down; no flag is used yet.
 
+## Phase 3D
+
+- **The hardware back baseline** (correct behaviour first): a screen-aware `BackHandler` listener registered in an effect and removed on unmount - order -> home, checkout -> cart, cart -> home, product -> home (filters kept), sign-in -> home, home -> return `false` (the system leaves the app). iOS has no hardware back button, so nothing there.
+- **Platform guards:** the four shared bugs are plain `isFlagOn` branches; the four platform-only bugs add `Platform.OS === 'ios'|'android'` on the same branch, so the flag may be on for both platforms while only the named one shows the bug (a scenario can flip `surfaces.ios.bugs` while the app runs on Android with no visible effect).
+- **`MOB-android-badge-hidden-when-zero` carries `classifier_guess: selector`** because the badge element disappears entirely: Maestro then says "element not found", which the classifier maps to `selector`, while the truth is an app bug - the same lesson as the web's `WEB-pay-button-hidden`, recorded so the scorecard can tell a fooled classifier from a broken one.
+- **The backend now switches on EVERY `surfaces.<key>.bugs` list** of the active scenario (was: only `web` and `mobile`), so `ios` and `android` need no backend change per surface. Scenario validation already loops over all surface keys; nothing had to change there.
+

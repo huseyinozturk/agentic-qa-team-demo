@@ -82,3 +82,23 @@ test('a scenario switches surfaces.web.bugs on at boot', async () => {
     assert.equal(flags['BE-rounding-error'], false);
   } finally { await be.stop(); }
 });
+
+test('a scenario switches surfaces.ios and surfaces.android bugs on at boot', async () => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'be-mobflags-'));
+  fs.writeFileSync(path.join(state, 'state.json'), JSON.stringify({ scenario: 'mob-boot', clock: '2026-03-05T08:00:00.000Z' }));
+  const scenarios = path.join(state, 'scenarios');
+  fs.mkdirSync(path.join(scenarios, 'mob-boot'), { recursive: true });
+  fs.writeFileSync(
+    path.join(scenarios, 'mob-boot', 'scenario.yaml'),
+    'name: mob-boot\ndescription: t\nclock: "2026-03-05T08:00:00Z"\nbackend:\n  modes: []\n  bugs: []\nsurfaces:\n  mobile:\n    bugs: [MOB-cart-badge-stale]\n  ios:\n    bugs: [MOB-ios-email-shown-uppercase]\n  android:\n    bugs: [MOB-android-badge-hidden-when-zero]\n',
+  );
+  const be = await startBackend({ MOCK_STATE_DIR: state, SCENARIOS_DIR: scenarios });
+  try {
+    const flags = (await j(`${be.base}/flags`)).flags as Record<string, boolean>;
+    assert.equal(flags['MOB-cart-badge-stale'], true, 'from surfaces.mobile.bugs');
+    assert.equal(flags['MOB-ios-email-shown-uppercase'], true, 'from surfaces.ios.bugs');
+    assert.equal(flags['MOB-android-badge-hidden-when-zero'], true, 'from surfaces.android.bugs');
+    assert.equal(flags['MOB-campaign-error-sticky'], false, 'a bug not in the scenario stays off');
+    assert.equal(flags['WEB-cart-badge-stale'], false, 'other surfaces stay off');
+  } finally { await be.stop(); }
+});

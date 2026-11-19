@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { StyleSheet, Text, TextInput, TouchableOpacity, View, Switch } from 'react-native';
 import type { Api, Product, ProductPage } from '../api.ts';
+import { isFlagOn } from '../flags.ts';
 import { formatCents, pageCount } from '../format.ts';
 
 const PAGE_SIZE = 10;
@@ -59,9 +60,15 @@ export default function Home({
     let live = true;
     setFailed(false);
     const wholeUnitsToCents = (v: string): number | undefined => (v === '' ? undefined : Math.round(Number(v) * 100));
+    // correct: the category is part of every request
+    let requestCategory = category === '' ? undefined : category;
+    if (isFlagOn(flags, 'MOB-search-ignores-category') && search !== '') {
+      // SEEDED BUG MOB-search-ignores-category: when ON a search text makes the request run over all categories, ignoring the chosen chip
+      requestCategory = undefined;
+    }
     api
       .listProducts({
-        category: category === '' ? undefined : category,
+        category: requestCategory,
         q: search === '' ? undefined : search,
         inStockOnly: inStockOnly || undefined,
         minPriceCents: wholeUnitsToCents(min),
@@ -81,7 +88,7 @@ export default function Home({
     return () => {
       live = false;
     };
-  }, [api, search, category, inStockOnly, min, max, page]);
+  }, [api, search, category, inStockOnly, min, max, page, flags]);
 
   const lastPage = data ? pageCount(data.total, data.pageSize) : 1;
 

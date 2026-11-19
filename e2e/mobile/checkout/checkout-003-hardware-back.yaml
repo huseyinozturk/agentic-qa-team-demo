@@ -1,0 +1,26 @@
+# case: checkout-003
+# tickets: [TM-106]
+appId: com.example.tokenmart
+name: The checkout screen and the Android hardware back button
+tags:
+  - regression
+---
+- launchApp:
+    clearState: true
+- runFlow: ../subflows/sign-in.yaml
+- runFlow: ../subflows/add-lamp.yaml
+- tapOn:
+    id: "go-to-checkout-button"
+- extendedWaitUntil:
+    visible:
+      id: "checkout-total-text"
+      text: "Total USD 10.83"
+    timeout: 5000
+# Android only: the hardware back button must go back to the cart, not leave the app
+- runFlow:
+    when:
+      platform: Android
+    commands:
+      - back
+      - assertVisible:
+          id: "cart-subtotal-text"

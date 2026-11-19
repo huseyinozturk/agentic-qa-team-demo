@@ -45,6 +45,43 @@ An ordinary backend flag too: `backend.bugs` in a scenario, or `POST /admin/flag
 baseline in phase 3C; its seeded bugs (iOS-only, Android-only and shared) will
 be added behind flags in the registry, like the web ones.
 
+## The eight seeded mobile bugs
+
+Four appear on **both** platforms (`surface: mobile`), two on **iOS only**
+(`surface: ios`), two on **Android only** (`surface: android`). The
+platform-only ones carry a second guard `Platform.OS === 'ios'|'android'` next
+to their flag check, so the flag can be on everywhere while only the named
+platform shows the bug.
+
+| id | What is wrong | Platform | Caught by | True class | Classifier guess |
+|---|---|---|---|---|---|
+| `MOB-cart-badge-stale` | After removing a line the header badge keeps the old number. | both | `cart-001` | app | app |
+| `MOB-campaign-error-sticky` | The campaign error is not cleared on a new attempt. | both | `cart-004` | app | app |
+| `MOB-quantity-zero-swallowed` | An invalid quantity is sent and the 400 is swallowed. | both | `cart-003` | app | app |
+| `MOB-search-ignores-category` | With a search set, the category is left out of the request. | both | `catalog-003` | app | app |
+| `MOB-ios-back-resets-filters` | Back-to-products resets the filters instead of keeping them. | iOS | `catalog-002` | app | app |
+| `MOB-ios-email-shown-uppercase` | The signed-in e-mail is shown in upper case. | iOS | `signin-001` | app | app |
+| `MOB-android-badge-hidden-when-zero` | The cart badge is not rendered when the count is 0. | Android | `cart-001` | **app** | **selector** |
+| `MOB-android-hardware-back-exits-checkout` | Hardware back on the checkout leaves the app instead of going to the cart. | Android | `checkout-003` | app | app |
+
+`MOB-android-badge-hidden-when-zero` is the mobile twin of
+`WEB-pay-button-hidden`: the badge element disappears, so Maestro reports
+"element not found" and the classifier will say `selector`; the registry
+records both the truth and the guess.
+
+### How to switch a mobile bug
+
+1. **In a scenario**, under the surface keys (shared bugs under
+   `surfaces.mobile.bugs`, iOS-only under `surfaces.ios.bugs`, Android-only
+   under `surfaces.android.bugs`) - see `scenarios/mobile-bugs-all` for all
+   eight at once.
+2. **At runtime** on a running backend: `POST /admin/flags` with
+   `{"on":["MOB-cart-badge-stale"]}` (the flag list comes from the registry,
+   so all eight are served by `GET /flags`).
+3. The app reads the flags once at start, so apply the scenario before
+   launching the app (the `stack` and the backend pick the scenario up at
+   boot).
+
 ## Integration modes in scenarios
 
 A scenario can set the failure mode of each integration service; the stack

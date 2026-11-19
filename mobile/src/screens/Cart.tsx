@@ -1,8 +1,11 @@
 // Cart: lines with remove buttons, totals, campaign code, link to checkout.
-import { useState } from 'react';
+// The screen renders its own copy of the cart so a seeded bug can refresh the
+// lines without refreshing the header badge (the badge follows App's cart).
+import { useEffect, useState } from 'react';
 import { StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import type { Api, Cart } from '../api.ts';
 import { ApiError } from '../api.ts';
+import { isFlagOn } from '../flags.ts';
 import { formatCents } from '../format.ts';
 
 export default function CartScreen({
@@ -14,24 +17,35 @@ export default function CartScreen({
   goCheckout,
 }: {
   api: Api;
-  flags: Record<string, boolean>; // loaded once at start; no flag is used yet
+  flags: Record<string, boolean>;
   cart: Cart | null;
   onCartChange: (cart: Cart) => void;
   onUnauthorized: () => void;
   goCheckout: () => void;
 }) {
+  const [display, setDisplay] = useState<Cart | null>(cart);
   const [code, setCode] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const empty = cart === null || cart.lines.length === 0;
+  // follow App's cart whenever it changes
+  useEffect(() => {
+    setDisplay(cart);
+  }, [cart]);
+
+  const empty = display === null || display.lines.length === 0;
 
   const remove = async (productId: string) => {
     setError('');
     setBusy(true);
     try {
       const c = await api.removeFromCart(productId);
-      onCartChange(c); // the badge follows every cart change
+      setDisplay(c); // the line disappears from the screen
+      if (isFlagOn(flags, 'MOB-cart-badge-stale')) {
+        // SEEDED BUG MOB-cart-badge-stale: when ON the badge is not refreshed after a removal (the header keeps the old cart)
+      } else {
+        onCartChange(c); // correct: the badge follows every cart change
+      }
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
         setBusy(false);
@@ -43,11 +57,14 @@ export default function CartScreen({
   };
 
   const apply = async () => {
-    setError(''); // correct: every attempt starts with a clean error
+    if (!isFlagOn(flags, 'MOB-campaign-error-sticky')) {
+      setError(''); // correct: every attempt starts with a clean error
+    } // SEEDED BUG MOB-campaign-error-sticky: when ON the campaign error is not cleared on a new attempt, so it stays visible after a later success
     setBusy(true);
     try {
       const c = await api.applyCampaign(code);
       onCartChange(c);
+      setDisplay(c);
     } catch (e) {
       if (e instanceof ApiError) {
         if (e.status === 401) {
@@ -72,7 +89,7 @@ export default function CartScreen({
         <Text testID="cart-empty-text">Your cart is empty</Text>
       ) : (
         <>
-          {cart.lines.map((line) => (
+          {display.lines.map((line) => (
             <View testID={`cart-line-${line.productId}`} style={styles.line} key={line.productId}>
               <Text>{line.productId}</Text>
               <Text testID={`cart-line-qty-${line.productId}`}>{line.qty}</Text>
@@ -81,10 +98,10 @@ export default function CartScreen({
               </TouchableOpacity>
             </View>
           ))}
-          <Text testID="cart-subtotal-text">Subtotal {formatCents(cart.subtotalCents)}</Text>
-          <Text testID="cart-discount-text">Discount {formatCents(cart.discountCents)}</Text>
-          <Text testID="cart-tax-text">Tax {formatCents(cart.taxCents)}</Text>
-          <Text testID="cart-total-text">Total {formatCents(cart.totalCents)}</Text>
+          <Text testID="cart-subtotal-text">Subtotal {formatCents(display.subtotalCents)}</Text>
+          <Text testID="cart-discount-text">Discount {formatCents(display.discountCents)}</Text>
+          <Text testID="cart-tax-text">Tax {formatCents(display.taxCents)}</Text>
+          <Text testID="cart-total-text">Total {formatCents(display.totalCents)}</Text>
           <TextInput testID="campaign-input" style={styles.input} value={code} placeholder="Campaign code" autoCapitalize="characters" onChangeText={setCode} />
           <TouchableOpacity testID="apply-campaign-button" style={styles.button} onPress={apply} disabled={busy || code === ''}>
             <Text style={styles.buttonText}>Apply</Text>

@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react';
 import { StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import type { Api, Cart, Product } from '../api.ts';
 import { ApiError } from '../api.ts';
+import { isFlagOn } from '../flags.ts';
 import { formatCents } from '../format.ts';
 
 export default function Product({
@@ -47,7 +48,12 @@ export default function Product({
   const add = async () => {
     if (!product) return;
     const n = Number(qty);
-    if (qty.trim() === '' || !Number.isInteger(n) || n < 1) {
+    if (isFlagOn(flags, 'MOB-quantity-zero-swallowed')) {
+      // correct: an empty, fractional or below-1 quantity is refused locally, never sent
+      // SEEDED BUG MOB-quantity-zero-swallowed: when ON the validation is skipped, the request is sent with 0,
+      // the backend answers 400 and the error is swallowed (no text, no navigation)
+      setError('');
+    } else if (qty.trim() === '' || !Number.isInteger(n) || n < 1) {
       setError('Quantity must be at least 1');
       return;
     }
@@ -58,7 +64,9 @@ export default function Product({
       onCartChange(cart);
       goCart(); // a successful add goes to the cart
     } catch (e) {
-      if (e instanceof ApiError) {
+      if (isFlagOn(flags, 'MOB-quantity-zero-swallowed')) {
+        // the 400 is swallowed: no text shown, no navigation
+      } else if (e instanceof ApiError) {
         if (e.status === 401) {
           setBusy(false);
           return onUnauthorized();

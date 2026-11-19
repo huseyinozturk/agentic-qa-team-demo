@@ -1,0 +1,34 @@
+# case: cart-004
+# tickets: [TM-104, TM-105]
+appId: com.example.tokenmart
+name: The campaign error clears on a new attempt
+tags:
+  - regression
+---
+- launchApp:
+    clearState: true
+- runFlow: ../subflows/sign-in.yaml
+- runFlow: ../subflows/add-lamp.yaml
+- tapOn:
+    id: "campaign-input"
+- inputText: "OLD20"
+- tapOn:
+    id: "apply-campaign-button"
+- extendedWaitUntil:
+    visible:
+      id: "campaign-error-text"
+      text: "This campaign has expired"
+    timeout: 5000
+- tapOn:
+    id: "campaign-input"
+- eraseText
+- inputText: "SAVE10"
+- tapOn:
+    id: "apply-campaign-button"
+- extendedWaitUntil:
+    visible:
+      id: "cart-discount-text"
+      text: "Discount USD 1.00"
+    timeout: 5000
+- assertNotVisible:
+    id: "campaign-error-text"

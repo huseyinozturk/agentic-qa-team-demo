@@ -255,6 +255,26 @@ test('scenario validation: the three integrations can be set together', () => {
   assert.ok(!mixed.some((p) => /sellers|shipping/.test(p)), 'the valid modes must not be flagged');
 });
 
+test('scenario validation: surfaces.ios and surfaces.android bug keys are accepted like web and mobile', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'scenarios', 'surfaces'), { recursive: true });
+  const file = path.join(dir, 'scenarios', 'surfaces', 'scenario.yaml');
+  const registry = [entry('MOB-ios-one', { surface: 'ios', caught_by_cases: ['signin-001'] }), entry('MOB-android-one', { surface: 'android', caught_by_cases: ['cart-001'] }), entry('WEB-one', { surface: 'web', caught_by_cases: ['cart-001'] })];
+  const sc = {
+    name: 'surfaces', description: 't', clock: '2026-03-05T08:00:00Z',
+    surfaces: {
+      web: { bugs: ['WEB-one'] },
+      mobile: { bugs: [] },
+      ios: { bugs: ['MOB-ios-one'] },
+      android: { bugs: ['MOB-android-one'] },
+    },
+  };
+  assert.deepEqual(validateScenario(sc, 'surfaces', file, registry), []);
+  // an unknown bug id under surfaces.android is named
+  const bad = validateScenario({ ...sc, surfaces: { android: { bugs: ['NOPE-bug'] } } }, 'surfaces', file, registry);
+  assert.ok(bad.some((p) => /unknown bug id: NOPE-bug/.test(p)), bad.join('\n'));
+});
+
 test('registry rules: the real registry passes and lists the seven web bugs', () => {
   const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..');
   const entries = loadRegistry(path.join(ROOT, 'bugs/registry.yaml'));

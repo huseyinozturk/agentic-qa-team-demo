@@ -1,0 +1,13 @@
+name: mobile-bugs-all
+description: "All eight seeded mobile bugs switched on - shared under surfaces.mobile, iOS-only under surfaces.ios, Android-only under surfaces.android."
+clock: "2026-03-16T08:00:00Z"
+backend:
+  modes: []
+  bugs: []
+surfaces:
+  mobile:
+    bugs: [MOB-cart-badge-stale, MOB-campaign-error-sticky, MOB-quantity-zero-swallowed, MOB-search-ignores-category]
+  ios:
+    bugs: [MOB-ios-back-resets-filters, MOB-ios-email-shown-uppercase]
+  android:
+    bugs: [MOB-android-badge-hidden-when-zero, MOB-android-hardware-back-exits-checkout]

@@ -1,0 +1,33 @@
+# case: cart-003
+# tickets: [TM-104]
+appId: com.example.tokenmart
+name: An invalid quantity is refused before the API
+tags:
+  - regression
+---
+- launchApp:
+    clearState: true
+- runFlow: ../subflows/sign-in.yaml
+- tapOn:
+    id: "search-input"
+- inputText: "lamp"
+- extendedWaitUntil:
+    visible:
+      id: "product-card-p-1003"
+    timeout: 5000
+- tapOn:
+    id: "product-card-p-1003"
+- tapOn:
+    id: "quantity-input"
+- eraseText
+- inputText: "0"
+- tapOn:
+    id: "add-to-cart-button"
+- extendedWaitUntil:
+    visible:
+      id: "add-to-cart-error-text"
+      text: "Quantity must be at least 1"
+    timeout: 5000
+- assertVisible:
+    id: "cart-badge"
+    text: "0"

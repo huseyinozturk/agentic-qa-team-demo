@@ -1,0 +1,15 @@
+name: mobile-clean
+description: "The mobile surfaces with no bug switched on - the correct baseline every flow must pass."
+clock: "2026-03-16T08:00:00Z"
+backend:
+  modes: []
+  bugs: []
+surfaces:
+  web:
+    bugs: []
+  mobile:
+    bugs: []
+  ios:
+    bugs: []
+  android:
+    bugs: []

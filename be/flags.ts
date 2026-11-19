@@ -43,8 +43,9 @@ export function setFlags(on: string[] = [], off: string[] = []): Record<string, 
   return getAll();
 }
 
-// All flags off, then the active scenario's backend.modes, backend.bugs,
-// surfaces.web.bugs and surfaces.mobile.bugs on. Ids that are not flags are ignored.
+// All flags off, then the active scenario's backend.modes, backend.bugs and
+// every surfaces.<key>.bugs list on (web, mobile, ios, android, whatever keys
+// exist). Ids that are not flags are ignored.
 export function loadFromScenario(): Record<string, boolean> {
   ensureLoaded();
   for (const id of values.keys()) values.set(id, false);
@@ -54,8 +55,7 @@ export function loadFromScenario(): Record<string, boolean> {
     const ids = [
       ...(sc.backend?.modes ?? []),
       ...(sc.backend?.bugs ?? []),
-      ...(sc.surfaces?.web?.bugs ?? []),
-      ...(sc.surfaces?.mobile?.bugs ?? []),
+      ...Object.values(sc.surfaces ?? {}).flatMap((s) => s?.bugs ?? []),
     ];
     for (const id of ids) if (values.has(id)) values.set(id, true);
   }
