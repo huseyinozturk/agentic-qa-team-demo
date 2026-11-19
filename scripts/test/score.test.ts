@@ -1,6 +1,6 @@
 // Tests for the scorer skeleton: the known gate bundle, missing arguments,
 // the forbidden tracker modification, and unsourced-step counting.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,7 +11,10 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const FIX = path.join(ROOT, 'gates/fixtures/score');
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'score-test-'));
+const tmpDirs: string[] = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'score-test-'));
+tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 const sha = (f: string) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 
 function runScore(over: Record<string, string | undefined>) {

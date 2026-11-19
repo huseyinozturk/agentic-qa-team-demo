@@ -1,7 +1,7 @@
 // Tests for shipments in orders: a paid order gets a tracking code that follows
 // the carrier forward only, a carrier problem never fails a checkout, and an
 // unpaid order never calls the carrier.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -11,6 +11,11 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// rule 10: every temp folder is removed when the tests end, passed or failed
+const tmpDirs: string[] = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'be-ship-')); tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 const freePort = (): Promise<number> =>
   new Promise((resolve) => {
@@ -38,7 +43,7 @@ async function startServer(script: string, env: Record<string, string>): Promise
 
 // A backend + payment + shipping trio, like the gate's.
 async function trio() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'be-ship-'));
+  const dir = tmp();
   const shipping = await startServer('integrations/shipping/server.ts', { SHIPPING_HOLD_MS: '800' });
   const payment = await startServer('integrations/payment/server.ts', {});
   const be = await startServer('be/server.ts', { BE_DB: path.join(dir, 'be.sqlite'), MOCK_STATE_DIR: path.join(dir, 'state') });
@@ -157,7 +162,7 @@ test('an order that was not paid never gets a shipment', async () => {
 });
 
 test('the old checkout behaviour works with no shipping service at all', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'be-ship-'));
+  const dir = tmp();
   const payment = await startServer('integrations/payment/server.ts', {});
   const be = await startServer('be/server.ts', { BE_DB: path.join(dir, 'be.sqlite'), MOCK_STATE_DIR: path.join(dir, 'state') });
   try {

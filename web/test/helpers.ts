@@ -1,5 +1,6 @@
 // Shared helper for the web tests: start the real backend (and a payment service
 // instance) on free ports, like gates/lib.ts does, but written small for this folder.
+import { after } from 'node:test';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -8,6 +9,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// rule 10: every temp folder is removed when the tests end, passed or failed
+const tmpDirs: string[] = [];
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 export const freePort = (): Promise<number> =>
   new Promise((resolve) => {
@@ -18,7 +23,7 @@ export const freePort = (): Promise<number> =>
     });
   });
 
-export const tmpdir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'web-test-'));
+export const tmpdir = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'web-test-')); tmpDirs.push(d); return d; };
 
 export type Backend = { base: string; port: number; stop: () => Promise<void> };
 

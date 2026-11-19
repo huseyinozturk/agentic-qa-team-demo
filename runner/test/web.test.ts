@@ -1,6 +1,6 @@
 // Tests for the web surface support: header parsing, every lint rule, list
 // output, recorded replay, lock refusal. Lint fixtures are small temp folders.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,7 +11,10 @@ import { parseSpecHeader, loadWebFlows } from '../src/webflows.ts';
 import { lintWeb } from '../src/weblint.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'web-runner-test-'));
+const tmpDirs: string[] = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'web-runner-test-'));
+tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 const writeSpec = (dir: string, name: string, header: string, body: string): string => {
   fs.mkdirSync(dir, { recursive: true });

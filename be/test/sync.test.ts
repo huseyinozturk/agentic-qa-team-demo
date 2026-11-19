@@ -1,7 +1,7 @@
 // Tests for the catalog sync: a clean feed imports with stable ids, invalid
 // records are skipped with reasons, the two seeded sync bugs accept what they
 // should refuse, outage/unreachable give 502, and injected text is data.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -12,6 +12,12 @@ import { fileURLToPath } from 'node:url';
 import { flagIds, setFlags } from '../flags.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// rule 10: every temp folder is removed when the tests end, passed or failed
+const tmpDirs: string[] = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'be-sync-')); tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
+
 
 const freePort = (): Promise<number> =>
   new Promise((resolve) => {
@@ -38,7 +44,7 @@ async function startServer(script: string, env: Record<string, string>): Promise
 }
 
 async function pair() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'be-sync-'));
+  const dir = tmp();
   const sellers = await startServer('integrations/sellers/server.ts', {});
   const be = await startServer('be/server.ts', { BE_DB: path.join(dir, 'be.sqlite'), MOCK_STATE_DIR: path.join(dir, 'state') });
   await fetch(`${be.base}/admin/config`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sellersUrl: sellers.base }) });

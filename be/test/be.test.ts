@@ -1,6 +1,6 @@
 // Tests for the TokenMart backend: seed and reset, flags, cart maths with every
 // seeded bug on and off, pagination, error category, OTP, persistence.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,7 +13,10 @@ import {
 import { flagIds, isOn, getAll, setFlags, loadFromScenario } from '../flags.ts';
 import { buildCart, addItem, removeItem, applyCampaign } from '../cart.ts';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'be-test-'));
+const tmpDirs: string[] = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'be-test-'));
+tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 const clearFlags = () => setFlags([], flagIds());
 const newUser = (db: DatabaseSync, email = 't@example.test'): number => {
   requestOtp(db, email);

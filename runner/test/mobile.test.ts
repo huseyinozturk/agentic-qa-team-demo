@@ -1,6 +1,6 @@
 // Tests for the ios/android runner surfaces: flow header parsing, every lint
 // rule, list output, recorded replay, missing recording entry, lock refusal.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,7 +11,10 @@ import { loadMobileFlows } from '../src/mobileflows.ts';
 import { mobileAppTestIds, lintMobile, idMatches } from '../src/mobilelint.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'mobile-runner-test-'));
+const tmpDirs: string[] = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mobile-runner-test-'));
+tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 const cli = (args: string[], env: Record<string, string> = {}) =>
   spawnSync('node', ['runner/src/cli.ts', ...args], { cwd: ROOT, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 60000 });

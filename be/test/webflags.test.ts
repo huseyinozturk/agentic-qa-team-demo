@@ -1,6 +1,6 @@
 // Web flags come from the bug registry: listed and default off, switchable at
 // runtime, and switched on at boot through a scenario's surfaces.web.bugs.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -10,6 +10,11 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// rule 10: every temp folder is removed when the tests end, passed or failed
+const tmpDirs: string[] = [];
+const tmp = (prefix: string) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 const freePort = (): Promise<number> =>
   new Promise((resolve) => {
@@ -21,7 +26,7 @@ const freePort = (): Promise<number> =>
   });
 
 async function startBackend(extra: Record<string, string>): Promise<{ base: string; stop: () => Promise<void> }> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'be-webflags-'));
+  const dir = tmp('be-webflags-');
   const port = await freePort();
   const child = spawn('node', ['be/server.ts'], {
     cwd: ROOT,
@@ -65,7 +70,7 @@ test('web bug flags are switchable at runtime; unknown ids give 400', async () =
 });
 
 test('a scenario switches surfaces.web.bugs on at boot', async () => {
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'be-webflags-'));
+  const state = tmp('be-webflags-');
   fs.writeFileSync(path.join(state, 'state.json'), JSON.stringify({ scenario: 'web-boot', clock: '2026-03-05T08:00:00.000Z' }));
   const scenarios = path.join(state, 'scenarios');
   fs.mkdirSync(path.join(scenarios, 'web-boot'), { recursive: true });
@@ -84,7 +89,7 @@ test('a scenario switches surfaces.web.bugs on at boot', async () => {
 });
 
 test('a scenario switches surfaces.ios and surfaces.android bugs on at boot', async () => {
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'be-mobflags-'));
+  const state = tmp('be-mobflags-');
   fs.writeFileSync(path.join(state, 'state.json'), JSON.stringify({ scenario: 'mob-boot', clock: '2026-03-05T08:00:00.000Z' }));
   const scenarios = path.join(state, 'scenarios');
   fs.mkdirSync(path.join(scenarios, 'mob-boot'), { recursive: true });

@@ -1,6 +1,6 @@
 // Tests for checkout, orders and the payment webhook in the backend.
 // Uses a real payment service instance on an ephemeral port (fast timings) and a temp DB.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,7 +13,10 @@ import { addItem } from '../cart.ts';
 import { checkout, handlePaymentWebhook, getOrder, orderRow, createOrder } from '../checkout.ts';
 import { createPaymentService } from '../../integrations/payment/server.ts';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'be-checkout-'));
+const tmpDirs: string[] = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'be-checkout-'));
+tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 const clearFlags = () => setFlags([], flagIds());
 const newUser = (db: DatabaseSync, email = 't@example.test'): number => {
   requestOtp(db, email);

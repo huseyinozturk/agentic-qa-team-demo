@@ -1,6 +1,6 @@
 // CORS: the browser app runs on another port, so every response allows the
 // browser origin and OPTIONS preflights answer 204 with methods and headers.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -12,8 +12,13 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
+// rule 10: every temp folder is removed when the tests end, passed or failed
+const tmpDirs: string[] = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'be-cors-')); tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
+
 test('CORS: preflight answers 204 with methods and headers; every response carries the allow-origin header', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'be-cors-'));
+  const dir = tmp();
   const port = await new Promise<number>((resolve) => {
     const s = net.createServer();
     s.listen(0, '127.0.0.1', () => {

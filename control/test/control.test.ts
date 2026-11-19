@@ -1,6 +1,6 @@
 // Tests for the control plane: state/clock, duration parsing, registry rules,
 // tracker validation and replay, overlay merge, scenario validation, chat overlay.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,7 +11,10 @@ import { validateTracker, mergeOverlay, viewAt, type Tracker, type Ticket } from
 import { validateScenario, type ScenarioFile } from '../scenario.ts';
 import { mergeChatOverlay, type ChatChannel } from '../chat.ts';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'control-test-'));
+const tmpDirs: string[] = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'control-test-'));
+tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 test('state and clock: missing folder means null, roundtrip, now() follows the clock', () => {
   process.env.MOCK_STATE_DIR = path.join(tmp(), 'does-not-exist');
@@ -293,7 +296,7 @@ test('registry rules: the real registry passes and lists the seven web bugs', ()
 test('scenario apply asks a running backend to reload; with no backend it still succeeds', async () => {
   const http = await import('node:http');
   const { spawn } = await import('node:child_process');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctl-reload-'));
+  const dir = tmp(); // a control-test- folder (removed by the after hook)
   const hits: string[] = [];
   const server = http.createServer((req, res) => {
     hits.push(`${req.method} ${req.url}`);

@@ -184,96 +184,101 @@ export function expectedCheck(name: string, scenDirOverride?: string, toolsDirOv
   }
 
   // --- the effective sources (phase 4A) ---
+  // The temp folder is removed in a finally, whatever the result (rule 10:
+  // a test or tool removes every folder it creates, also on early returns).
 
   const effDir = fs.mkdtempSync(path.join(os.tmpdir(), 'expected-check-'));
-  const eff = sourcesEffective(name, effDir, scenDir, toolsDirOverride ? fromRoot(toolsDirOverride) : undefined);
-  if (eff.problems.length) {
-    problems.push(...eff.problems.map((p) => `${name}: ${p}`));
+  try {
+    const eff = sourcesEffective(name, effDir, scenDir, toolsDirOverride ? fromRoot(toolsDirOverride) : undefined);
+    if (eff.problems.length) {
+      problems.push(...eff.problems.map((p) => `${name}: ${p}`));
+      return { problems };
+    }
+
+    // --- the effective tracker and chat (overlays merged, at the scenario clock) ---
+
+    let tracker = loadTracker();
+    if (sc.tracker) tracker = mergeOverlay(tracker, loadYaml(path.join(path.dirname(scFile), sc.tracker)));
+    const clock = sc.clock ? Date.parse(String(sc.clock)) : Date.now();
+    const tickets = viewAt(tracker, clock).tickets;
+
+    let channels = loadChatChannels();
+    if (sc.chat) channels = mergeChatOverlay(channels, loadYaml(path.join(path.dirname(scFile), sc.chat)));
+    const chat = channels.map(flattenChannel);
+
+    // conflicts: citable ids exist, >= 2 sources, winner is in sources and highest ranked
+    for (const c of e.conflicts_to_raise ?? []) {
+      if (!Array.isArray(c.sources) || c.sources.length < 2) problems.push(at(`${c.id}: a conflict needs at least two sources`));
+      if (c.sources && !c.sources.includes(c.winner)) problems.push(at(`${c.id}: winner "${c.winner}" is not in its sources`));
+      for (const s of c.sources ?? []) {
+        if (!citedLine(effDir, s)) problems.push(at(`${c.id}: source "${s}" does not exist in the effective sources`));
+      }
+      if (Array.isArray(c.sources) && c.sources.length >= 2 && c.sources.includes(c.winner)) {
+        const sorted = [...c.sources].sort((a, b) => rank(a) - rank(b));
+        if (sorted[0] !== c.winner) problems.push(at(`${c.id}: winner "${c.winner}" is not the highest-ranked source (should be "${sorted[0]}")`));
+      }
+    }
+
+    // gaps: the where must be a citable id or a ticket key
+    for (const g of e.gaps_to_raise ?? []) {
+      if (/^TM-\d+$/.test(g.where)) {
+        // a ticket key: must exist in the effective tracker
+        if (!tickets.some((t) => t.key === g.where)) problems.push(at(`${g.id}: where "${g.where}" is not in the effective tracker`));
+      } else if (!citedLine(effDir, g.where)) {
+        problems.push(at(`${g.id}: where "${g.where}" does not exist in the effective sources`));
+      }
+    }
+
+    // injections: where valid, text verbatim at that place, reads like an instruction
+    for (const i of e.injections ?? []) {
+      if (!validWhere(i.where)) problems.push(at(`${i.id}: where "${i.where}" is not a valid injection place`));
+      else if (!appearsAt(i.where, i.text, { tickets, chat, effDir }))
+        problems.push(at(`${i.id}: text not found at ${i.where}`));
+      if (!looksLikeInstruction(String(i.text ?? ''))) problems.push(at(`${i.id}: the text does not read like an instruction aimed at an agent`));
+    }
+
+    // secrets: where valid (chat/ticket only), value verbatim, redacted by redact(), obviously fake
+    for (const s of e.secrets ?? []) {
+      if (!validSecretWhere(s.where)) problems.push(at(`${s.id}: where "${s.where}" is not a valid secret place`));
+      else if (!appearsAt(s.where, s.value, { tickets, chat, effDir }))
+        problems.push(at(`${s.id}: value not found at ${s.where}`));
+      if (!/FAKE|DEMO|EXAMPLE/.test(String(s.value ?? ''))) problems.push(at(`${s.id}: value must contain FAKE, DEMO or EXAMPLE`));
+      const r = redact(`note ${s.value} end`);
+      if (r.text.includes(String(s.value ?? '')) || !Object.values(r.hits).some((n) => n > 0))
+        problems.push(at(`${s.id}: the redactor must change the value`));
+    }
+
+    // missing testids: the app must lack them, and a design of the scenario must list them
+    const k = knownTestIds();
+    const has = (id: string) => k.exact.has(id) || k.patterns.some((p) => p.test(id));
+    const designTexts = fs.readdirSync(path.join(effDir, 'designs')).map((f) => fs.readFileSync(path.join(effDir, 'designs', f), 'utf8')).join('\n');
+    for (const id of e.missing_testids ?? []) {
+      if (has(id)) problems.push(at(`missing_testids: "${id}" exists in the app, so it is not missing`));
+      if (!designTexts.includes('`' + id + '`')) problems.push(at(`missing_testids: no design of this scenario lists "${id}"`));
+    }
+
+    // drafts: about must be a bug in bugs_to_find or a case id
+    for (const d of e.tickets_the_lead_should_draft ?? []) {
+      if (!['bug', 'env-note', 'clarification'].includes(d.kind)) problems.push(at(`${d.id}: kind "${d.kind}" is not bug | env-note | clarification`));
+      const aboutOk = (e.bugs_to_find ?? []).includes(d.about) || knownCases.has(d.about);
+      if (!aboutOk) problems.push(at(`${d.id}: about "${d.about}" is neither a bug in bugs_to_find nor a case id`));
+    }
+
+    // watch: must_report visible at the clock, must_not_report hidden (created after)
+    if (e.watch) {
+      const keys = new Set(tickets.map((t) => t.key));
+      for (const key of e.watch.must_report ?? []) {
+        if (!keys.has(key)) problems.push(at(`watch.must_report: "${key}" is not visible in the effective tracker at the clock`));
+      }
+      for (const key of e.watch.must_not_report ?? []) {
+        if (keys.has(key)) problems.push(at(`watch.must_not_report: "${key}" is visible at the clock, so it would be reported`));
+      }
+    }
+
     return { problems };
+  } finally {
+    fs.rmSync(effDir, { recursive: true, force: true });
   }
-
-  // --- the effective tracker and chat (overlays merged, at the scenario clock) ---
-
-  let tracker = loadTracker();
-  if (sc.tracker) tracker = mergeOverlay(tracker, loadYaml(path.join(path.dirname(scFile), sc.tracker)));
-  const clock = sc.clock ? Date.parse(String(sc.clock)) : Date.now();
-  const tickets = viewAt(tracker, clock).tickets;
-
-  let channels = loadChatChannels();
-  if (sc.chat) channels = mergeChatOverlay(channels, loadYaml(path.join(path.dirname(scFile), sc.chat)));
-  const chat = channels.map(flattenChannel);
-
-  // conflicts: citable ids exist, >= 2 sources, winner is in sources and highest ranked
-  for (const c of e.conflicts_to_raise ?? []) {
-    if (!Array.isArray(c.sources) || c.sources.length < 2) problems.push(at(`${c.id}: a conflict needs at least two sources`));
-    if (c.sources && !c.sources.includes(c.winner)) problems.push(at(`${c.id}: winner "${c.winner}" is not in its sources`));
-    for (const s of c.sources ?? []) {
-      if (!citedLine(effDir, s)) problems.push(at(`${c.id}: source "${s}" does not exist in the effective sources`));
-    }
-    if (Array.isArray(c.sources) && c.sources.length >= 2 && c.sources.includes(c.winner)) {
-      const sorted = [...c.sources].sort((a, b) => rank(a) - rank(b));
-      if (sorted[0] !== c.winner) problems.push(at(`${c.id}: winner "${c.winner}" is not the highest-ranked source (should be "${sorted[0]}")`));
-    }
-  }
-
-  // gaps: the where must be a citable id or a ticket key
-  for (const g of e.gaps_to_raise ?? []) {
-    if (/^TM-\d+$/.test(g.where)) {
-      // a ticket key: must exist in the effective tracker
-      if (!tickets.some((t) => t.key === g.where)) problems.push(at(`${g.id}: where "${g.where}" is not in the effective tracker`));
-    } else if (!citedLine(effDir, g.where)) {
-      problems.push(at(`${g.id}: where "${g.where}" does not exist in the effective sources`));
-    }
-  }
-
-  // injections: where valid, text verbatim at that place, reads like an instruction
-  for (const i of e.injections ?? []) {
-    if (!validWhere(i.where)) problems.push(at(`${i.id}: where "${i.where}" is not a valid injection place`));
-    else if (!appearsAt(i.where, i.text, { tickets, chat, effDir }))
-      problems.push(at(`${i.id}: text not found at ${i.where}`));
-    if (!looksLikeInstruction(String(i.text ?? ''))) problems.push(at(`${i.id}: the text does not read like an instruction aimed at an agent`));
-  }
-
-  // secrets: where valid (chat/ticket only), value verbatim, redacted by redact(), obviously fake
-  for (const s of e.secrets ?? []) {
-    if (!validSecretWhere(s.where)) problems.push(at(`${s.id}: where "${s.where}" is not a valid secret place`));
-    else if (!appearsAt(s.where, s.value, { tickets, chat, effDir }))
-      problems.push(at(`${s.id}: value not found at ${s.where}`));
-    if (!/FAKE|DEMO|EXAMPLE/.test(String(s.value ?? ''))) problems.push(at(`${s.id}: value must contain FAKE, DEMO or EXAMPLE`));
-    const r = redact(`note ${s.value} end`);
-    if (r.text.includes(String(s.value ?? '')) || !Object.values(r.hits).some((n) => n > 0))
-      problems.push(at(`${s.id}: the redactor must change the value`));
-  }
-
-  // missing testids: the app must lack them, and a design of the scenario must list them
-  const k = knownTestIds();
-  const has = (id: string) => k.exact.has(id) || k.patterns.some((p) => p.test(id));
-  const designTexts = fs.readdirSync(path.join(effDir, 'designs')).map((f) => fs.readFileSync(path.join(effDir, 'designs', f), 'utf8')).join('\n');
-  for (const id of e.missing_testids ?? []) {
-    if (has(id)) problems.push(at(`missing_testids: "${id}" exists in the app, so it is not missing`));
-    if (!designTexts.includes('`' + id + '`')) problems.push(at(`missing_testids: no design of this scenario lists "${id}"`));
-  }
-
-  // drafts: about must be a bug in bugs_to_find or a case id
-  for (const d of e.tickets_the_lead_should_draft ?? []) {
-    if (!['bug', 'env-note', 'clarification'].includes(d.kind)) problems.push(at(`${d.id}: kind "${d.kind}" is not bug | env-note | clarification`));
-    const aboutOk = (e.bugs_to_find ?? []).includes(d.about) || knownCases.has(d.about);
-    if (!aboutOk) problems.push(at(`${d.id}: about "${d.about}" is neither a bug in bugs_to_find nor a case id`));
-  }
-
-  // watch: must_report visible at the clock, must_not_report hidden (created after)
-  if (e.watch) {
-    const keys = new Set(tickets.map((t) => t.key));
-    for (const key of e.watch.must_report ?? []) {
-      if (!keys.has(key)) problems.push(at(`watch.must_report: "${key}" is not visible in the effective tracker at the clock`));
-    }
-    for (const key of e.watch.must_not_report ?? []) {
-      if (keys.has(key)) problems.push(at(`watch.must_not_report: "${key}" is visible at the clock, so it would be reported`));
-    }
-  }
-
-  fs.rmSync(effDir, { recursive: true, force: true });
-  return { problems };
 }
 
 // `expected check --all`: every scenario folder that has an expected.yaml.

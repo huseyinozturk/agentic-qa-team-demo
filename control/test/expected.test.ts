@@ -4,14 +4,16 @@
 // secrets not verbatim at their place, non-redacting secrets, wrong
 // missing_testids, invalid drafts, and watch visibility - and accepts an honest
 // key. Built on small temp scenario trees.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expectedCheck } from '../expected.ts';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'expected-test-'));
+const tmpDirs: string[] = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'expected-test-')); tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 // A tiny world: one scenario with a tracker overlay (a ticket with a description
 // and a comment), a chat overlay, and an honest expected.yaml.

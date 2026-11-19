@@ -1,6 +1,6 @@
 // Tests for the service stack: status/stop of a stopped stack, a full
 // start/stop round trip on free ports, and a double start.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -10,6 +10,10 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// rule 10: every temp folder is removed when the tests end, passed or failed
+const tmpDirs: string[] = [];
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 const freePort = (): Promise<number> =>
   new Promise((resolve) => {
@@ -32,7 +36,7 @@ const up = async (url: string) => {
 };
 
 test('stack status of a stopped stack: running false, exit 0', () => {
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-'));
+  const state = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-')); tmpDirs.push(d); return d; })();
   const r = cli(['stack', 'status'], { MOCK_STATE_DIR: state });
   assert.equal(r.status, 0, r.stderr);
   const st = JSON.parse(r.stdout);
@@ -40,14 +44,14 @@ test('stack status of a stopped stack: running false, exit 0', () => {
 });
 
 test('stack stop of a stopped stack: exit 0', () => {
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-'));
+  const state = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-')); tmpDirs.push(d); return d; })();
   const r = cli(['stack', 'stop'], { MOCK_STATE_DIR: state });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /not running/);
 });
 
 test('stack start/stop round trip on free ports', { timeout: 240_000 }, async () => {
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-'));
+  const state = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-')); tmpDirs.push(d); return d; })();
   const be = await freePort();
   const payment = await freePort();
   const sellers = await freePort();
@@ -78,7 +82,7 @@ test('stack start/stop round trip on free ports', { timeout: 240_000 }, async ()
 });
 
 test('a second stack start while it is running: stack already up, exit 0', { timeout: 240_000 }, async () => {
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-'));
+  const state = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-')); tmpDirs.push(d); return d; })();
   const be = await freePort();
   const payment = await freePort();
   const sellers = await freePort();
@@ -97,7 +101,7 @@ test('a second stack start while it is running: stack already up, exit 0', { tim
 });
 
 test('the stack starts the sellers service, lists it in status, and syncs the catalog', { timeout: 240_000 }, async () => {
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-'));
+  const state = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-')); tmpDirs.push(d); return d; })();
   const be = await freePort();
   const payment = await freePort();
   const sellers = await freePort();
@@ -121,7 +125,7 @@ test('the stack starts the sellers service, lists it in status, and syncs the ca
 });
 
 test('the stack starts the shipping service, lists it in status, and stops it', { timeout: 240_000 }, async () => {
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-'));
+  const state = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-')); tmpDirs.push(d); return d; })();
   const be = await freePort();
   const payment = await freePort();
   const sellers = await freePort();
@@ -143,7 +147,7 @@ test('the stack starts the shipping service, lists it in status, and stops it', 
 });
 
 test('a scenario sets the shipping mode, applied before the catalog sync', { timeout: 240_000 }, async () => {
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-'));
+  const state = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-')); tmpDirs.push(d); return d; })();
   const scenarios = path.join(state, 'scenarios', 'lost');
   fs.mkdirSync(scenarios, { recursive: true });
   fs.writeFileSync(
@@ -173,7 +177,7 @@ test('a scenario sets the shipping mode, applied before the catalog sync', { tim
 });
 
 test('a scenario sets integration modes and the stack start reports a refused sync', { timeout: 240_000 }, async () => {
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-'));
+  const state = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-')); tmpDirs.push(d); return d; })();
   const scenarios = path.join(state, 'scenarios', 'stale');
   fs.mkdirSync(scenarios, { recursive: true });
   fs.writeFileSync(

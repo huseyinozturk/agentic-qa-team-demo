@@ -1,7 +1,7 @@
 // Tests for control/sources.ts: base design parsing, sources check, overlay
 // replace/add, deterministic output, bad overlay file types, path escapes,
 // duplicate ids, and the Planted marker.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,7 +11,10 @@ import { fileURLToPath } from 'node:url';
 import { parseDesign, checkDesign, checkDocIds, knownTestIds, sourcesCheck, sourcesEffective } from '../sources.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'sources-test-'));
+const tmpDirs: string[] = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sources-test-'));
+tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 const cli = (args: string[], env: Record<string, string> = {}) =>
   spawnSync('node', ['control/cli.ts', ...args], { cwd: ROOT, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 60000 });
