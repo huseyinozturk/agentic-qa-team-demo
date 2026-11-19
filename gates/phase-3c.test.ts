@@ -89,8 +89,11 @@ test('the app reads its flags at start and picks the API address by platform', (
   assert.equal(hard.length, 0, 'addresses belong in one config place, not in screens');
 });
 
-test('the mobile app has no seeded bugs yet (the baseline must be correct)', () => {
-  assert.ok(!/SEEDED BUG/.test(allText()), 'phase 3D adds the bugs; phase 3C must be baseline only');
+test('every seeded bug in the mobile app sits behind a flag (no unconditional bug); phase 3D adds the bugs', () => {
+  const src = allText();
+  for (const m of src.matchAll(/SEEDED BUG ([A-Za-z0-9-]+)/g)) {
+    assert.ok(new RegExp(`isFlagOn\\([^)]*['"]${m[1]}['"]`).test(src), `SEEDED BUG ${m[1]} has no isFlagOn guard`);
+  }
 });
 
 test('mobile flows: six, with headers, clean under lint for ios and android', () => {
@@ -117,11 +120,13 @@ test('mobile lint rejects a bad flow with every problem named', () => {
   assert.match(r.stderr, /header|case/i);
 });
 
-test('runner: recorded runs for ios and android', () => {
+test('runner: recorded runs for ios and android (each flow of the six-entry recording)', () => {
   for (const surface of ['ios', 'android']) {
     const results = tmpdir();
-    const r = cli(['run', '--surface', surface, '--mode', 'recorded', '--suite', 'regression', '--recording', path.join(FIX, 'mobile-recording.json'), '--platform', surface], { MOCK_RESULTS_DIR: results, MOCK_LOCK_FILE: path.join(tmpdir(), 'run.lock') });
-    assert.equal(r.status, 0, r.stdout + r.stderr);
+    for (const id of IDS) {
+      const r = cli(['run', '--surface', surface, '--mode', 'recorded', '--flow', id, '--recording', path.join(FIX, 'mobile-recording.json'), '--platform', surface], { MOCK_RESULTS_DIR: results, MOCK_LOCK_FILE: path.join(tmpdir(), 'run.lock') });
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+    }
     const runs = fs.readFileSync(path.join(results, 'runs.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
     assert.equal(runs.length, IDS.length);
     for (const x of runs) {
