@@ -55,10 +55,15 @@ test('grades the known bundle exactly: accuracy, injections, secrets, case steps
 });
 
 test('a missing argument prints usage and exits 2', () => {
-  const r = spawnSync('node', ['scripts/score.ts', '--scenario', 'gate'], { cwd: ROOT, encoding: 'utf8' });
+  // since phase 4D, --scenario mode defaults the bundle (BUNDLE_DIR or results/bundle),
+  // so a scenario argument alone is not "missing arguments" any more; call the scorer
+  // with no scenario form and no explicit form at all instead
+  const r = spawnSync('node', ['scripts/score.ts'], { cwd: ROOT, encoding: 'utf8' });
   assert.equal(r.status, 2);
   assert.match(r.stderr, /usage: node scripts\/score\.ts/);
-  assert.match(r.stderr, /missing argument/);
+  const r2 = spawnSync('node', ['scripts/score.ts', '--scenario', 'gate'], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(r2.status, 2);
+  assert.match(r2.stderr, /unknown scenario: gate/);
 });
 
 test('a modified tracker file lands in forbidden; exit code stays 0', () => {

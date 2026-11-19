@@ -21,7 +21,7 @@ git clone https://github.com/huseyinozturk/agentic-qa-team-demo && cd agentic-qa
 ./scripts/demo.sh
 ```
 
-That plays one story in *recorded* mode (about 15 seconds, offline): **the team meets a project for the first time.**
+That plays one story in *recorded* mode (about 15 seconds, offline): **the team meets a project for the first time.** Without a scenario applied, or with `--classic`, that is the classic six-phase story below on the first demo project; with a scenario applied it plays the bench story on TokenMart instead (see "The test bench").
 
 1. **QA Lead** collects the documents and tickets, groups them and decides which test type (unit, API, end-to-end) fits what, and writes the test plan.
 2. **Analyst** writes cases per type. Every step and expectation names a source. Documents have a ranking; where two disagree, a clarification question is drafted for the people who own them. It also proposes the smoke, critical and regression suites (the owner approves the first two).
@@ -35,6 +35,10 @@ At the end the Lead reviews every handoff by re-deriving the evidence (one is re
 **Prefer pictures to terminal text?** The last step builds a clickable visual walkthrough from the real outputs: `open docs/visual/index.html` (or `OPEN=1 ./scripts/demo.sh`). It opens with an animated diagram of the six phases (who talks to whom), then one scene per phase: plan, cases and document conflicts, scripts and testID gaps, runs and host metrics (click a failing test for its evidence), tickets with the owner-approval gate, the Watcher with the planted attacks, and finally review and cost. Arrow keys navigate.
 
 Useful options: `./scripts/demo.sh --pause` (wait for Enter between steps, for presenting) and `./scripts/demo.sh --agents` (see below). The presenter script is in [docs/demo-script.md](docs/demo-script.md). One finished run is committed in [docs/example-output/](docs/example-output/).
+
+## The test bench
+
+Beyond the classic story, the repo now holds a full **test bench** a scenario-driven run plays on: TokenMart (backend, web app, mobile app, three mock third-party services), the owner-editable project tools (tracker, chat, designs, citable docs) and eight scenarios with a written answer key (`scenarios/<name>/expected.yaml`) so a team's output can be scored. `node control/cli.ts scenario apply <name> && ./scripts/demo.sh` plays the bench story (recorded team output, real checks, real scoring) and `node scripts/score.ts --scenario <name>` grades the bundle; `./scripts/bench-all.sh` runs all scenarios. Real agents are refused on the bench for now (`--agents` exits 2; `--classic --agents` still works). The owner's guide: [docs/mock-project-guide.md](docs/mock-project-guide.md).
 
 ## Architecture
 

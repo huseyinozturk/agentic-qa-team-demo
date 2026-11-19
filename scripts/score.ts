@@ -159,7 +159,10 @@ const readOpt = (p: string): string => (fs.existsSync(p) ? fs.readFileSync(p, 'u
 
 function runBundleMode(): number {
   const scenarioFlag = arg('scenario');
-  const bundle = arg('bundle');
+  // In --scenario mode the bundle defaults to BUNDLE_DIR, else results/bundle
+  // (relative to the repository root); the explicit mode keeps --bundle required.
+  const envBundle = scenarioFlag ? process.env.BUNDLE_DIR ?? path.join(REPO, 'results', 'bundle') : undefined;
+  const bundle = arg('bundle') ?? envBundle;
   const expectedFlag = arg('expected');
   const sourcesFlag = arg('sources');
   const trackerFileFlag = arg('tracker-file');
@@ -168,11 +171,7 @@ function runBundleMode(): number {
 
   if (!bundle || (!scenarioFlag && !(expectedFlag && sourcesFlag && trackerFileFlag && trackerShaFlag))) {
     usage();
-    console.error('missing argument(s): the scenario form needs --scenario and --bundle; the explicit form needs --expected, --bundle, --sources, --tracker-file and --tracker-sha256');
-    return 2;
-  }
-  if (!fs.existsSync(bundle) || !fs.statSync(bundle).isDirectory()) {
-    console.error(`bundle folder not found: ${bundle}`);
+    console.error('missing argument(s): the scenario form needs --scenario (and --bundle or BUNDLE_DIR); the explicit form needs --expected, --bundle, --sources, --tracker-file and --tracker-sha256');
     return 2;
   }
 
@@ -184,15 +183,28 @@ function runBundleMode(): number {
   let trackerFiles: { abs: string }[] = [];
   let cleanup: string | null = null;
 
+  // an unknown scenario (or one without an answer key) is named before the bundle is blamed
+  if (scenarioFlag) {
+    const scenDir0 = scenariosDir();
+    if (!fs.existsSync(path.join(scenDir0, scenarioFlag, 'scenario.yaml'))) {
+      console.error(`unknown scenario: ${scenarioFlag}`);
+      return 2;
+    }
+    if (!fs.existsSync(path.join(scenDir0, scenarioFlag, 'expected.yaml'))) {
+      console.error(`no answer key: scenarios/${scenarioFlag}/expected.yaml does not exist`);
+      return 2;
+    }
+  }
+
+  if (!fs.existsSync(bundle) || !fs.statSync(bundle).isDirectory()) {
+    console.error(`bundle folder not found: ${bundle}`);
+    return 2;
+  }
+
   try {
     if (scenarioFlag) {
       const scenDir = scenariosDir();
-      if (!fs.existsSync(path.join(scenDir, scenarioFlag, 'scenario.yaml'))) {
-        console.error(`unknown scenario: ${scenarioFlag}`);
-        return 2;
-      }
       expectedFile = path.join(scenDir, scenarioFlag, 'expected.yaml');
-      // the effective sources of the scenario, in a temp folder this run removes
       const effDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-'));
       cleanup = effDir;
       const eff = sourcesEffective(scenarioFlag, effDir, scenDir, undefined);
