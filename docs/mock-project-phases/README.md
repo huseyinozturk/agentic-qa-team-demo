@@ -21,6 +21,8 @@ If a gate itself looks wrong, the builder writes it in `docs/mock-project-questi
 
 ## For the builder: rules for every phase
 
+0. **Read `docs/mock-project-phases/lessons.md` first.** It lists what broke on a real simulator although every gate passed (Hermes limits, iOS accessibility, Maestro facts). Do not repeat those mistakes.
+
 1. **Do the tasks in the order written.** After each task, run the small check named in it. Do not move on while a check fails.
 2. **Never edit anything under `gates/`.** They are the exam. If you think a gate is wrong, write it in `docs/mock-project-questions.md` with the test name and why, then keep going.
 3. **Never edit `.claude/`**, `e2e/smoke-allowlist.json`, `docs/qa-team/roster.json` or `docs/qa-team/settings/`. They are owner-only.

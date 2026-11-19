@@ -42,6 +42,17 @@ if (cmd === 'clock') {
     fail('usage: control/cli.ts clock set <iso> | clock now | clock advance <n><m|h|d>');
   }
 } else if (cmd === 'scenario') {
+  // A running backend reads the scenario at start-up only; ask it to reload (data and flags
+  // go back to the scenario defaults). No backend running is fine: it reads it when it starts.
+  async function refreshBackend(): Promise<void> {
+    const url = `http://127.0.0.1:${process.env.BE_PORT ?? '4010'}/admin/reset`;
+    try {
+      const r = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(1500) });
+      if (r.ok) console.log('running backend reloaded the scenario');
+    } catch {
+      /* no backend running */
+    }
+  }
   const sub = rest[0];
   if (sub === 'list') {
     for (const n of listScenarios()) console.log(n);
@@ -52,6 +63,7 @@ if (cmd === 'clock') {
       const clock = applyScenario(name); // validates against the registry; throws with all problems
       writeState({ scenario: name, clock });
       console.log(`applied ${name}`);
+      await refreshBackend();
     } catch (e) {
       fail((e as Error).message);
     }
@@ -60,6 +72,7 @@ if (cmd === 'clock') {
   } else if (sub === 'reset') {
     writeState({ scenario: null, clock: null });
     console.log('reset');
+    await refreshBackend();
   } else {
     fail('usage: control/cli.ts scenario list | apply <name> | status | reset');
   }

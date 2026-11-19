@@ -289,3 +289,34 @@ test('registry rules: the real registry passes and lists the seven web bugs', ()
   assert.equal(hidden.classifier_guess, 'selector', 'the classifier will say selector');
   assert.deepEqual(validateRegistry(entries), []);
 });
+
+test('scenario apply asks a running backend to reload; with no backend it still succeeds', async () => {
+  const http = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctl-reload-'));
+  const hits: string[] = [];
+  const server = http.createServer((req, res) => {
+    hits.push(`${req.method} ${req.url}`);
+    res.setHeader('content-type', 'application/json');
+    res.end('{"reset":true}');
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as { port: number }).port;
+  const run = (bePort: number) =>
+    new Promise<{ code: number | null; out: string }>((resolve) => {
+      const p = spawn(process.execPath, ['control/cli.ts', 'scenario', 'apply', 'mobile-clean'], {
+        env: { ...process.env, MOCK_STATE_DIR: dir, BE_PORT: String(bePort) },
+      });
+      let out = '';
+      p.stdout.on('data', (d) => (out += d));
+      p.on('close', (code) => resolve({ code, out }));
+    });
+  const withBackend = await run(port);
+  assert.equal(withBackend.code, 0);
+  assert.deepEqual(hits, ['POST /admin/reset']);
+  assert.match(withBackend.out, /reloaded/);
+  await new Promise((r) => server.close(r));
+  const without = await run(port); // the port is closed now
+  assert.equal(without.code, 0);
+  assert.match(without.out, /applied mobile-clean/);
+});
