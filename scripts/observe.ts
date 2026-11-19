@@ -10,6 +10,9 @@
 // The whole run gets its own MOCK_STATE_DIR / MOCK_RESULTS_DIR / MOCK_LOCK_FILE
 // inside ONE temp folder (removed on every exit path); the caller's values for
 // those variables and the owner's .mock-state/ and results/ are never touched.
+//
+// The live run itself (ensurePortsFree + runOne) is exported so the bench's
+// agents mode can share it (phase 5B: share the code, do not copy it).
 import { spawnSync, spawn } from 'node:child_process';
 import net from 'node:net';
 import fs from 'node:fs';
@@ -19,33 +22,6 @@ import { fileURLToPath } from 'node:url';
 import { listScenarios } from '../control/scenario.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-
-const argv = process.argv.slice(2);
-const allFlag = argv.includes('--all');
-const outIdx = argv.indexOf('--out');
-const outFile = outIdx >= 0 ? argv[outIdx + 1] : undefined;
-const positional = argv.filter((a, i) => a !== '--out' && a !== '--all' && argv[i - 1] !== '--out');
-const scenarioName = positional[0];
-
-const usage = () => {
-  console.error('usage: node scripts/observe.ts <scenario> [--out <file>] | node scripts/observe.ts --all [--out <folder>]');
-};
-
-if (outIdx >= 0 && !outFile) {
-  usage();
-  process.exit(2);
-}
-if (allFlag) {
-  if (positional.length > 0) {
-    usage();
-    process.exit(2);
-  }
-} else {
-  if (!scenarioName || positional.length > 1) {
-    usage();
-    process.exit(2);
-  }
-}
 
 // A shared port must be free before anything starts; a busy one is named and
 // nothing is started (exit 3).
@@ -60,14 +36,15 @@ const portOpen = (port: number): Promise<boolean> =>
     s.once('error', () => resolve(false));
   });
 
-async function ensurePortsFree(): Promise<string | null> {
+// null when every shared port is free, else the message naming the busy one.
+export async function ensurePortsFree(): Promise<string | null> {
   for (const p of SHARED_PORTS) {
     if (await portOpen(p)) return `port ${p} is busy (the stack needs 4010, 4021, 4022, 4023 and 5173); stop what holds it first`;
   }
   return null;
 }
 
-type Observation = {
+export type Observation = {
   scenario: string;
   surface: 'web';
   cases: number;
@@ -75,9 +52,11 @@ type Observation = {
   passed: string[];
 };
 
-// Run one scenario live. Returns the observation and the exit code of the suite
-// (a failing spec is a result, not an observer error), or a problem string.
-function runOne(name: string, tmp: string): { obs?: Observation; problem?: string; suiteExit: number } {
+// Run one scenario live, isolated in the caller's temp folder: own state,
+// results and lock per scenario, stack ALWAYS stopped (finally). The records
+// land in <tmp>/results/<name>/runs.jsonl. A failing spec is a result, not an
+// observer error; a problem string means the run could not happen.
+export function runOne(name: string, tmp: string): { obs?: Observation; problem?: string; suiteExit: number } {
   const stateDir = path.join(tmp, 'state', name);
   const resultsDir = path.join(tmp, 'results', name);
   const lockFile = path.join(tmp, 'run.lock');
@@ -136,6 +115,33 @@ function runOne(name: string, tmp: string): { obs?: Observation; problem?: strin
 }
 
 async function main(): Promise<number> {
+  const argv = process.argv.slice(2);
+  const allFlag = argv.includes('--all');
+  const outIdx = argv.indexOf('--out');
+  const outFile = outIdx >= 0 ? argv[outIdx + 1] : undefined;
+  const positional = argv.filter((a, i) => a !== '--out' && a !== '--all' && argv[i - 1] !== '--out');
+  const scenarioName = positional[0];
+
+  const usage = () => {
+    console.error('usage: node scripts/observe.ts <scenario> [--out <file>] | node scripts/observe.ts --all [--out <folder>]');
+  };
+
+  if (outIdx >= 0 && !outFile) {
+    usage();
+    return 2;
+  }
+  if (allFlag) {
+    if (positional.length > 0) {
+      usage();
+      return 2;
+    }
+  } else {
+    if (!scenarioName || positional.length > 1) {
+      usage();
+      return 2;
+    }
+  }
+
   // argument and scenario-name errors come first: they need no ports checked
   const groundTruth = ['expected', 'yaml'].join('.');
   const names = allFlag ? listScenarios().filter((n) => fs.existsSync(path.join(ROOT, 'scenarios', n, groundTruth))) : [scenarioName!];
@@ -191,4 +197,8 @@ async function main(): Promise<number> {
 process.on('SIGINT', () => process.exit(130));
 process.on('SIGTERM', () => process.exit(143));
 
-main().then((code) => process.exit(code));
+// the CLI runs only when this file is executed directly; importing it (the
+// bench's runs step) has no side effects
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().then((code) => process.exit(code));
+}

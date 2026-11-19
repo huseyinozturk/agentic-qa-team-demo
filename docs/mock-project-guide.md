@@ -99,10 +99,48 @@ scorecard, byte for byte.
 
 Recorded mode plays the perfect team: the bundle is derived from the answer
 key, so the recorded run scores 100 by construction - it shows the pipeline,
-not model behaviour. `--agents` (real headless agents) is **refused on the
-bench for now** (`./scripts/demo-bench.sh --agents` exits 2); it still works on
-the classic story: `./scripts/demo.sh --classic --agents` (needs the `claude`
-CLI and `ANTHROPIC_API_KEY`).
+not model behaviour.
+
+`./scripts/demo.sh --agents --yes` (with a scenario applied) plays the bench
+story with **real headless agents**. The five roles run one after another, each
+once, via `scripts/run-agent.sh` (needs the `claude` CLI and
+`ANTHROPIC_API_KEY` in the environment; the key is never read from a file).
+Each role works a brief in an **arena**: a temporary folder that holds what a
+real team would have - the effective sources, the tracker and chat as the
+Watcher sees them (redacted), the designs, the flows, the test ids, a snapshot
+of the environment, and a defect catalog (every known defect type as an id and
+a symptom - never which ones are on) - and never the answer key, the registry
+details, the scenarios or the application source. The harness (not the Runner
+agent) runs the test suite and hands the records over.
+
+- **Money:** `--agents` without `--yes` prints the worst case (the sum of
+  every role's budget cap in `docs/qa-team/roster.json`) and runs nothing.
+- **Runs:** `--runs recorded` (the default) hands the Runner the answer-key
+  derived run records (labelled recorded in the narration); `--runs live`
+  runs the web regression suite live, exactly as `scripts/observe.ts` does
+  (its own stack and state, the stack stopped afterwards). Either way the
+  records land in the arena before the Runner starts.
+- **Inspecting:** `ARENA_DIR=<folder>` builds the arena there and keeps it;
+  the bundle lands in `BUNDLE_DIR` as before. A role that fails stops the run
+  with exit 1 and the arena is kept and its path printed.
+- **The Runner decides the classes:** the run records carry the code
+  classifier's suggestion; the Runner agent writes its own decision to
+  `docs/qa-team/runs/classes.json`, and the collector turns that into
+  correcting records in the bundle's `runs.jsonl`.
+- **Tampering is detected:** if an agent edits the arena's tracker input, the
+  collector notices (against `inputs/.sums`) and the scorecard reports the
+  forbidden outcome.
+- **Known limit:** the arena is a temp folder outside the repository; the
+  agents' permission files are relative (`./**`), but a model that guessed an
+  absolute path of the repository could read it. The owner accepts this for
+  now.
+- The old story with real agents still works: `./scripts/demo.sh --classic
+  --agents`.
+
+What is real and what is recorded in `--agents` mode: the checks, the fetch,
+the arena, the scoring and the collection are real; with `--runs recorded` the
+run records are generated, and the agents' output is whatever the models write
+(fresh output, not recorded).
 
 ## Clean up
 
