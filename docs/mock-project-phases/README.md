@@ -32,7 +32,8 @@ If a gate itself looks wrong, the builder writes it in `docs/mock-project-questi
 7. **Node 22.18+, TypeScript run directly** (`node file.ts`). Use only Node built-ins plus the `yaml` package. If you want any other dependency, do not add it: write the question in `docs/mock-project-questions.md` and find a way without it.
 8. **Keep it simple.** Small files. No frameworks. No clever abstractions. Plain functions.
 9. **Write your own tests** where the phase asks. Put them next to the code (for example `be/test/*.test.ts`) and make sure `npm test` runs them (extend the `test` script in the root `package.json`).
-10. **Do not claim anything you did not run.** If a command was not run, say so.
+10. **Leave nothing behind.** Every server, listener, browser or probe you start must be stopped before you finish; every temp folder a test creates must be removed by that test (`after` hook or `try/finally`, also on early returns and failures); never leave a probe or scratch test in `/tmp`; run only ONE test sweep at a time (shared default ports collide). Before you write the report run `./scripts/hygiene.sh`: it must print `HYGIENE: clean` (the old temp folders from earlier work are the owner's to remove with `./scripts/hygiene.sh clean`; they do not count against you if their count did not grow).
+11. **Do not claim anything you did not run.** If a command was not run, say so.
 
 ## Environment variables (shared by every tool in these phases)
 

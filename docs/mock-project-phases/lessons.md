@@ -34,7 +34,13 @@ The mobile app passed every gate in phases 3C and 3D and still failed 11 of 11 f
 - The backend reads the scenario at start-up. `scenario apply` and `scenario reset` now also call `POST /admin/reset` on a running backend (data and flags go back to the scenario defaults), so no restart is needed. A native app reads the flags once at launch: relaunch it (`launchApp` with `clearState` does).
 - A seeded bug must be verified in a live run with the flag ON (the flow fails) and OFF (the flow passes). A flow that passes with the bug on does not catch the bug.
 
-## 7. Process
+## 7. Leave nothing behind
+- A test that creates a folder in the temp directory removes it, on success, on failure and on early return. The gates had left 4,000+ folders (300 MB) before they were fixed.
+- Close every server and listener you open; an open listener keeps a Node process alive forever (a two-line probe ran for 38 minutes).
+- Never run two sweeps at once, and never leave scratch tests in /tmp.
+- End every piece of work with `./scripts/hygiene.sh`.
+
+## 8. Process
 - Every phase that touches UI ends with a "device check" task for the owner or supervisor: boot a simulator, run the flows live, look at one screenshot per screen. List what was not run.
 - When a gate and the phase text disagree, stop and write it in `docs/mock-project-questions.md` (the chain did this correctly in 3D). Never loosen a gate.
 - Never commit generated native projects, build output, or `node_modules`.

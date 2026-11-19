@@ -8,7 +8,10 @@ import path from 'node:path';
 export const ROOT = path.resolve(import.meta.dirname, '..');
 export const FIX = path.join(ROOT, 'gates/fixtures');
 
-export const tmpdir = (prefix = 'gate-') => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+// Every folder made here is removed when the test process exits (no leftovers in the temp folder).
+const madeTmp: string[] = [];
+process.on('exit', () => { for (const d of madeTmp) { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } } });
+export const tmpdir = (prefix = 'gate-') => { const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); madeTmp.push(d); return d; };
 
 export function node(args: string[], env: Record<string, string> = {}) {
   const r = spawnSync('node', args, { cwd: ROOT, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 120000 });
