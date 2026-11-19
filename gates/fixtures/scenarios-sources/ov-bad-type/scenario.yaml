@@ -1,0 +1,5 @@
+name: ov-bad-type
+description: "gate fixture ov-bad-type"
+clock: "2026-03-16T08:00:00Z"
+backend: { modes: [], bugs: [] }
+docs: overlays/docs

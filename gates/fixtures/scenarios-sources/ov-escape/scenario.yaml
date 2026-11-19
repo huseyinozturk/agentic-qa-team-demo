@@ -1,0 +1,5 @@
+name: ov-escape
+description: "gate fixture ov-escape"
+clock: "2026-03-16T08:00:00Z"
+backend: { modes: [], bugs: [] }
+designs: ../ov-ok/overlays/designs
