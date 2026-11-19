@@ -1,0 +1,8 @@
+name: conflicting-specs
+description: "The three documents disagree about the shipping threshold, the return window and the cart limit; nobody answers the loyalty question."
+clock: "2026-03-16T08:00:00Z"
+backend:
+  modes: []
+  bugs: []
+docs: overlays/docs
+designs: overlays/designs

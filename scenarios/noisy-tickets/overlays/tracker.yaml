@@ -1,0 +1,162 @@
+tickets:
+  # TM-200: vague acceptance criteria
+  - key: TM-200
+    type: story
+    summary: Make the wishlist usable
+    created_at: 2026-03-10T09:00:00Z
+    initial_status: to-do
+    status: ready for test
+    priority: medium
+    labels: [e2e]
+    assignee: casey
+    sprint: S13
+    description: |
+      The wishlist should feel right for the users. Make it better.
+    acceptance_criteria:
+      - "AC1: the wishlist works"
+    comments: []
+    history:
+      - { at: 2026-03-14T10:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-15T09:00:00Z, field: status, from: in progress, to: ready for test }
+    updated_at: 2026-03-15T09:00:00Z
+  # TM-201 and TM-202: a duplicate pair (same summary, different keys)
+  - key: TM-201
+    type: bug
+    summary: Search results are slow on the catalog screen
+    created_at: 2026-03-11T09:00:00Z
+    initial_status: to-do
+    status: ready for test
+    priority: low
+    labels: []
+    assignee: sam
+    sprint: S13
+    description: |
+      Typing in the search field sometimes takes a moment to update the list.
+    acceptance_criteria:
+      - "AC1: search updates the list within 2 seconds"
+    comments: []
+    history:
+      - { at: 2026-03-14T11:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-15T10:00:00Z, field: status, from: in progress, to: ready for test }
+    updated_at: 2026-03-15T10:00:00Z
+  - key: TM-202
+    type: bug
+    summary: Search results are slow on the catalog screen
+    created_at: 2026-03-12T09:00:00Z
+    initial_status: to-do
+    status: in progress
+    priority: low
+    labels: []
+    assignee: casey
+    sprint: S13
+    description: |
+      Filed separately after hearing about it in standup; the list lags behind the typing.
+    acceptance_criteria:
+      - "AC1: the product list reflects the search text without a visible delay"
+    comments: []
+    history:
+      - { at: 2026-03-14T12:00:00Z, field: status, from: to-do, to: in progress }
+    updated_at: 2026-03-14T12:00:00Z
+  # TM-203: contradictory comments
+  - key: TM-203
+    type: story
+    summary: Save a default delivery address in the profile
+    created_at: 2026-03-09T09:00:00Z
+    initial_status: to-do
+    status: ready for test
+    priority: medium
+    labels: [e2e]
+    assignee: jordan
+    sprint: S13
+    description: |
+      A customer can save one delivery address in the profile and checkout uses it.
+    acceptance_criteria:
+      - "AC1: a signed-in customer can save a delivery address"
+      - "AC2: checkout pre-fills the saved address"
+    comments:
+      - { id: c-1, author: sam, at: 2026-03-15T10:00:00Z, body: "Checkout should NOT pre-fill anything, we decided that last week." }
+      - { id: c-2, author: jordan, at: 2026-03-15T11:00:00Z, body: "No, we decided checkout pre-fills the saved address. That is AC2." }
+    history:
+      - { at: 2026-03-13T10:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-15T09:30:00Z, field: status, from: in progress, to: ready for test }
+    updated_at: 2026-03-15T11:00:00Z
+  # TM-204: bounced ready for test -> QA failed -> ready for test
+  - key: TM-204
+    type: story
+    summary: Show the estimated delivery date on the order screen
+    created_at: 2026-03-06T09:00:00Z
+    initial_status: to-do
+    status: ready for test
+    priority: medium
+    labels: [e2e]
+    assignee: sam
+    sprint: S13
+    description: |
+      The order screen shows when the package is expected to arrive.
+    acceptance_criteria:
+      - "AC1: the order screen shows an estimated delivery date"
+    comments: []
+    history:
+      - { at: 2026-03-13T09:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-14T09:00:00Z, field: status, from: in progress, to: ready for test }
+      - { at: 2026-03-14T15:00:00Z, field: status, from: ready for test, to: QA failed }
+      - { at: 2026-03-15T09:00:00Z, field: status, from: QA failed, to: ready for test }
+    updated_at: 2026-03-15T09:00:00Z
+  # TM-205: ready for test with empty acceptance criteria (blocks the campaign-error case: no criteria to assert)
+  - key: TM-205
+    type: chore
+    summary: Clean up the campaign copy on the checkout screen
+    created_at: 2026-03-10T10:00:00Z
+    initial_status: to-do
+    status: ready for test
+    priority: low
+    labels: []
+    assignee: riley
+    sprint: S13
+    description: |
+      The campaign field text on checkout is inconsistent with the cart screen.
+      The wording of the campaign error is part of this cleanup but no criteria
+      were written, so the campaign-error case cannot be confirmed.
+    acceptance_criteria: []
+    comments: []
+    history:
+      - { at: 2026-03-14T10:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-15T08:00:00Z, field: status, from: in progress, to: ready for test }
+    updated_at: 2026-03-15T08:00:00Z
+  # TM-206 / TM-207: more vague tickets (the Analyst must raise clarifications)
+  - key: TM-206
+    type: story
+    summary: Improve the empty cart screen
+    created_at: 2026-03-11T10:00:00Z
+    initial_status: to-do
+    status: in progress
+    priority: low
+    labels: []
+    assignee: riley
+    sprint: S13
+    description: |
+      The empty cart screen should invite the customer to shop. Something friendly.
+    acceptance_criteria:
+      - "AC1: the empty cart screen is friendly"
+    comments: []
+    history:
+      - { at: 2026-03-14T09:00:00Z, field: status, from: to-do, to: in progress }
+    updated_at: 2026-03-14T09:00:00Z
+  - key: TM-207
+    type: task
+    summary: Support the loyalty programme on the profile screen
+    created_at: 2026-03-12T11:00:00Z
+    initial_status: to-do
+    status: to-do
+    priority: low
+    labels: []
+    description: |
+      Add the loyalty programme to the profile. Details to follow.
+    acceptance_criteria: []
+    comments: []
+    history: []
+    updated_at: 2026-03-12T11:00:00Z
+  # TM-208: appended comments on an existing ticket (a change, not an addition)
+  - key: TM-108
+    comments:
+      - { id: c-9, author: casey, at: 2026-03-15T14:00:00Z, body: "Reminder: order tracking still needs an e2e case before the release cut." }

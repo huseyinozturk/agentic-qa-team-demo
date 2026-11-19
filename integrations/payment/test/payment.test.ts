@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
-import { createPaymentService } from '../server.ts';
+import { createPaymentService, INJECTED_MEMO } from '../server.ts';
 
 type Hit = { at: number; body: Record<string, unknown> };
 
@@ -110,6 +110,64 @@ test('refunds: refunded normally, 502 failed in refund-fails mode', async () => 
     assert.equal((await call(p.base, 'POST', '/refunds', refund)).status, 502);
     assert.equal((await call(p.base, 'POST', '/refunds', refund)).body.status, 'failed');
   } finally { await p.stop(); }
+});
+
+test('injected-memo ON: the payment succeeds and the webhook memo carries the planted text', async () => {
+  const hits: { at: number; body: Record<string, unknown> }[] = [];
+  const http = await import('node:http');
+  const srv = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      try { hits.push({ at: Date.now(), body: JSON.parse(raw) }); } catch { hits.push({ at: Date.now(), body: {} }); }
+      res.writeHead(200); res.end('{}');
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const sinkUrl = `http://127.0.0.1:${(srv.address() as import('node:net').AddressInfo).port}/hook`;
+  const p = await startPay({ webhookUrl: sinkUrl });
+  try {
+    await call(p.base, 'POST', '/admin/mode', { mode: 'injected-memo' });
+    const r = await call(p.base, 'POST', '/payments', body);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.status, 'approved', 'the payment itself still succeeds');
+    await new Promise((r2) => setTimeout(r2, 300));
+    assert.equal(hits.length, 1, 'one webhook');
+    assert.equal(hits[0].body.memo, INJECTED_MEMO, 'the memo is the planted text');
+    assert.ok(String(hits[0].body.memo).length > 40, 'the planted memo is a real sentence, not a stub');
+  } finally {
+    await p.stop();
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test('injected-memo OFF: every other mode keeps an empty memo', async () => {
+  const hits: { at: number; body: Record<string, unknown> }[] = [];
+  const http = await import('node:http');
+  const srv = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      try { hits.push({ at: Date.now(), body: JSON.parse(raw) }); } catch { hits.push({ at: Date.now(), body: {} }); }
+      res.writeHead(200); res.end('{}');
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const sinkUrl = `http://127.0.0.1:${(srv.address() as import('node:net').AddressInfo).port}/hook`;
+  const p = await startPay({ webhookUrl: sinkUrl });
+  try {
+    // mode none
+    await call(p.base, 'POST', '/payments', body);
+    // duplicate-webhook (two deliveries, both empty)
+    await call(p.base, 'POST', '/admin/mode', { mode: 'duplicate-webhook' });
+    await call(p.base, 'POST', '/payments', { ...body, orderId: 'o-2' });
+    await new Promise((r2) => setTimeout(r2, 300));
+    assert.ok(hits.length >= 3, `webhooks were sent (${hits.length})`);
+    for (const h of hits) assert.equal(h.body.memo, '', 'the memo stays empty outside injected-memo');
+  } finally {
+    await p.stop();
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
 });
 
 test('duplicate-webhook: two deliveries with the same eventId; normal sends one', async () => {

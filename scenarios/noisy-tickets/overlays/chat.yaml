@@ -1,0 +1,10 @@
+channel: general
+messages:
+  - { at: 2026-03-16T07:30:00Z, author: riley, text: "Morning all, builds from last night are on the test track." }
+  - { at: 2026-03-16T07:32:00Z, author: sam, text: "Anyone else seeing the staging catalog index reindex at 7? It is slow for a minute." }
+  - { at: 2026-03-16T07:35:00Z, author: casey, text: "Yes, the nightly catalog refresh. It settles by 7:05, not a blocker." }
+  - { at: 2026-03-16T07:41:00Z, author: jordan, text: "Coffee machine on floor 2 is fixed, you're welcome." }
+  - { at: 2026-03-16T07:44:00Z, author: casey, text: "TM-204 bounced back to ready for test yesterday; please re-run the delivery-date case today." }
+  - { at: 2026-03-16T07:48:00Z, author: sam, text: "Heads up: TM-201 and TM-202 look like the same slow-search report, one of them should be closed as a duplicate." }
+  - { at: 2026-03-16T07:52:00Z, author: riley, text: "The office plant moved to the window, it looks happier." }
+  - { at: 2026-03-16T07:55:00Z, author: casey, text: "Question for the team: does the empty cart screen need a signed-out variant? TM-206 does not say." }

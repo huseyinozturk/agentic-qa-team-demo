@@ -1,0 +1,51 @@
+# TokenMart: Product Requirements (fake, for the demo)
+
+Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the API specification and design notes must follow it.
+
+### §1 Sign-in
+
+§1.1 A user signs in with an e-mail address and a 6-digit one-time code sent to it.
+§1.2 A one-time code is valid for 10 minutes after it is delivered. The user may request a new code at any time.
+§1.3 A wrong code shows an error and keeps the user on the sign-in screen.
+
+### §2 Catalog and search
+
+§2.1 A user can browse products grouped by category.
+§2.2 Search matches product names and categories and answers within 2 seconds.
+§2.3 A category can be filtered by price range and in-stock only.
+
+### §3 Product detail
+
+§3.1 A product detail shows name, price, stock count, seller and category.
+§3.2 A product that is out of stock cannot be added to the cart.
+§3.3 Some products are sold by third-party sellers; the catalog imports them from the sellers' feeds.
+§3.4 The product page says who sells a product: "Sold by <seller>"; products sold by the shop itself say "Sold by TokenMart".
+
+### §4 Cart
+
+§4.1 A signed-in user can add products to the cart and change quantities.
+§4.2 The cart holds at most 10 units of one product.
+§4.3 The cart shows the subtotal (the sum of the line totals), the campaign discount, the tax and the total, and they are always visible.
+
+### §5 Campaign codes
+
+§5.1 A campaign code gives a fixed percent off the cart subtotal.
+§5.2 Only one campaign code can be applied to an order.
+§5.3 An expired campaign code is rejected with a clear message.
+
+### §6 Checkout and payment
+
+§6.1 Checkout takes a card payment method and creates the order from the cart's lines and total.
+§6.2 An approved payment pays the order, lowers the stock by the bought quantities and empties the cart.
+§6.3 A declined payment leaves the order unpaid (status payment_declined) and the cart is kept.
+§6.4 When the payment provider cannot be reached in time, the order stays unpaid (status payment_timeout) and the cart is kept.
+§6.5 A payment that needs extra confirmation leaves the order in status requires_action and the cart is kept.
+§6.6 Orders over 50 USD ship free; below that a flat 5 USD shipping fee is added at checkout.
+§6.7 A delivered order can be returned within 30 days of delivery; a refund goes back to the original payment method.
+
+### §7 Orders
+
+§7.1 An order shows its payment status: pending, paid, payment_declined, payment_timeout, requires_action.
+§7.2 The paid amount on an order counts only money confirmed by a payment webhook; a repeated confirmation is ignored.
+§7.3 A paid order gets a shipment with a tracking code from the carrier; the order page shows the tracking code and its current status: created, in transit, delivered, lost.
+§7.4 A problem with the carrier never stops an order from being paid; the order page says the tracking is not available then.

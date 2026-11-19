@@ -1,0 +1,8 @@
+name: sprint-boundary
+description: "The Friday Sprint 12 ends; the Watcher reports the last-day changes and must not see the Sprint 13 tickets or Monday's chat yet."
+clock: "2026-03-13T17:00:00Z"
+backend:
+  modes: []
+  bugs: []
+tracker: overlays/tracker.yaml
+chat: overlays/chat.yaml

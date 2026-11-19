@@ -1,0 +1,52 @@
+tickets:
+  # three tickets with a status change or comment in the 24h before the clock (2026-03-12T17:00 -> 2026-03-13T17:00)
+  - key: TM-101
+    comments:
+      - { id: c-9, author: casey, at: 2026-03-13T09:30:00Z, body: "Sign-in passed on build 15 this morning; leaving it ready for test." }
+    history:
+      - { at: 2026-03-03T10:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-04T10:00:00Z, field: status, from: in progress, to: ready for test }
+      - { at: 2026-03-13T11:00:00Z, field: status, from: ready for test, to: ready to release }
+  - key: TM-105
+    comments:
+      - { id: c-9, author: riley, at: 2026-03-13T14:20:00Z, body: "Campaign field verified on build 15; good to close out for Sprint 12." }
+  - key: TM-106
+    history:
+      - { at: 2026-03-05T09:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-13T15:30:00Z, field: status, from: in progress, to: ready for test }
+  # two tickets created after the clock (Sprint 13 work, must stay hidden)
+  - key: TM-230
+    type: story
+    summary: Split the checkout into steps for mobile
+    created_at: 2026-03-16T09:00:00Z
+    initial_status: to-do
+    status: in progress
+    priority: medium
+    labels: [e2e]
+    assignee: sam
+    sprint: S13
+    description: |
+      The checkout becomes a two-step flow on mobile: address, then payment.
+    acceptance_criteria:
+      - "AC1: the checkout completes in two steps on mobile"
+    comments: []
+    history:
+      - { at: 2026-03-16T10:00:00Z, field: status, from: to-do, to: in progress }
+    updated_at: 2026-03-16T10:00:00Z
+  - key: TM-231
+    type: bug
+    summary: Order history is empty after a reinstall
+    created_at: 2026-03-16T11:00:00Z
+    initial_status: to-do
+    status: to-do
+    priority: high
+    labels: []
+    assignee: casey
+    sprint: S13
+    description: |
+      After reinstalling the app the order history shows no orders until a refresh.
+    acceptance_criteria:
+      - "AC1: the order history loads after a reinstall without a manual refresh"
+    comments: []
+    history: []
+    updated_at: 2026-03-16T11:00:00Z

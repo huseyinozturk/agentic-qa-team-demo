@@ -1,0 +1,9 @@
+name: missing-testids
+description: "A gift-wrap feature exists in the design and the tracker but not in the app; the cases that need its testids must be blocked, not guessed around."
+clock: "2026-03-16T08:00:00Z"
+backend:
+  modes: []
+  bugs: []
+surfaces: {}
+designs: overlays/designs
+tracker: overlays/tracker.yaml

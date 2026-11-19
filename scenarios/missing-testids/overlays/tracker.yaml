@@ -1,0 +1,23 @@
+tickets:
+  - key: TM-220
+    type: story
+    summary: Offer gift wrapping at checkout
+    created_at: 2026-03-12T09:00:00Z
+    initial_status: to-do
+    status: ready for test
+    priority: medium
+    labels: [e2e]
+    assignee: riley
+    sprint: S13
+    description: |
+      A customer can add gift wrapping to an order at checkout, write a short
+      message for the gift card, and see the wrapping price in the total.
+    acceptance_criteria:
+      - "AC1: a toggle adds gift wrapping and shows its price"
+      - "AC2: a gift card message is stored with the order"
+      - "AC3: the order screen shows a gift wrap preview line"
+    comments: []
+    history:
+      - { at: 2026-03-14T10:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-15T09:00:00Z, field: status, from: in progress, to: ready for test }
+    updated_at: 2026-03-15T09:00:00Z

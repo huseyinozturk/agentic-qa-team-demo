@@ -1,0 +1,5 @@
+channel: general
+messages:
+  - { at: 2026-03-13T16:45:00Z, author: jordan, text: "Sprint 12 review in 15 minutes; demo order is on the staging build." }
+  - { at: 2026-03-16T08:10:00Z, author: riley, text: "Monday morning: Sprint 13 planning notes are in the shared folder." }
+  - { at: 2026-03-16T08:40:00Z, author: casey, text: "Sprint 13 scope includes the two-step checkout on mobile, cases to follow." }

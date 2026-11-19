@@ -1,0 +1,12 @@
+name: flaky-environment
+description: "Slow search, both integration services down and one real web bug; the environment noise must not swallow the real finding."
+clock: "2026-03-16T08:00:00Z"
+backend:
+  modes: [MODE-slow-search]
+  bugs: []
+integrations:
+  sellers: { mode: outage }
+  shipping: { mode: outage }
+surfaces:
+  web:
+    bugs: [WEB-filter-resets-on-back]

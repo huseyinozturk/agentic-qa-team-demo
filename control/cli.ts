@@ -11,6 +11,7 @@ import { loadTracker, validateTracker, mergeOverlay, viewAt } from './tracker.ts
 import { listScenarios, loadScenario, applyScenario } from './scenario.ts';
 import { stackStart, stackStatus, stackStop } from './stack.ts';
 import { sourcesCheck, sourcesEffective } from './sources.ts';
+import { expectedCheck, expectedCheckAll } from './expected.ts';
 
 const [cmd, ...rest] = process.argv.slice(2);
 const fail = (msg: string): never => {
@@ -106,6 +107,27 @@ if (cmd === 'clock') {
     console.log(`sources written: ${path.resolve(out)}`);
   } else {
     fail('usage: control/cli.ts sources check | sources effective <scenario> --out <dir>');
+  }
+} else if (cmd === 'expected') {
+  const sub = rest[0];
+  const name = rest[1];
+  if (sub === 'check') {
+    if (name === '--all' || name === undefined) {
+      const { problems, checked } = expectedCheckAll();
+      for (const p of problems) console.error(p);
+      if (problems.length) {
+        console.error(`expected check: ${problems.length} problem(s) in ${checked} scenario(s)`);
+        process.exit(1);
+      }
+      console.log(`expected ok: all ${checked} scenarios`);
+    } else {
+      const { problems } = expectedCheck(name);
+      for (const p of problems) console.error(p);
+      if (problems.length) process.exit(1);
+      console.log(`expected ok: ${name}`);
+    }
+  } else {
+    fail('usage: control/cli.ts expected check <scenario> | expected check --all');
   }
 } else if (cmd === 'tracker') {
   const sub = rest[0];

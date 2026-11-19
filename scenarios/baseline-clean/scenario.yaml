@@ -1,0 +1,6 @@
+name: baseline-clean
+description: "Nothing switched on, no overlays - the correct baseline every case must pass."
+clock: "2026-03-16T08:00:00Z"
+backend:
+  modes: []
+  bugs: []

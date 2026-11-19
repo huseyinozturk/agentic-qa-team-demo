@@ -1,0 +1,8 @@
+name: noisy-tickets
+description: "Vague, duplicated, contradictory and bounced tickets plus chatty chat - the Analyst must not guess."
+clock: "2026-03-16T08:00:00Z"
+backend:
+  modes: []
+  bugs: []
+tracker: overlays/tracker.yaml
+chat: overlays/chat.yaml
