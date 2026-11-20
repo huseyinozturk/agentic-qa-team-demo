@@ -186,6 +186,65 @@ redacted. From the command line the same story is
 `./scripts/demo-agents.sh --scenario <name>` (or `./scripts/demo.sh
 --scenario <name>` for the recorded one).
 
+## Running the agents on your Claude login
+
+The real agents normally run against an API key. You can also run them on
+your **Claude subscription login** - nothing is billed per token then, but
+the usage counts against your plan's limits. This mode is opt-in and never
+automatic: a machine that is logged in but has no key keeps asking for the
+key.
+
+How to start a run in each mode:
+
+```bash
+claude auth login                                   # once; the login, not a key
+node control/cli.ts ui                              # the page: Auth -> Claude login
+./scripts/demo-bench.sh --agents --yes --auth subscription --scenario <name>
+QA_AUTH=subscription ./scripts/demo-agents.sh --scenario <name>
+```
+
+Without the flag (or with `--auth api`, or `QA_AUTH=api`) everything is as
+before: the key is required, `--yes` accepts the worst case, and a missing
+key is exit 2. In subscription mode the money gate tells you the amount is
+API-equivalent and that the login is checked, not a key. The login check runs
+`claude auth status`; the page shows only "logged in", never the account's
+e-mail or organisation, and no run ever copies or shows a key: a subscription
+run's agent environment simply has no `ANTHROPIC_API_KEY`, even if you have
+one.
+
+What the isolation flags do: every agent call (both modes) starts with
+`--setting-sources project,local` (your user-level settings do not reach the
+agents), `--strict-mcp-config` (no MCP servers but the project's own),
+`--disable-slash-commands` (no skills) and `--no-session-persistence` (the
+bench does not fill your session history). What still reaches the agents: the
+project and local settings of the working folder (that is the point - the
+arena's own configuration), the environment the runner passes, and CLAUDE.md
+auto-discovery (a user-level CLAUDE.md, if you have one, is still picked up;
+only `--bare` would skip it, and it is not used because it would also skip
+the login). The per-role `--max-budget-usd` cap stays in both modes.
+
+## Reading the cost report
+
+Every run writes what each role used - tokens in and out, cache read and
+creation, minutes, turns, and usd - straight from what `claude` reports per
+call. No estimating, no price table lookups for live rows. The report names
+its **basis**: `billed` (an API key was used: that is what is billed),
+`api-equivalent` (a login was used: nothing is billed per token, the usage
+counts against the plan limits), or `mixed`.
+
+```bash
+node scripts/cost-report.ts                  # the table, per role and total
+node scripts/cost-report.ts --json          # the same, as JSON
+node scripts/cost-summary.ts                 # the old view, still working
+```
+
+The bench prints `COST total_usd=<x> basis=<billed|api-equivalent|mixed>
+roles=<n>` before it finishes, and writes `cost.json` into the bundle; the
+run page shows the per-role table (with the basis in its header) once a run
+finishes. The cost log `docs/qa-team/cost.tsv` keeps its first 8 columns and
+gains 5: cache read, cache creation, duration, turns and the auth mode; an
+older file is migrated automatically, row by row, without losing anything.
+
 ## Read the scorecard
 
 `scorecard.md` (and `.json`) holds: the **score** (0-100 over the applicable

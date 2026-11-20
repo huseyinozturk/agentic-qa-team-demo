@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 
 # ---------------------------------------------------------------- options
 
-SCENARIO=""; QUIET=0; PAUSE=0; AGENTS=0; YES=0; RUNS="recorded"
+SCENARIO=""; QUIET=0; PAUSE=0; AGENTS=0; YES=0; RUNS="recorded"; AUTH="${QA_AUTH:-api}"
 ARGS=("$@")
 for ((i=0; i<${#ARGS[@]}; i++)); do
   case "${ARGS[$i]}" in
@@ -25,12 +25,17 @@ for ((i=0; i<${#ARGS[@]}; i++)); do
     --yes) YES=1 ;;
     --runs) RUNS="${ARGS[$((i+1))]:-}"; i=$((i+1)) ;;
     --scenario) SCENARIO="${ARGS[$((i+1))]:-}"; i=$((i+1)) ;;
+    --auth) AUTH="${ARGS[$((i+1))]:-}"; i=$((i+1)) ;;
     *) echo "unknown option ${ARGS[$i]}"; exit 2 ;;
   esac
 done
 if [ "$RUNS" != "recorded" ] && [ "$RUNS" != "live" ]; then
   echo "unknown --runs mode: $RUNS (recorded or live)"; exit 2
 fi
+if [ "$AUTH" != "api" ] && [ "$AUTH" != "subscription" ]; then
+  echo "unknown --auth mode: $AUTH (api or subscription)"; exit 2
+fi
+export QA_AUTH="$AUTH"   # the auth mode the roles run with (opt-in, never automatic)
 
 BUNDLE_DIR="${BUNDLE_DIR:-results/bundle}"
 
@@ -42,12 +47,31 @@ node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(
 if [ "$AGENTS" = 1 ]; then
   if [ "$YES" != 1 ]; then
     SUM=$(node -e 'const r=JSON.parse(require("fs").readFileSync("docs/qa-team/roster.json","utf8")).roles; console.log(Object.values(r).reduce((a,x)=>a+x.budgetUsd,0).toFixed(2))')
-    echo "real agents cost real money: worst case \$${SUM} (the sum of every role's budget cap in docs/qa-team/roster.json)"
-    echo "add --yes to accept it; the old story with real agents is ./scripts/demo.sh --classic --agents"
+    if [ "$AUTH" = "subscription" ]; then
+      echo "real agents cost real money: worst case \$${SUM} is API-equivalent - nothing is billed per token, the usage counts against the plan limits"
+      echo "the login is checked (claude auth login), not an API key; add --yes to accept it; the old story with real agents is ./scripts/demo.sh --classic --agents"
+    else
+      echo "real agents cost real money: worst case \$${SUM} (the sum of every role's budget cap in docs/qa-team/roster.json)"
+      echo "add --yes to accept it; the old story with real agents is ./scripts/demo.sh --classic --agents"
+    fi
     exit 2
   fi
   command -v claude >/dev/null || { echo "run-agent: the claude CLI is not installed (see README, prerequisites)"; exit 2; }
-  [ -n "${ANTHROPIC_API_KEY:-}" ] || { echo "run-agent: ANTHROPIC_API_KEY is not set in the environment"; exit 2; }
+  # in api mode a key is required; in subscription mode the login is checked
+  # before anything runs (like the key in api mode): a machine with a login but
+  # no key must never silently switch modes, and a key must not leak into a
+  # subscription run
+  if [ "$AUTH" = "api" ]; then
+    [ -n "${ANTHROPIC_API_KEY:-}" ] || { echo "run-agent: ANTHROPIC_API_KEY is not set in the environment"; exit 2; }
+  else
+    LOGGED_IN=$(env -u ANTHROPIC_API_KEY claude auth status 2>/dev/null | node -e '
+      let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+        try { const j = JSON.parse(s); process.stdout.write(String(j.loggedIn === true)); }
+        catch { process.stdout.write("false"); }
+      });
+    ') || LOGGED_IN="false"
+    [ "$LOGGED_IN" = "true" ] || { echo "run-agent: not logged in - run \"claude auth login\" first (subscription mode uses the Claude login, not an API key)"; exit 2; }
+  fi
 fi
 
 # ---------------------------------------------------------------- which scenario
@@ -121,6 +145,9 @@ echo "EXPECTED ok"
 node control/cli.ts registry validate
 say "(npm test is not run here, it is slow; run it on its own)"
 
+# the auth mode of this run (one line, after the pre-checks)
+echo "AUTH $AUTH"
+
 # ---------------------------------------------------------------- step 2: the Watcher's view
 
 step "2. What the Watcher sees (real)" "fetch at the scenario clock; secrets redacted before any agent sees them"
@@ -174,6 +201,17 @@ done
 
 step "6. The bundle (real)" "collected from the arena, with the Runner's classes and the tracker tamper check"
 node scripts/arena.ts collect --arena "$ARENA" --scenario "$SCENARIO" --out "$BUNDLE_DIR" || { echo "collect failed"; exit 1; }
+
+# ---------------------------------------------------------------- step 6b: the per-role cost
+
+# what each role used, from what claude reported per call (the arena's cost.tsv
+# is already in the bundle; this adds the per-role summary as cost.json)
+step "6b. The cost per role" "tokens, minutes, turns and usd per role, at API prices"
+node scripts/cost-report.ts --tsv "$ARENA/docs/qa-team/cost.tsv" --json > "$BUNDLE_DIR/cost.json" || { echo "cost report failed"; exit 1; }
+node -e '
+const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+console.log(`COST total_usd=${c.total.usd.toFixed(2)} basis=${c.basis} roles=${Object.keys(c.roles).length}`);
+' "$BUNDLE_DIR/cost.json"
 
 # ---------------------------------------------------------------- step 7: the score
 

@@ -629,6 +629,54 @@ type RunRecord = Json & { id: string; scenario: string; team: string; runs: stri
 type CurrentRun = { id: string; child: import('node:child_process').ChildProcess; killed: boolean; logFd: number };
 let currentRun: CurrentRun | null = null;
 
+// ---------------------------------------------------------------- the auth status
+
+// The default auth mode of a run: QA_AUTH or api. Never automatic: a machine
+// that is logged in but has no key keeps exit 2 in api mode.
+const authModeDefault = (): 'api' | 'subscription' => (process.env.QA_AUTH === 'subscription' ? 'subscription' : 'api');
+
+// `claude auth status`, cached for 30 s, with a 10 s timeout. Only loggedIn and
+// authMethod are ever read out of it - the email and the organisation are not
+// copied, logged or shown. claude missing or unreadable: loggedIn null.
+let authCache: { at: number; loggedIn: boolean; authMethod: string | null } | null = null;
+function claudeLoginStatus(): Promise<{ loggedIn: boolean | null; authMethod: string | null }> {
+  if (authCache && Date.now() - authCache.at < 30_000) return Promise.resolve({ loggedIn: authCache.loggedIn, authMethod: authCache.authMethod });
+  return new Promise((resolve) => {
+    let out = '';
+    let settled = false;
+    const finish = (r: { loggedIn: boolean | null; authMethod: string | null }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    let child: import('node:child_process').ChildProcess;
+    try {
+      child = spawn('claude', ['auth', 'status'], { cwd: ROOT, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch {
+      resolve({ loggedIn: null, authMethod: null });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* gone */ }
+      finish({ loggedIn: null, authMethod: null });
+    }, 10_000);
+    child.stdout?.on('data', (d) => (out += d));
+    child.once('error', () => finish({ loggedIn: null, authMethod: null })); // claude is missing
+    child.once('exit', () => {
+      try {
+        const j = JSON.parse(out) as { loggedIn?: unknown; authMethod?: unknown };
+        const loggedIn = j.loggedIn === true;
+        const authMethod = typeof j.authMethod === 'string' ? j.authMethod : null;
+        authCache = { at: Date.now(), loggedIn, authMethod };
+        finish({ loggedIn, authMethod });
+      } catch {
+        finish({ loggedIn: null, authMethod: null });
+      }
+    });
+  });
+}
+
 function runFile(id: string): string { return path.join(runsDir(), id, 'run.json'); }
 function readRun(id: string): RunRecord | null {
   try {
@@ -657,6 +705,7 @@ function startRun(body: Json): { code: number; body: Json } {
   const team = typeof body.team === 'string' ? body.team : '';
   const runsMode = typeof body.runs === 'string' ? body.runs : 'recorded';
   const yes = body.yes === true;
+  const auth = body.auth === undefined ? authModeDefault() : body.auth;
   const found = findScenario(name);
   if (!found) return { code: 400, body: { error: `unknown scenario: ${name}`, problems: [] } };
   if (!fs.existsSync(path.join(found.dir, name, 'expected.yaml'))) {
@@ -666,6 +715,9 @@ function startRun(body: Json): { code: number; body: Json } {
   if (!['recorded', 'live'].includes(runsMode)) return { code: 400, body: { error: 'the runs mode must be "recorded" or "live"', problems: [] } };
   if (team === 'recorded' && runsMode !== 'recorded') {
     return { code: 400, body: { error: 'the runs mode is only for the real agents', problems: [] } };
+  }
+  if (auth !== 'api' && auth !== 'subscription') {
+    return { code: 400, body: { error: 'the auth mode must be "api" or "subscription"', problems: [] } };
   }
   if (team === 'agents' && !yes) {
     return { code: 400, body: { error: 'the real agents cost real money; tick the cost box to accept the worst case', problems: [], worstCase: worstCase() } };
@@ -681,6 +733,7 @@ function startRun(body: Json): { code: number; body: Json } {
     scenario: name,
     team,
     runs: runsMode,
+    auth,
     startedAt: now.toISOString(),
     finishedAt: null,
     status: 'running',
@@ -693,10 +746,10 @@ function startRun(body: Json): { code: number; body: Json } {
   // the bench story as a child process, detached from the request; its whole
   // process group can be stopped with one signal
   const logFd = fs.openSync(path.join(dir, 'log.txt'), 'a');
-  const args = ['./scripts/demo-bench.sh', '--scenario', name, ...(team === 'agents' ? ['--agents', '--yes', '--runs', runsMode] : [])];
+  const args = ['./scripts/demo-bench.sh', '--scenario', name, '--auth', auth, ...(team === 'agents' ? ['--agents', '--yes', '--runs', runsMode] : [])];
   const child = spawn(args[0], args.slice(1), {
     cwd: ROOT,
-    env: { ...process.env, BUNDLE_DIR: path.join(dir, 'bundle') },
+    env: { ...process.env, BUNDLE_DIR: path.join(dir, 'bundle'), QA_AUTH: auth },
     detached: true,
     stdio: ['ignore', logFd, logFd],
   });
@@ -718,7 +771,7 @@ function startRun(body: Json): { code: number; body: Json } {
     if (stored) writeRun({ ...stored, finishedAt: new Date().toISOString(), status, score, verdict, exitCode: exitCode ?? null });
     if (currentRun?.id === id) currentRun = null;
   });
-  return { code: 202, body: { id, status: 'running' } };
+  return { code: 202, body: { id, status: 'running', auth } };
 }
 
 function runView(id: string): { code: number; body: Json } | null {
@@ -738,9 +791,16 @@ function runView(id: string): { code: number; body: Json } | null {
   } catch {
     /* no scorecard yet */
   }
+  // the per-role cost report of the run (written by the bench when it finished)
+  let cost: Json | null = null;
+  try {
+    cost = JSON.parse(fs.readFileSync(path.join(runsDir(), id, 'bundle', 'cost.json'), 'utf8')) as Json;
+  } catch {
+    /* no cost report yet */
+  }
   return {
     code: 200,
-    body: { ...stored, status, log, scorecard },
+    body: { ...stored, status, log, scorecard, cost },
   };
 }
 // A child process, exactly like the CLI runs it: the server never blocks on it.
@@ -956,6 +1016,19 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     const body = await readJson(req);
     const r = await keyDraft(draftMatch[1], body?.observe === true);
     send(res, r.code, r.body);
+    return;
+  }
+
+  // ---- the auth status ----
+  if (method === 'GET' && route === '/api/auth') {
+    const key = process.env.ANTHROPIC_API_KEY ?? '';
+    const { loggedIn, authMethod } = await claudeLoginStatus();
+    send(res, 200, {
+      mode: authModeDefault(),
+      apiKeyPresent: key.trim().length > 0, // only whether, never the key
+      loggedIn,
+      authMethod,
+    });
     return;
   }
 

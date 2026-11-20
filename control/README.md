@@ -46,13 +46,19 @@ local `Host`, else 403 and nothing changes):
 | `PUT /api/custom/<name>/expected` | saves the key after the real `expectedCheck` passes (staged, nothing invalid on disk) |
 | `DELETE /api/custom/<name>/expected` | removes the key (404 if none) |
 | `POST /api/custom/<name>/expected/draft` | drafts a key from the scenario (bugs, injections, secrets); `observe: true` adds a live observation |
-| `POST /api/run` | `{ "scenario", "team", "runs", "yes" }` - starts the bench story (202; 409 while one runs; agents need `yes`) |
-| `GET /api/run/<id>` | the run, its redacted log tail and its scorecard |
+| `POST /api/run` | `{ "scenario", "team", "runs", "yes", "auth" }` - starts the bench story (202; 409 while one runs; agents need `yes`) |
+| `GET /api/run/<id>` | the run, its redacted log tail, its scorecard and its per-role `cost` report |
 | `POST /api/run/<id>/stop` | stops a running run (SIGTERM to its process group) |
 | `GET /api/runs` | the run history, newest first |
+| `GET /api/auth` | `{ "mode", "apiKeyPresent", "loggedIn", "authMethod" }` - what a run would use; never a key, never an e-mail |
 | `GET /api/stack` | `{ "running", "services": [{ "name", "up" }] }` |
 | `POST /api/stack` | `{ "action": "start" \| "stop" }`, run as the CLI runs it |
 
 Answer keys live beside their custom scenario (`scenarios-local/<name>/expected.yaml`);
 runs under `results/ui-runs/` (override `UI_RUNS_DIR`). `./scripts/demo-agents.sh
---scenario <name>` is the command line for the real-agents bench story.
+--scenario <name>` is the command line for the real-agents bench story (on the
+Claude login instead of an API key: `--auth subscription` or `QA_AUTH=subscription`;
+opt-in, never automatic). `GET /api/auth` reports what a run would use (never the
+key, never the account's e-mail), `POST /api/run` accepts `"auth"`, the run view
+carries `cost` (the per-role report), and `node scripts/cost-report.ts` prints the
+per-role usage and cost table with its basis (billed or API-equivalent).

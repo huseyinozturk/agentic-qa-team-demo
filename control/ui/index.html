@@ -157,6 +157,7 @@
             <h2>Run</h2>
           </div>
           <p class="help">a run applies the scenario (the header refreshes afterwards). One run at a time.</p>
+          <p class="help" data-testid="ui-auth-status" id="auth-status">checking the auth ...</p>
           <div class="form-grid">
             <label>Scenario
               <select data-testid="ui-run-scenario" id="run-scenario"></select>
@@ -173,6 +174,12 @@
                 <option value="live">live</option>
               </select>
             </label>
+            <label>Auth
+              <select data-testid="ui-run-auth" id="run-auth">
+                <option value="api">API key</option>
+                <option value="subscription">Claude login</option>
+              </select>
+            </label>
           </div>
           <label class="check" id="run-cost-row">
             <input type="checkbox" data-testid="ui-run-yes" id="run-yes">
@@ -184,6 +191,7 @@
           </div>
           <pre data-testid="ui-run-log" id="run-log" class="run-log" hidden></pre>
           <div data-testid="ui-run-score" id="run-score" class="run-score"></div>
+          <div data-testid="ui-run-cost-table" id="run-cost-table" class="run-score"></div>
           <h3>History</h3>
           <ul data-testid="ui-runs-list" id="runs-list" class="runs-list"></ul>
         </section>

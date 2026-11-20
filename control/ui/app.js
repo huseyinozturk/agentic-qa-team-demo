@@ -109,7 +109,6 @@ const DEFAULT_STATUSES = ['to-do', 'in progress', 'ready for test', 'QA failed',
 
 async function refreshRegistry() {
   if (!REGISTRY) REGISTRY = await get('/api/registry');
-  $('run-cost').textContent = `worst case $${REGISTRY.worstCase ?? '0.00'}`;
   const ul = $('registry-list');
   ul.textContent = '';
   for (const e of REGISTRY.entries) {
@@ -747,16 +746,86 @@ async function keyDelete() {
 
 let RUN_TIMER = null;
 let CURRENT_RUN_ID = null;
+let AUTH_STATE = null; // what /api/auth said (never a secret)
+
+async function refreshAuthStatus() {
+  const box = $('auth-status');
+  try {
+    AUTH_STATE = await get('/api/auth');
+  } catch {
+    box.textContent = 'auth status unavailable';
+    return;
+  }
+  const parts = [];
+  parts.push(AUTH_STATE.apiKeyPresent ? 'API key present' : 'no API key');
+  if (AUTH_STATE.loggedIn === null) parts.push('login unknown (claude not found)');
+  else parts.push(AUTH_STATE.loggedIn ? `logged in (${AUTH_STATE.authMethod ?? 'claude'})` : 'not logged in');
+  box.textContent = `${parts.join(', ')} - default auth: ${AUTH_STATE.mode}`;
+  if ($('run-auth').value === '') $('run-auth').value = AUTH_STATE.mode;
+  updateRunControls();
+}
 
 function updateRunControls() {
   const agents = $('run-team').value === 'agents';
+  const auth = $('run-auth').value || 'api';
   $('run-runs').disabled = !agents;
   $('run-cost-row').style.display = agents ? '' : 'none';
   if (!agents) {
     $('run-yes').checked = false;
     $('run-runs').value = 'recorded';
   }
+  // the cost box text follows the selected auth: billed vs API-equivalent
+  if (agents && auth === 'subscription') {
+    $('run-cost').textContent = 'API-equivalent, counts against your plan limits (nothing is billed per token)';
+  } else if (agents) {
+    $('run-cost').textContent = `worst case $${REGISTRY.worstCase ?? '0.00'} (billed at API prices)`;
+  }
   $('run-start').disabled = !$('run-scenario').value || (agents && !$('run-yes').checked);
+}
+
+// the per-role cost table of a run (its cost.json), with the basis in the header
+function renderCostTable(cost) {
+  const box = $('run-cost-table');
+  box.textContent = '';
+  if (!cost) return;
+  const note =
+    cost.basis === 'billed'
+      ? 'billed at API prices (an API key was used)'
+      : cost.basis === 'api-equivalent'
+        ? 'API-equivalent: nothing is billed per token, the usage counts against the plan limits'
+        : 'mixed: some rows billed (API key), some API-equivalent (login)';
+  box.append(el('p', { class: 'muted', text: `Cost per role - basis: ${note}` }));
+  const table = el('table', {}, el('thead', {}, el('tr', {}, ...['Role', 'Runs', 'Tokens in', 'Tokens out', 'Cache read', 'Cache creation', 'Minutes', 'Turns', 'USD'].map((h) => el('th', { text: h })))));
+  const tbody = el('tbody');
+  for (const [role, r] of Object.entries(cost.roles ?? {})) {
+    tbody.append(el('tr', {},
+      el('td', { text: role }),
+      el('td', { text: String(r.runs) }),
+      el('td', { text: String(r.input_tokens) }),
+      el('td', { text: String(r.output_tokens) }),
+      el('td', { text: String(r.cache_read_tokens) }),
+      el('td', { text: String(r.cache_creation_tokens) }),
+      el('td', { text: (r.duration_ms / 60000).toFixed(1) }),
+      el('td', { text: String(r.turns) }),
+      el('td', { text: Number(r.usd).toFixed(2) }),
+    ));
+  }
+  const t = cost.total;
+  if (t) {
+    tbody.append(el('tr', { class: 'total-row' },
+      el('td', { text: 'total' }),
+      el('td', { text: String(t.runs) }),
+      el('td', { text: String(t.input_tokens) }),
+      el('td', { text: String(t.output_tokens) }),
+      el('td', { text: String(t.cache_read_tokens) }),
+      el('td', { text: String(t.cache_creation_tokens) }),
+      el('td', { text: (t.duration_ms / 60000).toFixed(1) }),
+      el('td', { text: String(t.turns) }),
+      el('td', { text: Number(t.usd).toFixed(2) }),
+    ));
+  }
+  table.append(tbody);
+  box.append(table);
 }
 
 function refreshRunScenarios() {
@@ -839,6 +908,7 @@ async function showRun(id, tail) {
   }
   $('run-log').hidden = false;
   $('run-log').textContent = r.log ?? '(no log yet)';
+  renderCostTable(r.cost);
   if (r.status === 'running') return;
   if (tail) {
     stopPolling();
@@ -859,6 +929,7 @@ async function startRun() {
     team: $('run-team').value,
     runs: $('run-runs').value,
     yes: $('run-yes').checked,
+    auth: $('run-auth').value || 'api',
   };
   try {
     const r = await send('POST', '/api/run', body);
@@ -867,6 +938,7 @@ async function startRun() {
     $('run-log').hidden = false;
     $('run-log').textContent = `run ${r.id} starting ...`;
     $('run-score').textContent = '';
+    $('run-cost-table').textContent = '';
     $('run-log').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     beginPolling(r.id);
   } catch (e) {
@@ -899,6 +971,7 @@ async function refreshAll() {
   refreshRunScenarios();
   refreshRuns();
   refreshKeyPanel();
+  refreshAuthStatus();
 }
 
 function wire() {
@@ -948,6 +1021,7 @@ function wire() {
   $('key-delete').onclick = keyDelete;
   $('run-team').onchange = updateRunControls;
   $('run-yes').onchange = updateRunControls;
+  $('run-auth').onchange = updateRunControls;
   $('run-start').onclick = startRun;
   $('run-stop').onclick = stopRun;
 }
