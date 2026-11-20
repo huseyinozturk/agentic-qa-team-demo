@@ -7,7 +7,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { loadYaml, ROOT as REPO, scenariosDir, toolsDir } from '../control/lib.ts';
+import { loadYaml, ROOT as REPO, toolsDir } from '../control/lib.ts';
+import { scenarioDir } from '../control/scenario.ts';
 import { sourcesEffective } from '../control/sources.ts';
 import { loadTracker, mergeOverlay, viewAt } from '../control/tracker.ts';
 import { loadScenario } from '../control/scenario.ts';
@@ -39,19 +40,29 @@ try {
     process.exit(2);
   }
 
-const scenDir = scenariosDir();
-if (!fs.existsSync(path.join(scenDir, name, 'scenario.yaml'))) {
-  console.error(`unknown scenario: ${name}`);
+// the scenario's own folder (repository first, then the custom folder): the
+// answer key, the scenario.yaml and the overlays all live there
+const ownDir = (() => {
+  try {
+    return scenarioDir(name);
+  } catch {
+    console.error(`unknown scenario: ${name}`);
+    process.exit(2);
+  }
+})();
+const scenDir = ownDir;
+if (!fs.existsSync(path.join(scenDir, 'expected.yaml'))) {
+  console.error(`no answer key: ${path.relative(REPO, scenDir)}/expected.yaml does not exist`);
   process.exit(2);
 }
-const expected = loadYaml<Expected>(path.join(scenDir, name, 'expected.yaml'));
-const { file: scFile, sc } = loadScenario(name, scenDir);
+const expected = loadYaml<Expected>(path.join(scenDir, 'expected.yaml'));
+const { file: scFile, sc } = loadScenario(name, path.dirname(scenDir));
 const clockIso = sc.clock ? new Date(String(sc.clock)).toISOString() : '2026-03-16T08:00:00.000Z';
 const clockMs = sc.clock ? Date.parse(String(sc.clock)) : Date.parse('2026-03-16T08:00:00Z');
 
 // effective sources (temp, removed at the end) and effective tracker at the clock
 effDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-'));
-const eff = sourcesEffective(name, effDir, scenDir, undefined);
+const eff = sourcesEffective(name, effDir, path.dirname(scenDir), undefined);
   if (eff.problems.length) {
     throw new Error(eff.problems.join('\n'));
   }

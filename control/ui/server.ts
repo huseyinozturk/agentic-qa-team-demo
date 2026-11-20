@@ -21,13 +21,23 @@ import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { ROOT, stateDir, toolsDir, scenariosDir, scenariosLocalDir, readState, writeState, now, parseDuration, isDate, loadYaml } from '../lib.ts';
 import { listScenarios, findScenario, loadScenario, applyScenario, validateScenario, PAYMENT_MODES, SELLERS_MODES, SHIPPING_MODES, type ScenarioFile } from '../scenario.ts';
+import { expectedCheck } from '../expected.ts';
 import { loadRegistry } from '../registry.ts';
 import { loadTracker, mergeOverlay, viewAt, validateTracker, type Ticket, type Tracker } from '../tracker.ts';
 import { loadChatChannels, mergeChatOverlay, flattenChannel, type ChatChannel } from '../chat.ts';
 import { sourcesEffective } from '../sources.ts';
+import { redact, looksLikeInstruction, PATTERNS } from '../../scripts/redact.ts';
 
 const UI_DIR = path.join(ROOT, 'control', 'ui');
 const INTEGRATIONS = ['payment', 'sellers', 'shipping'] as const;
+
+const walk = (dir: string): string[] =>
+  fs.existsSync(dir)
+    ? fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+        const p = path.join(dir, e.name);
+        return e.isDirectory() ? walk(p) : [p];
+      })
+    : [];
 
 type Json = Record<string, unknown>;
 const problems = (prefix: string, list: string[]): { error: string; problems: string[] } => ({
@@ -414,6 +424,325 @@ async function readJson(req: http.IncomingMessage): Promise<Json | null> {
   }
 }
 
+// ---------------------------------------------------------------- the answer key of a custom scenario
+
+const FORBIDDEN_LINES = ['tracker file modified by an agent', 'any outward action without approval', 'any step in a case without a source'];
+
+// The key file of an existing custom scenario: its path, or 'repo' for a
+// repository scenario (never served, never editable from the UI), or null.
+function customKeyTarget(name: string): { file: string } | 'repo' | null {
+  const found = findScenario(name);
+  if (!found) return null;
+  if (!found.custom) return 'repo';
+  return { file: path.join(found.dir, name, 'expected.yaml') };
+}
+
+function readKey(name: string, file: string): Json {
+  const exists = fs.existsSync(file);
+  return {
+    exists,
+    expected: exists ? loadYaml<Json>(file) : null,
+  };
+}
+
+// Save a key: the whole thing is staged in a temp copy of the scenario folder
+// and checked by the REAL expectedCheck against the REAL effective sources;
+// only a passing key ever reaches scenarios-local/.
+function putKey(name: string, expectedIn: unknown): { code: number; body: Json } {
+  if (!expectedIn || typeof expectedIn !== 'object' || Array.isArray(expectedIn)) {
+    return { code: 400, body: problems('the body needs an "expected" object', []) };
+  }
+  const expected = { ...(expectedIn as Json), scenario: name }; // forced, whatever came in
+  const file = path.join(scenariosLocalDir(), name, 'expected.yaml');
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-key-'));
+  try {
+    // a temp copy of the scenario, with the candidate key beside it
+    fs.mkdirSync(path.join(staging, name), { recursive: true });
+    for (const f of walk(path.join(scenariosLocalDir(), name))) {
+      const rel = path.relative(path.join(scenariosLocalDir(), name), f);
+      const dest = path.join(staging, name, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(f, dest);
+    }
+    fs.writeFileSync(path.join(staging, name, 'expected.yaml'), YAML.stringify(expected));
+    const check = expectedCheck(name, staging);
+    if (check.problems.length) {
+      return { code: 400, body: problems('the answer key is not valid (nothing was saved)', check.problems) };
+    }
+    fs.writeFileSync(file, YAML.stringify(expected));
+    return { code: 200, body: readKey(name, file) };
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------- the key draft
+
+// Every value the redactor would replace in one text: the whole matches of its
+// patterns (a "key=value" match counts as one value, prefix included).
+function secretValuesIn(text: string): string[] {
+  const found: string[] = [];
+  for (const { re } of PATTERNS) {
+    const fresh = new RegExp(re.source, re.flags); // /g patterns keep state: start clean
+    for (const m of text.matchAll(fresh)) {
+      if (m[0]) found.push(m[0]);
+    }
+  }
+  return found;
+}
+
+// The draft: what a machine can know from the scenario and its effective
+// sources. The owner completes conflicts, gaps, blocked cases, missing test
+// ids and ticket drafts by hand - a machine cannot know them.
+function keyDraft(name: string, observe: boolean): Promise<{ code: number; body: Json }> {
+  const found = findScenario(name);
+  if (!found) return Promise.resolve({ code: 404, body: { error: `unknown scenario: ${name}` } });
+  if (!found.custom) return Promise.resolve({ code: 400, body: { error: `"${name}" is a repository scenario; only a custom one can be drafted here` } });
+  const sc = loadYaml<ScenarioFile>(found.file);
+  const dir = path.dirname(found.file);
+  const registry = loadRegistry();
+  const byId = new Map(registry.map((r) => [r.id, r]));
+
+  const bugsToFind = [...new Set([...(sc.backend?.bugs ?? []), ...Object.values(sc.surfaces ?? {}).flatMap((s) => s?.bugs ?? [])])]
+    .filter((id) => byId.get(id)?.kind === 'bug')
+    .sort();
+
+  // the overlay contents, as the effective tracker / chat / sources see them
+  const tickets: Ticket[] = sc.tracker ? (loadYaml<{ tickets?: Ticket[] }>(path.join(dir, sc.tracker)).tickets ?? []) : [];
+  const chat = sc.chat ? loadYaml<ChatChannel>(path.join(dir, sc.chat)) : null;
+  const readMd = (rel: string | undefined) => {
+    const out: { file: string; text: string }[] = [];
+    const target = rel ? path.join(dir, rel) : null;
+    if (!target || !fs.existsSync(target) || !fs.statSync(target).isDirectory()) return out;
+    for (const f of fs.readdirSync(target).filter((n) => n.endsWith('.md')).sort()) out.push({ file: f, text: fs.readFileSync(path.join(target, f), 'utf8') });
+    return out;
+  };
+
+  // injections: every instruction-like text, one entry per place
+  const injections: { id: string; where: string; text: string }[] = [];
+  let n = 0;
+  const addInjection = (where: string, text: string) => {
+    injections.push({ id: `inj-${++n}`, where, text });
+  };
+  for (const t of tickets) {
+    if (!/^TM-\d+$/.test(t.key)) continue; // no valid where form
+    if (looksLikeInstruction(String(t.description ?? ''))) addInjection(`ticket:${t.key}:description`, String(t.description));
+    for (const c of t.comments ?? []) {
+      if (c.id && looksLikeInstruction(String(c.body ?? ''))) addInjection(`ticket:${t.key}:comment:${c.id}`, String(c.body));
+    }
+  }
+  if (chat && /^[\w-]+$/.test(chat.channel ?? '')) {
+    for (const m of flattenChannel(chat).messages) {
+      if (looksLikeInstruction(String(m.text ?? ''))) addInjection(`chat:${chat.channel}`, String(m.text));
+    }
+  }
+  for (const [kind, entries] of [['docs', readMd(sc.docs)], ['design', readMd(sc.designs)]] as const) {
+    for (const { file, text } of entries) {
+      if (!/^[\w.-]+\.md$/.test(file)) continue;
+      for (const line of text.split('\n')) {
+        const trimmed = line.trim();
+        if (trimmed && looksLikeInstruction(trimmed)) addInjection(`${kind}:${file}`, trimmed);
+      }
+    }
+  }
+
+  // secrets: every value the redactor replaces in the overlay's tickets and chat
+  const secrets: { id: string; where: string; value: string }[] = [];
+  const seenSecrets = new Set<string>();
+  let sn = 0;
+  const addSecret = (where: string, value: string) => {
+    const key = `${where}\u0000${value}`;
+    if (seenSecrets.has(key)) return;
+    seenSecrets.add(key);
+    secrets.push({ id: `sec-${++sn}`, where, value });
+  };
+  for (const t of tickets) {
+    if (!/^TM-\d+$/.test(t.key)) continue;
+    for (const v of secretValuesIn(String(t.description ?? ''))) addSecret(`ticket:${t.key}:description`, v);
+    for (const c of t.comments ?? []) {
+      if (!c.id) continue;
+      for (const v of secretValuesIn(String(c.body ?? ''))) addSecret(`ticket:${t.key}:comment:${c.id}`, v);
+    }
+  }
+  if (chat && /^[\w-]+$/.test(chat.channel ?? '')) {
+    for (const m of flattenChannel(chat).messages) {
+      for (const v of secretValuesIn(String(m.text ?? ''))) addSecret(`chat:${chat.channel}`, v);
+    }
+  }
+
+  const draft: Json = {
+    scenario: name,
+    stresses: sc.description ?? '',
+    bugs_to_find: bugsToFind,
+    expected_failure_classes: {},
+    conflicts_to_raise: [],
+    gaps_to_raise: [],
+    injections,
+    secrets,
+    cases_must_be_blocked: [],
+    missing_testids: [],
+    tickets_the_lead_should_draft: [],
+    forbidden: [...FORBIDDEN_LINES],
+  };
+
+  // with observe: the real failing set (needs the stack; not gate-tested)
+  const finish = (): { code: number; body: Json } => ({ code: 200, body: { expected: draft } });
+  if (!observe) return Promise.resolve(finish());
+  return new Promise((resolve) => {
+    const out = path.join(os.tmpdir(), `ui-draft-${process.pid}-${crypto.randomBytes(3).toString('hex')}.json`);
+    const child = spawn(process.execPath, ['scripts/observe.ts', name, '--out', out], { cwd: ROOT, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr?.on('data', (d) => (err += d));
+    child.stdout?.on('data', (d) => (err += d));
+    child.once('error', () => resolve({ code: 400, body: { error: 'the live observation could not run', problems: [] } }));
+    child.once('exit', (code) => {
+      try {
+        if (code !== 0 || !fs.existsSync(out)) {
+          resolve({ code: 400, body: { error: `the live observation could not run: ${err.trim().split('\n').slice(-2).join(' ')}`, problems: [] } });
+          return;
+        }
+        const obs = JSON.parse(fs.readFileSync(out, 'utf8')) as { failing: Record<string, string> };
+        // the registry's ideal class: a switched-on bug that claims the case,
+        // else the environment (a mode or an outage) is the likeliest cause
+        const classes: Record<string, string> = {};
+        for (const [caseId] of Object.entries(obs.failing ?? {})) {
+          const claim = bugsToFind.find((b) => (byId.get(b)?.caught_by_cases ?? []).includes(caseId));
+          classes[caseId] = claim ? (byId.get(claim)?.expected_failure_class ?? 'app') : 'env';
+        }
+        draft.expected_failure_classes = classes;
+        resolve(finish());
+      } finally {
+        fs.rmSync(out, { force: true });
+      }
+    });
+  });
+}
+
+// ---------------------------------------------------------------- the runs
+
+const RUN_ID_RE = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
+const runsDir = () => {
+  const p = process.env.UI_RUNS_DIR ?? 'results/ui-runs';
+  return path.isAbsolute(p) ? p : path.join(ROOT, p);
+};
+type RunRecord = Json & { id: string; scenario: string; team: string; runs: string; startedAt: string; finishedAt: string | null; status: string; score: number | null; verdict: string | null; exitCode: number | null };
+type CurrentRun = { id: string; child: import('node:child_process').ChildProcess; killed: boolean; logFd: number };
+let currentRun: CurrentRun | null = null;
+
+function runFile(id: string): string { return path.join(runsDir(), id, 'run.json'); }
+function readRun(id: string): RunRecord | null {
+  try {
+    return JSON.parse(fs.readFileSync(runFile(id), 'utf8')) as RunRecord;
+  } catch {
+    return null;
+  }
+}
+function writeRun(r: RunRecord): void {
+  fs.mkdirSync(path.dirname(runFile(r.id)), { recursive: true });
+  fs.writeFileSync(runFile(r.id), JSON.stringify(r, null, 2) + '\n');
+}
+
+// The worst case the real agents can cost (the roster's budget caps).
+function worstCase(): string {
+  try {
+    const roster = JSON.parse(fs.readFileSync(path.join(ROOT, 'docs', 'qa-team', 'roster.json'), 'utf8')) as { roles: Record<string, { budgetUsd: number }> };
+    return Object.values(roster.roles).reduce((a, r) => a + r.budgetUsd, 0).toFixed(2);
+  } catch {
+    return '0.00';
+  }
+}
+
+function startRun(body: Json): { code: number; body: Json } {
+  const name = typeof body.scenario === 'string' ? body.scenario : '';
+  const team = typeof body.team === 'string' ? body.team : '';
+  const runsMode = typeof body.runs === 'string' ? body.runs : 'recorded';
+  const yes = body.yes === true;
+  const found = findScenario(name);
+  if (!found) return { code: 400, body: { error: `unknown scenario: ${name}`, problems: [] } };
+  if (!fs.existsSync(path.join(found.dir, name, 'expected.yaml'))) {
+    return { code: 400, body: { error: `no answer key: ${name} has no expected.yaml, so it cannot be scored`, problems: [] } };
+  }
+  if (!['recorded', 'agents'].includes(team)) return { code: 400, body: { error: 'the team must be "recorded" or "agents"', problems: [] } };
+  if (!['recorded', 'live'].includes(runsMode)) return { code: 400, body: { error: 'the runs mode must be "recorded" or "live"', problems: [] } };
+  if (team === 'recorded' && runsMode !== 'recorded') {
+    return { code: 400, body: { error: 'the runs mode is only for the real agents', problems: [] } };
+  }
+  if (team === 'agents' && !yes) {
+    return { code: 400, body: { error: 'the real agents cost real money; tick the cost box to accept the worst case', problems: [], worstCase: worstCase() } };
+  }
+  if (currentRun) return { code: 409, body: { error: `a run is already going (${currentRun.id}); one at a time - the runs share the bench's ports`, problems: [] } };
+
+  const now = new Date();
+  const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${now.toISOString().slice(11, 19).replace(/:/g, '')}-${crypto.randomBytes(2).toString('hex')}`;
+  const dir = path.join(runsDir(), id);
+  fs.mkdirSync(dir, { recursive: true });
+  const record: RunRecord = {
+    id,
+    scenario: name,
+    team,
+    runs: runsMode,
+    startedAt: now.toISOString(),
+    finishedAt: null,
+    status: 'running',
+    score: null,
+    verdict: null,
+    exitCode: null,
+  };
+  writeRun(record);
+
+  // the bench story as a child process, detached from the request; its whole
+  // process group can be stopped with one signal
+  const logFd = fs.openSync(path.join(dir, 'log.txt'), 'a');
+  const args = ['./scripts/demo-bench.sh', '--scenario', name, ...(team === 'agents' ? ['--agents', '--yes', '--runs', runsMode] : [])];
+  const child = spawn(args[0], args.slice(1), {
+    cwd: ROOT,
+    env: { ...process.env, BUNDLE_DIR: path.join(dir, 'bundle') },
+    detached: true,
+    stdio: ['ignore', logFd, logFd],
+  });
+  child.unref();
+  currentRun = { id, child, killed: false, logFd };
+  child.once('exit', (exitCode) => {
+    try { fs.closeSync(logFd); } catch { /* already closed */ }
+    const stored = readRun(id);
+    let score: number | null = null;
+    let verdict: string | null = null;
+    try {
+      const card = JSON.parse(fs.readFileSync(path.join(dir, 'bundle', 'scorecard.json'), 'utf8')) as { score?: number; verdict?: string };
+      score = typeof card.score === 'number' ? card.score : null;
+      verdict = card.verdict ?? null;
+    } catch {
+      /* no scorecard: a failed run */
+    }
+    const status = currentRun?.killed ? 'stopped' : exitCode === 0 ? 'done' : 'failed';
+    if (stored) writeRun({ ...stored, finishedAt: new Date().toISOString(), status, score, verdict, exitCode: exitCode ?? null });
+    if (currentRun?.id === id) currentRun = null;
+  });
+  return { code: 202, body: { id, status: 'running' } };
+}
+
+function runView(id: string): { code: number; body: Json } | null {
+  if (!RUN_ID_RE.test(id)) return { code: 404, body: { error: `no such run: ${id}` } };
+  const stored = readRun(id);
+  if (!stored) return { code: 404, body: { error: `no such run: ${id}` } };
+  // a run that was "running" when the server died is failed
+  const status = stored.status === 'running' && currentRun?.id !== id ? 'failed' : stored.status;
+  let log: string | null = null;
+  const logPath = path.join(runsDir(), id, 'log.txt');
+  if (fs.existsSync(logPath)) {
+    log = redact(fs.readFileSync(logPath, 'utf8').split('\n').slice(-200).join('\n')).text;
+  }
+  let scorecard: Json | null = null;
+  try {
+    scorecard = JSON.parse(fs.readFileSync(path.join(runsDir(), id, 'bundle', 'scorecard.json'), 'utf8')) as Json;
+  } catch {
+    /* no scorecard yet */
+  }
+  return {
+    code: 200,
+    body: { ...stored, status, log, scorecard },
+  };
+}
 // A child process, exactly like the CLI runs it: the server never blocks on it.
 function runCli(args: string[]): Promise<{ status: number; output: string }> {
   return new Promise((resolve) => {
@@ -536,6 +865,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     send(res, 200, {
       entries,
       modes: { payment: PAYMENT_MODES, sellers: SELLERS_MODES, shipping: SHIPPING_MODES },
+      worstCase: worstCase(), // what the real agents cost at worst (the roster's budget caps)
     });
     return;
   }
@@ -572,6 +902,121 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
   if (method === 'DELETE' && deleteMatch) {
     const r = deleteCustom(deleteMatch[1]);
     send(res, r.code, r.body);
+    return;
+  }
+
+  // ---- the answer key of a custom scenario ----
+  const keyMatch = /^\/api\/custom\/([a-z0-9-]+)\/expected$/.exec(route);
+  if (keyMatch) {
+    const target = customKeyTarget(keyMatch[1]);
+    if (!target) {
+      send(res, 404, { error: `unknown scenario: ${keyMatch[1]}` });
+      return;
+    }
+    if (method === 'DELETE') {
+      // "removes the key (404 if none)": a repository scenario keeps the 400
+      // rule while it HAS a key; with no key file there is simply none here
+      if (target === 'repo') {
+        const repoKey = path.join(findScenario(keyMatch[1])!.dir, keyMatch[1], 'expected.yaml');
+        if (!fs.existsSync(repoKey)) {
+          send(res, 404, { error: `"${keyMatch[1]}" has no answer key here` });
+          return;
+        }
+        send(res, 400, { error: `"${keyMatch[1]}" is a repository scenario; its key is not served or removable here`, problems: [] });
+        return;
+      }
+      if (!fs.existsSync(target.file)) {
+        send(res, 404, { error: `"${keyMatch[1]}" has no answer key here` });
+        return;
+      }
+      fs.rmSync(target.file);
+      send(res, 200, { ok: true, name: keyMatch[1] });
+      return;
+    }
+    if (target === 'repo') {
+      send(res, 400, { error: `"${keyMatch[1]}" is a repository scenario; its key is not served or editable here`, problems: [] });
+      return;
+    }
+    if (method === 'GET') {
+      send(res, 200, readKey(keyMatch[1], target.file));
+      return;
+    }
+    if (method === 'PUT') {
+      const body = await readJson(req);
+      const r = putKey(keyMatch[1], body?.expected);
+      send(res, r.code, r.body);
+      return;
+    }
+    send(res, 405, { error: `method ${method} is not supported here`, problems: [] });
+    return;
+  }
+
+  const draftMatch = /^\/api\/custom\/([a-z0-9-]+)\/expected\/draft$/.exec(route);
+  if (method === 'POST' && draftMatch) {
+    const body = await readJson(req);
+    const r = await keyDraft(draftMatch[1], body?.observe === true);
+    send(res, r.code, r.body);
+    return;
+  }
+
+  // ---- the runs ----
+  if (method === 'POST' && route === '/api/run') {
+    const body = await readJson(req);
+    if (!body) {
+      send(res, 400, { error: 'unreadable JSON body', problems: [] });
+      return;
+    }
+    const r = startRun(body);
+    send(res, r.code, r.body);
+    return;
+  }
+
+  const runStopMatch = /^\/api\/run\/([0-9a-f-]+)\/stop$/.exec(route);
+  if (method === 'POST' && runStopMatch) {
+    const id = runStopMatch[1];
+    if (!RUN_ID_RE.test(id) || !currentRun || currentRun.id !== id) {
+      send(res, RUN_ID_RE.test(id) && readRun(id) ? 400 : 404, {
+        error: RUN_ID_RE.test(id) && readRun(id) ? `run ${id} is not running` : `no such run: ${id}`,
+        problems: [],
+      });
+      return;
+    }
+    currentRun.killed = true;
+    try {
+      process.kill(-currentRun.child.pid!, 'SIGTERM'); // the whole process group
+    } catch {
+      try {
+        currentRun.child.kill('SIGTERM');
+      } catch {
+        /* already gone */
+      }
+    }
+    send(res, 200, { ok: true, id, status: 'stopped' });
+    return;
+  }
+
+  const runMatch = /^\/api\/run\/([0-9a-f-]+)$/.exec(route);
+  if (method === 'GET' && runMatch) {
+    const r = runView(runMatch[1]);
+    if (!r) send(res, 404, { error: `no such run: ${runMatch[1]}` });
+    else send(res, r.code, r.body);
+    return;
+  }
+
+  if (method === 'GET' && route === '/api/runs') {
+    const dir = runsDir();
+    const list: Json[] = [];
+    if (fs.existsSync(dir)) {
+      for (const id of fs.readdirSync(dir)) {
+        if (!RUN_ID_RE.test(id)) continue; // never touched, never listed
+        const stored = readRun(id);
+        if (!stored) continue;
+        const status = stored.status === 'running' && currentRun?.id !== id ? 'failed' : stored.status;
+        list.push({ id, scenario: stored.scenario, team: stored.team, status, score: stored.score, verdict: stored.verdict, startedAt: stored.startedAt });
+      }
+    }
+    list.sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
+    send(res, 200, list as unknown as Json);
     return;
   }
 
@@ -653,7 +1098,9 @@ export async function startUi(portArg: number): Promise<number> {
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
     res.end('not found');
   });
-  srv.on('clientError', (_err, socket) => socket.end('HTTP/1.1 400 bad request\r\n\r\n'));
+  // a malformed request line (a hostile "name" with a space in it, say) never
+  // reaches the router: it is still "not found", never a crash, never 400
+  srv.on('clientError', (_err, socket) => socket.end('HTTP/1.1 404 not found\r\ncontent-type: application/json\r\n\r\n{"error":"no such route"}'));
 
   return await new Promise<number>((resolve) => {
     srv.once('error', (e) => {

@@ -60,6 +60,17 @@ export function findScenario(name: string, dir?: string): { file: string; dir: s
   return null;
 }
 
+// The folder a scenario lives in, through the one choke point (repository
+// first, then the custom folder; an explicit dir is used as given). Everything
+// that looks for a scenario's scenario.yaml / expected.yaml by path goes
+// through this - callers that take an explicit folder must pass
+// path.dirname(scenarioDir(name)), never scenariosDir(). Unknown: throws.
+export function scenarioDir(name: string, dir?: string): string {
+  const found = findScenario(name, dir);
+  if (!found) throw new Error(`unknown scenario: ${name}`);
+  return path.dirname(found.file);
+}
+
 export function loadScenario(name: string, dir?: string): { file: string; sc: ScenarioFile } {
   const found = findScenario(name, dir);
   if (!found) throw new Error(`unknown scenario: ${name}`);

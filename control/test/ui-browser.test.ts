@@ -4,6 +4,7 @@
 // against the real server, started here with private state and scenario
 // folders on a free port; nothing of the owner's is touched and nothing is
 // left behind (the browser and the server are closed in the after hook).
+// The phase 6B loop (key + run) has its own browser test: ui-run-browser.test.ts.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -22,11 +23,10 @@ const WORK = tmp();
 const ENV = {
   MOCK_STATE_DIR: path.join(WORK, 'state'),
   SCENARIOS_LOCAL_DIR: path.join(WORK, 'local'),
-  BE_PORT: '4998', // unused: the backend reload after apply is harmlessly refused
+  BE_PORT: '4992', // unused: the backend reload after apply is harmlessly refused
 };
 
 let uiProc: ChildProcess | null = null;
-let BASE = '';
 let browser: import('@playwright/test').Browser | null = null;
 
 after(async () => {
@@ -39,29 +39,26 @@ after(async () => {
 });
 
 test('the page works in a browser: apply a scenario, author a custom one, see it in the list', async () => {
-  // the server, on a free port
   uiProc = spawn('node', ['control/cli.ts', 'ui', '--port', '0'], { cwd: ROOT, env: { ...process.env, ...ENV }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
-  await new Promise<void>((resolve, reject) => {
+  const base = await new Promise<string>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`the UI did not start:\n${out}`)), 15_000);
     uiProc!.stdout!.on('data', (d) => {
       out += d;
       const m = /^UI (http:\/\/127\.0\.0\.1:\d+)\s*$/m.exec(out);
       if (m) {
         clearTimeout(timer);
-        BASE = m[1];
-        resolve();
+        resolve(m[1]);
       }
     });
     uiProc!.on('exit', () => reject(new Error(`the UI exited early:\n${out}`)));
   });
 
-  // the browser, against the real page
   browser = await chromium.launch();
   const page = await browser.newPage();
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(String(e)));
-  await page.goto(BASE);
+  await page.goto(base);
 
   // the scenario list renders, and clicking Apply really applies
   await page.locator('[data-testid="ui-apply-baseline-clean"]').click();
@@ -90,9 +87,9 @@ test('the page works in a browser: apply a scenario, author a custom one, see it
   assert.ok(await page.locator('[data-testid="ui-editor-errors"]').isHidden(), 'the save must succeed without problems');
 
   // and the server really has it: the overlay ticket on disk, the applied scenario still the old one
-  const overlay = fs.readFileSync(path.join(ENV.SCENARIOS_LOCAL_DIR, 'browser-check', 'overlays', 'tracker.yaml'), 'utf8');
+  const overlay = fs.readFileSync(path.join(ENV.SCENARIOS_LOCAL_DIR!, 'browser-check', 'overlays', 'tracker.yaml'), 'utf8');
   assert.match(overlay, /TM-950/);
-  const state = JSON.parse(fs.readFileSync(path.join(ENV.MOCK_STATE_DIR, 'state.json'), 'utf8'));
+  const state = JSON.parse(fs.readFileSync(path.join(ENV.MOCK_STATE_DIR!, 'state.json'), 'utf8'));
   assert.equal(state.scenario, 'baseline-clean');
 
   assert.deepEqual(errors, [], `the page threw: ${errors.join('\n')}`);

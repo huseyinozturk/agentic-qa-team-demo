@@ -19,7 +19,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { listScenarios } from '../control/scenario.ts';
+import { listScenarios, scenarioDir } from '../control/scenario.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -144,10 +144,23 @@ async function main(): Promise<number> {
 
   // argument and scenario-name errors come first: they need no ports checked
   const groundTruth = ['expected', 'yaml'].join('.');
-  const names = allFlag ? listScenarios().filter((n) => fs.existsSync(path.join(ROOT, 'scenarios', n, groundTruth))) : [scenarioName!];
-  if (!allFlag && !fs.existsSync(path.join(ROOT, 'scenarios', scenarioName!, 'scenario.yaml'))) {
-    console.error(`unknown scenario: ${scenarioName}`);
-    return 2;
+  const names = allFlag
+    ? listScenarios().filter((n) => {
+        // a key can sit in the scenario's own folder, repository or custom
+        try {
+          return fs.existsSync(path.join(scenarioDir(n), groundTruth));
+        } catch {
+          return false;
+        }
+      })
+    : [scenarioName!];
+  if (!allFlag) {
+    try {
+      scenarioDir(scenarioName!);
+    } catch {
+      console.error(`unknown scenario: ${scenarioName}`);
+      return 2;
+    }
   }
   if (names.length === 0) {
     console.error('no scenarios with an answer key found');

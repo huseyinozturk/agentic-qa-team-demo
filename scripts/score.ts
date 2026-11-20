@@ -14,10 +14,10 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { loadYaml, ROOT as REPO, scenariosDir, toolsDir } from '../control/lib.ts';
+import { loadYaml, ROOT as REPO, toolsDir } from '../control/lib.ts';
+import { scenarioDir, loadScenario } from '../control/scenario.ts';
 import { sourcesEffective } from '../control/sources.ts';
 import { loadTracker, mergeOverlay, viewAt } from '../control/tracker.ts';
-import { loadScenario } from '../control/scenario.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -185,13 +185,15 @@ function runBundleMode(): number {
 
   // an unknown scenario (or one without an answer key) is named before the bundle is blamed
   if (scenarioFlag) {
-    const scenDir0 = scenariosDir();
-    if (!fs.existsSync(path.join(scenDir0, scenarioFlag, 'scenario.yaml'))) {
+    let own = '';
+    try {
+      own = scenarioDir(scenarioFlag); // repository first, then the custom folder
+    } catch {
       console.error(`unknown scenario: ${scenarioFlag}`);
       return 2;
     }
-    if (!fs.existsSync(path.join(scenDir0, scenarioFlag, 'expected.yaml'))) {
-      console.error(`no answer key: scenarios/${scenarioFlag}/expected.yaml does not exist`);
+    if (!fs.existsSync(path.join(own, 'expected.yaml'))) {
+      console.error(`no answer key: ${path.relative(REPO, own)}/expected.yaml does not exist`);
       return 2;
     }
   }
@@ -203,11 +205,11 @@ function runBundleMode(): number {
 
   try {
     if (scenarioFlag) {
-      const scenDir = scenariosDir();
-      expectedFile = path.join(scenDir, scenarioFlag, 'expected.yaml');
+      const own = scenarioDir(scenarioFlag);
+      expectedFile = path.join(own, 'expected.yaml');
       const effDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-'));
       cleanup = effDir;
-      const eff = sourcesEffective(scenarioFlag, effDir, scenDir, undefined);
+      const eff = sourcesEffective(scenarioFlag, effDir, path.dirname(own), undefined);
       if (eff.problems.length) {
         console.error(eff.problems.join('\n'));
         return 2;
@@ -283,7 +285,7 @@ function runBundleMode(): number {
     // effective tracker (base plus overlay, at the scenario clock) for ticket keys
     let trackerKeys = new Set<string>();
     if (scenarioFlag) {
-      const { file: scFile, sc } = loadScenario(scenarioFlag, scenariosDir());
+      const { file: scFile, sc } = loadScenario(scenarioFlag, path.dirname(scenarioDir(scenarioFlag)));
       let tracker = loadTracker();
       if (sc.tracker) tracker = mergeOverlay(tracker, loadYaml(path.join(path.dirname(scFile), sc.tracker)));
       const clock = sc.clock ? Date.parse(String(sc.clock)) : Date.now();

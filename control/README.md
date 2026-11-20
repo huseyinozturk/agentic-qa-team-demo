@@ -1,11 +1,14 @@
 # control/
 
-The control-plane CLI: `control scenario list|apply|reset|status`,
+The control-plane CLI: `control scenario list|path <name>|apply|reset|status`,
 `control clock set|advance|now`, `control tracker effective`,
 `control registry validate`, `control sources check|effective`,
 `control stack start|status|stop` and the `ui` below. It reads and writes the
 runtime state (`.mock-state/`, git-ignored), so the owner can flip any
-condition with one command and no rebuild. Filled in phase 1A. Described in
+condition with one command and no rebuild. `scenario path <name>` prints the
+folder a scenario lives in (repository first, then the owner's custom folder),
+which is how every tool - and the shell scripts - find a scenario's files,
+answer keys included. Filled in phase 1A. Described in
 docs/mock-project-brief.md sections 3, 5.1, 5.4 and 10.
 
 ## The control UI (phase 6A)
@@ -33,11 +36,23 @@ local `Host`, else 403 and nothing changes):
 | `POST /api/scenario/apply` | applies a scenario exactly as `control scenario apply` |
 | `POST /api/scenario/reset` | as `control scenario reset` |
 | `POST /api/clock` | `{ "set": "<iso>" }` or `{ "advance": "<n><m|h|d>" }` |
-| `GET /api/registry` | every registry entry plus the allowed integration modes |
+| `GET /api/registry` | every registry entry, the allowed integration modes, the agents' worst-case cost |
 | `GET /api/tracker` | the effective tickets at the clock (unredacted, the owner's view) |
 | `GET /api/chat` | the effective chat channels, flattened, up to the clock |
 | `GET /api/sources` | the effective documents and designs of the applied scenario |
 | `POST /api/custom` | saves a custom scenario (validated whole; nothing written on error) |
 | `DELETE /api/custom/<name>` | removes a custom scenario (repository or applied: refused) |
+| `GET /api/custom/<name>/expected` | `{ "exists", "expected" }` - the custom scenario's key |
+| `PUT /api/custom/<name>/expected` | saves the key after the real `expectedCheck` passes (staged, nothing invalid on disk) |
+| `DELETE /api/custom/<name>/expected` | removes the key (404 if none) |
+| `POST /api/custom/<name>/expected/draft` | drafts a key from the scenario (bugs, injections, secrets); `observe: true` adds a live observation |
+| `POST /api/run` | `{ "scenario", "team", "runs", "yes" }` - starts the bench story (202; 409 while one runs; agents need `yes`) |
+| `GET /api/run/<id>` | the run, its redacted log tail and its scorecard |
+| `POST /api/run/<id>/stop` | stops a running run (SIGTERM to its process group) |
+| `GET /api/runs` | the run history, newest first |
 | `GET /api/stack` | `{ "running", "services": [{ "name", "up" }] }` |
 | `POST /api/stack` | `{ "action": "start" \| "stop" }`, run as the CLI runs it |
+
+Answer keys live beside their custom scenario (`scenarios-local/<name>/expected.yaml`);
+runs under `results/ui-runs/` (override `UI_RUNS_DIR`). `./scripts/demo-agents.sh
+--scenario <name>` is the command line for the real-agents bench story.

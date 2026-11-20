@@ -64,10 +64,11 @@ else
   SCENARIO="$APPLIED"
 fi
 
-# the scenario must have an answer key (SCENARIOS_DIR honoured)
-SCEN_DIR=$(node -e 'const p=require("path");process.stdout.write(p.resolve(process.env.SCENARIOS_DIR||"scenarios"))')
-if [ ! -f "$SCEN_DIR/$SCENARIO/expected.yaml" ]; then
-  echo "no answer key: scenarios/$SCENARIO/expected.yaml does not exist (this scenario has no ground truth to score against)"; exit 2
+# the scenario must have an answer key: ask the control plane where the
+# scenario lives (repository first, then the owner's custom folder)
+SCEN_PATH=$(node control/cli.ts scenario path "$SCENARIO" 2>/dev/null) || { echo "unknown scenario: $SCENARIO"; exit 2; }
+if [ ! -f "$SCEN_PATH/expected.yaml" ]; then
+  echo "no answer key: $SCEN_PATH/expected.yaml does not exist (this scenario has no ground truth to score against)"; exit 2
 fi
 
 # ---------------------------------------------------------------- work places

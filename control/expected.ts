@@ -7,8 +7,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ROOT, scenariosDir, toolsDir, bugsRegistryFile, loadYaml } from './lib.ts';
-import { loadScenario, validateScenario } from './scenario.ts';
+import { ROOT, scenariosDir, scenariosLocalDir, toolsDir, bugsRegistryFile, loadYaml } from './lib.ts';
+import { loadScenario, validateScenario, scenarioDir } from './scenario.ts';
 import { loadRegistry } from './registry.ts';
 import { sourcesEffective } from './sources.ts';
 import { loadTracker, mergeOverlay, viewAt } from './tracker.ts';
@@ -119,8 +119,22 @@ const validSecretWhere = (where: string): boolean =>
   /^chat:[\w-]+$/.test(where) || /^ticket:TM-\d+:description$/.test(where) || /^ticket:TM-\d+:comment:[\w-]+$/.test(where);
 
 // Check one scenario's answer key. Problems name the file, key and value.
+// Without an explicit folder the scenario resolves through the one choke point
+// (repository first, then the custom folder), so a custom scenario's key is
+// checked by exactly the same rules as a repository one.
 export function expectedCheck(name: string, scenDirOverride?: string, toolsDirOverride?: string): { problems: string[] } {
-  const scenDir = scenDirOverride ? fromRoot(scenDirOverride) : scenariosDir();
+  // scenDir is the PARENT folder the scenario lives in: an explicit override
+  // is used as given; without one the scenario resolves through the one choke
+  // point (repository first, then the custom folder)
+  let scenDir: string;
+  if (scenDirOverride) scenDir = fromRoot(scenDirOverride);
+  else {
+    try {
+      scenDir = path.dirname(scenarioDir(name));
+    } catch {
+      return { problems: [`unknown scenario: ${name}`] };
+    }
+  }
   const file = path.join(scenDir, name, 'expected.yaml');
   const at = (msg: string) => `${name}/expected.yaml: ${msg}`;
   if (!fs.existsSync(path.join(scenDir, name, 'scenario.yaml'))) return { problems: [`unknown scenario: ${name}`] };
@@ -281,15 +295,33 @@ export function expectedCheck(name: string, scenDirOverride?: string, toolsDirOv
   }
 }
 
-// `expected check --all`: every scenario folder that has an expected.yaml.
+// `expected check --all`: every scenario folder that has an expected.yaml -
+// the repository's, and the custom folder's (a custom name shadowed by a
+// repository scenario is unreachable through the choke point, so it is skipped).
 export function expectedCheckAll(scenDirOverride?: string): { problems: string[]; checked: number } {
-  const dir = scenDirOverride ? fromRoot(scenDirOverride) : scenariosDir();
-  const names = fs
-    .readdirSync(dir, { withFileTypes: true })
-    .filter((e) => e.isDirectory() && fs.existsSync(path.join(dir, e.name, 'expected.yaml')))
-    .map((e) => e.name)
-    .sort();
+  const found: { name: string; dir: string }[] = [];
+  if (scenDirOverride) {
+    const dir = fromRoot(scenDirOverride);
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.isDirectory() && fs.existsSync(path.join(dir, e.name, 'expected.yaml'))) found.push({ name: e.name, dir });
+    }
+  } else {
+    const repoDir = scenariosDir();
+    const repoNames = new Set(fs.existsSync(repoDir) ? fs.readdirSync(repoDir) : []);
+    for (const [dir, isCustom] of [
+      [repoDir, false],
+      [scenariosLocalDir(), true],
+    ] as [string, boolean][]) {
+      if (!fs.existsSync(dir)) continue;
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!e.isDirectory() || !fs.existsSync(path.join(dir, e.name, 'expected.yaml'))) continue;
+        if (isCustom && repoNames.has(e.name)) continue; // the repository name wins
+        found.push({ name: e.name, dir });
+      }
+    }
+  }
+  found.sort((a, b) => a.name.localeCompare(b.name));
   const problems: string[] = [];
-  for (const n of names) problems.push(...expectedCheck(n, scenDirOverride).problems);
-  return { problems, checked: names.length };
+  for (const { name, dir } of found) problems.push(...expectedCheck(name, dir).problems);
+  return { problems, checked: found.length };
 }

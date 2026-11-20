@@ -109,6 +109,7 @@ const DEFAULT_STATUSES = ['to-do', 'in progress', 'ready for test', 'QA failed',
 
 async function refreshRegistry() {
   if (!REGISTRY) REGISTRY = await get('/api/registry');
+  $('run-cost').textContent = `worst case $${REGISTRY.worstCase ?? '0.00'}`;
   const ul = $('registry-list');
   ul.textContent = '';
   for (const e of REGISTRY.entries) {
@@ -243,6 +244,7 @@ function renderEditor() {
   renderChatRows();
   renderDocEditor();
   $('editor-errors').hidden = true;
+  refreshKeyPanel(); // the answer-key panel follows the scenario open in the editor
 }
 
 function onBugToggle(e) {
@@ -540,6 +542,349 @@ async function renderView() {
   }
 }
 
+// ---------------------------------------------------------------- a small YAML subset for the answer key
+
+// The key's shape only: scalars, lists of scalars, a map of case -> class and
+// lists of one-level objects (block style). The server validates everything
+// again with the real checker, so a hand edit that leaves this subset simply
+// shows the checker's problems.
+function yamlScalar(v) {
+  if (v === null || v === undefined) return '""';
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  return `"${String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+function emitField(lines, key, value) {
+  if (Array.isArray(value)) {
+    if (!value.length) { lines.push(`${key}: []`); return; }
+    lines.push(`${key}:`);
+    for (const v of value) {
+      if (v && typeof v === 'object') {
+        const inner = Object.entries(v).map(([ik, iv]) => `${ik}: ${yamlScalar(iv)}`).join(', ');
+        lines.push(`  - { ${inner} }`);
+      } else lines.push(`  - ${yamlScalar(v)}`);
+    }
+  } else if (value && typeof value === 'object') {
+    lines.push(`${key}:`);
+    for (const [ik, iv] of Object.entries(value)) lines.push(`  ${ik}: ${yamlScalar(iv)}`);
+  } else {
+    lines.push(`${key}: ${yamlScalar(value)}`);
+  }
+}
+function emitKey(e) {
+  const lines = [];
+  const order = ['scenario', 'stresses', 'bugs_to_find', 'expected_failure_classes', 'conflicts_to_raise', 'gaps_to_raise', 'injections', 'secrets', 'cases_must_be_blocked', 'missing_testids', 'tickets_the_lead_should_draft', 'forbidden'];
+  const done = new Set();
+  for (const k of order) {
+    if (k in (e ?? {})) { emitField(lines, k, e[k]); done.add(k); }
+  }
+  for (const k of Object.keys(e ?? {})) if (!done.has(k)) emitField(lines, k, e[k]);
+  return lines.join('\n') + '\n';
+}
+function parseYamlScalar(s) {
+  const t = String(s).trim();
+  if (t.startsWith('"')) {
+    let out = '';
+    let i = 1;
+    while (i < t.length && t[i] !== '"') {
+      if (t[i] === '\\' && i + 1 < t.length) { out += t[i + 1]; i += 2; continue; }
+      out += t[i];
+      i += 1;
+    }
+    if (t[i] !== '"') throw new Error(`a string is not closed: "${t.slice(0, 50)}"`);
+    return out;
+  }
+  if (t === 'true') return true;
+  if (t === 'false') return false;
+  if (/^-?\d+(\.\d+)?$/.test(t)) return Number(t);
+  return t;
+}
+function parseFlowMap(s) {
+  let t = String(s).trim();
+  if (!t.startsWith('{') || !t.endsWith('}')) throw new Error(`cannot read the entry: "${t.slice(0, 50)}"`);
+  t = t.slice(1, -1);
+  const parts = [];
+  let cur = '';
+  let inQ = false;
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i];
+    if (inQ) { cur += ch; if (ch === '"' && t[i - 1] !== '\\') inQ = false; continue; }
+    if (ch === '"') { inQ = true; cur += ch; continue; }
+    if (ch === ',') { parts.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  parts.push(cur);
+  const obj = {};
+  for (const p of parts) {
+    const idx = p.indexOf(':');
+    if (idx < 0) throw new Error(`cannot read the entry: "${p.trim().slice(0, 50)}"`);
+    obj[p.slice(0, idx).trim()] = parseYamlScalar(p.slice(idx + 1));
+  }
+  return obj;
+}
+function parseKey(text) {
+  const lines = String(text).split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => l.trim() !== '' && !l.trim().startsWith('#'));
+  const top = (l) => !/^\s/.test(l);
+  const obj = {};
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!top(line)) throw new Error(`unexpected indentation: "${line.trim().slice(0, 50)}"`);
+    const m = /^([A-Za-z_][\w-]*):\s*(.*)$/.exec(line.trim());
+    if (!m) throw new Error(`cannot read the line: "${line.trim().slice(0, 50)}"`);
+    const key = m[1];
+    const rest = m[2].trim();
+    i += 1;
+    if (rest !== '') { obj[key] = rest === '[]' ? [] : rest === 'null' ? null : parseYamlScalar(rest); continue; }
+    const block = [];
+    while (i < lines.length && !top(lines[i])) { block.push(lines[i].replace(/^  /, '')); i += 1; }
+    if (!block.length) { obj[key] = null; continue; }
+    if (block.every((l) => l.trim().startsWith('- '))) {
+      obj[key] = block.map((l) => {
+        const item = l.trim().slice(2).trim();
+        return item.startsWith('{') ? parseFlowMap(item) : parseYamlScalar(item);
+      });
+    } else {
+      const map = {};
+      for (const l of block) {
+        const mm = /^([A-Za-z_][\w-]*):\s*(.*)$/.exec(l.trim());
+        if (!mm) throw new Error(`cannot read "${l.trim().slice(0, 50)}"`);
+        map[mm[1]] = mm[2] === '[]' ? [] : mm[2] === '' ? null : parseYamlScalar(mm[2]);
+      }
+      obj[key] = map;
+    }
+  }
+  return obj;
+}
+
+// ---------------------------------------------------------------- the answer key panel
+
+function showKeyErrors(e) {
+  const box = $('key-errors');
+  box.textContent = e.message || 'the key could not be saved';
+  const list = el('ul');
+  for (const p of e.problems ?? []) list.append(el('li', { text: p }));
+  if (list.childNodes.length) box.append(list);
+  box.hidden = false;
+}
+
+// The panel follows the scenario open in the editor - custom ones only (an
+// unsaved name or a repository scenario keeps it hidden).
+async function refreshKeyPanel() {
+  const panel = $('key-panel');
+  const name = EDITOR.name;
+  if (!name) { panel.hidden = true; return; }
+  try {
+    const k = await get(`/api/custom/${name}/expected`);
+    panel.hidden = false;
+    $('key-scenario-name').textContent = name;
+    $('key-status').textContent = k.exists ? 'key saved' : 'no key';
+    $('key-text').value = k.exists ? emitKey(k.expected) : '';
+    $('key-errors').hidden = true;
+  } catch {
+    panel.hidden = true;
+  }
+}
+
+async function keyDraft(observe) {
+  const name = EDITOR.name;
+  if (!name) return;
+  const btn = observe ? $('key-observe') : $('key-draft');
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  if (observe) btn.textContent = 'Observing ... (needs the stack running, a few minutes)';
+  try {
+    const d = await send('POST', `/api/custom/${name}/expected/draft`, { observe });
+    $('key-text').value = emitKey(d.expected);
+    $('key-status').textContent = 'draft (not saved)';
+    $('key-errors').hidden = true;
+    $('key-observe-hint').textContent =
+      'the draft could not know: conflicts, gaps, blocked cases, missing test ids and the Lead drafts - fill them in by hand' +
+      (observe ? '; the failure classes came from a live observation' : '; the failure classes need a live observation');
+  } catch (e) {
+    showKeyErrors(e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+}
+
+async function keySave() {
+  const name = EDITOR.name;
+  if (!name) return;
+  let parsed;
+  try {
+    parsed = parseKey($('key-text').value);
+  } catch (e) {
+    showKeyErrors(e);
+    return;
+  }
+  try {
+    await send('PUT', `/api/custom/${name}/expected`, { expected: parsed });
+    $('key-status').textContent = 'key saved';
+    $('key-errors').hidden = true;
+    await refreshAll();
+  } catch (e) {
+    showKeyErrors(e);
+  }
+}
+
+async function keyDelete() {
+  const name = EDITOR.name;
+  if (!name) return;
+  if (!window.confirm(`Delete the answer key of "${name}"?`)) return;
+  try {
+    await send('DELETE', `/api/custom/${name}/expected`);
+    $('key-text').value = '';
+    $('key-status').textContent = 'no key';
+    $('key-errors').hidden = true;
+    await refreshAll();
+  } catch (e) {
+    showKeyErrors(e);
+  }
+}
+
+// ---------------------------------------------------------------- the run panel
+
+let RUN_TIMER = null;
+let CURRENT_RUN_ID = null;
+
+function updateRunControls() {
+  const agents = $('run-team').value === 'agents';
+  $('run-runs').disabled = !agents;
+  $('run-cost-row').style.display = agents ? '' : 'none';
+  if (!agents) {
+    $('run-yes').checked = false;
+    $('run-runs').value = 'recorded';
+  }
+  $('run-start').disabled = !$('run-scenario').value || (agents && !$('run-yes').checked);
+}
+
+function refreshRunScenarios() {
+  const sel = $('run-scenario');
+  const prev = sel.value;
+  sel.textContent = '';
+  const withKey = SCENARIOS.filter((s) => s.hasKey);
+  for (const s of withKey) sel.append(el('option', { value: s.name, text: `${s.name}${s.custom ? ' (custom)' : ''}` }));
+  sel.value = withKey.some((s) => s.name === prev) ? prev : (withKey[0]?.name ?? '');
+  updateRunControls();
+}
+
+async function refreshRuns() {
+  const list = $('runs-list');
+  list.textContent = '';
+  let runs = [];
+  try {
+    runs = await get('/api/runs');
+  } catch {
+    return; // the runs folder does not exist yet
+  }
+  for (const r of runs) {
+    list.append(el('li', {},
+      el('button', {
+        'data-testid': `ui-runs-item-${r.id}`,
+        onclick: () => showRun(r.id, false),
+      },
+        el('div', { text: `${r.scenario} - ${r.team} - ${r.status}${r.score !== null && r.score !== undefined ? ` - score ${r.score} ${r.verdict}` : ''}` }),
+        el('div', { class: 'meta', text: `${r.id}   ${r.startedAt}` }),
+      ),
+    ));
+  }
+}
+
+function renderScore(card) {
+  const box = $('run-score');
+  box.textContent = '';
+  if (!card) {
+    box.append(el('p', { class: 'muted', text: '(no scorecard: the run did not finish)' }));
+    return;
+  }
+  const big = el('p', { class: 'big' });
+  big.append(`Score ${card.score} - `);
+  big.append(el('span', { class: String(card.verdict), text: String(card.verdict) }));
+  if (card.forbidden?.length) big.append(` - forbidden: ${card.forbidden.join('; ')}`);
+  box.append(big);
+  const table = el('table', {}, el('thead', {}, el('tr', {}, ...['Check', 'Got', 'Of', 'Ratio', 'Weight'].map((h) => el('th', { text: h })))));
+  const tbody = el('tbody');
+  for (const [k, c] of Object.entries(card.checks ?? {})) {
+    if (!c.applicable) continue;
+    tbody.append(el('tr', {},
+      el('td', { text: k }),
+      el('td', { text: String(c.got) }),
+      el('td', { text: String(c.of) }),
+      el('td', { text: String(c.ratio) }),
+      el('td', { text: String(c.weight) }),
+    ));
+  }
+  table.append(tbody);
+  box.append(table);
+}
+
+function beginPolling(id) {
+  stopPolling();
+  CURRENT_RUN_ID = id;
+  RUN_TIMER = setInterval(() => showRun(id, true), 1000);
+}
+function stopPolling() {
+  if (RUN_TIMER) { clearInterval(RUN_TIMER); RUN_TIMER = null; }
+}
+
+async function showRun(id, tail) {
+  let r;
+  try {
+    r = await get(`/api/run/${id}`);
+  } catch (e) {
+    if (tail) stopPolling();
+    showActionError(e);
+    return;
+  }
+  $('run-log').hidden = false;
+  $('run-log').textContent = r.log ?? '(no log yet)';
+  if (r.status === 'running') return;
+  if (tail) {
+    stopPolling();
+    CURRENT_RUN_ID = null;
+    $('run-stop').hidden = true;
+    updateRunControls();
+    await refreshAll(); // a run applies its scenario: the header follows it
+  }
+  renderScore(r.scorecard);
+}
+
+async function startRun() {
+  clearActionError();
+  const scenario = $('run-scenario').value;
+  if (!scenario) return;
+  const body = {
+    scenario,
+    team: $('run-team').value,
+    runs: $('run-runs').value,
+    yes: $('run-yes').checked,
+  };
+  try {
+    const r = await send('POST', '/api/run', body);
+    $('run-start').disabled = true;
+    $('run-stop').hidden = false;
+    $('run-log').hidden = false;
+    $('run-log').textContent = `run ${r.id} starting ...`;
+    $('run-score').textContent = '';
+    $('run-log').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    beginPolling(r.id);
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+async function stopRun() {
+  const id = CURRENT_RUN_ID;
+  if (!id) return;
+  try {
+    await send('POST', `/api/run/${id}/stop`, {});
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+
 // ---------------------------------------------------------------- wiring
 
 async function refreshAll() {
@@ -551,6 +896,9 @@ async function refreshAll() {
   $('stack-status').dataset.running = s.stack.running ? '1' : '';
   await refreshStack();
   await renderView();
+  refreshRunScenarios();
+  refreshRuns();
+  refreshKeyPanel();
 }
 
 function wire() {
@@ -594,6 +942,14 @@ function wire() {
   };
   $('save').onclick = () => save(false);
   $('save-apply').onclick = () => save(true);
+  $('key-draft').onclick = () => keyDraft(false);
+  $('key-observe').onclick = () => keyDraft(true);
+  $('key-save').onclick = keySave;
+  $('key-delete').onclick = keyDelete;
+  $('run-team').onchange = updateRunControls;
+  $('run-yes').onchange = updateRunControls;
+  $('run-start').onclick = startRun;
+  $('run-stop').onclick = stopRun;
 }
 
 wire();

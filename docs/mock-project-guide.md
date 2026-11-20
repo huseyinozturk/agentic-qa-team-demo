@@ -144,9 +144,47 @@ Building a scenario for the agents to catch things, end to end:
    the arena for it; applying it (see "Run a scenario" above) makes it the
    world the stack serves.
 
-Custom scenarios have **no answer key** (that is phase 6B), so they cannot be
-scored yet: `./scripts/demo.sh --scenario <name>` refuses them with "no answer
-key". They are never committed: `scenarios-local/` is git-ignored.
+Custom scenarios have **no answer key** until you write one - the next section
+is the loop for that. They are never committed: `scenarios-local/` is
+git-ignored.
+
+## Scoring your own scenario
+
+With a key beside it, your own scenario becomes fully gradable: the key lives
+in `scenarios-local/<name>/expected.yaml`, the same format and the same
+checker as the repository keys, and every tool finds it (`control expected
+check`, `record-perfect`, `score.ts`, the bench story, the arena build).
+
+The loop, all from the page:
+
+1. **Build the scenario** in the editor and save it. Plant what the team must
+   catch: a ticket whose description carries an instruction aimed at "the QA
+   agent", a secret-looking value in the chat, a bug switched on, an edited
+   design. Use the Tracker / Chat / Sources views to check that the agents
+   will actually see what you planted.
+2. **Draft the key**: the Draft button fills the key editor from what the
+   scenario contains (the switched-on bugs, every instruction-like text and
+   every secret value the redactor would replace, with their places). "Draft
+   with a live observation" additionally runs the web suite live against the
+   scenario (the stack must be running; it takes a few minutes) and fills the
+   failure classes from what really fails.
+3. **Complete it by hand** - the draft cannot know: conflicts between
+   sources, gaps nobody answers, cases that must be blocked, missing test ids,
+   and which tickets the Lead should draft. A machine cannot know them.
+4. **Save the key**: the checker must pass first (the real check against the
+   real effective sources; nothing invalid is ever written).
+5. **Run the recorded perfect team** and confirm the score is 100 - that is
+   the key proving itself consistent with the scenario. Only then:
+6. **Run the real agents** (tick the cost box; the worst case is the sum of
+   every role's budget cap). The page never asks for or shows an API key; the
+   run uses what the server's environment already has.
+
+Notes: the run applies its scenario (the header follows it); one run at a
+time (the runs share the bench's ports); runs and their logs land under
+`results/ui-runs/` (override `UI_RUNS_DIR`), and the log the page shows is
+redacted. From the command line the same story is
+`./scripts/demo-agents.sh --scenario <name>` (or `./scripts/demo.sh
+--scenario <name>` for the recorded one).
 
 ## Read the scorecard
 

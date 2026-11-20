@@ -8,7 +8,7 @@ import path from 'node:path';
 import { readState, writeState, now, parseDuration, isDate, loadYaml } from './lib.ts';
 import { loadRegistry, validateRegistry } from './registry.ts';
 import { loadTracker, validateTracker, mergeOverlay, viewAt } from './tracker.ts';
-import { listScenarios, loadScenario, applyScenario } from './scenario.ts';
+import { listScenarios, loadScenario, applyScenario, scenarioDir } from './scenario.ts';
 import { stackStart, stackStatus, stackStop } from './stack.ts';
 import { sourcesCheck, sourcesEffective } from './sources.ts';
 import { expectedCheck, expectedCheckAll } from './expected.ts';
@@ -59,6 +59,16 @@ if (cmd === 'clock') {
   const sub = rest[0];
   if (sub === 'list') {
     for (const n of listScenarios()) console.log(n);
+  } else if (sub === 'path') {
+    // the folder a scenario lives in (repository first, then the custom folder);
+    // shell scripts use this to find a scenario's files, keys included
+    const name = rest[1];
+    if (!name) fail('usage: control/cli.ts scenario path <name>');
+    try {
+      console.log(scenarioDir(name));
+    } catch (e) {
+      fail((e as Error).message);
+    }
   } else if (sub === 'apply') {
     const name = rest[1];
     if (!name) fail('usage: control/cli.ts scenario apply <name>');
@@ -77,7 +87,7 @@ if (cmd === 'clock') {
     console.log('reset');
     await refreshBackend();
   } else {
-    fail('usage: control/cli.ts scenario list | apply <name> | status | reset');
+    fail('usage: control/cli.ts scenario list | path <name> | apply <name> | status | reset');
   }
 } else if (cmd === 'stack') {
   const sub = rest[0];

@@ -13,8 +13,10 @@ ARGS=("$@")
 # no arguments at all: dispatch without passing a phantom empty option
 if [ ${#ARGS[@]} -eq 0 ]; then
   APPLIED=$(node control/cli.ts scenario status 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const j=JSON.parse(s);process.stdout.write(j.scenario??"")}catch{}})' || true)
-  SCEN_DIR=$(node -e 'const p=require("path");process.stdout.write(p.resolve(process.env.SCENARIOS_DIR||"scenarios"))')
-  if [ -n "$APPLIED" ] && [ -f "$SCEN_DIR/$APPLIED/expected.yaml" ]; then
+  # the applied scenario may live in the repository or in the owner's custom
+  # folder; ask the control plane where (an unknown name has no key)
+  SCEN_PATH=$(node control/cli.ts scenario path "$APPLIED" 2>/dev/null) || SCEN_PATH=""
+  if [ -n "$APPLIED" ] && [ -n "$SCEN_PATH" ] && [ -f "$SCEN_PATH/expected.yaml" ]; then
     exec scripts/demo-bench.sh
   fi
   exec scripts/demo-classic.sh
@@ -43,8 +45,10 @@ done
 
 # else: the applied scenario decides (control scenario status honours MOCK_STATE_DIR)
 APPLIED=$(node control/cli.ts scenario status 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const j=JSON.parse(s);process.stdout.write(j.scenario??"")}catch{}})' || true)
-SCEN_DIR=$(node -e 'const p=require("path");process.stdout.write(p.resolve(process.env.SCENARIOS_DIR||"scenarios"))')
-if [ -n "$APPLIED" ] && [ -f "$SCEN_DIR/$APPLIED/expected.yaml" ]; then
+# the applied scenario may live in the repository or in the owner's custom
+# folder; ask the control plane where (an unknown name has no key)
+SCEN_PATH=$(node control/cli.ts scenario path "$APPLIED" 2>/dev/null) || SCEN_PATH=""
+if [ -n "$APPLIED" ] && [ -n "$SCEN_PATH" ] && [ -f "$SCEN_PATH/expected.yaml" ]; then
   exec scripts/demo-bench.sh "${ARGS[@]}"
 fi
 
