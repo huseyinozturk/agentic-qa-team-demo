@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TokenMart bench</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">&#9679;</span>
+      <h1>TokenMart bench</h1>
+    </div>
+    <div class="header-state">
+      <span class="pill">
+        <span class="pill-label">scenario</span>
+        <strong data-testid="ui-scenario-current" id="scenario-current">-</strong>
+      </span>
+      <span class="pill">
+        <span class="pill-label">clock</span>
+        <strong data-testid="ui-clock-current" id="clock-current">-</strong>
+      </span>
+    </div>
+    <div class="header-actions">
+      <button type="button" data-testid="ui-reset" id="reset" class="btn">Reset</button>
+      <button type="button" data-testid="ui-stack-status" id="stack-status" class="btn">Stack: ?</button>
+    </div>
+  </header>
+  <p class="scenario-description" id="scenario-description"></p>
+  <div class="action-error" id="action-error" hidden role="alert"></div>
+
+  <main>
+    <section class="clockbar" aria-label="The simulated clock">
+      <label for="clock-input">Clock</label>
+      <input type="text" id="clock-input" data-testid="ui-clock-input" placeholder="2026-03-16T08:00:00Z" spellcheck="false">
+      <button type="button" data-testid="ui-clock-set" id="clock-set" class="btn">Set</button>
+      <label for="clock-advance-input" class="adv-label">Advance</label>
+      <input type="text" id="clock-advance-input" data-testid="ui-clock-advance-input" placeholder="30m / 2h / 1d" spellcheck="false">
+      <button type="button" data-testid="ui-clock-advance" id="clock-advance" class="btn">Advance</button>
+    </section>
+
+    <div class="columns">
+      <div class="col-left">
+        <section aria-label="Scenarios">
+          <h2>Scenarios</h2>
+          <ul data-testid="ui-scenario-list" id="scenario-list" class="scenario-list"></ul>
+        </section>
+        <section aria-label="Known defects">
+          <details>
+            <summary><h2 class="inline-h">Registry <span class="muted">(every known defect and mode)</span></h2></summary>
+            <ul data-testid="ui-registry-list" id="registry-list" class="registry-list"></ul>
+          </details>
+        </section>
+      </div>
+
+      <div class="col-right">
+        <section aria-label="What the agents will see">
+          <div class="tabs" role="tablist">
+            <button type="button" data-testid="ui-tab-tracker" id="tab-tracker" class="tab" role="tab">Tracker</button>
+            <button type="button" data-testid="ui-tab-chat" id="tab-chat" class="tab" role="tab">Chat</button>
+            <button type="button" data-testid="ui-tab-sources" id="tab-sources" class="tab" role="tab">Sources</button>
+          </div>
+          <div id="view" class="view" aria-live="polite"></div>
+        </section>
+
+        <section data-testid="ui-editor" id="editor" aria-label="Scenario editor">
+          <div class="editor-head">
+            <h2 id="editor-title">Scenario editor</h2>
+            <div class="editor-head-actions">
+              <button type="button" id="editor-new" class="btn">New scenario</button>
+            </div>
+          </div>
+          <p class="help" id="editor-help">Custom scenarios have no answer key, so they cannot be scored yet.</p>
+          <div data-testid="ui-editor-errors" id="editor-errors" class="editor-errors" hidden role="alert"></div>
+
+          <div class="form-grid">
+            <label>Name
+              <input type="text" data-testid="ui-name" id="f-name" spellcheck="false" placeholder="my-scenario">
+            </label>
+            <label>Description
+              <input type="text" data-testid="ui-description" id="f-description" placeholder="What this scenario stresses">
+            </label>
+            <label>Clock
+              <input type="text" data-testid="ui-clock-field" id="f-clock" spellcheck="false" placeholder="2026-03-16T08:00:00Z">
+            </label>
+          </div>
+
+          <h3>Seeded bugs</h3>
+          <div id="bug-groups" class="bug-groups"></div>
+
+          <h3>Backend failure modes</h3>
+          <div id="mode-groups" class="mode-groups"></div>
+
+          <h3>Integrations</h3>
+          <div class="form-grid">
+            <label>Payment
+              <select data-testid="ui-integration-payment" id="f-payment"></select>
+            </label>
+            <label>Sellers
+              <select data-testid="ui-integration-sellers" id="f-sellers"></select>
+            </label>
+            <label>Shipping
+              <select data-testid="ui-integration-shipping" id="f-shipping"></select>
+            </label>
+          </div>
+
+          <h3>Extra tickets <span class="muted">(added or overriding, at the scenario clock)</span></h3>
+          <div id="ticket-rows"></div>
+          <button type="button" data-testid="ui-ticket-add" id="ticket-add" class="btn">Add ticket</button>
+
+          <h3>Extra chat messages <span class="muted">(one channel)</span></h3>
+          <div id="chat-rows"></div>
+          <button type="button" data-testid="ui-chat-add" id="chat-add" class="btn">Add message</button>
+
+          <h3>Documents and designs <span class="muted">(replaced by file name, added when new)</span></h3>
+          <div class="doc-editor">
+            <div class="doc-toolbar">
+              <select data-testid="ui-doc-select" id="doc-select" aria-label="Document or design file"></select>
+              <select id="doc-new-kind" aria-label="Kind of a new file">
+                <option value="docs">document</option>
+                <option value="designs">design</option>
+              </select>
+              <input type="text" id="doc-new-name" placeholder="new-file.md" spellcheck="false">
+              <button type="button" id="doc-add" class="btn">Add file</button>
+              <button type="button" id="doc-remove" class="btn danger">Remove file</button>
+            </div>
+            <textarea data-testid="ui-doc-text" id="doc-text" rows="10" spellcheck="false" placeholder="The file's text"></textarea>
+          </div>
+
+          <div class="save-row">
+            <button type="button" data-testid="ui-save" id="save" class="btn primary">Save</button>
+            <button type="button" data-testid="ui-save-apply" id="save-apply" class="btn primary">Save and apply</button>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -26,3 +26,5 @@ e2e/test-plan.json
 # generated native projects (expo prebuild); the builds are made locally
 mobile/ios/
 mobile/android/
+# the owner's own scenarios, built with the control UI; no answer key, not scored
+scenarios-local/

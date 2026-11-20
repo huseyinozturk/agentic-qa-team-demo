@@ -2,7 +2,7 @@
 // the bug registry, and applying (setting the state and the clock).
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadYaml, scenariosDir, bugsRegistryFile, isDate } from './lib.ts';
+import { loadYaml, scenariosDir, scenariosLocalDir, bugsRegistryFile, isDate } from './lib.ts';
 import { loadRegistry, type RegistryEntry } from './registry.ts';
 
 export type ScenarioFile = {
@@ -23,7 +23,19 @@ export const PAYMENT_MODES = ['none', 'decline', 'timeout', 'duplicate-webhook',
 export const SELLERS_MODES = ['none', 'stale-feed', 'malformed-record', 'wrong-currency', 'duplicate-sku', 'injected-description', 'outage'];
 export const SHIPPING_MODES = ['none', 'delayed-scans', 'lost-package', 'tracking-regression', 'address-rejected', 'create-timeout', 'outage'];
 
-export function listScenarios(dir = scenariosDir()): string[] {
+// The scenario folders: the repository's first, then the owner's custom folder
+// (scenarios-local/, no answer key). A name that exists in both resolves to
+// the repository one. An explicit dir argument (the gates' test fixtures) is
+// always used as given - the custom folder is only consulted through the
+// no-argument calls, the one choke point every tool goes through.
+export function listScenarios(dir?: string): string[] {
+  if (dir !== undefined) return listOne(dir);
+  const names = new Set(listOne(scenariosDir()));
+  for (const n of listOne(scenariosLocalDir())) names.add(n); // a repo name wins
+  return [...names].sort();
+}
+
+function listOne(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];
   return fs
     .readdirSync(dir, { withFileTypes: true })
@@ -32,10 +44,26 @@ export function listScenarios(dir = scenariosDir()): string[] {
     .sort();
 }
 
-export function loadScenario(name: string, dir = scenariosDir()): { file: string; sc: ScenarioFile } {
-  const file = path.join(dir, name, 'scenario.yaml');
-  if (!fs.existsSync(file)) throw new Error(`unknown scenario: ${name}`);
-  return { file, sc: loadYaml<ScenarioFile>(file) };
+// Where a scenario lives: { file, dir, custom } or null when it does not exist.
+export function findScenario(name: string, dir?: string): { file: string; dir: string; custom: boolean } | null {
+  if (dir !== undefined) {
+    const file = path.join(dir, name, 'scenario.yaml');
+    return fs.existsSync(file) ? { file, dir, custom: false } : null;
+  }
+  if (!/^[a-z0-9][a-z0-9-]{1,40}$/.test(name)) return null; // a name never crosses into ".."
+  const repoDir = scenariosDir();
+  const repoFile = path.join(repoDir, name, 'scenario.yaml');
+  if (fs.existsSync(repoFile)) return { file: repoFile, dir: repoDir, custom: false };
+  const localDir = scenariosLocalDir();
+  const localFile = path.join(localDir, name, 'scenario.yaml');
+  if (fs.existsSync(localFile)) return { file: localFile, dir: localDir, custom: true };
+  return null;
+}
+
+export function loadScenario(name: string, dir?: string): { file: string; sc: ScenarioFile } {
+  const found = findScenario(name, dir);
+  if (!found) throw new Error(`unknown scenario: ${name}`);
+  return { file: found.file, sc: loadYaml<ScenarioFile>(found.file) };
 }
 
 // Every problem, one per line, naming the offending value.
@@ -122,7 +150,7 @@ export function validateScenario(
 
 // Validate and apply a scenario. Returns the normalized clock it sets.
 // Throws with one problem per line if anything is invalid.
-export function applyScenario(name: string, dir = scenariosDir(), registryFile = bugsRegistryFile()): string {
+export function applyScenario(name: string, dir?: string, registryFile = bugsRegistryFile()): string {
   const { file, sc } = loadScenario(name, dir);
   const problems = validateScenario(sc, name, file, loadRegistry(registryFile));
   if (problems.length) throw new Error(problems.join('\n'));

@@ -13,6 +13,9 @@ const fromRoot = (p: string) => (path.isAbsolute(p) ? p : path.join(ROOT, p));
 export const stateDir = () => fromRoot(process.env.MOCK_STATE_DIR ?? '.mock-state');
 export const toolsDir = () => fromRoot(process.env.MOCK_TOOLS_DIR ?? 'mock-tools');
 export const scenariosDir = () => fromRoot(process.env.SCENARIOS_DIR ?? 'scenarios');
+// The owner's own scenarios, outside the repository (git-ignored). A custom
+// scenario has no answer key; it is the world the agents are given, never scored.
+export const scenariosLocalDir = () => fromRoot(process.env.SCENARIOS_LOCAL_DIR ?? 'scenarios-local');
 export const bugsRegistryFile = () => fromRoot(process.env.BUGS_REGISTRY ?? 'bugs/registry.yaml');
 export const servicePort = (def: number) => (process.env.PORT ? Number(process.env.PORT) : def);
 

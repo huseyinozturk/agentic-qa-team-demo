@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ROOT, toolsDir, scenariosDir } from './lib.ts';
-import { loadScenario, validateScenario } from './scenario.ts';
+import { loadScenario, validateScenario, findScenario } from './scenario.ts';
 import { loadRegistry } from './registry.ts';
 
 const fromRoot = (p: string) => (path.isAbsolute(p) ? p : path.join(ROOT, p));
@@ -147,9 +147,12 @@ export type EffectiveFile = { path: string; origin: 'base' | 'overlay-replaced' 
 // files after validation passed.
 
 export function sourcesEffective(scenarioName: string, outDir: string, scenariosDirOverride?: string, toolsDirOverride?: string): { problems: string[] } {  const base = toolsDirOverride ? fromRoot(toolsDirOverride) : toolsDir();
-  const scenDir = scenariosDirOverride ? fromRoot(scenariosDirOverride) : scenariosDir();
-  if (!fs.existsSync(path.join(scenDir, scenarioName, 'scenario.yaml'))) return { problems: [`unknown scenario: ${scenarioName}`] };
-  const { file, sc } = loadScenario(scenarioName, scenDir);
+  // an explicit dir (the gates' fixtures) is used as given; without one the
+  // scenario resolves through the one choke point (repository first, then the
+  // owner's custom folder)
+  const found = findScenario(scenarioName, scenariosDirOverride ? fromRoot(scenariosDirOverride) : undefined);
+  if (!found) return { problems: [`unknown scenario: ${scenarioName}`] };
+  const { file, sc } = loadScenario(scenarioName, found.dir);
   const problems: string[] = validateScenario(sc, scenarioName, file, loadRegistry());
 
   // gather the overlay entries (the structural rules were already checked by
