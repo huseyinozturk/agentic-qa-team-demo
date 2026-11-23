@@ -13,6 +13,7 @@ import path from 'node:path';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
+import { actAndWaitForRerender, responseFor } from './browser-wait.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -88,6 +89,11 @@ test('the strategy panel: accept the proposal, then edit a type and save', async
   await page.locator('[data-testid="ui-ws-strategy"]').waitFor({ timeout: 30_000 });
 
   // the proposed state and the groups with one checkbox per type
+  await page.waitForFunction(
+    () => (document.querySelector('[data-testid="ui-ws-strategy-state"]')?.textContent ?? '') === 'proposed',
+    undefined,
+    { timeout: 30_000 },
+  );
   assert.equal((await page.locator('[data-testid="ui-ws-strategy-state"]').textContent()) ?? '', 'proposed');
   const sentence = (await page.locator('[data-testid="ui-ws-strategy"]').textContent()) ?? '';
   assert.match(sentence, /analyst cannot start/i, 'the panel says the analyst cannot start yet');
@@ -99,19 +105,51 @@ test('the strategy panel: accept the proposal, then edit a type and save', async
   }
   assert.equal(await page.locator('[data-testid="ui-ws-strategy-accept"]').isDisabled(), false);
 
-  // accept as proposed
-  await page.locator('[data-testid="ui-ws-strategy-accept"]').click();
-  await page.waitForFunction(() => (document.querySelector('[data-testid="ui-ws-strategy-state"]')?.textContent ?? '') === 'accepted', undefined, { timeout: 30_000 });
+  // accept as proposed: wait for the PUT and for the panel's own re-render (the
+  // old group row is detached and a fresh one appears) before touching the
+  // checkboxes, so a late re-render can never reset the edit
+  const acceptedResp = responseFor(page, 'PUT', '/api/workspace/strategy');
+  await actAndWaitForRerender(page, '[data-testid="ui-ws-strategy-group-sign-in"]', () =>
+    page.locator('[data-testid="ui-ws-strategy-accept"]').click(),
+  );
+  assert.equal((await acceptedResp).status(), 200, 'the accept answered');
+  // the state label is updated in the same panel but can be observed a tick after
+  // the group row: poll for it instead of reading it once
+  await page.waitForFunction(
+    () => (document.querySelector('[data-testid="ui-ws-strategy-state"]')?.textContent ?? '') === 'accepted',
+    undefined,
+    { timeout: 30_000 },
+  );
+  assert.equal((await page.locator('[data-testid="ui-ws-strategy-state"]').textContent()) ?? '', 'accepted');
   const decisionFile = path.join(WS_DIR, 'docs/qa-team/lead/strategy-decision.json');
   const accepted = JSON.parse(fs.readFileSync(decisionFile, 'utf8'));
   assert.equal(accepted.status, 'accepted');
   assert.deepEqual(accepted.groups, proposal.groups);
   assert.equal(fs.readFileSync(proposalFile, 'utf8'), proposalText, 'the lead proposal is never changed');
+  // the fresh panel shows the accepted types (polled, then asserted)
+  await page.waitForFunction(
+    () => {
+      const checked = (t: string) => (document.querySelector(`[data-testid="ui-ws-strategy-type-sign-in-${t}"]`) as HTMLInputElement | null)?.checked;
+      return checked('smoke') === true && checked('api') === true && checked('regression') === false;
+    },
+    undefined,
+    { timeout: 30_000 },
+  );
+  assert.equal(await page.locator('[data-testid="ui-ws-strategy-type-sign-in-smoke"]').isChecked(), true);
+  assert.equal(await page.locator('[data-testid="ui-ws-strategy-type-sign-in-api"]').isChecked(), true);
+  assert.equal(await page.locator('[data-testid="ui-ws-strategy-type-sign-in-regression"]').isChecked(), false);
 
-  // edit: drop api, add regression on the first group, then save
+  // edit: drop api, add regression on the first group, then save; wait for the
+  // save request and the re-render it causes before reading the decision file
   await page.locator('[data-testid="ui-ws-strategy-type-sign-in-api"]').uncheck();
   await page.locator('[data-testid="ui-ws-strategy-type-sign-in-regression"]').check();
-  await page.locator('[data-testid="ui-ws-strategy-save"]').click();
+  const savedResp = responseFor(page, 'PUT', '/api/workspace/strategy');
+  await actAndWaitForRerender(page, '[data-testid="ui-ws-strategy-group-sign-in"]', () =>
+    page.locator('[data-testid="ui-ws-strategy-save"]').click(),
+  );
+  const saved = await savedResp;
+  assert.equal(saved.status(), 200, 'the save answered');
+  assert.deepEqual((saved.request().postDataJSON() as { groups: { test_types: string[] }[] }).groups[0].test_types.sort(), ['regression', 'smoke']);
   await page.waitForFunction(() => (document.querySelector('[data-testid="ui-ws-strategy-state"]')?.textContent ?? '') === 'edited', undefined, { timeout: 30_000 });
   const edited = JSON.parse(fs.readFileSync(decisionFile, 'utf8'));
   assert.equal(edited.status, 'edited');
@@ -119,7 +157,12 @@ test('the strategy panel: accept the proposal, then edit a type and save', async
   assert.deepEqual(edited.groups[1].test_types, ['regression'], 'the second group is untouched');
   assert.equal(fs.readFileSync(proposalFile, 'utf8'), proposalText);
 
-  // the strategy brief is in the panel
+  // the strategy brief is in the panel (polled, then asserted, after the re-render)
+  await page.waitForFunction(
+    () => ((document.querySelector('[data-testid="ui-ws-brief-qa-lead-strategy"]') as HTMLTextAreaElement | null)?.value ?? '').includes('test types'),
+    undefined,
+    { timeout: 30_000 },
+  );
   assert.ok(((await page.locator('[data-testid="ui-ws-brief-qa-lead-strategy"]').inputValue()) ?? '').includes('test types'));
   assert.deepEqual(errors, [], `the page threw: ${errors.join('\n')}`);
 });

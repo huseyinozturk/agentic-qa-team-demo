@@ -12,6 +12,7 @@ import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
+import { actAndWaitForRerender, responseFor } from './browser-wait.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -100,16 +101,21 @@ test('the Workspace tab: create, edit a brief, run a role, see its cost', async 
     assert.ok(((await page.locator(`[data-testid="ui-ws-model-${role}"]`).inputValue()) ?? '').length > 0, `${role} model shown`);
   }
 
-  // edit the watcher brief and save it
-  const brief = page.locator('[data-testid="ui-ws-brief-watcher"]');
-  await brief.fill('My own brief for the watcher: read inputs/watch and report.');
-  await page.locator('[data-testid="ui-ws-brief-save-watcher"]').click();
+  // edit the watcher brief and save it: wait for the PUT and the re-render it
+  // causes (the old textarea is detached and a fresh one shows the stored text),
+  // not for an unrelated element that can already be non-empty
+  await page.locator('[data-testid="ui-ws-brief-watcher"]').fill('My own brief for the watcher: read inputs/watch and report.');
+  const saved = responseFor(page, 'PUT', '/api/workspace/brief/watcher');
+  await actAndWaitForRerender(page, '[data-testid="ui-ws-brief-watcher"]', () =>
+    page.locator('[data-testid="ui-ws-brief-save-watcher"]').click(),
+  );
+  assert.equal((await saved).status(), 200, 'the brief save answered');
   await page.waitForFunction(
-    () => (document.querySelector('[data-testid="ui-ws-output-watcher"]')?.textContent ?? '') !== '' || (document.querySelector('[data-testid="ui-ws-brief-watcher"]') as HTMLTextAreaElement | null)?.value.startsWith('My own brief'),
+    () => ((document.querySelector('[data-testid="ui-ws-brief-watcher"]') as HTMLTextAreaElement | null)?.value ?? '').startsWith('My own brief for the watcher'),
     undefined,
     { timeout: 30_000 },
   );
-  assert.match(await brief.inputValue(), /^My own brief for the watcher/);
+  assert.match(await page.locator('[data-testid="ui-ws-brief-watcher"]').inputValue(), /^My own brief for the watcher/);
 
   // run the role: the stop button appears, then the cost line with the numbers
   await page.locator('[data-testid="ui-ws-run-watcher"]').click();
