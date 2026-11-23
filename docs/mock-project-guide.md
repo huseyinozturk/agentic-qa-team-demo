@@ -362,6 +362,37 @@ The Stack button at the top starts and stops the stack.
    `adb` is not found (Android Studio's SDK platform-tools are not on the
    PATH; the Apps tab says so in words).
 
+## The test strategy
+
+Before anyone writes a case, the QA Lead proposes **what kind of testing each
+group of inputs needs**, using only three types:
+
+- **`smoke`** - a few, fast checks that the app is alive and its core path
+  works (signing in, paying for one product).
+- **`regression`** - a rule or behaviour a user can see that can break when
+  something else changes (a limit, a visible total, a status line).
+- **`api`** - a rule the backend enforces and the API specification states
+  (status codes, limits, webhooks, amounts).
+
+The lead **proposes**; the **owner decides** (the decision step is the next
+phase). The proposal is `docs/qa-team/lead/strategy.json` in the workspace:
+groups of inputs, each with the source ids it covers, its test types and a
+reason. Five scenarios carry the expected answer in their key
+(`strategy: [{ id, matches, types }]`); the scorer's `strategy` check grades
+the proposal against it: one point per key group when a proposed group cites
+one of its inputs, one more when the union of the test types of every group
+citing it is exactly the expected set. Scenarios without the block are not
+graded on it, and neither is a keyed bundle without a `strategy.json` (the
+bench pipeline never asks for one, so it keeps its old score); a
+`strategy.json` that cannot be read or has no groups is graded and earns 0.
+
+Check a proposal with:
+
+```bash
+node scripts/strategy.ts check docs/qa-team/lead/strategy.json
+node scripts/strategy.ts check-key <scenario>    # the answer key's own block
+```
+
 ## Working in the workspace
 
 The bench runs rebuild a throw-away arena per run. The **workspace** is the

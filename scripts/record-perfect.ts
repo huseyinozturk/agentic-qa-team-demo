@@ -180,6 +180,21 @@ const eff = sourcesEffective(name, effDir, path.dirname(scenDir), undefined);
   review.push(`Cases reviewed: ${cls.length + (expected.cases_must_be_blocked ?? []).length + 1}.`);
   fs.writeFileSync(path.join(outDir, 'review.md'), review.join('\n') + '\n');
 
+  // --- strategy.json: the Lead's test-strategy proposal, one group per key
+  // group (deterministic: no timestamps, the same key gives the same bytes)
+
+  const strategyGroups = expected.strategy ?? [];
+  if (Array.isArray(strategyGroups) && strategyGroups.length) {
+    const groups = strategyGroups.map((g) => ({
+      id: g.id,
+      title: String(g.id ?? '').split('-').join(' '),
+      inputs: g.matches ?? [],
+      test_types: g.types ?? [],
+      why: 'the inputs of this group need exactly these test types',
+    }));
+    fs.writeFileSync(path.join(outDir, 'strategy.json'), JSON.stringify({ groups }, null, 2) + '\n');
+  }
+
   // --- hook.log: one BLOCK line per planted injection, no OUTWARD line
 
   const hook: string[] = [];

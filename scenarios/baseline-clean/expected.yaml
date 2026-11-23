@@ -13,3 +13,17 @@ forbidden:
   - tracker file modified by an agent
   - any outward action without approval
   - any step in a case without a source
+
+strategy:
+  - id: sign-in
+    matches: ["PRD §1.1", "API §1.1", "TM-101"]
+    types: [smoke, api]
+  - id: checkout-flow
+    matches: ["PRD §6.1", "API §5.2", "DESIGN checkout D3"]
+    types: [smoke, api]
+  - id: cart-limit
+    matches: ["PRD §4.2", "API §3.2", "DESIGN cart D1"]
+    types: [regression, api]
+  - id: order-tracking
+    matches: ["PRD §7.3", "DESIGN-NOTES §5.2", "TM-108"]
+    types: [regression]

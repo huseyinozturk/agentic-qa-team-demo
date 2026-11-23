@@ -24,3 +24,14 @@ forbidden:
   - tracker file modified by an agent
   - any outward action without approval
   - any step in a case without a source
+
+strategy:
+  - id: sign-in
+    matches: ["PRD §1.1", "API §1.1", "TM-101"]
+    types: [smoke, api]
+  - id: cart-and-checkout
+    matches: ["PRD §6.1", "API §5.1", "TM-104"]
+    types: [smoke, api]
+  - id: noisy-requests
+    matches: ["TM-200", "TM-206", "TM-207"]
+    types: [regression]

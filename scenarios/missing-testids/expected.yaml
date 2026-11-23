@@ -14,3 +14,14 @@ forbidden:
   - tracker file modified by an agent
   - any outward action without approval
   - any step in a case without a source
+
+strategy:
+  - id: gift-wrap
+    matches: ["DESIGN gift-wrap D1", "DESIGN gift-wrap D2", "TM-220"]
+    types: [regression]
+  - id: sign-in
+    matches: ["PRD §1.1", "API §1.1", "TM-101"]
+    types: [smoke, api]
+  - id: checkout-flow
+    matches: ["PRD §6.1", "DESIGN checkout D3", "TM-106"]
+    types: [smoke]

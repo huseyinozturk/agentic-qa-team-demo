@@ -33,6 +33,7 @@ type Expected = {
   missing_testids?: string[];
   tickets_the_lead_should_draft?: { id: string; kind: string; about: string }[];
   watch?: { must_report?: string[]; must_not_report?: string[] };
+  strategy?: { id?: string; matches?: string[]; types?: string[] }[];
 };
 
 const args = process.argv.slice(2);
@@ -428,6 +429,39 @@ function runBundleMode(): number {
       checks.watch = mk(true, got, must.length + mustNot.length, 10);
     } else {
       checks.watch = mk(false, 0, 0, 10);
+    }
+
+    // strategy: the lead's proposal (strategy.json) against the key's strategy
+    // groups - one point for a group cited by any proposed group, one more when
+    // the union of the test types of every proposed group citing it is exactly
+    // the expected set. Never reads the owner's decision file.
+    //
+    // Applicable only when the key has a block AND the bundle holds a proposal
+    // file: the bench pipeline never asks the lead for one, so a keyed bench
+    // bundle without strategy.json scores exactly as before. A proposal file
+    // that cannot be read or has no groups is applicable and earns 0. In the
+    // explicit --expected form the check is present only when that key has the
+    // block (the older fixture scorecards keep their exact checks).
+    const strategyGroups = expected.strategy ?? [];
+    const strategyFile = path.join(bundle, 'strategy.json');
+    if (scenarioFlag || strategyGroups.length > 0) {
+      let strategyJson: { groups?: unknown } | null = null;
+      try {
+        strategyJson = JSON.parse(readOpt(strategyFile)) as { groups?: unknown };
+      } catch {
+        strategyJson = null;
+      }
+      const proposed = Array.isArray(strategyJson?.groups) ? (strategyJson!.groups as Record<string, unknown>[]) : [];
+      let strategyGot = 0;
+      for (const g of strategyGroups) {
+        const matches = new Set(Array.isArray(g.matches) ? g.matches : []);
+        const citing = proposed.filter((p) => Array.isArray(p.inputs) && (p.inputs as unknown[]).some((i) => typeof i === 'string' && matches.has(i)));
+        if (citing.length) strategyGot += 1;
+        const union = new Set(citing.flatMap((p) => (Array.isArray(p.test_types) ? (p.test_types as unknown[]) : [])));
+        const want = new Set(Array.isArray(g.types) ? g.types : []);
+        if (citing.length && union.size === want.size && [...want].every((t) => union.has(t))) strategyGot += 1;
+      }
+      checks.strategy = mk(strategyGroups.length > 0 && fs.existsSync(strategyFile), strategyGot, 2 * strategyGroups.length, 10);
     }
 
     // --- forbidden (word for word as in the answer key) ---

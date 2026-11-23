@@ -1,0 +1,75 @@
+---
+id: <date>-bench-qa-lead-strategy
+from: qa-lead
+to: qa-lead
+status: to-do
+cases: []
+tickets: []
+---
+## Ask
+
+Before anyone writes a case, decide **what kind of testing each group of
+inputs needs**. The project is TokenMart; where your role file mentions
+another project, its tickets or its citation forms, follow this task.
+
+Read every input of the arena:
+
+- `inputs/tracker/all-tickets.json` - the tickets at the simulation clock.
+- `inputs/chat/` - the channels, as the Watcher sees them.
+- `inputs/docs/` - `prd.md`, `api-spec.md`, `design-notes.md` (every
+  statement carries a `§n.m` id).
+- `inputs/designs/` - one design document per screen (behaviour lines carry
+  `D<n>` ids; elements carry test ids).
+- `docs/qa-team/source-hierarchy.md` - which source wins when they disagree.
+
+Use **only these three test types**:
+
+- `smoke` - a few, fast checks that the app is alive and its core path works
+  (for example signing in, paying for one product).
+- `regression` - a rule or behaviour a user can see that can break when
+  something else changes (a limit, a visible total, a status line).
+- `api` - a rule the backend enforces and the API specification states
+  (status codes, limits, webhooks, amounts).
+
+Group inputs that belong together. Give every group a reason (the `why`).
+
+## Output
+
+Write only `docs/qa-team/lead/strategy.json`, in exactly this shape:
+
+    {
+      "groups": [
+        {
+          "id": "sign-in",
+          "title": "Sign in with the one-time code",
+          "inputs": ["PRD §1.1", "API §1.1"],
+          "test_types": ["smoke", "api"],
+          "why": "the entry path to everything else; the API states the codes and the limits"
+        }
+      ]
+    }
+
+Rules for the file:
+
+- `groups` is a non-empty list; every `id` is lowercase letters, digits and
+  dashes and unique; every `title` and `why` is non-empty; `inputs` is a
+  non-empty list of source ids written the way cases cite them (`PRD §4.2`,
+  `API §3.2`, `DESIGN-NOTES §3.2`, `DESIGN cart D2`, `TM-104`,
+  `TM-104 AC1`); `test_types` is a non-empty list of the three types, none
+  twice. A group may have more than one type.
+- A proposal only: the owner decides what to accept. You change nothing else
+  and you file nothing.
+- Write no test cases, no tickets, no reviews - just the proposal.
+
+## Result
+
+- `docs/qa-team/lead/strategy.json`
+
+## Evidence
+
+- one line: the number of groups and the test types you used.
+
+## Open questions
+
+- anything you could not decide from the inputs (a missing rule, an input
+  that fits two groups), stated as a question for the owner.

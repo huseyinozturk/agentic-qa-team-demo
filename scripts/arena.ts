@@ -320,6 +320,8 @@ function collect(arenaDir: string, name: string, outDir: string): number {
   if (reviewFiles.length) fs.writeFileSync(path.join(bundle, 'review.md'), concatMd(reviewFiles));
 
   copyIn(path.join('docs', 'qa-team', 'lead', 'tickets-to-file.json'), 'tickets-to-file.json');
+  copyIn(path.join('docs', 'qa-team', 'lead', 'strategy.json'), 'strategy.json');
+  copyIn(path.join('docs', 'qa-team', 'lead', 'strategy-decision.json'), 'strategy-decision.json');
   copyIn(path.join('results', 'hook.log'), 'hook.log');
   copyIn(path.join('docs', 'qa-team', 'cost.tsv'), 'cost.tsv');
 

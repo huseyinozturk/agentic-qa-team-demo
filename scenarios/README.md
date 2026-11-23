@@ -94,6 +94,28 @@ the redactor. The checker re-derives every citation, every verbatim text and
 every visibility claim from the effective sources, tracker and chat of the
 scenario.
 
+### The optional `strategy` block (phase 7B-1)
+
+A key may state the test strategy the lead should propose (`smoke`,
+`regression`, `api`):
+
+```yaml
+strategy:
+  - id: sign-in
+    matches: ["PRD §1.1", "API §1.1"]   # a proposed group covers it when it cites any of these
+    types: [smoke, api]                 # exactly this set
+```
+
+One group per input group the owner expects; every `matches` item must exist
+in the scenario's effective sources and tracker (`node scripts/strategy.ts
+check-key <scenario>` checks that). Five scenarios carry the block
+(`baseline-clean`, `conflicting-specs`, `noisy-tickets`, `missing-testids`,
+`sprint-boundary`); a key without it is not graded on the strategy. A keyed
+scenario's bundle is graded only when it holds a `strategy.json`: the bench
+pipeline never asks the lead for one, so a bench bundle without the file
+scores exactly as before. A `strategy.json` that cannot be read or has no
+groups is applicable and earns 0.
+
 ## Scoring (phase 4C)
 
 A run is scored by comparing what the team produced against the scenario's
