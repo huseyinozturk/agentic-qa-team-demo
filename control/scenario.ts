@@ -11,7 +11,7 @@ export type ScenarioFile = {
   clock?: string;
   backend?: { modes?: string[]; bugs?: string[] };
   integrations?: { payment?: { mode?: string }; sellers?: { mode?: string }; shipping?: { mode?: string }; [key: string]: unknown };
-  surfaces?: Record<string, { bugs?: string[] }>;
+  surfaces?: Record<string, { bugs?: string[]; changes?: string[] }>;
   tracker?: string;
   chat?: string;
   designs?: string;
@@ -101,6 +101,13 @@ export function validateScenario(
     const e = byId.get(id);
     if (!e) problems.push(`unknown bug id: ${id}`);
     else if (e.kind !== 'bug') problems.push(`not a bug: ${id}`);
+  }
+  // a change is switched on in the same surfaces lists, under changes
+  const surfaceChanges = Object.values(sc.surfaces ?? {}).flatMap((s) => s?.changes ?? []);
+  for (const id of surfaceChanges) {
+    const e = byId.get(id);
+    if (!e) problems.push(`unknown change id: ${id}`);
+    else if (e.kind !== 'change') problems.push(`not a change: ${id}`);
   }
   const paymentMode = sc.integrations?.payment?.mode;
   if (paymentMode !== undefined && !PAYMENT_MODES.includes(paymentMode))

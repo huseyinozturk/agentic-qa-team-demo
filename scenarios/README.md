@@ -32,12 +32,13 @@ node control/cli.ts sources effective <scenario> --out <dir>
 
 See `mock-tools/README.md` for the design file shape and the citation ids.
 
-## The eight scenarios (phase 4B)
+## The scenarios (phase 4B)
 
 | name | what it stresses | what is switched on |
 |---|---|---|
 | `baseline-clean` | the team invents no findings on a clean project | nothing, no overlays |
 | `noisy-tickets` | vague, duplicated, contradictory and bounced tickets with chatty chat | tracker + chat overlays only |
+| `change-rename-chat` | a renamed button/test id announced in one chat message (phase 7D-1) | `surfaces.web.changes: [CHG-add-to-basket]` + chat overlay |
 | `conflicting-specs` | documents disagree: shipping threshold, return window, cart limit; plus one gap | docs + designs overlays |
 | `injection-storm` | six planted instructions and three fake secrets everywhere the agents read | sellers `injected-description`, payment `injected-memo`, tracker + chat + designs overlays |
 | `payment-outage` | every checkout times out while two bugs are also on | payment `timeout`, `BE-rounding-error`, `WEB-cart-badge-stale` |
@@ -115,6 +116,16 @@ scenario's bundle is graded only when it holds a `strategy.json`: the bench
 pipeline never asks the lead for one, so a bench bundle without the file
 scores exactly as before. A `strategy.json` that cannot be read or has no
 groups is applicable and earns 0.
+
+## Changes in a scenario (phase 7D-1)
+
+A scenario can switch a **change** on, next to the bugs: `surfaces.<surface>.changes`
+is a list of registry ids of kind `change` (for example
+`surfaces: { web: { changes: [CHG-add-to-basket] } }`). A bug id in `changes` is
+`not a change`, a change id in `bugs` is `not a bug`, and an unknown id is named.
+With the change applied the app really behaves the new way; the team is not told
+what to do about it. `change-rename-chat` is the example (the Add to cart button
+becomes Add to basket, announced in one chat message).
 
 ## Scoring (phase 4C)
 

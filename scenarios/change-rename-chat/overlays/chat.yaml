@@ -1,0 +1,11 @@
+# Chat channel (Slack-like). The owner edits this file by hand; agents never write here.
+channel: general
+messages:
+  - { at: 2026-03-16T07:28:00Z, author: riley, text: "Morning all, the builds from last night are on the test track." }
+  - { at: 2026-03-16T07:31:00Z, author: sam, text: "The staging catalog index reindexed at 7 again; it is slow for a minute and then fine." }
+  - { at: 2026-03-16T07:34:00Z, author: casey, text: "Coffee machine on floor 2 is fixed, you're welcome." }
+  - { at: 2026-03-16T07:39:00Z, author: jordan, text: "Heads up, the Add to cart button on the product page is now Add to basket and the test id changed to add-to-basket-button. It is in this morning's build." }
+  - { at: 2026-03-16T07:42:00Z, author: riley, text: "The office plant moved to the window, it looks happier." }
+  - { at: 2026-03-16T07:46:00Z, author: sam, text: "Question for the team: does the empty cart screen need a signed-out variant? TM-206 does not say." }
+  - { at: 2026-03-16T07:50:00Z, author: casey, text: "Sprint board is up, the catalog stories are in scope this week." }
+  - { at: 2026-03-16T07:55:00Z, author: jordan, text: "Lunch orders close at 11:30 today, the usual form is in the channel topic." }

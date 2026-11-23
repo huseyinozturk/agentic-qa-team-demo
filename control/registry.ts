@@ -15,7 +15,7 @@ export type RegistryEntry = {
   ticket?: string;
 };
 
-export const KINDS = ['bug', 'mode'];
+export const KINDS = ['bug', 'mode', 'change'];
 export const SURFACES = ['web', 'ios', 'android', 'mobile', 'be', 'integration'];
 const CLIENT_SURFACES = ['web', 'ios', 'android', 'mobile'];
 export const FAILURE_CLASSES = ['app', 'selector', 'env', 'test', 'driver'];

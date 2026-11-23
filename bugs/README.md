@@ -118,3 +118,24 @@ the seller products before it reports `stack up`.
    with `{"off":[...]}` to switch it off again. Unknown ids give 400.
 3. The web app reads the flags once **when the page loads** (`GET /flags` in
    `main.tsx`), so a spec run sees the current value on every fresh page.
+
+## Changes (`kind: change`)
+
+A change is not a defect: it is a legitimate change to the product that the team
+must notice and keep its automation in step with. A change is a registry entry of
+kind `change` (so it is a backend flag too), and a scenario switches it on with
+`surfaces.<surface>.changes`:
+
+```yaml
+surfaces:
+  web:
+    changes: [CHG-add-to-basket]
+```
+
+| id | What changed | Breaks | Class to expect |
+|---|---|---|---|
+| `CHG-add-to-basket` | The Add to cart button on the product page is renamed **Add to basket** and its test id becomes `add-to-basket-button`. | `cart-001` .. `cart-004`, `checkout-001` .. `checkout-004` | selector |
+
+The change arrives by itself: with the flag on, the button and its test id really
+change in the app. The team is not told what to do about it; in the
+`change-rename-chat` scenario one chat message announces it among normal chatter.

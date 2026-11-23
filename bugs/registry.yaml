@@ -186,3 +186,10 @@
   kind: mode
   surface: be
   summary: The `garden` category answers HTTP 500 with `category_unavailable`; other categories are fine.
+- id: CHG-add-to-basket
+  kind: change
+  surface: web
+  summary: The Add to cart button on the product page is renamed Add to basket and its test id becomes add-to-basket-button.
+  caught_by_cases: [cart-001, cart-002, cart-003, cart-004, checkout-001, checkout-002, checkout-003, checkout-004]
+  expected_failure_class: selector
+  severity: medium

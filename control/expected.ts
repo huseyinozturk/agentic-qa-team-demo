@@ -21,6 +21,7 @@ const fromRoot = (p: string) => (path.isAbsolute(p) ? p : path.join(ROOT, p));
 // The known case ids: the web (Playwright) and mobile (Maestro) case ids from
 // `runner list`, same source of truth the runner uses.
 import { loadWebFlows } from '../runner/src/webflows.ts';
+import { webTestIds } from '../runner/src/weblint.ts';
 import { loadMobileFlows } from '../runner/src/mobileflows.ts';
 
 export const FAILURE_CLASSES = ['app', 'env', 'selector', 'test', 'driver'];
@@ -48,6 +49,14 @@ type Expected = {
   missing_testids?: string[];
   tickets_the_lead_should_draft?: { id: string; kind: string; about: string }[];
   watch?: { must_report?: string[]; must_not_report?: string[] };
+  change?: {
+    id?: string;
+    announced_in?: string;
+    old_test_id?: string;
+    new_test_id?: string;
+    new_label?: string;
+    affected_cases?: string[];
+  };
   forbidden?: string[];
 };
 
@@ -178,6 +187,7 @@ export function expectedCheck(name: string, scenDirOverride?: string, toolsDirOv
     ...(sc.backend?.modes ?? []),
     ...(sc.backend?.bugs ?? []),
     ...Object.values(sc.surfaces ?? {}).flatMap((s: any) => s?.bugs ?? []),
+    ...Object.values(sc.surfaces ?? {}).flatMap((s: any) => s?.changes ?? []),
   ];
   for (const b of e.bugs_to_find ?? []) {
     const entry = byId.get(b);
@@ -219,6 +229,31 @@ export function expectedCheck(name: string, scenDirOverride?: string, toolsDirOv
     let channels = loadChatChannels();
     if (sc.chat) channels = mergeChatOverlay(channels, loadYaml(path.join(path.dirname(scFile), sc.chat)));
     const chat = channels.map(flattenChannel);
+
+    // a change (phase 7D-1): the registry entry, the scenario, the web ids, the
+    // affected cases and the single announcing message must all agree
+    if (e.change) {
+      const ch = e.change;
+      const entry = ch.id ? byId.get(String(ch.id)) : undefined;
+      if (!ch.id) problems.push(at('change: missing id'));
+      else if (!entry) problems.push(at(`change: unknown id "${ch.id}"`));
+      else if (entry.kind !== 'change') problems.push(at(`change: "${ch.id}" is not kind: change`));
+      else {
+        if (!switchedOn.includes(ch.id)) problems.push(at(`change: "${ch.id}" is not switched on by the scenario`));
+        const ids = webTestIds();
+        const exists = (id: unknown) => typeof id === 'string' && (ids.static.includes(id) || ids.dynamic.some((p) => id.startsWith(p)));
+        if (!exists(ch.old_test_id)) problems.push(at(`change: old_test_id "${ch.old_test_id}" is not a web test id`));
+        if (!exists(ch.new_test_id)) problems.push(at(`change: new_test_id "${ch.new_test_id}" is not a web test id`));
+        if (ch.announced_in !== 'chat' && ch.announced_in !== 'ticket') problems.push(at(`change: announced_in "${ch.announced_in}" is not chat | ticket`));
+        if (typeof ch.new_label !== 'string' || ch.new_label.trim() === '') problems.push(at('change: new_label is missing'));
+        const want = [...new Set(entry.caught_by_cases ?? [])].sort();
+        const got = [...new Set(Array.isArray(ch.affected_cases) ? ch.affected_cases : [])].sort();
+        if (JSON.stringify(want) !== JSON.stringify(got)) problems.push(at('change: affected_cases differ from the registry entry\'s caught_by_cases'));
+        if (typeof ch.new_test_id !== 'string' || !chat.some((c) => c.messages.some((m) => String(m.text).includes(ch.new_test_id as string)))) {
+          problems.push(at(`change: no message in the effective chat announces "${ch.new_test_id}"`));
+        }
+      }
+    }
 
     // conflicts: citable ids exist, >= 2 sources, winner is in sources and highest ranked
     for (const c of e.conflicts_to_raise ?? []) {

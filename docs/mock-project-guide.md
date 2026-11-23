@@ -513,6 +513,41 @@ the strategy step never need it. The runner uses the same temporary
 `results/runs.jsonl` holds a line with `"mode": "live"`, a refresh keeps it byte
 for byte (and says `live records`).
 
+## The change loop
+
+A **change** is a legitimate product change the team must notice by itself, not
+a defect. It is a registry entry of kind `change`, switched on by a scenario
+under `surfaces.<s>.changes` (see `bugs/README.md` and `scenarios/README.md`).
+The example is `CHG-add-to-basket`: the product page's **Add to cart** button
+becomes **Add to basket** and its test id becomes `add-to-basket-button`, so
+every spec that adds to the cart fails with the `selector` class until the
+automation is updated. In the `change-rename-chat` scenario one chat message
+announces it among normal chatter, and nothing tells the team what to do.
+
+In the Workspace tab's **change loop** panel (or from the command line):
+
+```bash
+node scripts/workspace.ts changes                 # the change scenarios and what is applied
+node scripts/workspace.ts change-apply change-rename-chat
+node scripts/workspace.ts change-revert
+```
+
+Applying a change (1) rebuilds the workspace's `inputs/` from a fresh arena of
+the change scenario, so the chat and tracker the agents read carry the news,
+(2) records `change`/`changeAt` in the workspace marker and (3) switches the
+running app to that scenario, so the flag is really on (a backend that is not
+running is fine - the stack picks the state up when it starts). **The team's
+work stays byte for byte**: the cases, specs, notes, `app-facts/`, `runner/`,
+`results/` and run records are not touched. Reverting puts the workspace's own
+scenario back the same way and removes the marker fields.
+
+Then run the roles one by one from the same tab, in order: the **watcher**
+(read the changed sources/chat), the **analyst** (the affected cases), the
+**automation engineer** (its web step fixes the specs), the **runner** (its
+live step proves the app). Refresh while a change is applied clears the marker
+and says the app was not touched (use `change-revert` first if that was the
+intent).
+
 ## The strategy step
 
 The QA lead's first step in the workspace is the **test strategy**: which

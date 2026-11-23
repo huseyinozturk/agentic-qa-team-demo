@@ -956,6 +956,7 @@ function wsSetBusy(busy) {
   for (const b of document.querySelectorAll('[data-testid^="ui-ws-run-"]')) b.disabled = busy;
   const score = document.querySelector('[data-testid="ui-ws-score-run"]');
   if (score) score.disabled = busy;
+  for (const b of document.querySelectorAll('[data-testid^="ui-ws-change-apply-"], [data-testid="ui-ws-change-revert"]')) b.disabled = busy;
 }
 
 function wsRoleCard(r) {
@@ -1078,6 +1079,51 @@ function wsStepsPanel(steps, app) {
 }
 
 // the strategy panel at the top of the Workspace tab (phase 7B-2)
+function wsChangePanel(data) {
+  const wrap = el('div', { class: 'scenario-card', 'data-testid': 'ui-ws-change', id: 'ui-ws-change' });
+  wrap.append(el('h3', {}, 'The change loop'));
+  wrap.append(el('p', { class: 'muted', text: 'applying a change updates the app and the chat; the cases, specs and run records stay' }));
+  const applied = data?.applied ?? null;
+  wrap.append(
+    el('div', { 'data-testid': 'ui-ws-change-state', id: 'ws-change-state', class: 'muted', text: applied ? `applied: ${applied.name} (${applied.at})` : 'no change applied' }),
+  );
+  const busy = WS_CURRENT !== null;
+  for (const c of data?.changes ?? []) {
+    const card = el('div', { class: 'scenario-card', 'data-testid': `ui-ws-change-card-${c.name}`, id: `ws-change-${c.name}` });
+    card.append(el('div', { class: 'scenario-name', text: String(c.name) }));
+    card.append(el('div', { class: 'muted', text: String(c.description ?? '') }));
+    card.append(el('div', { class: 'muted', text: `changes: ${(c.ids ?? []).join(', ')}` }));
+    const b = el('button', { class: 'btn small primary', 'data-testid': `ui-ws-change-apply-${c.name}`, text: `Apply ${c.name}`, onclick: () => wsChangeApply(c.name) });
+    b.disabled = busy || applied !== null;
+    card.append(el('div', { class: 'scenario-actions' }, b));
+    wrap.append(card);
+  }
+  const rv = el('button', { class: 'btn small danger', 'data-testid': 'ui-ws-change-revert', text: 'Revert the change', onclick: () => wsChangeRevert() });
+  rv.disabled = busy || !applied;
+  wrap.append(el('div', { class: 'scenario-actions' }, rv));
+  return wrap;
+}
+
+async function wsChangeApply(name) {
+  clearActionError();
+  try {
+    await send('POST', '/api/workspace/change', { scenario: name });
+    await renderWorkspacePanel();
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+async function wsChangeRevert() {
+  clearActionError();
+  try {
+    await send('DELETE', '/api/workspace/change');
+    await renderWorkspacePanel();
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
 function wsScorePanel(scores) {
   const wrap = el('div', { class: 'scenario-card', 'data-testid': 'ui-ws-score', id: 'ui-ws-score' });
   wrap.append(el('h3', {}, 'How well did the team do?'));
@@ -1211,6 +1257,7 @@ async function renderWorkspacePanel() {
   const team = await get('/api/team').catch(() => null);
   const app = ws?.exists ? await get('/api/workspace/app').catch(() => null) : null;
   const scores = ws?.exists ? await get('/api/workspace/scores').catch(() => []) : [];
+  const changes = ws?.exists ? await get('/api/workspace/changes').catch(() => null) : null;
   const locked = team?.lockApi === true;
   const effAuth = team?.effectiveAuth ?? 'api';
   view.textContent = '';
@@ -1250,6 +1297,9 @@ async function renderWorkspacePanel() {
   // the app state and the two steps that use it (phase 7C-2)
   if (ws?.exists && ws.steps) panel.append(wsStepsPanel(ws.steps, app));
 
+  // the change loop (phase 7D-1), before the score panel
+  if (ws?.exists && changes) panel.append(wsChangePanel(changes));
+
   // the score of the workspace (phase 7C-3)
   if (ws?.exists) panel.append(wsScorePanel(scores));
 
@@ -1267,6 +1317,10 @@ async function renderWorkspacePanel() {
       const b = document.querySelector(`[data-testid="${id}"]`);
       if (b) b.disabled = true;
     }
+  }
+  // and an applied change keeps the apply buttons disabled
+  if (changes?.applied) {
+    for (const b of document.querySelectorAll('[data-testid^="ui-ws-change-apply-"]')) b.disabled = true;
   }
 }
 

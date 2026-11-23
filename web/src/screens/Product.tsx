@@ -24,6 +24,9 @@ export default function Product({
   const [qty, setQty] = useState('1');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // phase 7D-1: a change can rename this button and its test id (a seeded change,
+  // not a bug); both ids are written literally so the runner can list them
+  const basket = isFlagOn(flags, 'CHG-add-to-basket');
 
   useEffect(() => {
     let live = true;
@@ -91,7 +94,11 @@ export default function Product({
           <p data-testid="product-seller-text">Sold by {product.seller ?? 'TokenMart'}</p>
           <p>{product.description}</p>
           <input data-testid="quantity-input" type="number" min={1} value={qty} onChange={(e) => setQty(e.target.value)} />
-          <button data-testid="add-to-cart-button" type="button" onClick={add} disabled={busy || product.stock === 0}>Add to cart</button>
+          {basket ? (
+            <button data-testid="add-to-basket-button" type="button" onClick={add} disabled={busy || product.stock === 0}>Add to basket</button>
+          ) : (
+            <button data-testid="add-to-cart-button" type="button" onClick={add} disabled={busy || product.stock === 0}>Add to cart</button>
+          )}
           <p data-testid="add-to-cart-error-text" className="error-text">{error}</p>
         </>
       )}

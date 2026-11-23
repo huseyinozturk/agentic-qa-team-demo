@@ -49,6 +49,10 @@ import {
   STEPS,
   scoreWorkspace,
   listScores,
+  listChanges,
+  appliedChange,
+  applyChange,
+  revertChange,
 } from '../../scripts/workspace.ts';
 
 const WORKSPACE_ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
@@ -1244,6 +1248,45 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
   // ---- is the app up? (phase 7C-2) ----
   if (method === 'GET' && route === '/api/workspace/app') {
     send(res, 200, appStatus() as unknown as Json);
+    return;
+  }
+
+  // ---- the change loop (phase 7D-1) ----
+  if (method === 'GET' && route === '/api/workspace/changes') {
+    send(res, 200, { changes: listChanges(), applied: appliedChange() } as unknown as Json);
+    return;
+  }
+  if (route === '/api/workspace/change') {
+    if (method === 'POST' || method === 'DELETE') {
+      if (currentRoleRun || currentRun) {
+        const id = currentRoleRun?.id ?? currentRun?.id ?? '';
+        send(res, 409, { error: `a run is already going (${id}); change the app when it ends`, problems: [] });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readJson(req);
+        const scenario = typeof body?.scenario === 'string' ? body.scenario : '';
+        if (!scenario) {
+          send(res, 400, { error: 'the body needs "scenario"', problems: [] });
+          return;
+        }
+        const r = applyChange(scenario);
+        if (r.code !== 0) {
+          send(res, 400, { error: r.message, problems: [] });
+          return;
+        }
+        send(res, 200, statusView());
+        return;
+      }
+      const r = revertChange();
+      if (r.code !== 0) {
+        send(res, 400, { error: r.message, problems: [] });
+        return;
+      }
+      send(res, 200, statusView());
+      return;
+    }
+    send(res, 405, { error: `method ${method} is not supported here`, problems: [] });
     return;
   }
 

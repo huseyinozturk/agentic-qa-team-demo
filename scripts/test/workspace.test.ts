@@ -94,7 +94,7 @@ test('init creates the arena layout plus the marker; a second init says already 
   // no workspace: exists false, exit 0
   const none = ws(['status', '--json'], path.join(base, 'nothing'));
   assert.equal(none.status, 0);
-  assert.deepEqual(JSON.parse(none.stdout), { exists: false, path: fs.realpathSync(base) + '/nothing', roles: [], running: null, strategy: { exists: false }, steps: [] });
+  assert.deepEqual(JSON.parse(none.stdout), { exists: false, path: fs.realpathSync(base) + '/nothing', roles: [], running: null, strategy: { exists: false }, steps: [], change: null });
 });
 
 test('refresh replaces the inputs and keeps every role output byte for byte; an edited brief is reset and the .orig removed', () => {

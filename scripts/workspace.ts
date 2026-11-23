@@ -13,6 +13,9 @@
 //   node scripts/workspace.ts app [--json]
 //   node scripts/workspace.ts score [--json]
 //   node scripts/workspace.ts scores [--json]
+//   node scripts/workspace.ts changes [--json]
+//   node scripts/workspace.ts change-apply <scenario>
+//   node scripts/workspace.ts change-revert
 //   node scripts/workspace.ts path
 //
 // Phase 7B-2: the lead's strategy step (its own brief and run), the strategy
@@ -30,7 +33,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ROOT } from '../control/lib.ts';
-import { findScenario } from '../control/scenario.ts';
+import { findScenario, listScenarios, loadScenario } from '../control/scenario.ts';
 import { redact } from './redact.ts';
 import { readTeam, effectiveAuth, effectiveModel } from './team-config.ts';
 import { validate } from './strategy.ts';
@@ -61,7 +64,7 @@ const APP_E2E_FILES = [
   'e2e/web/README.md',
 ];
 
-type Marker = { project: string; scenario: string; createdAt: string; refreshedAt: string };
+type Marker = { project: string; scenario: string; createdAt: string; refreshedAt: string; change?: string; changeAt?: string };
 type RunSummary = {
   id: string;
   role: string;
@@ -234,6 +237,101 @@ export function appDownMessage(status: AppStatus): string {
   return `the app is not running (${list}): start the stack (node control/cli.ts stack start, or the Stack button in the control UI) and try again`;
 }
 
+// ---------------------------------------------------------------- the change loop (phase 7D-1)
+
+const changeIdsOf = (name: string): string[] => {
+  try {
+    const { sc } = loadScenario(name);
+    return [...new Set(Object.values(sc.surfaces ?? {}).flatMap((s: any) => s?.changes ?? []))].sort();
+  } catch {
+    return [];
+  }
+};
+
+// The scenarios that switch at least one change on, sorted by name.
+export function listChanges(): { name: string; description: string; ids: string[] }[] {
+  const out: { name: string; description: string; ids: string[] }[] = [];
+  for (const name of listScenarios()) {
+    const ids = changeIdsOf(name);
+    if (!ids.length) continue;
+    try {
+      const { sc } = loadScenario(name);
+      out.push({ name, description: String(sc.description ?? ''), ids });
+    } catch {
+      /* a broken scenario is not a change scenario */
+    }
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export function appliedChange(dir = workspacePath()): { name: string; at: string } | null {
+  const marker = readMarker(dir);
+  return marker?.change ? { name: marker.change, at: marker.changeAt ?? '' } : null;
+}
+
+// Replace only the workspace's inputs/ from a fresh arena of <scenario>.
+function replaceInputs(dir: string, scenario: string): { code: number; message?: string } {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-change-'));
+  try {
+    const built = spawnSync(process.execPath, ['scripts/arena.ts', 'build', '--scenario', scenario, '--out', tmp], {
+      cwd: ROOT,
+      env: process.env,
+      encoding: 'utf8',
+      timeout: 120_000,
+    });
+    if (built.status !== 0) return { code: 2, message: (built.stderr || built.stdout).trim().slice(-600) || 'the arena build failed' };
+    replaceFrom(tmp, dir, 'inputs');
+    return { code: 0 };
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// Switch the running app's scenario (the backend reads the state; no backend is fine).
+function applyScenarioToApp(scenario: string): { code: number; message?: string } {
+  const r = spawnSync(process.execPath, ['control/cli.ts', 'scenario', 'apply', scenario], {
+    cwd: ROOT,
+    env: process.env,
+    encoding: 'utf8',
+    timeout: 120_000,
+  });
+  if (r.status !== 0) return { code: 2, message: (r.stderr || r.stdout).trim().slice(-600) || `could not apply ${scenario} to the app` };
+  return { code: 0 };
+}
+
+// Apply a change scenario to the workspace: only inputs/ (and the marker) change,
+// then the app is switched to the scenario so the flags take effect.
+export function applyChange(scenario: string): { code: number; message: string; view?: Record<string, unknown> } {
+  const dir = workspacePath();
+  const marker = readMarker(dir);
+  if (!marker) return { code: 2, message: `no workspace at ${dir} - use init first` };
+  if (!findScenario(scenario)) return { code: 2, message: `unknown scenario: ${scenario}` };
+  if (!changeIdsOf(scenario).length) return { code: 2, message: `not a change scenario: ${scenario}` };
+  if (marker.change) return { code: 2, message: `a change is already applied (${marker.change}): revert it first` };
+  const app = applyScenarioToApp(scenario);
+  if (app.code !== 0) return { code: app.code, message: app.message ?? 'the app could not be switched' };
+  const inputs = replaceInputs(dir, scenario);
+  if (inputs.code !== 0) return { code: inputs.code, message: inputs.message ?? 'the inputs could not be replaced' };
+  writeMarker({ ...marker, change: scenario, changeAt: nowIso() }, dir);
+  return { code: 0, message: `change ${scenario} applied to the workspace and applied to the app`, view: statusView(dir) };
+}
+
+// Back to the workspace's own scenario: its inputs/ again, the app switched to
+// it, and the marker exactly as it was before the change.
+export function revertChange(): { code: number; message: string; view?: Record<string, unknown> } {
+  const dir = workspacePath();
+  const marker = readMarker(dir);
+  if (!marker) return { code: 2, message: `no workspace at ${dir} - use init first` };
+  if (!marker.change) return { code: 2, message: 'no change is applied' };
+  const app = applyScenarioToApp(marker.scenario);
+  if (app.code !== 0) return { code: app.code, message: app.message ?? 'the app could not be switched back' };
+  const inputs = replaceInputs(dir, marker.scenario);
+  if (inputs.code !== 0) return { code: inputs.code, message: inputs.message ?? 'the inputs could not be replaced' };
+  const rest: Marker = { project: marker.project, scenario: marker.scenario, createdAt: marker.createdAt, refreshedAt: marker.refreshedAt };
+  writeMarker(rest, dir);
+  return { code: 0, message: `change ${marker.change} reverted; ${marker.scenario} applied to the app`, view: statusView(dir) };
+}
+
 const listing = (dir: string, relDir: string): string[] => {
   const d = path.join(dir, relDir);
   if (!fs.existsSync(d)) return [];
@@ -290,7 +388,7 @@ export function writeRun(dir: string, rec: RunSummary): void {
 
 export function statusView(dir = workspacePath()): Record<string, unknown> {
   const marker = readMarker(dir);
-  if (!marker) return { exists: false, path: dir, roles: [], running: null, strategy: { exists: false }, steps: [] };
+  if (!marker) return { exists: false, path: dir, roles: [], running: null, strategy: { exists: false }, steps: [], change: null };
   const team = configuredTeam();
   const broken = team.problems.length > 0;
   const runs = readRuns(dir);
@@ -337,6 +435,7 @@ export function statusView(dir = workspacePath()): Record<string, unknown> {
     steps,
     running: running ? { id: running.id, role: running.role, ...(running.step ? { step: running.step } : {}) } : null,
     strategy: strategyView(dir),
+    change: marker.change ? { name: marker.change, at: marker.changeAt ?? '' } : null,
   };
 }
 
@@ -443,8 +542,11 @@ export function refreshWorkspace(scenario?: string): { code: number; message: st
     installApp(dir);
     notes.push('replaced app-facts/ and runner/, and overwrote the five e2e builder/web rules (the specs you wrote stay)');
 
-    const updated: Marker = { ...marker, scenario: name, refreshedAt: nowIso() };
+    // a refresh never re-applies or reverts the change; it only clears the marker
+    const appliedChange = marker.change;
+    const updated: Marker = { project: marker.project, scenario: name, createdAt: marker.createdAt, refreshedAt: nowIso() };
     writeMarker(updated, dir);
+    if (appliedChange) notes.push('the applied change was reset (the app was not touched: use change-revert first next time)');
     return { code: 0, message: `refreshed ${dir} from scenario ${name}`, notes, scenario: name };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1069,6 +1171,32 @@ export function cli(args: string[]): number {
     else for (const c of list) console.log(`${c.id}  ${c.score}  ${c.verdict}  ${c.scenario ?? c.workspaceScenario}`);
     return 0;
   }
+  if (cmd === 'changes') {
+    const dir = workspacePath();
+    if (!readMarker(dir)) fail(`no workspace at ${dir} - use init first`);
+    const list = listChanges();
+    const applied = appliedChange(dir);
+    if (rest.includes('--json')) console.log(JSON.stringify({ changes: list, applied }, null, 2));
+    else {
+      for (const c of list) console.log(`${c.name}  ${c.ids.join(',')}`);
+      console.log(`applied: ${applied ? `${applied.name} (${applied.at})` : 'no change applied'}`);
+    }
+    return 0;
+  }
+  if (cmd === 'change-apply') {
+    const scenario = rest[0];
+    if (!scenario || scenario.startsWith('--')) fail('usage: node scripts/workspace.ts change-apply <scenario>');
+    const r = applyChange(scenario);
+    if (r.code !== 0) fail(r.message);
+    console.log(r.message);
+    return 0;
+  }
+  if (cmd === 'change-revert') {
+    const r = revertChange();
+    if (r.code !== 0) fail(r.message);
+    console.log(r.message);
+    return 0;
+  }
   if (cmd === 'reset') {
     const r = resetWorkspace(rest.includes('--yes'));
     if (r.code !== 0) fail(r.message);
@@ -1098,7 +1226,7 @@ export function cli(args: string[]): number {
     console.log(r.message);
     return 0;
   }
-  fail('usage: node scripts/workspace.ts init --scenario <name> | refresh [--scenario <name>] | status [--json] | run-role <role> [--step strategy|web|live] [--auth api|subscription] [--yes] [--run-id <id>] | reset --yes | brief-set <role> --file <path> | brief-reset <role> | strategy [--json] | strategy-decide --accept | --file <path> | app [--json] | score [--json] | scores [--json] | path');
+  fail('usage: node scripts/workspace.ts init --scenario <name> | refresh [--scenario <name>] | status [--json] | run-role <role> [--step strategy|web|live] [--auth api|subscription] [--yes] [--run-id <id>] | reset --yes | brief-set <role> --file <path> | brief-reset <role> | strategy [--json] | strategy-decide --accept | --file <path> | app [--json] | score [--json] | scores [--json] | changes [--json] | change-apply <scenario> | change-revert | path');
 }
 
 if (isMain) process.exit(cli(argv));
