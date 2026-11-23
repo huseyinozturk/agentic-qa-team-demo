@@ -188,7 +188,7 @@ test('bench-all.sh: one line per scenario, the owner\'s state and results are un
   const resultsBefore = fs.existsSync(path.join(ROOT, 'results/bundle')) ? fs.readdirSync(path.join(ROOT, 'results/bundle')).join(',') : '(none)';
   const r = sh('./scripts/bench-all.sh', [], { MOCK_STATE_DIR: stateDir });
   assert.equal(r.status, 0, out(r).slice(-2000));
-  const all = fs.existsSync(path.join(ROOT, 'scenarios/change-rename-chat/expected.yaml')) ? [...NAMES, 'change-rename-chat'] : NAMES; // phase 7D-1 adds the change scenario
+  const all = [...NAMES, ...['change-rename-chat', 'change-rename-ticket'].filter((n) => fs.existsSync(path.join(ROOT, 'scenarios', n, 'expected.yaml')))]; // phases 7D-1 and 7D-3 add the change scenarios
   for (const n of all) assert.equal(lines(r.stdout).filter((l) => l.startsWith(n) || l.trimStart().startsWith(n)).length, 1, `one line for ${n}:\n${r.stdout}`);
   assert.equal(lines(r.stdout).filter((l) => l.trim() !== '').pop(), `BENCH: all ${all.length} perfect runs scored 100`);
   assert.equal(read(stateDir, 'state.json'), stateBefore, 'bench-all must not change the applied scenario');

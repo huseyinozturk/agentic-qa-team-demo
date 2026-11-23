@@ -155,9 +155,9 @@ test('4. change-apply replaces only the inputs and records the change; change-re
   const list = ws(['changes', '--json'], E);
   assert.equal(list.status, 0, out(list));
   const j = JSON.parse(list.stdout);
-  assert.deepEqual(j.changes.map((c: any) => c.name), [CHANGE]);
+  assert.ok(j.changes.map((c: any) => c.name).includes(CHANGE) && j.changes.every((c: any) => c.ids.length >= 1), 'the change scenarios (phase 7D-3 adds one more)');
   assert.equal(j.applied, null);
-  assert.ok(Array.isArray(j.changes[0].ids) && j.changes[0].ids.includes('CHG-add-to-basket'));
+  assert.ok(j.changes.find((c: any) => c.name === CHANGE).ids.includes('CHG-add-to-basket'));
   const a = ws(['change-apply', CHANGE], E);
   assert.equal(a.status, 0, out(a));
   assert.ok(/applied to the app/.test(out(a)), out(a));
@@ -252,7 +252,7 @@ test('6. the HTTP routes: header, 400s, apply, revert, 409 while a role runs', a
   try {
     const l = await req(ui, 'GET', '/api/workspace/changes');
     assert.equal(l.status, 200, l.text);
-    assert.deepEqual(l.body.changes.map((c: any) => c.name), [CHANGE]);
+    assert.ok(l.body.changes.map((c: any) => c.name).includes(CHANGE));
     assert.equal(l.body.applied, null);
     assert.equal((await req(ui, 'POST', '/api/workspace/change', { scenario: 'baseline-clean' })).status, 400, 'not a change scenario');
     assert.equal((await req(ui, 'DELETE', '/api/workspace/change')).status, 400, 'nothing to revert');
