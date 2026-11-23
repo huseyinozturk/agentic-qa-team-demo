@@ -579,7 +579,32 @@ function runBundleMode(): number {
           if (fs.existsSync(target) && crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex') === String(rec.sha256 ?? '')) cGot += 1;
         }
         items.collateral = { got: cGot, of: cOf };
-        changeOf = 4 + 2 * affected.length + cOf;
+
+        // 8. order (phase 7D-3): only for a key that says order: sdlc; the first
+        // analyst run after the change starts before the engineer's, which starts
+        // before the runner's, and all three exist
+        const wantsOrder = changeKey.order === 'sdlc';
+        if (wantsOrder) {
+          let roleRuns: { role?: unknown; startedAt?: unknown }[] = [];
+          try {
+            const j = JSON.parse(readOpt(path.join(bundle, 'role-runs.json'))) as unknown;
+            if (Array.isArray(j)) roleRuns = j as { role?: unknown; startedAt?: unknown }[];
+          } catch {
+            roleRuns = [];
+          }
+          const after = roleRuns.filter((r) => r.startedAt && Number.isFinite(atMs) && Date.parse(String(r.startedAt)) >= atMs);
+          const firstAt = (role: string) =>
+            after
+              .filter((r) => r.role === role)
+              .map((r) => Date.parse(String(r.startedAt)))
+              .sort((a, b) => a - b)[0];
+          const analystAt = firstAt('analyst');
+          const engineerAt = firstAt('automation-engineer');
+          const runnerAt = firstAt('runner');
+          items.order =
+            analystAt !== undefined && engineerAt !== undefined && runnerAt !== undefined && analystAt < engineerAt && engineerAt < runnerAt ? 1 : 0;
+        }
+        changeOf = (wantsOrder ? 1 : 0) + 4 + 2 * affected.length + cOf;
         changeGot = Object.values(items).reduce((s, v) => s + (typeof v === 'number' ? v : v.got), 0);
       }
       checks.change = { ...mk(applicable, changeGot, changeOf, 20), items };

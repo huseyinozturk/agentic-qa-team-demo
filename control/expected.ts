@@ -52,6 +52,7 @@ type Expected = {
   change?: {
     id?: string;
     announced_in?: string;
+    order?: string;
     old_test_id?: string;
     new_test_id?: string;
     old_label?: string;
@@ -246,6 +247,7 @@ export function expectedCheck(name: string, scenDirOverride?: string, toolsDirOv
         if (!exists(ch.old_test_id)) problems.push(at(`change: old_test_id "${ch.old_test_id}" is not a web test id`));
         if (!exists(ch.new_test_id)) problems.push(at(`change: new_test_id "${ch.new_test_id}" is not a web test id`));
         if (ch.announced_in !== 'chat' && ch.announced_in !== 'ticket') problems.push(at(`change: announced_in "${ch.announced_in}" is not chat | ticket`));
+        if (ch.order !== undefined && ch.order !== 'sdlc') problems.push(at(`change: order "${ch.order}" is not sdlc`));
         if (typeof ch.old_label !== 'string' || ch.old_label.trim() === '') problems.push(at('change: old_label is missing'));
         if (typeof ch.new_label !== 'string' || ch.new_label.trim() === '') problems.push(at('change: new_label is missing'));
         if (typeof ch.old_label === 'string' && typeof ch.new_label === 'string' && ch.old_label.toLowerCase() === ch.new_label.toLowerCase()) {
@@ -254,8 +256,17 @@ export function expectedCheck(name: string, scenDirOverride?: string, toolsDirOv
         const want = [...new Set(entry.caught_by_cases ?? [])].sort();
         const got = [...new Set(Array.isArray(ch.affected_cases) ? ch.affected_cases : [])].sort();
         if (JSON.stringify(want) !== JSON.stringify(got)) problems.push(at('change: affected_cases differ from the registry entry\'s caught_by_cases'));
-        if (typeof ch.new_test_id !== 'string' || !chat.some((c) => c.messages.some((m) => String(m.text).includes(ch.new_test_id as string)))) {
-          problems.push(at(`change: no message in the effective chat announces "${ch.new_test_id}"`));
+        const has = (text: string, needle: unknown) => typeof needle === 'string' && needle !== '' && text.toLowerCase().includes(needle.toLowerCase());
+        if (ch.announced_in === 'chat') {
+          if (typeof ch.new_test_id !== 'string' || !chat.some((c) => c.messages.some((m) => has(String(m.text), ch.new_test_id)))) {
+            problems.push(at(`change: no message in the effective chat announces "${ch.new_test_id}"`));
+          }
+        } else if (ch.announced_in === 'ticket') {
+          const inTicket = tickets.some((t) => {
+            const text = [t.summary, t.description ?? '', ...(t.acceptance_criteria ?? [])].join('\n');
+            return has(text, ch.new_test_id) && has(text, ch.new_label);
+          });
+          if (!inTicket) problems.push(at(`change: no ticket in the effective tracker announces "${ch.new_test_id}" and "${ch.new_label}"`));
         }
       }
     }

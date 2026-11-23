@@ -407,6 +407,21 @@ function collect(arenaDir: string, name: string, outDir: string, baselineFile?: 
   }
   if (baselineFile && fs.existsSync(baselineFile)) fs.copyFileSync(baselineFile, path.join(bundle, 'change-baseline.json'));
 
+  // phase 7D-3: the workspace's role runs, only what the order check needs
+  const runRecords = list(path.join('.runs'))
+    .filter((f) => f.endsWith('.json'))
+    .map((f) => {
+      try {
+        const r = JSON.parse(fs.readFileSync(f, 'utf8')) as { role?: unknown; step?: unknown; startedAt?: unknown };
+        return { role: String(r.role ?? ''), step: r.step === undefined ? null : r.step, startedAt: String(r.startedAt ?? '') };
+      } catch {
+        return null;
+      }
+    })
+    .filter((r): r is { role: string; step: unknown; startedAt: string } => r !== null)
+    .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  if (runRecords.length) fs.writeFileSync(path.join(bundle, 'role-runs.json'), JSON.stringify(runRecords, null, 2) + '\n');
+
   console.log(`bundle collected: ${bundle} (from the arena ${arenaDir})`);
   return 0;
 }

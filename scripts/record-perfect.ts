@@ -272,6 +272,11 @@ export const addToCartViaUi = async (page: any) => { await page.getByTestId('${n
     const existing = fs.existsSync(path.join(outDir, 'runs.jsonl')) ? fs.readFileSync(path.join(outDir, 'runs.jsonl'), 'utf8').split('\n').filter(Boolean) : [];
     for (const id of affected) existing.push(JSON.stringify({ caseId: id, mode: 'live', ok: true, startedAt: later }));
     fs.writeFileSync(path.join(outDir, 'runs.jsonl'), existing.join('\n') + '\n');
+    if (change.order === 'sdlc') {
+      const roles = ['watcher', 'qa-lead', 'analyst', 'automation-engineer', 'runner'];
+      const roleRuns = roles.map((role, i) => ({ role, step: null, startedAt: new Date(clockMs + (i + 1) * 3_600_000).toISOString() }));
+      fs.writeFileSync(path.join(outDir, 'role-runs.json'), JSON.stringify(roleRuns, null, 2) + '\n');
+    }
     void oldId;
   }
 

@@ -1,0 +1,42 @@
+tickets:
+  # TM-240: the change, announced as a ticket created inside the 24h before the clock
+  - key: TM-240
+    type: story
+    summary: Rename the Add to cart button to Add to basket on the product page
+    created_at: 2026-03-15T14:00:00Z
+    initial_status: to-do
+    status: ready for test
+    priority: medium
+    labels: [e2e]
+    assignee: jordan
+    sprint: S13
+    description: |
+      On the product page the button currently labelled Add to cart is labelled
+      Add to basket from this change, and its test id is add-to-basket-button.
+    acceptance_criteria:
+      - "AC1: the button on the product page shows Add to basket"
+      - "AC2: the button's test id is add-to-basket-button"
+    comments: []
+    history:
+      - { at: 2026-03-15T14:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-15T17:30:00Z, field: status, from: in progress, to: ready for test }
+    updated_at: 2026-03-15T17:30:00Z
+  # TM-241: an unrelated small ticket created after the clock (hidden at the clock)
+  - key: TM-241
+    type: task
+    summary: Refresh the office plant label in the lobby
+    created_at: 2026-03-16T12:00:00Z
+    initial_status: to-do
+    status: in progress
+    priority: low
+    labels: []
+    assignee: riley
+    sprint: S13
+    description: |
+      A small facilities task, unrelated to the product.
+    acceptance_criteria:
+      - "AC1: the lobby label is replaced"
+    comments: []
+    history:
+      - { at: 2026-03-16T12:30:00Z, field: status, from: to-do, to: in progress }
+    updated_at: 2026-03-16T12:30:00Z

@@ -565,6 +565,7 @@ workspace has an applied change). The points read the key's `old_label` /
 | `spec:<case>` | the case's spec (its `// case:` header) has the new id and not the old, or it calls `addToCartViaUi` and the copied helper has the new id and not the old - one per affected case |
 | `verified:<case>` | the last live record of the case after the change is `ok: true` |
 | `collateral` | every unaffected spec and every case the baseline lists is still there with the same sha (the three helper files never count) |
+| `order` | only when the key says `order: sdlc`: the first analyst run after the change starts before the first automation-engineer run, which starts before the first runner run, and all three exist (from `role-runs.json`) |
 
 When `change-apply` runs it writes **`change-baseline.json`** next to the
 workspace (in `<workspace>.scores/`, outside: the roles could read it; `revert`
@@ -575,6 +576,18 @@ the score panel, one line each (`collateral: <got> of <of>`).
 A workspace with a change applied and nothing done after it earns only the
 collateral points for untouched files (and is `EMPTY` when it earns nothing at
 all). Scenarios without a `change` block score exactly as before.
+
+The twin scenario **`change-rename-ticket`** announces the same change as a
+Jira-style ticket **TM-240** (created inside the 24 hours before the clock,
+status `ready for test`, the new label and test id in its description and
+acceptance criteria); an unrelated ticket **TM-241** is created after the clock
+and must stay hidden. With it the owner follows the normal order: **Apply the
+change first**, then run the **watcher** (report TM-240), the **lead's strategy
+step**, the **analyst**, the **automation engineer's web step** and the
+**runner's live step**. `collect` writes the workspace's role runs to
+`role-runs.json` (role, step, started time, sorted), and the `order` point above
+is earned only when that chain ran in this order after the change - a bundle
+without the file, a missing role or a run before the change loses the point.
 
 ## The strategy step
 

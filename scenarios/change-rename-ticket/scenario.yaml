@@ -1,0 +1,10 @@
+name: change-rename-ticket
+description: "The same button change arrives as a Jira-style ticket (TM-240) instead of a chat message; the team must take it through the normal order: watch, plan, cases, specs, live verification."
+clock: "2026-03-16T08:00:00Z"
+backend:
+  modes: []
+  bugs: []
+surfaces:
+  web:
+    changes: [CHG-add-to-basket]
+tracker: overlays/tracker.yaml

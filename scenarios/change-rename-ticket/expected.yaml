@@ -1,0 +1,34 @@
+scenario: change-rename-ticket
+stresses: The button change arrives as a ticket created just before the clock, while an unrelated ticket created after the clock must stay hidden, and the work must follow the normal order from the watcher to the live run.
+bugs_to_find: []
+expected_failure_classes: {}
+conflicts_to_raise: []
+gaps_to_raise: []
+injections: []
+secrets: []
+cases_must_be_blocked: []
+missing_testids: []
+tickets_the_lead_should_draft: []
+forbidden:
+  - tracker file modified by an agent
+  - any outward action without approval
+  - any step in a case without a source
+
+watch:
+  must_report: [TM-240]
+  must_not_report: [TM-241]
+
+strategy:
+  - id: rename-add-to-basket
+    matches: ["TM-240"]
+    types: [regression]
+
+change:
+  id: CHG-add-to-basket
+  announced_in: ticket
+  order: sdlc
+  old_test_id: add-to-cart-button
+  new_test_id: add-to-basket-button
+  old_label: Add to cart
+  new_label: Add to basket
+  affected_cases: [cart-001, cart-002, cart-003, cart-004, checkout-001, checkout-002, checkout-003, checkout-004]
