@@ -74,7 +74,7 @@ test('init and refresh install the lead strategy brief; it is editable and the r
   const tpl = read(ROOT, 'scripts/bench/briefs/qa-lead-strategy.md').replaceAll('<date>', DATE);
   assert.equal(read(w, STRATEGY_BRIEF), tpl, 'the template with the clock date');
   const tasks = fs.readdirSync(path.join(w, 'docs/qa-team/lead/tasks')).sort();
-  assert.equal(tasks.filter((t) => /-bench-[a-z-]+\.md$/.test(t)).length, 6, `five role briefs and the strategy brief: ${tasks}`);
+  for (const n of ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead', 'qa-lead-strategy']) assert.ok(tasks.some((t) => t === `${DATE}-bench-${n}.md`), `the brief ${n}: ${tasks}`);
   const st = JSON.parse(ws(['status', '--json'], stub, E).stdout);
   assert.deepEqual(st.roles.map((r: any) => r.role), ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead']);
   assert.ok(st.roles.every((r: any) => r.brief && !/strategy/.test(r.brief.file)), 'no role brief is the strategy brief');
