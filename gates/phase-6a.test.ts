@@ -143,7 +143,7 @@ test('state, scenarios, registry, apply, reset and clock go through the same cod
     assert.equal((await req(ui, 'GET', '/api/scenarios/no-such')).status, 404);
 
     const reg = (await req(ui, 'GET', '/api/registry')).body;
-    assert.equal(reg.entries.length, 27, 'registry entries');
+    assert.equal(reg.entries.filter((e: any) => e.kind !== 'change').length, 27, 'registry entries (bugs and modes; phase 7D adds changes)');
     assert.ok(reg.entries.every((e: any) => e.id && e.kind && e.summary));
     assert.ok(reg.modes.payment.includes('timeout') && reg.modes.shipping.includes('lost-package') && reg.modes.sellers.includes('outage'));
 
