@@ -448,6 +448,41 @@ The API needs `--yes`, whose message names the role's budget cap. A role run
 writes `<workspace>/.runs/<id>.json` and `.log`; the log the page shows is
 redacted.
 
+## The app in the workspace
+
+The workspace knows **where the app is** and **which test ids it has**, but it
+never carries the app's source. It also carries the runner and the web spec
+rules, so the automation engineer and the runner can check specs offline.
+
+- **`app-facts/`**: `urls.json` (`web`, `api`, `payment`, `sellers`,
+  `shipping` as `http://127.0.0.1:<port>`, from `WEB_PORT`, `BE_PORT`,
+  `PAYMENT_PORT`, `SELLERS_PORT`, `SHIPPING_PORT` with the stack defaults) and
+  `testids.json` (`static` and `dynamic` web test ids, sorted). The facts are
+  written by `node scripts/app-facts.ts --out <dir>`; there is no source, no
+  file name and no code in them.
+- **`runner/`**: the runner's `src/*.ts` (no tests, no recordings), and
+  **`e2e/`**: the web spec rules (`e2e.config.json`, `smoke-allowlist.json`,
+  `e2e/web/playwright.config.ts`, `support.ts`, `README.md`). No ready-made
+  spec: the engineer writes them under `e2e/web/`.
+- A role calls the runner from the workspace root:
+
+  ```bash
+  node runner/src/cli.ts lint --surface web
+  node runner/src/cli.ts list --surface web
+  node runner/src/cli.ts run --surface web --flow <case-id>
+  ```
+
+  Without `web/src` the runner reads the ids from `app-facts/testids.json`, and
+  its results go to the workspace's `results/`, never the repository's.
+- **`node_modules`** is a symbolic link to the repository's dependencies only
+  while the automation engineer or the runner works (`run-role` makes it just
+  before the call and removes it after, also when the call fails); the other
+  roles never get it, and a real folder of that name is never touched.
+- `init` installs the app facts, the runner and the e2e rules; `refresh`
+  replaces `app-facts/` and `runner/` whole and overwrites the five e2e files,
+  keeping every spec and flow the roles wrote. **Nothing here starts the app**:
+  the live runs are the next step.
+
 ## The strategy step
 
 The QA lead's first step in the workspace is the **test strategy**: which

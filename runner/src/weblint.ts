@@ -6,10 +6,21 @@ import { ROOT, E2E_DIR, loadConfig, readJson, walk } from './lib.ts';
 import { loadWebFlows, webDir } from './webflows.ts';
 
 // The data-testids the web app really has: static ones and dynamic template prefixes.
+// In a workspace there is no web source: the app facts carry the ids instead.
 export function webTestIds(): { static: string[]; dynamic: string[] } {
   const staticIds: string[] = [];
   const dynamicPrefixes: string[] = [];
   const srcDir = path.join(ROOT, 'web/src');
+  if (!fs.existsSync(srcDir)) {
+    const facts = path.join(ROOT, 'app-facts', 'testids.json');
+    if (fs.existsSync(facts)) {
+      const j = JSON.parse(fs.readFileSync(facts, 'utf8')) as { static?: unknown; dynamic?: unknown };
+      return {
+        static: Array.isArray(j.static) ? j.static.filter((x): x is string => typeof x === 'string') : [],
+        dynamic: Array.isArray(j.dynamic) ? j.dynamic.filter((x): x is string => typeof x === 'string') : [],
+      };
+    }
+  }
   for (const f of walk(srcDir).filter((p) => /\.(tsx?|jsx?)$/.test(p))) {
     const text = fs.readFileSync(f, 'utf8');
     for (const m of text.matchAll(/data-testid="([^"]+)"/g)) staticIds.push(m[1]);

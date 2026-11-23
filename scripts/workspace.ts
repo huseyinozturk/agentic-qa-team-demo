@@ -31,6 +31,7 @@ import { findScenario } from '../control/scenario.ts';
 import { redact } from './redact.ts';
 import { readTeam, effectiveAuth, effectiveModel } from './team-config.ts';
 import { validate } from './strategy.ts';
+import { writeFacts } from './app-facts.ts';
 
 const SELF = fileURLToPath(import.meta.url);
 const ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
@@ -39,6 +40,16 @@ const PROJECT = 'tokenmart';
 const STRATEGY = 'qa-lead-strategy';
 const BRIEFS = [...ROLES, STRATEGY];
 const STRATEGY_TEMPLATE = path.join(ROOT, 'scripts', 'bench', 'briefs', 'qa-lead-strategy.md');
+// the two roles that drive the runner need the repository's dependencies while they work
+const DEP_ROLES = ['automation-engineer', 'runner'];
+// the web spec rules a workspace carries (copies of the repository's files)
+const APP_E2E_FILES = [
+  'e2e/e2e.config.json',
+  'e2e/smoke-allowlist.json',
+  'e2e/web/playwright.config.ts',
+  'e2e/web/support.ts',
+  'e2e/web/README.md',
+];
 
 type Marker = { project: string; scenario: string; createdAt: string; refreshedAt: string };
 type RunSummary = {
@@ -140,6 +151,25 @@ export function installStrategyBrief(dir: string, fromDir = dir): string | null 
   fs.rmSync(`${dest}.orig`, { force: true }); // the reset already happened
   return dest;
 };
+
+// Install into the workspace what a role needs to drive the app, offline: where
+// the app listens, which test ids it has, the runner's source and the web spec
+// rules - never the app source, the answer key, the scorer or the registry.
+// `app-facts/` and `runner/` are replaced whole; only the five e2e files are
+// overwritten, so the specs and flows a role wrote stay where they are.
+export function installApp(dir: string): void {
+  fs.rmSync(path.join(dir, 'app-facts'), { recursive: true, force: true });
+  writeFacts(path.join(dir, 'app-facts'));
+  fs.rmSync(path.join(dir, 'runner'), { recursive: true, force: true });
+  const src = path.join(ROOT, 'runner', 'src');
+  const dst = path.join(dir, 'runner', 'src');
+  fs.mkdirSync(dst, { recursive: true });
+  for (const f of fs.readdirSync(src).filter((n) => n.endsWith('.ts'))) fs.copyFileSync(path.join(src, f), path.join(dst, f));
+  for (const rel of APP_E2E_FILES) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, rel), path.join(dir, rel));
+  }
+}
 
 const listing = (dir: string, relDir: string): string[] => {
   const d = path.join(dir, relDir);
@@ -254,6 +284,7 @@ export function initWorkspace(scenario: string): { code: number; message: string
   });
   if (r.status !== 0) return { code: 2, message: (r.stderr || r.stdout).trim().slice(-600) || 'the arena build failed' };
   installStrategyBrief(dir); // the lead's own step, not one of the five role briefs
+  installApp(dir); // the app facts, the runner and the web spec rules (no app source)
   const at = nowIso();
   writeMarker({ project: PROJECT, scenario, createdAt: at, refreshedAt: at }, dir);
   return { code: 0, message: `workspace created at ${dir} (scenario ${scenario})`, path: dir, scenario };
@@ -316,6 +347,8 @@ export function refreshWorkspace(scenario?: string): { code: number; message: st
     }
     const strategyBrief = installStrategyBrief(dir, tmp);
     if (strategyBrief) notes.push(`installs the strategy brief ${rel(dir, strategyBrief)} (an edited one is reset)`);
+    installApp(dir);
+    notes.push('replaced app-facts/ and runner/, and overwrote the five e2e builder/web rules (the specs you wrote stay)');
 
     const updated: Marker = { ...marker, scenario: name, refreshedAt: nowIso() };
     writeMarker(updated, dir);
@@ -621,6 +654,24 @@ export function runRole(role: string, opts: RunRoleOptions = {}): { code: number
     prompt +=
       ' The owner decided the test strategy in docs/qa-team/lead/strategy-decision.json: write cases only for the test types decided there, and put the type (smoke, regression or api) in each case header.';
   }
+  // the dependencies the engineer and the runner need: a link only while the
+  // call runs; never created over something that already has that name, and
+  // removed only when we made it (and only if it is still a symlink)
+  const depLink = path.join(dir, 'node_modules');
+  let madeLink = false;
+  if (DEP_ROLES.includes(role)) {
+    let exists = true;
+    try { fs.lstatSync(depLink); } catch { exists = false; }
+    if (!exists) {
+      try {
+        fs.symlinkSync(path.join(ROOT, 'node_modules'), depLink, 'dir');
+        madeLink = true;
+      } catch (e) {
+        return { code: 2, message: `could not link the dependencies (node_modules): ${(e as Error).message}` };
+      }
+    }
+  }
+
   const startedAt = nowIso();
   const rec: RunSummary = {
     id,
@@ -655,16 +706,28 @@ export function runRole(role: string, opts: RunRoleOptions = {}): { code: number
     ...(locked ? { QA_API_LOCK: '1' } : {}),
     ...(process.env.TEAM_CONFIG ? { TEAM_CONFIG: process.env.TEAM_CONFIG } : {}),
   };
-  const child = spawnSync('scripts/run-agent.sh', [role, path.basename(brief, '.md'), prompt], {
-    cwd: dir,
-    env,
-    stdio: ['ignore', logFd, logFd],
-    timeout: 3_600_000,
-  });
-  try { fs.closeSync(logFd); } catch { /* closed */ }
+  let childStatus: number | null = null;
+  try {
+    childStatus = spawnSync('scripts/run-agent.sh', [role, path.basename(brief, '.md'), prompt], {
+      cwd: dir,
+      env,
+      stdio: ['ignore', logFd, logFd],
+      timeout: 3_600_000,
+    }).status;
+  } finally {
+    try { fs.closeSync(logFd); } catch { /* closed */ }
+    if (madeLink) {
+      // the link was ours: remove it, but never a real folder that replaced it
+      try {
+        if (fs.lstatSync(depLink).isSymbolicLink()) fs.unlinkSync(depLink);
+      } catch {
+        /* already gone */
+      }
+    }
+  }
 
   const cost = costOfRun(dir, before);
-  const exitCode = child.status ?? 1;
+  const exitCode = childStatus ?? 1;
   const status = exitCode === 0 ? 'done' : 'failed';
   writeRun(dir, { ...rec, status, finishedAt: nowIso(), exitCode, usd: cost.usd, turns: cost.turns, durationMs: cost.durationMs, costRow: cost.raw });
   return { code: exitCode === 0 ? 0 : 1, message: `role ${role} ${status} (run ${id})`, id };

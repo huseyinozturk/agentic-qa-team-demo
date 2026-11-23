@@ -2,6 +2,6 @@
   "permissions": {
     "defaultMode": "dontAsk",
     "allow": ["Read(./**)", "Grep(./**)", "Glob(./**)", "Edit(docs/qa-team/watch/**)", "Write(docs/qa-team/watch/**)"],
-    "deny": ["Bash", "WebFetch", "WebSearch", "mcp__*", "Read(./.env*)", "Read(~/.ssh/**)"]
+    "deny": ["Bash", "WebFetch", "WebSearch", "mcp__*", "Read(./node_modules/**)", "Read(./.env*)", "Read(~/.ssh/**)"]
   }
 }

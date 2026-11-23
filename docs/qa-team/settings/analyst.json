@@ -6,6 +6,6 @@
       "Edit(docs/cases/**)", "Write(docs/cases/**)",
       "Edit(docs/qa-team/lead/tasks/**)", "Write(docs/qa-team/lead/tasks/**)"
     ],
-    "deny": ["Bash", "WebFetch", "WebSearch", "mcp__*", "Read(./.env*)", "Read(~/.ssh/**)"]
+    "deny": ["Bash", "WebFetch", "WebSearch", "mcp__*", "Read(./node_modules/**)", "Read(./.env*)", "Read(~/.ssh/**)"]
   }
 }
