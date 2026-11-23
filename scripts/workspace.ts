@@ -31,16 +31,23 @@ import { findScenario } from '../control/scenario.ts';
 import { redact } from './redact.ts';
 import { readTeam, effectiveAuth, effectiveModel } from './team-config.ts';
 import { validate } from './strategy.ts';
-import { writeFacts } from './app-facts.ts';
+import { urls, writeFacts } from './app-facts.ts';
 
 const SELF = fileURLToPath(import.meta.url);
 const ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
 const MARKER = '.workspace.json';
 const PROJECT = 'tokenmart';
+// A step is not a role: its own brief, its own run, and the role that does it.
+// The order here is the order of `status.steps` and the panel.
+const STEPS = [
+  { name: 'qa-lead-strategy', role: 'qa-lead', step: 'strategy', needsApp: false },
+  { name: 'automation-engineer-web', role: 'automation-engineer', step: 'web', needsApp: true },
+  { name: 'runner-live', role: 'runner', step: 'live', needsApp: true },
+] as const;
+export type StepDef = (typeof STEPS)[number];
+export { STEPS };
 const STRATEGY = 'qa-lead-strategy';
-const BRIEFS = [...ROLES, STRATEGY];
-const STRATEGY_TEMPLATE = path.join(ROOT, 'scripts', 'bench', 'briefs', 'qa-lead-strategy.md');
-// the two roles that drive the runner need the repository's dependencies while they work
+const BRIEFS = [...ROLES, ...STEPS.map((s) => s.name)];
 const DEP_ROLES = ['automation-engineer', 'runner'];
 // the web spec rules a workspace carries (copies of the repository's files)
 const APP_E2E_FILES = [
@@ -136,21 +143,26 @@ const strategyProposalFile = (dir: string) => path.join(dir, 'docs', 'qa-team', 
 const strategyDecisionFile = (dir: string) => path.join(dir, 'docs', 'qa-team', 'lead', 'strategy-decision.json');
 const sha256 = (text: string) => crypto.createHash('sha256').update(text).digest('hex');
 
-// The lead's strategy brief is not one of the five role briefs, so the arena
-// does not build it: the workspace installs the template here, dated like the
-// other briefs (the scenario clock date). An edited copy is reset.
-export function installStrategyBrief(dir: string, fromDir = dir): string | null {
+// The three step briefs are not the five role briefs, so the arena does not
+// build them: the workspace installs the templates here, dated like the other
+// briefs (the scenario clock date). An edited copy is reset.
+export function installStepBriefs(dir: string, fromDir = dir): string[] {
   const tasks = path.join(fromDir, 'docs', 'qa-team', 'lead', 'tasks');
-  if (!fs.existsSync(tasks)) return null;
+  if (!fs.existsSync(tasks)) return [];
   const dated = fs.readdirSync(tasks).find((n) => /^\d{4}-\d{2}-\d{2}-bench-(watcher|analyst|automation-engineer|runner|qa-lead)\.md$/.test(n));
-  if (!dated) return null;
-  const text = fs.readFileSync(STRATEGY_TEMPLATE, 'utf8').replaceAll('<date>', dated.slice(0, 10));
-  const dest = path.join(dir, 'docs', 'qa-team', 'lead', 'tasks', `${dated.slice(0, 10)}-bench-${STRATEGY}.md`);
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.writeFileSync(dest, text);
-  fs.rmSync(`${dest}.orig`, { force: true }); // the reset already happened
-  return dest;
-};
+  if (!dated) return [];
+  const date = dated.slice(0, 10);
+  const written: string[] = [];
+  for (const s of STEPS) {
+    const text = fs.readFileSync(path.join(ROOT, 'scripts', 'bench', 'briefs', `${s.name}.md`), 'utf8').replaceAll('<date>', date);
+    const dest = path.join(dir, 'docs', 'qa-team', 'lead', 'tasks', `${date}-bench-${s.name}.md`);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, text);
+    fs.rmSync(`${dest}.orig`, { force: true }); // the reset already happened
+    written.push(dest);
+  }
+  return written;
+}
 
 // Install into the workspace what a role needs to drive the app, offline: where
 // the app listens, which test ids it has, the runner's source and the web spec
@@ -169,6 +181,54 @@ export function installApp(dir: string): void {
     fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
     fs.copyFileSync(path.join(ROOT, rel), path.join(dir, rel));
   }
+}
+
+// ---------------------------------------------------------------- is the app up?
+
+export type AppStatus = { up: boolean; services: { name: string; url: string; up: boolean; needed: boolean }[] };
+const APP_ORDER = ['web', 'api', 'payment', 'sellers', 'shipping'] as const;
+const NEEDED = ['web', 'api'];
+
+// A synchronous TCP check of the five services on the addresses the stack uses
+// now (the environment, not the workspace facts): the needed ones are web and
+// api; the other three are reported and never required. One tiny child process
+// checks them in parallel, so the call has the same 1.5 s timeout per socket
+// from the CLI and from the server.
+export function appStatus(): AppStatus {
+  const u = urls();
+  const code = `
+    const net = require('node:net');
+    const urls = ${JSON.stringify(u)};
+    const timeout = 1500;
+    const one = (url) => new Promise((resolve) => {
+      const t = new URL(url);
+      const s = net.connect({ host: t.hostname, port: Number(t.port) });
+      let done = false;
+      const end = (up) => { if (done) return; done = true; try { s.destroy(); } catch {} resolve(up); };
+      s.setTimeout(timeout);
+      s.once('connect', () => end(true));
+      s.once('timeout', () => end(false));
+      s.once('error', () => end(false));
+    });
+    Promise.all(Object.entries(urls).map(([k, v]) => one(v).then((up) => [k, up])))
+      .then((pairs) => process.stdout.write(JSON.stringify(Object.fromEntries(pairs))));
+  `;
+  let answers: Record<string, boolean> = {};
+  const r = spawnSync(process.execPath, ['-e', code], { encoding: 'utf8', timeout: 6000 });
+  try {
+    answers = JSON.parse(r.stdout || '{}') as Record<string, boolean>;
+  } catch {
+    answers = {};
+  }
+  const services = APP_ORDER.map((name) => ({ name, url: u[name], up: answers[name] === true, needed: NEEDED.includes(name) }));
+  return { up: services.filter((s) => s.needed).every((s) => s.up), services };
+}
+
+// the sentence the owner reads when a step that needs the app is refused
+export function appDownMessage(status: AppStatus): string {
+  const down = status.services.filter((s) => s.needed && !s.up);
+  const list = (down.length ? down : status.services.filter((s) => !s.up)).map((s) => `${s.name} ${s.url}`).join(', ');
+  return `the app is not running (${list}): start the stack (node control/cli.ts stack start, or the Stack button in the control UI) and try again`;
 }
 
 const listing = (dir: string, relDir: string): string[] => {
@@ -194,7 +254,9 @@ export function roleOutputs(dir: string, role: string): string[] {
       }
     };
     walk(path.join(dir, 'e2e', 'flows'));
-    return [...flows.sort(), ...out(['docs/qa-team/testid-requests.md'])];
+    const specs = listing(dir, 'e2e/web').filter((p) => p.endsWith('.spec.ts'));
+    const notes = listing(dir, 'docs/qa-team/automation');
+    return [...flows.sort(), ...specs, ...notes, ...out(['docs/qa-team/testid-requests.md'])];
   }
   if (role === 'runner') return out(listing(dir, 'docs/qa-team/runs'));
   return [...out(listing(dir, 'docs/qa-team/lead/reviews')), ...out(['docs/qa-team/lead/tickets-to-file.json'])];
@@ -225,7 +287,7 @@ export function writeRun(dir: string, rec: RunSummary): void {
 
 export function statusView(dir = workspacePath()): Record<string, unknown> {
   const marker = readMarker(dir);
-  if (!marker) return { exists: false, path: dir, roles: [], running: null, strategy: { exists: false } };
+  if (!marker) return { exists: false, path: dir, roles: [], running: null, strategy: { exists: false }, steps: [] };
   const team = configuredTeam();
   const broken = team.problems.length > 0;
   const runs = readRuns(dir);
@@ -249,9 +311,17 @@ export function statusView(dir = workspacePath()): Record<string, unknown> {
         model = '';
       }
     }
-    // the role card shows the role's own runs only: a strategy step is not the lead's review run
+    // the role card shows the role's own runs only: a step is not the role's run
     const lastRun = runs.find((r) => r.role === role && !r.step) ?? null;
     return { role, model, brief, outputs: roleOutputs(dir, role), lastRun };
+  });
+  const steps = STEPS.map((s) => {
+    const briefFile = newestBrief(dir, s.name);
+    const brief = briefFile
+      ? { file: rel(dir, briefFile), text: fs.readFileSync(briefFile, 'utf8'), edited: fs.existsSync(`${briefFile}.orig`) }
+      : null;
+    const lastRun = runs.find((r) => r.role === s.role && r.step === s.step) ?? null;
+    return { name: s.name, role: s.role, step: s.step, needsApp: s.needsApp, brief, lastRun };
   });
   const running = runs.find((r) => r.status === 'running') ?? null;
   return {
@@ -261,6 +331,7 @@ export function statusView(dir = workspacePath()): Record<string, unknown> {
     createdAt: marker.createdAt,
     refreshedAt: marker.refreshedAt,
     roles,
+    steps,
     running: running ? { id: running.id, role: running.role, ...(running.step ? { step: running.step } : {}) } : null,
     strategy: strategyView(dir),
   };
@@ -283,7 +354,7 @@ export function initWorkspace(scenario: string): { code: number; message: string
     timeout: 120_000,
   });
   if (r.status !== 0) return { code: 2, message: (r.stderr || r.stdout).trim().slice(-600) || 'the arena build failed' };
-  installStrategyBrief(dir); // the lead's own step, not one of the five role briefs
+  installStepBriefs(dir); // the three step briefs, not the five role briefs
   installApp(dir); // the app facts, the runner and the web spec rules (no app source)
   const at = nowIso();
   writeMarker({ project: PROJECT, scenario, createdAt: at, refreshedAt: at }, dir);
@@ -329,11 +400,26 @@ export function refreshWorkspace(scenario?: string): { code: number; message: st
       fs.copyFileSync(path.join(tmp, p), path.join(dir, p));
       notes.push(`replaced ${p}`);
     }
-    // results/runs.jsonl: only when the fresh arena carries one (kept otherwise,
-    // so the role records are never lost to an input refresh)
-    if (fs.existsSync(path.join(tmp, 'results', 'runs.jsonl'))) {
+    // results/runs.jsonl: real (live) records are never lost to an input refresh;
+    // otherwise the 7A rule stays (the fresh arena's file, or the workspace's)
+    const runsFile = path.join(dir, 'results', 'runs.jsonl');
+    let liveRecords = false;
+    try {
+      liveRecords = fs.readFileSync(runsFile, 'utf8').split('\n').filter(Boolean).some((l) => {
+        try {
+          return (JSON.parse(l) as { mode?: unknown }).mode === 'live';
+        } catch {
+          return false;
+        }
+      });
+    } catch {
+      liveRecords = false;
+    }
+    if (liveRecords) {
+      notes.push('kept results/runs.jsonl (it holds live records)');
+    } else if (fs.existsSync(path.join(tmp, 'results', 'runs.jsonl'))) {
       fs.mkdirSync(path.join(dir, 'results'), { recursive: true });
-      fs.copyFileSync(path.join(tmp, 'results', 'runs.jsonl'), path.join(dir, 'results', 'runs.jsonl'));
+      fs.copyFileSync(path.join(tmp, 'results', 'runs.jsonl'), runsFile);
       notes.push('replaced results/runs.jsonl');
     } else notes.push('kept results/runs.jsonl (the fresh arena has none)');
     // the briefs: same names overwritten, other files kept; an edited brief is reset
@@ -345,8 +431,12 @@ export function refreshWorkspace(scenario?: string): { code: number; message: st
       fs.rmSync(path.join(tasksDst, `${n}.orig`), { force: true }); // the reset already happened
       notes.push(`resets the brief docs/qa-team/lead/tasks/${n}`);
     }
-    const strategyBrief = installStrategyBrief(dir, tmp);
-    if (strategyBrief) notes.push(`installs the strategy brief ${rel(dir, strategyBrief)} (an edited one is reset)`);
+    const stepBriefs = installStepBriefs(dir, tmp);
+    if (stepBriefs.length) {
+      notes.push(
+        `installs the step briefs ${stepBriefs.map((f) => rel(dir, f)).join(', ')} (an edited one is reset; the strategy brief is one of them)`,
+      );
+    }
     installApp(dir);
     notes.push('replaced app-facts/ and runner/, and overwrote the five e2e builder/web rules (the specs you wrote stay)');
 
@@ -603,17 +693,27 @@ export type RunRoleOptions = { auth?: string; yes?: boolean; runId?: string; ste
 // detached child process; the CLI runs it in the foreground)
 export function runRole(role: string, opts: RunRoleOptions = {}): { code: number; message: string; id?: string } {
   if (!ROLES.includes(role)) return { code: 2, message: `unknown role: ${role} (watcher, analyst, automation-engineer, runner, qa-lead)` };
-  if (opts.step !== undefined && opts.step !== 'strategy') return { code: 2, message: `unknown step: ${opts.step} (only --step strategy)` };
-  if (opts.step === 'strategy' && role !== 'qa-lead') return { code: 2, message: '--step strategy is only for qa-lead' };
+  const stepDef = opts.step === undefined ? null : (STEPS.find((s) => s.step === opts.step) ?? null);
+  if (opts.step !== undefined && (!stepDef || stepDef.role !== role)) {
+    return {
+      code: 2,
+      message: `--step ${opts.step} is not for ${role} (the steps are ${STEPS.map((s) => `${s.role}/${s.step}`).join(', ')})`,
+    };
+  }
   const dir = workspacePath();
   if (insideRepo(dir)) return { code: 2, message: `refusing ${dir}: the workspace must be outside the repository` };
   const marker = readMarker(dir);
   if (!marker) return { code: 2, message: `no workspace at ${dir} - use init first` };
-  const brief = newestBrief(dir, opts.step === 'strategy' ? STRATEGY : role);
+  // a step that needs the app is refused before the brief, a record, a process or a call
+  if (stepDef?.needsApp) {
+    const status = appStatus();
+    if (!status.up) return { code: 2, message: appDownMessage(status) };
+  }
+  const brief = newestBrief(dir, stepDef ? stepDef.name : role);
   if (!brief) {
     return {
       code: 2,
-      message: opts.step === 'strategy' ? 'no strategy brief in the workspace - refresh first' : `no brief for ${role} in the workspace - refresh first`,
+      message: stepDef ? `no ${stepDef.name} brief in the workspace - refresh first` : `no brief for ${role} in the workspace - refresh first`,
     };
   }
 
@@ -809,11 +909,15 @@ export function cli(args: string[]): number {
       console.log(`${r.role.padEnd(21)} model=${String(r.model).padEnd(16)} brief=${r.brief ? r.brief.file + (r.brief.edited ? ' (edited)' : '') : '-'}  outputs=${r.outputs.length}  last=${last}`);
     }
     if (view.running) console.log(`running: ${(view.running as { id: string }).id} (${(view.running as { role: string }).role})`);
+    for (const s of view.steps as { name: string; role: string; step: string; needsApp: boolean; lastRun: RunSummary | null }[]) {
+      const last = s.lastRun ? `${s.lastRun.status} ${s.lastRun.startedAt}` : 'no run yet';
+      console.log(`step ${s.name.padEnd(26)} role=${s.role.padEnd(21)} app=${s.needsApp ? 'yes' : 'no '}  last=${last}`);
+    }
     return 0;
   }
   if (cmd === 'run-role') {
     const role = rest[0];
-    if (!role || role.startsWith('--')) fail('usage: node scripts/workspace.ts run-role <role> [--step strategy] [--auth api|subscription] [--yes] [--run-id <id>]');
+    if (!role || role.startsWith('--')) fail('usage: node scripts/workspace.ts run-role <role> [--step strategy|web|live] [--auth api|subscription] [--yes] [--run-id <id>]');
     const auth = cmdFlag('auth');
     if (auth !== undefined && auth !== 'api' && auth !== 'subscription') fail(`the auth mode must be api or subscription, not "${auth}"`);
     const runId = cmdFlag('run-id');
@@ -822,6 +926,12 @@ export function cli(args: string[]): number {
     if (r.code === 2) fail(r.message);
     console.log(r.message);
     return r.code;
+  }
+  if (cmd === 'app') {
+    const status = appStatus();
+    if (rest.includes('--json')) console.log(JSON.stringify(status, null, 2));
+    else console.log(status.up ? 'app: up' : appDownMessage(status));
+    return 0;
   }
   if (cmd === 'strategy') {
     const view = strategyView();
@@ -882,7 +992,7 @@ export function cli(args: string[]): number {
     console.log(r.message);
     return 0;
   }
-  fail('usage: node scripts/workspace.ts init --scenario <name> | refresh [--scenario <name>] | status [--json] | run-role <role> [--step strategy] [--auth api|subscription] [--yes] [--run-id <id>] | reset --yes | brief-set <role> --file <path> | brief-reset <role> | strategy [--json] | strategy-decide --accept | --file <path> | path');
+  fail('usage: node scripts/workspace.ts init --scenario <name> | refresh [--scenario <name>] | status [--json] | run-role <role> [--step strategy|web|live] [--auth api|subscription] [--yes] [--run-id <id>] | reset --yes | brief-set <role> --file <path> | brief-reset <role> | strategy [--json] | strategy-decide --accept | --file <path> | app [--json] | path');
 }
 
 if (isMain) process.exit(cli(argv));

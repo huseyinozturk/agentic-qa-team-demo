@@ -55,15 +55,16 @@ local `Host`, else 403 and nothing changes):
 | `PUT /api/team` | `{ "auth"?, "lockApi"?, "models"? }` - validated whole, written only when everything passes (400 with problems otherwise) |
 | `DELETE /api/team` | removes the settings file (idempotent), answers like GET |
 | `GET /api/apps` | the read-only apps view: services with addresses and up/down, the simulators, the Android findings, the commands |
-| `GET /api/workspace` | the workspace status view plus `locked`, `effectiveAuth` and `strategy`; never errors for a missing workspace |
+| `GET /api/workspace` | the workspace status view plus `locked`, `effectiveAuth`, `strategy` and `steps`; never errors for a missing workspace |
 | `GET /api/workspace/strategy` | the strategy view: the brief, the proposal, the owner's decision, the state and the strategy run (200 also with no workspace) |
 | `PUT /api/workspace/strategy` | `{ "accept": true }` or `{ "groups": [...] }` records the owner's decision and returns the new view (400 with `problems` for no proposal or a bad proposal/edit) |
 | `POST /api/workspace/init` | `{ "scenario" }` creates the workspace (201; 409 when it already exists; 400 for an unknown scenario or a refusal) |
 | `POST /api/workspace/refresh` | `{ "scenario"? }` brings new inputs in, keeping the role outputs (409 while a role run goes) |
 | `POST /api/workspace/reset` | `{ "confirm": true }` deletes the workspace (400 without the confirmation) |
-| `PUT /api/workspace/brief/<role>` | `{ "text" }` edits a role's brief (1 to 20000 characters) |
+| `GET /api/workspace/app` | whether the app is up: the five services (web and api are required), from the stack's ports at request time |
+| `PUT /api/workspace/brief/<role>` | `{ "text" }` edits a role or step brief (1 to 20000 characters) |
 | `DELETE /api/workspace/brief/<role>` | restores the brief's original (400 when it was not edited) |
-| `POST /api/workspace/run` | `{ "role", "step"?, "auth"?, "yes"? }` starts one role in the workspace (202; 400/409 for the refusals; `"step": "strategy"` only for `qa-lead`, and the analyst is refused until the owner decides the strategy) |
+| `POST /api/workspace/run` | `{ "role", "step"?, "auth"?, "yes"? }` starts one role or step (202; 400/409 for the refusals). The steps are `qa-lead`/`strategy`, `automation-engineer`/`web` and `runner`/`live`; `web` and `live` are refused while the app is down, and the analyst is refused until the owner decides the strategy. |
 | `GET /api/workspace/run/<id>` | the run record with its redacted log tail and its cost row |
 | `POST /api/workspace/run/<id>/stop` | stops a running role (its whole process group; the record says stopped) |
 | `GET /api/workspace/runs` | the workspace run history, newest first |

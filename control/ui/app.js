@@ -994,9 +994,85 @@ function wsRoleCard(r) {
   return card;
 }
 
-async function refreshWorkspaceChecks() {
-  const team = await get('/api/team').catch(() => null);
-  void team;
+// the ids of the two steps that touch the app, written out (the gate wants them literally)
+const STEP_IDS = {
+  web: {
+    card: 'ui-ws-step-web',
+    run: 'ui-ws-run-web',
+    stop: 'ui-ws-stop-web',
+    cost: 'ui-ws-cost-web',
+    brief: 'ui-ws-brief-automation-engineer-web',
+    save: 'ui-ws-brief-save-automation-engineer-web',
+    reset: 'ui-ws-brief-reset-automation-engineer-web',
+  },
+  live: {
+    card: 'ui-ws-step-live',
+    run: 'ui-ws-run-live',
+    stop: 'ui-ws-stop-live',
+    cost: 'ui-ws-cost-live',
+    brief: 'ui-ws-brief-runner-live',
+    save: 'ui-ws-brief-save-runner-live',
+    reset: 'ui-ws-brief-reset-runner-live',
+  },
+};
+
+function appDownText(app) {
+  const down = (app.services ?? []).filter((s) => s.needed && !s.up);
+  const list = down.map((s) => `${s.name} ${s.url}`).join(', ');
+  return `the app is not running (${list}): start the stack (node control/cli.ts stack start, or the Stack button in the control UI) and try again`;
+}
+
+function wsStepsPanel(steps, app) {
+  const wrap = el('div', { class: 'scenario-card', 'data-testid': 'ui-ws-app', id: 'ui-ws-app' });
+  wrap.append(el('h3', {}, 'The app and the steps that use it'));
+  const state = el('div', { 'data-testid': 'ui-ws-app-state' });
+  if (app) {
+    state.append(el('div', { class: app.up ? 'badge on' : 'badge', text: app.up ? 'app: up' : appDownText(app) }));
+    for (const s of app.services ?? []) {
+      state.append(el('div', { class: 'muted', text: `${s.name} ${s.url} ${s.up ? 'up' : 'down'}${s.needed ? ' (needed)' : ''}` }));
+    }
+  } else {
+    state.append(el('div', { class: 'muted', text: 'the app state could not be read (the app may be down)' }));
+  }
+  wrap.append(state);
+
+  const canRun = app?.up === true && WS_CURRENT === null;
+  for (const s of steps ?? []) {
+    if (s.step === 'strategy') continue;
+    const ids = STEP_IDS[s.step];
+    if (!ids) continue;
+    const card = el('div', { class: 'scenario-card', 'data-testid': ids.card, id: `ws-${ids.card}` });
+    card.append(
+      el('div', { class: 'scenario-top' },
+        el('span', { class: 'scenario-name', text: `${s.role} - the ${s.step} step` }),
+        s.brief?.edited ? el('span', { class: 'badge custom', text: 'brief edited' }) : null,
+        el('span', { class: 'badge', text: s.needsApp ? 'needs the app' : '' }),
+      ),
+    );
+    if (s.brief) {
+      const box = el('textarea', { 'data-testid': ids.brief, rows: '6', spellcheck: 'false' });
+      box.value = s.brief.text;
+      card.append(el('label', { text: 'step brief' }, box));
+      const save = el('button', { class: 'btn small', 'data-testid': ids.save, text: 'Save brief', onclick: () => wsBriefSave(s.name) });
+      const reset = el('button', { class: 'btn small', 'data-testid': ids.reset, text: 'Restore brief', onclick: () => wsBriefReset(s.name) });
+      reset.disabled = !s.brief.edited;
+      const run = el('button', { class: 'btn small primary', 'data-testid': ids.run, text: `Run the ${s.step} step`, onclick: () => wsRun(s.role, s.step) });
+      run.disabled = !canRun;
+      const stop = el('button', { class: 'btn small danger', 'data-testid': ids.stop, text: 'Stop', onclick: () => wsStop(s.role) });
+      stop.style.display = WS_CURRENT?.step === s.step ? '' : 'none';
+      card.append(el('div', { class: 'scenario-actions' }, save, reset, run, stop));
+    } else {
+      card.append(el('p', { class: 'muted', text: 'no step brief yet (refresh the workspace)' }));
+    }
+    const lr = s.lastRun;
+    card.append(
+      el('div', { 'data-testid': ids.cost, class: 'muted', text: lr
+        ? `last run: ${lr.status} - usd ${lr.usd ?? '-'}, turns ${lr.turns ?? '-'}, ${lr.durationMs !== null ? (lr.durationMs / 1000).toFixed(1) + ' s' : '-'} (${lr.auth})`
+        : 'no run yet' }),
+    );
+    wrap.append(card);
+  }
+  return wrap;
 }
 
 // the strategy panel at the top of the Workspace tab (phase 7B-2)
@@ -1092,6 +1168,7 @@ async function renderWorkspacePanel() {
   view.textContent = 'loading ...';
   const ws = await fetchWorkspace();
   const team = await get('/api/team').catch(() => null);
+  const app = ws?.exists ? await get('/api/workspace/app').catch(() => null) : null;
   const locked = team?.lockApi === true;
   const effAuth = team?.effectiveAuth ?? 'api';
   view.textContent = '';
@@ -1128,6 +1205,9 @@ async function renderWorkspacePanel() {
   if (ws?.exists && ws.strategy) panel.append(wsStrategyPanel(ws.strategy));
   else if (ws?.exists) panel.append(el('p', { class: 'muted', text: 'the strategy panel needs a newer server' }));
 
+  // the app state and the two steps that use it (phase 7C-2)
+  if (ws?.exists && ws.steps) panel.append(wsStepsPanel(ws.steps, app));
+
   if (ws?.exists) {
     panel.append(el('h3', {}, 'The five roles'));
     for (const r of ws.roles) panel.append(wsRoleCard(r));
@@ -1135,6 +1215,14 @@ async function renderWorkspacePanel() {
   applyLockToSelects();
   view.append(panel);
   wsSetBusy(WS_CURRENT !== null);
+  // wsSetBusy only knows about a run going: a step that needs the app stays
+  // disabled while the app is down (a role run never does)
+  if (app?.up !== true) {
+    for (const id of ['ui-ws-run-web', 'ui-ws-run-live']) {
+      const b = document.querySelector(`[data-testid="${id}"]`);
+      if (b) b.disabled = true;
+    }
+  }
 }
 
 async function wsInit() {
@@ -1203,7 +1291,8 @@ async function wsRun(role, step = null) {
     const r = await send('POST', '/api/workspace/run', { role, auth, yes, ...(step ? { step } : {}) });
     WS_CURRENT = { id: r.id, role: r.role, step: r.step ?? step };
     wsSetBusy(true);
-    const stopBtn = document.querySelector(`[data-testid="ui-ws-stop-${step === 'strategy' ? 'strategy' : role}"]`);
+    const stopKey = step === 'strategy' ? 'strategy' : (step ?? role);
+    const stopBtn = document.querySelector(`[data-testid="ui-ws-stop-${stopKey}"]`);
     if (stopBtn) stopBtn.style.display = '';
     if (!step) {
       const out = document.querySelector(`[data-testid="ui-ws-output-${role}"]`);
@@ -1244,8 +1333,14 @@ function wsPoll(id) {
     if (run.status === 'running') return;
     wsStopPolling();
     WS_CURRENT = null;
-    // a strategy step has no role card output/cost: the re-render shows its state
-    if (run.step !== 'strategy') {
+    // a step has its own card and cost; the role card is not touched
+    if (run.step) {
+      const cost = document.querySelector(`[data-testid="ui-ws-cost-${run.step}"]`);
+      if (cost) {
+        cost.textContent = '';
+        cost.append(el('div', { text: `last run: ${run.status} - usd ${run.usd ?? '-'}, turns ${run.turns ?? '-'}, ${run.durationMs !== null ? (run.durationMs / 1000).toFixed(1) + ' s' : '-'} (${run.auth})` }));
+      }
+    } else {
       // update the role's output and cost in place (never the brief being typed)
       const out = document.querySelector(`[data-testid="ui-ws-output-${run.role}"]`);
       if (out) {

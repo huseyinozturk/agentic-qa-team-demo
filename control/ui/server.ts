@@ -44,10 +44,13 @@ import {
   strategyView,
   strategyDecide,
   strategyGate,
+  appStatus,
+  appDownMessage,
+  STEPS,
 } from '../../scripts/workspace.ts';
 
 const WORKSPACE_ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
-const WORKSPACE_BRIEFS = [...WORKSPACE_ROLES, 'qa-lead-strategy'];
+const WORKSPACE_BRIEFS = [...WORKSPACE_ROLES, ...STEPS.map((s) => s.name)];
 const WS_RUN_ID_RE = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
 type CurrentRoleRun = { id: string; role: string; auth: string; step?: string; startedAt: string; child: import('node:child_process').ChildProcess };
 let currentRoleRun: CurrentRoleRun | null = null;
@@ -1236,9 +1239,14 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     return;
   }
 
+  // ---- is the app up? (phase 7C-2) ----
+  if (method === 'GET' && route === '/api/workspace/app') {
+    send(res, 200, appStatus() as unknown as Json);
+    return;
+  }
+
   // ---- the test strategy (phase 7B-2) ----
-  if (route === '/api/workspace/strategy') {
-    if (method === 'GET') {
+  if (route === '/api/workspace/strategy') {    if (method === 'GET') {
       send(res, 200, strategyView() as Json);
       return;
     }
@@ -1357,17 +1365,25 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       return;
     }
     const step = typeof body?.step === 'string' ? body.step : undefined;
-    if (body?.step !== undefined && step !== 'strategy') {
-      send(res, 400, { error: `unknown step: ${String(body.step)} (only "strategy")`, problems: [] });
-      return;
-    }
-    if (step === 'strategy' && role !== 'qa-lead') {
-      send(res, 400, { error: 'the strategy step is only for qa-lead', problems: [] });
+    const stepDef = step === undefined ? null : (STEPS.find((s) => s.step === step) ?? null);
+    if (body?.step !== undefined && (!stepDef || stepDef.role !== role)) {
+      send(res, 400, {
+        error: `--step ${String(body.step)} is not for ${role} (the steps are ${STEPS.map((s) => `${s.role}/${s.step}`).join(', ')})`,
+        problems: [],
+      });
       return;
     }
     if (!readMarker()) {
       send(res, 400, { error: 'no workspace - create one first', problems: [] });
       return;
+    }
+    // a step that needs the app is refused before any process starts
+    if (stepDef?.needsApp) {
+      const st = appStatus();
+      if (!st.up) {
+        send(res, 400, { error: appDownMessage(st), problems: [] });
+        return;
+      }
     }
     // the owner decides the strategy before the analyst may start: checked here,
     // before any process is spawned

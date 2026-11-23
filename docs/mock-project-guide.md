@@ -480,8 +480,38 @@ rules, so the automation engineer and the runner can check specs offline.
   roles never get it, and a real folder of that name is never touched.
 - `init` installs the app facts, the runner and the e2e rules; `refresh`
   replaces `app-facts/` and `runner/` whole and overwrites the five e2e files,
-  keeping every spec and flow the roles wrote. **Nothing here starts the app**:
-  the live runs are the next step.
+  keeping every spec and flow the roles wrote. **Nothing here starts the app.**
+
+### The two steps that touch the running app
+
+The owner starts the app first (the **Stack** button, or
+`node control/cli.ts stack start`). The workspace can tell you whether it is
+up: `node scripts/workspace.ts app` prints `app: up` or the line
+`the app is not running (web http://127.0.0.1:5173): start the stack ...`
+(`--json` gives the five services, `web` and `api` are the needed ones). The
+Workspace tab shows the same state and disables the two steps while the app is
+down.
+
+Then, from the Workspace tab or the command line:
+
+- **The automation engineer's web step** (`node scripts/workspace.ts run-role
+  automation-engineer --step web`): it reads the ready cases and the app facts,
+  writes one Playwright spec per case to `e2e/web/`, checks it with the runner
+  and runs it live, and writes `docs/qa-team/automation/` (one row per case:
+  `verified`, `failed` or `blocked`, with the runner's evidence). A missing test
+  id goes to `docs/qa-team/testid-requests.md`.
+- **The runner's live step** (`node scripts/workspace.ts run-role runner
+  --step live`): it runs the web suite live, so `results/runs.jsonl` holds real
+  records, and writes `docs/qa-team/runs/<date>-nightly.md` and
+  `docs/qa-team/runs/classes.json` with the counts, the failure classes and the
+  host numbers.
+
+Both steps need the app: while it is down they are refused before anything
+starts (`the app is not running ...`). The plain runs of those two roles and
+the strategy step never need it. The runner uses the same temporary
+`node_modules` link. **Live records survive a refresh**: when
+`results/runs.jsonl` holds a line with `"mode": "live"`, a refresh keeps it byte
+for byte (and says `live records`).
 
 ## The strategy step
 

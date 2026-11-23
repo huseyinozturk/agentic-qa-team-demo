@@ -68,7 +68,7 @@ test('init creates the arena layout plus the marker; a second init says already 
   assert.equal(marker.project, 'tokenmart');
   assert.equal(marker.scenario, 'baseline-clean');
   assert.ok(marker.createdAt && marker.refreshedAt);
-  assert.equal(new Set(fs.readdirSync(path.join(dir, 'docs/qa-team/lead/tasks')).filter((n) => /-bench-/.test(n))).size, 6, 'the five role briefs plus the lead strategy brief');
+  assert.equal(new Set(fs.readdirSync(path.join(dir, 'docs/qa-team/lead/tasks')).filter((n) => /-bench-/.test(n))).size, 8, 'the five role briefs and the three step briefs');
 
   const again = ws(['init', '--scenario', 'baseline-clean'], dir);
   assert.equal(again.status, 2);
@@ -94,7 +94,7 @@ test('init creates the arena layout plus the marker; a second init says already 
   // no workspace: exists false, exit 0
   const none = ws(['status', '--json'], path.join(base, 'nothing'));
   assert.equal(none.status, 0);
-  assert.deepEqual(JSON.parse(none.stdout), { exists: false, path: fs.realpathSync(base) + '/nothing', roles: [], running: null, strategy: { exists: false } });
+  assert.deepEqual(JSON.parse(none.stdout), { exists: false, path: fs.realpathSync(base) + '/nothing', roles: [], running: null, strategy: { exists: false }, steps: [] });
 });
 
 test('refresh replaces the inputs and keeps every role output byte for byte; an edited brief is reset and the .orig removed', () => {
