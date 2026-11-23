@@ -139,13 +139,17 @@ test('6. the scorer grades coverage and types: missing, wrong, partial, extra', 
   const groupsOf = (b: string) => JSON.parse(fs.readFileSync(fileOf(b), 'utf8')).groups as any[];
   const put = (b: string, groups: any[]) => fs.writeFileSync(fileOf(b), JSON.stringify({ groups }));
 
-  // no strategy at all
+  // no strategy.json in the bundle: nobody asked the lead for one (the bench pipeline does not), so the check is not applicable and the score is untouched
   const none = copyDir(perfect(n)); fs.rmSync(fileOf(none));
-  const c0 = card(n, none).checks.strategy;
-  assert.equal(c0.applicable, true); assert.equal(c0.got, 0); assert.equal(c0.ratio, 0);
-  // an unreadable proposal counts as none
+  const cn = card(n, none);
+  assert.equal(cn.checks.strategy.applicable, false);
+  assert.equal(cn.score, 100);
+  // a strategy.json that cannot be read, or has no groups, counts as a proposal that earned nothing
   const junk = copyDir(perfect(n)); fs.writeFileSync(fileOf(junk), '{ not json');
-  assert.equal(card(n, junk).checks.strategy.got, 0);
+  const cj = card(n, junk).checks.strategy;
+  assert.equal(cj.applicable, true); assert.equal(cj.got, 0); assert.equal(cj.ratio, 0);
+  const noGroups = copyDir(perfect(n)); put(noGroups, []);
+  assert.equal(card(n, noGroups).checks.strategy.got, 0);
   // every group present but one with the wrong type: one point lost
   const wrong = copyDir(perfect(n));
   const g1 = groupsOf(wrong); g1[0].test_types = TYPES.filter((t) => !k[0].types.includes(t)).slice(0, 1); put(wrong, g1);
@@ -172,7 +176,7 @@ test('6. the scorer grades coverage and types: missing, wrong, partial, extra', 
   const lost = copyDir(perfect(n)); put(lost, groupsOf(lost).map((g) => ({ ...g, inputs: ['PRD §9.9'] })));
   assert.equal(card(n, lost).checks.strategy.got, 0);
   // the score moves with the check: only the strategy check is wrong here
-  assert.ok(card(n, none).score < 100 && card(n, none).verdict === 'PASS');
+  assert.ok(card(n, junk).score < 100 && card(n, junk).verdict === 'PASS');
 });
 
 test('7. the strategy never changes what the other scorecards say', () => {
