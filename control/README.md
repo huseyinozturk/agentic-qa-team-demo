@@ -46,11 +46,15 @@ local `Host`, else 403 and nothing changes):
 | `PUT /api/custom/<name>/expected` | saves the key after the real `expectedCheck` passes (staged, nothing invalid on disk) |
 | `DELETE /api/custom/<name>/expected` | removes the key (404 if none) |
 | `POST /api/custom/<name>/expected/draft` | drafts a key from the scenario (bugs, injections, secrets); `observe: true` adds a live observation |
-| `POST /api/run` | `{ "scenario", "team", "runs", "yes", "auth" }` - starts the bench story (202; 409 while one runs; agents need `yes`) |
+| `POST /api/run` | `{ "scenario", "team", "runs", "yes", "auth"? }` - starts the bench story (202; 409 while one runs; agents need `yes`). The auth default: the request, then `QA_AUTH`, then the team settings, then api; a locked team refuses api |
 | `GET /api/run/<id>` | the run, its redacted log tail, its scorecard and its per-role `cost` report |
 | `POST /api/run/<id>/stop` | stops a running run (SIGTERM to its process group) |
 | `GET /api/runs` | the run history, newest first |
 | `GET /api/auth` | `{ "mode", "apiKeyPresent", "loggedIn", "authMethod" }` - what a run would use; never a key, never an e-mail |
+| `GET /api/team` | the team settings view (models per role, auth, the lock, the selectable list); never the file's path |
+| `PUT /api/team` | `{ "auth"?, "lockApi"?, "models"? }` - validated whole, written only when everything passes (400 with problems otherwise) |
+| `DELETE /api/team` | removes the settings file (idempotent), answers like GET |
+| `GET /api/apps` | the read-only apps view: services with addresses and up/down, the simulators, the Android findings, the commands |
 | `GET /api/stack` | `{ "running", "services": [{ "name", "up" }] }` |
 | `POST /api/stack` | `{ "action": "start" \| "stop" }`, run as the CLI runs it |
 

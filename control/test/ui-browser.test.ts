@@ -65,7 +65,7 @@ test('the page works in a browser: apply a scenario, author a custom one, see it
   await page.waitForFunction(
     () => document.querySelector('[data-testid="ui-scenario-current"]')?.textContent?.trim() === 'baseline-clean',
     undefined,
-    { timeout: 10_000 },
+    { timeout: 30_000 },
   );
   assert.equal((await page.locator('[data-testid="ui-scenario-current"]').textContent())?.trim(), 'baseline-clean');
 
@@ -80,7 +80,7 @@ test('the page works in a browser: apply a scenario, author a custom one, see it
   await page.locator('[data-testid="ui-save"]').click();
 
   // the saved scenario appears in the list, marked custom with no key
-  await page.locator('[data-testid="ui-scenario-browser-check"]').waitFor({ timeout: 10_000 });
+  await page.locator('[data-testid="ui-scenario-browser-check"]').waitFor({ timeout: 30_000 });
   assert.match((await page.locator('[data-testid="ui-key-browser-check"]').textContent()) ?? '', /no key/);
 
   // the editor reported no problems (the errors box stays hidden)

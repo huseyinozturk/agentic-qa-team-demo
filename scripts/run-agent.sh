@@ -23,6 +23,13 @@ if [ "$AUTH" != "api" ] && [ "$AUTH" != "subscription" ]; then
   exit 2
 fi
 
+# the lock (set by the bench when the team settings say so): this team runs on
+# the Claude login only - refused before claude or a key is even looked for
+if [ "${QA_API_LOCK:-0}" = "1" ] && [ "$AUTH" = "api" ]; then
+  echo "run-agent: api is locked - this team runs on the Claude login only (turn the lock off in the team settings)"
+  exit 2
+fi
+
 command -v claude >/dev/null || { echo "run-agent: the claude CLI is not installed (see README, prerequisites)"; exit 2; }
 
 if [ "$AUTH" = "api" ]; then
@@ -31,7 +38,8 @@ if [ "$AUTH" = "api" ]; then
 else
   # the login, not a key; --bare is not used on purpose (it would skip the
   # login), and no key is passed either: the login check must not see one
-  LOGGED_IN=$(env -u ANTHROPIC_API_KEY claude auth status 2>/dev/null | node -e '
+  # checked in the same clean environment the call itself gets
+  LOGGED_IN=$(env -i PATH="$PATH" HOME="$HOME" USER="${USER:-}" LOGNAME="${LOGNAME:-${USER:-}}" claude auth status 2>/dev/null | node -e '
     let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
       try { const j = JSON.parse(s); process.stdout.write(String(j.loggedIn === true)); }
       catch { process.stdout.write("false"); }
@@ -52,6 +60,8 @@ echo "run-agent: $role (model $model, budget cap \$$budget) task $task"
 # name and - in api mode only - the key. A subscription run gets NO key.
 # The isolation flags: project+local settings only (not the owner's user-level ones),
 # MCP only from the project config, no skills or slash commands, no session files.
+# The model comes from the roster of THIS folder (the arena carries the effective
+# one) and is passed explicitly, so what cost.tsv records is what was really used.
 if [ "$AUTH" = "api" ]; then
   out=$(env -i PATH="$PATH" HOME="$HOME" ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" QA_ROLE="$role" \
     claude -p --agent "$role" \
@@ -60,17 +70,21 @@ if [ "$AUTH" = "api" ]; then
     --strict-mcp-config \
     --disable-slash-commands \
     --no-session-persistence \
+    --model "$model" \
     --max-budget-usd "$budget" \
     --output-format json \
     "$prompt") || { echo "run-agent: claude exited non-zero"; exit 1; }
 else
-  out=$(env -i PATH="$PATH" HOME="$HOME" QA_ROLE="$role" \
+  # USER and LOGNAME are not secrets; on macOS the login lives in the keychain and
+  # claude cannot find it without them ("Not logged in" in a bare environment)
+  out=$(env -i PATH="$PATH" HOME="$HOME" USER="${USER:-}" LOGNAME="${LOGNAME:-${USER:-}}" QA_ROLE="$role" \
     claude -p --agent "$role" \
     --settings "docs/qa-team/settings/$role.json" \
     --setting-sources project,local \
     --strict-mcp-config \
     --disable-slash-commands \
     --no-session-persistence \
+    --model "$model" \
     --max-budget-usd "$budget" \
     --output-format json \
     "$prompt") || { echo "run-agent: claude exited non-zero"; exit 1; }

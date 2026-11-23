@@ -60,7 +60,9 @@ type Role = {
 };
 const empty = (): Role => ({ runs: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, usd: 0, duration_ms: 0, turns: 0 });
 const roles = new Map<string, Role>();
+const roleModels = new Map<string, Set<string>>();
 const total = empty();
+const totalModels = new Set<string>();
 let sawSubscription = false;
 let sawApi = false; // an explicit api row, or an old row without an auth cell
 
@@ -87,6 +89,12 @@ for (const line of raw) {
     total[k] += row[k];
   }
   roles.set(role, agg);
+  const model = col(r, 'model').trim();
+  if (model) {
+    if (!roleModels.has(role)) roleModels.set(role, new Set());
+    roleModels.get(role)!.add(model);
+    totalModels.add(model);
+  }
 }
 
 const basis = sawSubscription && sawApi ? 'mixed' : sawSubscription ? 'api-equivalent' : 'billed';
@@ -112,16 +120,17 @@ if (asJson) {
   });
   const out = {
     basis,
+    models: Object.fromEntries([...roleModels.entries()].sort().map(([role, set]) => [role, [...set].sort()])),
     roles: Object.fromEntries([...roles.entries()].sort().map(([role, r]) => [role, shape(r)])),
     total: shape(total),
   };
   console.log(JSON.stringify(out, null, 2));
 } else {
-  const line = (name: string, r: Role) =>
+  const line = (name: string, r: Role, models: string[]) =>
     `${name.padEnd(21)} ${String(r.runs).padStart(4)} ${String(r.input_tokens).padStart(9)} ${String(r.output_tokens).padStart(8)} ` +
-    `${String(r.cache_read_tokens).padStart(12)} ${String(r.cache_creation_tokens).padStart(12)} ${(r.duration_ms / 60000).toFixed(1).padStart(7)} ${String(r.turns).padStart(5)} ${r.usd.toFixed(2).padStart(7)}`;
+    `${String(r.cache_read_tokens).padStart(12)} ${String(r.cache_creation_tokens).padStart(12)} ${(r.duration_ms / 60000).toFixed(1).padStart(7)} ${String(r.turns).padStart(5)} ${r.usd.toFixed(2).padStart(7)}  ${models.join(',')}`;
   console.log(`cost per role - basis: ${note}`);
-  console.log(`role                   runs    tokens_in  tokens_out   cache_read  cache_creation  minutes  turns     usd`);
-  for (const [role, r] of [...roles.entries()].sort()) console.log(line(role, r));
-  console.log(line('total', total));
+  console.log(`role                   runs    tokens_in  tokens_out   cache_read  cache_creation  minutes  turns     usd  models`);
+  for (const [role, r] of [...roles.entries()].sort()) console.log(line(role, r, [...(roleModels.get(role) ?? new Set())].sort()));
+  console.log(line('total', total, [...totalModels].sort()));
 }

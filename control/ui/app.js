@@ -483,11 +483,23 @@ let TAB = 'tracker';
 
 async function renderView() {
   const view = $('view');
-  view.textContent = 'loading ...';
-  for (const id of ['tab-tracker', 'tab-chat', 'tab-sources']) {
+  for (const id of ['tab-tracker', 'tab-chat', 'tab-sources', 'tab-team', 'tab-apps']) {
     $(id).setAttribute('aria-selected', id === `tab-${TAB}` ? 'true' : 'false');
   }
   try {
+    if (TAB === 'team') {
+      // a background refresh must never clobber in-progress edits: the panel
+      // is rendered once and left alone (refreshTeam updates the lock and the
+      // run panel without re-rendering); a save re-renders it explicitly
+      if (!document.querySelector('[data-testid="ui-team"]')) await renderTeamPanel(true);
+      else await refreshTeam();
+      return;
+    }
+    if (TAB === 'apps') {
+      await renderAppsPanel();
+      return;
+    }
+    view.textContent = 'loading ...';
     if (TAB === 'tracker') {
       const t = await get('/api/tracker');
       const table = el('table', {},
@@ -655,6 +667,261 @@ function parseKey(text) {
   return obj;
 }
 
+// ---------------------------------------------------------------- the Team tab (phase 6D)
+
+let TEAM = null; // what /api/team answered (never the settings file's path)
+
+async function refreshTeam() {
+  try {
+    const t = await get('/api/team');
+    TEAM = t.code === undefined ? t : t; // the view (a 400 would throw in get())
+  } catch {
+    TEAM = null; // a broken settings file shows its problems when the tab opens
+  }
+  applyLockToSelects();
+}
+
+// while the lock is on, the API option is disabled in both auth selects
+// (the liveLock argument is the checkbox the owner just ticked; without it
+// the saved state decides)
+function applyLockToSelects(liveLock) {
+  const locked = liveLock ?? (TEAM?.lockApi === true);
+  for (const id of ['team-auth', 'run-auth']) {
+    const select = $(id);
+    if (!select) continue;
+    const apiOption = [...select.options].find((o) => o.value === 'api');
+    if (apiOption) apiOption.disabled = locked;
+  }
+  // the run panel follows the settings when the owner has not chosen
+  if (TEAM && !$('run-team').matches(':focus') && !RUN_TIMER) {
+    $('run-auth').value = locked === true ? 'subscription' : TEAM.effectiveAuth;
+  }
+  updateRunControls();
+}
+
+function showTeamStatus(lines) {
+  const box = $('team-status') ?? $('ui-team-status');
+  if (!box) return;
+  box.textContent = '';
+  for (const l of lines) box.append(el('p', { class: l.cls ?? 'muted', text: l.text }));
+}
+
+async function renderTeamPanel(force) {
+  const view = $('view');
+  view.textContent = 'loading ...';
+  let team = null;
+  let problems = null;
+  try {
+    team = await get('/api/team');
+    TEAM = team;
+  } catch (e) {
+    problems = e;
+    TEAM = null;
+  }
+  applyLockToSelects();
+  view.textContent = '';
+  const panel = el('div', { 'data-testid': 'ui-team', id: 'ui-team' });
+
+  // a broken settings file is named, never silently fixed
+  if (problems) {
+    panel.append(el('div', { class: 'editor-errors', role: 'alert', 'data-testid': 'ui-team-status', id: 'team-status' },
+      el('div', { text: problems.message ?? 'the settings file is not valid' }),
+      el('ul', {}, ...(problems.problems ?? []).map((p) => el('li', { text: p }))),
+    ));
+    view.append(panel);
+    return;
+  }
+
+  // one model select per role, the roster default marked
+  const grid = el('div', { class: 'form-grid' });
+  for (const [role, r] of Object.entries(team.roles ?? {})) {
+    const select = el('select', { 'data-testid': `ui-team-model-${role}`, 'data-role': role });
+    const options = [...(team.models ?? [])];
+    if (r.model && !options.includes(r.model)) options.push(r.model); // a stored full id stays visible
+    for (const m of options) {
+      const o = el('option', { value: m, text: m === r.default ? `${m} (default)` : m });
+      select.append(o);
+    }
+    select.value = r.model;
+    grid.append(el('label', { text: role }, select));
+  }
+  panel.append(el('h3', {}, 'The model of every role'), grid);
+
+  // the auth and the lock
+  const auth = el('select', { 'data-testid': 'ui-team-auth', id: 'team-auth' });
+  auth.append(el('option', { value: 'api', text: 'API key' }));
+  auth.append(el('option', { value: 'subscription', text: 'Claude login' }));
+  auth.value = team.auth;
+  const lock = el('input', { type: 'checkbox', 'data-testid': 'ui-team-lock-api', id: 'team-lock' });
+  lock.checked = team.lockApi === true;
+  const onLockChange = () => {
+    applyLockToSelects(lock.checked);
+    if (lock.checked) auth.value = 'subscription'; // the lock means the login
+  };
+  lock.onchange = onLockChange;
+  panel.append(
+    el('div', { class: 'form-grid' },
+      el('label', { text: 'Auth' }, auth),
+      el('label', { class: 'check' }, lock, el('span', { text: 'Claude login only, never the API' })),
+    ),
+  );
+
+  // save, reset, status
+  const save = el('button', { class: 'btn primary', 'data-testid': 'ui-team-save', id: 'team-save', text: 'Save team', onclick: teamSave });
+  const reset = el('button', { class: 'btn danger', 'data-testid': 'ui-team-reset', id: 'team-reset', text: 'Reset to the defaults', onclick: teamReset });
+  panel.append(el('div', { class: 'save-row' }, save, reset));
+  const status = el('div', { 'data-testid': 'ui-team-status', id: 'team-status' });
+  status.append(
+    el('p', { class: 'muted', text: team.exists
+      ? `saved: auth=${team.auth}, ${team.lockApi ? 'locked to the Claude login' : 'api allowed'}, models: ${Object.values(team.roles ?? {}).map((r) => r.model === r.default ? null : `${r.model}`).filter(Boolean).join(', ') || 'the defaults'}`
+      : 'no settings file: the roster defaults apply (nothing is overridden)' }),
+    el('p', { class: 'muted', text: 'Honest about money: the lock removes the API key path completely, but it cannot see whether your Claude account allows paid extra usage beyond the plan limits - a login run can be billed that way if the account allows it. Check that setting in your Claude account.' }),
+  );
+  panel.append(status);
+  applyLockToSelects();
+  view.append(panel);
+}
+
+async function teamSave() {
+  const models = {};
+  for (const sel of document.querySelectorAll('[data-testid^=ui-team-model-]')) models[sel.dataset.role] = sel.value;
+  const body = {
+    models,
+    auth: $('team-auth').value,
+    lockApi: $('team-lock').checked,
+  };
+  try {
+    const answer = await send('PUT', '/api/team', body);
+    TEAM = answer;
+    await refreshAll();
+    await renderTeamPanel(true); // the selects show the saved state again
+  } catch (e) {
+    const box = $('team-status');
+    box.textContent = '';
+    box.append(el('p', { class: 'editor-errors', role: 'alert', text: e.message ?? 'the team settings were refused' }));
+    const list = el('ul');
+    for (const p of e.problems ?? []) list.append(el('li', { text: p }));
+    if (list.childNodes.length) box.append(list);
+  }
+}
+
+async function teamReset() {
+  try {
+    const answer = await send('DELETE', '/api/team', {});
+    TEAM = answer;
+    await refreshAll();
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+// ---------------------------------------------------------------- the Apps tab (phase 6D, read-only)
+
+function copyButton(text) {
+  return el('button', {
+    class: 'btn small',
+    text: 'Copy',
+    'data-testid': 'ui-apps-copy',
+    onclick: (ev) => {
+      navigator.clipboard?.writeText(text);
+      const b = ev?.target;
+      if (b) { b.textContent = 'Copied'; setTimeout(() => (b.textContent = 'Copy'), 1200); }
+    },
+  });
+}
+
+function commandRows(cmds) {
+  return cmds.map((c) => el('div', { class: 'cmd-row' }, el('code', { text: c }), ' ', copyButton(c)));
+}
+
+async function renderAppsPanel() {
+  const view = $('view');
+  view.textContent = 'loading ...';
+  let apps = null;
+  try {
+    apps = await get('/api/apps');
+  } catch (e) {
+    view.textContent = '';
+    view.append(el('p', { class: 'muted', text: `the apps cannot be listed: ${e.message}` }));
+    return;
+  }
+  view.textContent = '';
+  const panel = el('div', { 'data-testid': 'ui-apps', id: 'ui-apps' });
+
+  // the services and their addresses
+  const services = el('ul', { class: 'apps-services', 'data-testid': 'ui-apps-services' });
+  for (const s of apps.services ?? []) {
+    services.append(el('li', {},
+      el('span', { class: s.up ? 'up' : 'down', 'data-testid': `ui-apps-service-${s.name}`, text: s.up ? 'up' : 'down' }),
+      ' ',
+      el('strong', { text: s.name }),
+      ' ',
+      el('code', { text: s.url }),
+      s.up ? '' : el('span', { class: 'muted', text: ' (not running)' }),
+    ));
+  }
+  panel.append(el('h3', {}, 'The services'), services);
+
+  // the web link
+  const web = (apps.services ?? []).find((s) => s.name === 'web');
+  const webLink = el('a', {
+    'data-testid': 'ui-apps-web',
+    href: web?.url ?? '#',
+    target: '_blank',
+    rel: 'noopener',
+    text: 'Open the web site',
+  });
+  if (!web?.up) {
+    webLink.className = 'disabled-link';
+    webLink.setAttribute('aria-disabled', 'true');
+    webLink.onclick = (e) => { e.preventDefault(); };
+  }
+  panel.append(
+    el('h3', {}, 'The web site'),
+    webLink,
+    web?.up ? '' : el('p', { class: 'muted', text: 'the web site is not running: start the stack first (the Stack button at the top, or the stack command below)' }),
+  );
+
+  // iOS
+  const ios = el('div', { 'data-testid': 'ui-apps-ios' });
+  ios.append(el('h3', {}, 'iOS simulator'));
+  if ((apps.ios?.simulators ?? []).length) {
+    const list = el('ul', { class: 'apps-services' });
+    for (const sim of apps.ios.simulators) list.append(el('li', {}, el('code', { text: `${sim.name} (${sim.udid})` }), ' ', el('span', { class: 'muted', text: sim.state })));
+    ios.append(list);
+  } else {
+    ios.append(el('p', { class: 'muted', text: 'no available iOS simulator found on this machine (xcrun simctl list devices available)' }));
+  }
+  ios.append(el('p', { class: 'muted', text: 'boot one with: xcrun simctl boot "<name>" (or Simulator.app), then:' }));
+  ios.append(...commandRows(apps.ios?.commands ?? []));
+  panel.append(ios);
+
+  // Android
+  const android = el('div', { 'data-testid': 'ui-apps-android' });
+  android.append(el('h3', {}, 'Android emulator'));
+  const found = [];
+  const missing = [];
+  (apps.android?.adb ? found : missing).push('adb (the Android Debug Bridge)');
+  (apps.android?.emulator ? found : missing).push('an emulator command');
+  (apps.android?.sdk ? found : missing).push('an Android SDK (ANDROID_HOME, ANDROID_SDK_ROOT, or ~/Library/Android/sdk)');
+  android.append(el('p', { class: 'muted', text: `found: ${found.join(', ') || 'nothing of the Android tools yet'}` }));
+  if (missing.length) android.append(el('p', { class: 'muted', text: `missing: ${missing.join(', ')} (install Android Studio with an SDK and an emulator image, set ANDROID_HOME if it is not in the default place, create a virtual device with its Device Manager)` }));
+  android.append(...commandRows(apps.android?.commands ?? ['adb devices']));
+  android.append(el('p', { class: 'muted', text: 'the emulator reaches the host as 10.0.2.2 - the app picks that address on its own (mobile/src/config.ts); check what is connected with: adb devices' }));
+  panel.append(android);
+
+  // status and refresh
+  const status = el('div', { 'data-testid': 'ui-apps-status', class: 'muted' });
+  status.append(
+    el('p', { text: `Sign in with any e-mail address (example.test is fine); the one-time code is always ${apps.signIn?.code ?? '123456'}.` }),
+    el('p', { text: `What to do first: start the stack - ${apps.stackCommand} (the Stack button at the top).` }),
+  );
+  panel.append(status);
+  panel.append(el('div', { class: 'save-row' }, el('button', { class: 'btn', 'data-testid': 'ui-apps-refresh', text: 'Refresh', onclick: renderAppsPanel })));
+  view.append(panel);
+}
+
+
 // ---------------------------------------------------------------- the answer key panel
 
 function showKeyErrors(e) {
@@ -783,7 +1050,8 @@ function updateRunControls() {
   $('run-start').disabled = !$('run-scenario').value || (agents && !$('run-yes').checked);
 }
 
-// the per-role cost table of a run (its cost.json), with the basis in the header
+// the per-role cost table of a run (its cost.json), with the basis in the
+// header and the models each role really ran on
 function renderCostTable(cost) {
   const box = $('run-cost-table');
   box.textContent = '';
@@ -795,8 +1063,9 @@ function renderCostTable(cost) {
         ? 'API-equivalent: nothing is billed per token, the usage counts against the plan limits'
         : 'mixed: some rows billed (API key), some API-equivalent (login)';
   box.append(el('p', { class: 'muted', text: `Cost per role - basis: ${note}` }));
-  const table = el('table', {}, el('thead', {}, el('tr', {}, ...['Role', 'Runs', 'Tokens in', 'Tokens out', 'Cache read', 'Cache creation', 'Minutes', 'Turns', 'USD'].map((h) => el('th', { text: h })))));
+  const table = el('table', {}, el('thead', {}, el('tr', {}, ...['Role', 'Runs', 'Tokens in', 'Tokens out', 'Cache read', 'Cache creation', 'Minutes', 'Turns', 'USD', 'Model(s)'].map((h) => el('th', { text: h })))));
   const tbody = el('tbody');
+  const modelsOf = (role) => (cost.models?.[role] ?? []).join(', ');
   for (const [role, r] of Object.entries(cost.roles ?? {})) {
     tbody.append(el('tr', {},
       el('td', { text: role }),
@@ -808,9 +1077,11 @@ function renderCostTable(cost) {
       el('td', { text: (r.duration_ms / 60000).toFixed(1) }),
       el('td', { text: String(r.turns) }),
       el('td', { text: Number(r.usd).toFixed(2) }),
+      el('td', { text: modelsOf(role) }),
     ));
   }
   const t = cost.total;
+  const allModels = [...new Set(Object.values(cost.models ?? {}).flat())].sort().join(', ');
   if (t) {
     tbody.append(el('tr', { class: 'total-row' },
       el('td', { text: 'total' }),
@@ -822,6 +1093,7 @@ function renderCostTable(cost) {
       el('td', { text: (t.duration_ms / 60000).toFixed(1) }),
       el('td', { text: String(t.turns) }),
       el('td', { text: Number(t.usd).toFixed(2) }),
+      el('td', { text: allModels }),
     ));
   }
   table.append(tbody);
@@ -972,6 +1244,7 @@ async function refreshAll() {
   refreshRuns();
   refreshKeyPanel();
   refreshAuthStatus();
+  refreshTeam(); // the lock and the auth defaults follow the team settings
 }
 
 function wire() {
@@ -982,6 +1255,8 @@ function wire() {
   $('tab-tracker').onclick = () => { TAB = 'tracker'; renderView(); };
   $('tab-chat').onclick = () => { TAB = 'chat'; renderView(); };
   $('tab-sources').onclick = () => { TAB = 'sources'; renderView(); };
+  $('tab-team').onclick = () => { TAB = 'team'; renderView(); };
+  $('tab-apps').onclick = () => { TAB = 'apps'; renderView(); };
   $('editor-new').onclick = newScenario;
   $('ticket-add').onclick = () => {
     EDITOR.tickets.push({ key: '', summary: '', status: 'ready for test', description: '' });

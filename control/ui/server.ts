@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { ROOT, stateDir, toolsDir, scenariosDir, scenariosLocalDir, readState, writeState, now, parseDuration, isDate, loadYaml } from '../lib.ts';
@@ -27,6 +27,7 @@ import { loadTracker, mergeOverlay, viewAt, validateTracker, type Ticket, type T
 import { loadChatChannels, mergeChatOverlay, flattenChannel, type ChatChannel } from '../chat.ts';
 import { sourcesEffective } from '../sources.ts';
 import { redact, looksLikeInstruction, PATTERNS } from '../../scripts/redact.ts';
+import { teamFile, readTeam, effectiveAuth, applyPatch, writeTeam, removeTeam, teamView } from '../../scripts/team-config.ts';
 
 const UI_DIR = path.join(ROOT, 'control', 'ui');
 const INTEGRATIONS = ['payment', 'sellers', 'shipping'] as const;
@@ -631,9 +632,16 @@ let currentRun: CurrentRun | null = null;
 
 // ---------------------------------------------------------------- the auth status
 
-// The default auth mode of a run: QA_AUTH or api. Never automatic: a machine
-// that is logged in but has no key keeps exit 2 in api mode.
-const authModeDefault = (): 'api' | 'subscription' => (process.env.QA_AUTH === 'subscription' ? 'subscription' : 'api');
+// The default auth mode of a run: an explicit QA_AUTH wins, else the team
+// settings' effective auth, else api. Never automatic: a machine that is
+// logged in but has no key keeps exit 2 in api mode, and a locked team is
+// login-only no matter what.
+const authModeDefault = (): 'api' | 'subscription' => {
+  if (process.env.QA_AUTH === 'subscription' || process.env.QA_AUTH === 'api') return process.env.QA_AUTH;
+  const settings = readTeam();
+  if (settings.problems.length) return 'api'; // a broken file is never silently acted on
+  return effectiveAuth(settings.config);
+};
 
 // `claude auth status`, cached for 30 s, with a 10 s timeout. Only loggedIn and
 // authMethod are ever read out of it - the email and the organisation are not
@@ -719,6 +727,16 @@ function startRun(body: Json): { code: number; body: Json } {
   if (auth !== 'api' && auth !== 'subscription') {
     return { code: 400, body: { error: 'the auth mode must be "api" or "subscription"', problems: [] } };
   }
+  // a locked team never runs on the API: refuse before anything is created
+  if (team === 'agents') {
+    const settings = readTeam();
+    if (settings.problems.length) {
+      return { code: 400, body: { error: 'the team settings cannot be read', problems: settings.problems } };
+    }
+    if (settings.config?.lockApi === true && auth === 'api') {
+      return { code: 400, body: { error: 'api is locked - this team runs on the Claude login only (turn the lock off in the Team tab)', problems: [] } };
+    }
+  }
   if (team === 'agents' && !yes) {
     return { code: 400, body: { error: 'the real agents cost real money; tick the cost box to accept the worst case', problems: [], worstCase: worstCase() } };
   }
@@ -749,7 +767,9 @@ function startRun(body: Json): { code: number; body: Json } {
   const args = ['./scripts/demo-bench.sh', '--scenario', name, '--auth', auth, ...(team === 'agents' ? ['--agents', '--yes', '--runs', runsMode] : [])];
   const child = spawn(args[0], args.slice(1), {
     cwd: ROOT,
-    env: { ...process.env, BUNDLE_DIR: path.join(dir, 'bundle'), QA_AUTH: auth },
+    // every UI-started run gets the settings' path as TEAM_CONFIG, so the
+    // bench and the arena read exactly what the Team tab shows
+    env: { ...process.env, BUNDLE_DIR: path.join(dir, 'bundle'), QA_AUTH: auth, TEAM_CONFIG: teamFile() },
     detached: true,
     stdio: ['ignore', logFd, logFd],
   });
@@ -801,6 +821,112 @@ function runView(id: string): { code: number; body: Json } | null {
   return {
     code: 200,
     body: { ...stored, status, log, scorecard, cost },
+  };
+}
+// ---------------------------------------------------------------- the apps (read-only)
+
+const PORT_DEFAULTS = { web: 5173, backend: 4010, payment: 4021, sellers: 4022, shipping: 4023 };
+const PORT_VARS = { web: 'WEB_PORT', backend: 'BE_PORT', payment: 'PAYMENT_PORT', sellers: 'SELLERS_PORT', shipping: 'SHIPPING_PORT' } as const;
+const servicePort = (name: keyof typeof PORT_DEFAULTS): number => Number(process.env[PORT_VARS[name]] ?? PORT_DEFAULTS[name]);
+
+async function probe(url: string): Promise<boolean> {
+  try {
+    return (await fetch(url, { signal: AbortSignal.timeout(800) })).ok;
+  } catch {
+    return false;
+  }
+}
+
+function onPath(cmd: string): boolean {
+  const r = spawnSync(cmd, ['--version'], { encoding: 'utf8', timeout: 3000 });
+  return r.status !== null || Boolean(r.stdout); // it ran (the version text does not matter)
+}
+
+async function simctlList(): Promise<{ name: string; udid: string; state: string }[]> {
+  return await new Promise((resolve) => {
+    let out = '';
+    let settled = false;
+    const finish = (v: { name: string; udid: string; state: string }[]) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(v);
+    };
+    let child: import('node:child_process').ChildProcess;
+    try {
+      child = spawn('xcrun', ['simctl', 'list', 'devices', 'available', '-j'], { cwd: ROOT, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch {
+      finish([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* gone */ }
+      finish([]);
+    }, 10_000);
+    child.stdout?.on('data', (d) => (out += d));
+    child.once('error', () => finish([])); // no xcrun on this machine
+    child.once('exit', () => {
+      try {
+        const j = JSON.parse(out) as { devices?: Record<string, { name?: string; udid?: string; state?: string }[]> };
+        const sims: { name: string; udid: string; state: string }[] = [];
+        for (const list of Object.values(j.devices ?? {})) {
+          for (const d of list ?? []) {
+            if (d.udid) sims.push({ name: String(d.name ?? ''), udid: String(d.udid), state: String(d.state ?? '') });
+          }
+        }
+        finish(sims);
+      } catch {
+        finish([]);
+      }
+    });
+  });
+}
+
+// What the owner needs to open the apps himself: addresses, what is up, the
+// simulators found on the machine and the exact commands. Read-only.
+async function appsView(): Promise<Json> {
+  const services: { name: string; url: string; up: boolean }[] = [];
+  const probes: Record<string, string> = {};
+  for (const name of ['web', 'backend', 'payment', 'sellers', 'shipping'] as const) {
+    const url = `http://127.0.0.1:${servicePort(name)}`;
+    probes[name] = name === 'web' ? `${url}/` : `${url}/health`;
+    services.push({ name, url, up: false });
+  }
+  await Promise.all(
+    services.map(async (s) => {
+      s.up = await probe(probes[s.name]);
+    }),
+  );
+
+  const sdkCandidates = [
+    process.env.ANDROID_HOME,
+    process.env.ANDROID_SDK_ROOT,
+    path.join(os.homedir(), 'Library', 'Android', 'sdk'),
+  ];
+  const sdkDir = sdkCandidates.find((p) => p && fs.existsSync(p)) ?? null;
+  const sdkFound = sdkDir !== null;
+  const emulatorOnPath = onPath('emulator');
+  const emulatorInSdk = sdkDir ? fs.existsSync(path.join(sdkDir, 'emulator')) : false;
+
+  return {
+    services,
+    stack: { running: services.every((s) => s.up) },
+    signIn: { code: '123456', note: 'any e-mail address works (use example.test); the one-time code is always 123456' },
+    stackCommand: 'node control/cli.ts stack start',
+    ios: {
+      simulators: await simctlList(),
+      commands: ['node control/cli.ts stack start', 'cd mobile && npx expo run:ios'],
+    },
+    android: {
+      adb: onPath('adb'),
+      emulator: emulatorOnPath || emulatorInSdk,
+      sdk: sdkFound, // whether an SDK folder was found (ANDROID_HOME, ANDROID_SDK_ROOT, the default place)
+      commands: [
+        'node control/cli.ts stack start',
+        'cd mobile && npx expo prebuild --platform android',
+        'cd mobile && npx expo run:android',
+      ],
+    },
   };
 }
 // A child process, exactly like the CLI runs it: the server never blocks on it.
@@ -1029,6 +1155,46 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       loggedIn,
       authMethod,
     });
+    return;
+  }
+
+  // ---- the team settings ----
+  if (route === '/api/team') {
+    if (method === 'GET') {
+      const view = teamView();
+      send(res, view.code, view.body as Json); // never the settings file's path
+      return;
+    }
+    if (method === 'PUT') {
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        send(res, 400, { error: 'the body must be an object of auth, lockApi, models', problems: [] });
+        return;
+      }
+      // everything is validated before anything is written
+      const { problems, config } = applyPatch(body as Record<string, unknown>);
+      if (problems.length || !config) {
+        send(res, 400, { error: 'the team settings are not valid (nothing was saved)', problems });
+        return;
+      }
+      writeTeam(config);
+      const view = teamView();
+      send(res, view.code, view.body as Json);
+      return;
+    }
+    if (method === 'DELETE') {
+      removeTeam(); // idempotent: a missing file is the defaults
+      const view = teamView();
+      send(res, view.code, view.body as Json);
+      return;
+    }
+    send(res, 405, { error: `method ${method} is not supported here`, problems: [] });
+    return;
+  }
+
+  // ---- the apps (read-only: it looks, it starts nothing) ----
+  if (method === 'GET' && route === '/api/apps') {
+    send(res, 200, await appsView());
     return;
   }
 

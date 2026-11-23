@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 
 # ---------------------------------------------------------------- options
 
-SCENARIO=""; QUIET=0; PAUSE=0; AGENTS=0; YES=0; RUNS="recorded"; AUTH="${QA_AUTH:-api}"
+SCENARIO=""; QUIET=0; PAUSE=0; AGENTS=0; YES=0; RUNS="recorded"; AUTH_FLAG=""
 ARGS=("$@")
 for ((i=0; i<${#ARGS[@]}; i++)); do
   case "${ARGS[$i]}" in
@@ -25,15 +25,39 @@ for ((i=0; i<${#ARGS[@]}; i++)); do
     --yes) YES=1 ;;
     --runs) RUNS="${ARGS[$((i+1))]:-}"; i=$((i+1)) ;;
     --scenario) SCENARIO="${ARGS[$((i+1))]:-}"; i=$((i+1)) ;;
-    --auth) AUTH="${ARGS[$((i+1))]:-}"; i=$((i+1)) ;;
+    --auth) AUTH_FLAG="${ARGS[$((i+1))]:-}"; i=$((i+1)) ;;
     *) echo "unknown option ${ARGS[$i]}"; exit 2 ;;
   esac
 done
 if [ "$RUNS" != "recorded" ] && [ "$RUNS" != "live" ]; then
   echo "unknown --runs mode: $RUNS (recorded or live)"; exit 2
 fi
-if [ "$AUTH" != "api" ] && [ "$AUTH" != "subscription" ]; then
-  echo "unknown --auth mode: $AUTH (api or subscription)"; exit 2
+for A in "$AUTH_FLAG" "${QA_AUTH:-}"; do
+  if [ -n "$A" ] && [ "$A" != "api" ] && [ "$A" != "subscription" ]; then
+    echo "unknown --auth mode: $A (api or subscription)"; exit 2
+  fi
+done
+
+# ---- the auth mode of this run (phase 6D)
+# Without TEAM_CONFIG: exactly as in 6C - an explicit --auth or QA_AUTH wins,
+# else api. With TEAM_CONFIG: the settings' effective auth is the default, and
+# a locked team refuses api before the money gate, the claude check and any
+# call. A locked run exports QA_API_LOCK=1 for the roles.
+if [ -n "${TEAM_CONFIG:-}" ] && [ "$AGENTS" = 1 ]; then
+  LOCKED=$(node scripts/team-config.ts locked 2>/dev/null) || {
+    echo "the team settings cannot be read:"; node scripts/team-config.ts locked 2>&1 | head -3; exit 2; }
+  SETTINGS_AUTH=$(node scripts/team-config.ts effective-auth 2>/dev/null) || {
+    echo "the team settings cannot be read:"; node scripts/team-config.ts effective-auth 2>&1 | head -3; exit 2; }
+  AUTH="${AUTH_FLAG:-${QA_AUTH:-$SETTINGS_AUTH}}"
+  if [ "$LOCKED" = "true" ] && [ "$AUTH" = "api" ]; then
+    echo "run-agent: api is locked - this team runs on the Claude login only (turn the lock off in the team settings)"
+    exit 2
+  fi
+  if [ "$LOCKED" = "true" ]; then
+    export QA_API_LOCK=1
+  fi
+else
+  AUTH="${AUTH_FLAG:-${QA_AUTH:-api}}"
 fi
 export QA_AUTH="$AUTH"   # the auth mode the roles run with (opt-in, never automatic)
 

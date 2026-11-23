@@ -245,6 +245,123 @@ finishes. The cost log `docs/qa-team/cost.tsv` keeps its first 8 columns and
 gains 5: cache read, cache creation, duration, turns and the auth mode; an
 older file is migrated automatically, row by row, without losing anything.
 
+## Choosing the models and the billing
+
+Before the first real agent run you can choose the model of every role (the
+QA Lead on Opus, the Watcher on Haiku, say) and **lock the team to your Claude
+login**, so no API key can ever be used and no API money can be spent.
+
+The settings live in a small file, `.mock-state/team.json` (git-ignored with
+the rest of the state) or the file named by `TEAM_CONFIG`:
+
+```bash
+node scripts/team-config.ts show                    # what is set now
+node scripts/team-config.ts set-model qa-lead haiku
+node scripts/team-config.ts lock-api on             # Claude login only, never the API
+node scripts/team-config.ts reset                   # back to the roster defaults
+```
+
+Or in the page's **Team** tab: one model select per role (the roster default
+is marked), the auth choice, and the lock checkbox ("Claude login only, never
+the API" - while ticked the API option disappears from both auth selects).
+
+What the lock does: a locked team runs on the login only. Asking for the API
+anyway - by flag, by `QA_AUTH`, or in a run request - is refused with
+`api is locked` before anything runs, and a subscription run's agent
+environment has no `ANTHROPIC_API_KEY` even if you have one. What the lock
+does **not** do: it cannot see whether your Claude account allows **paid
+extra usage** beyond the plan limits - a login run can be billed that way if
+the account allows it. Check that setting in your Claude account (Settings,
+usage/billing) before you rely on the lock as a spending guarantee.
+
+How the models reach the run: the arena copies the effective roster (the
+settings' model per role, the roster's for the rest) into the arena's
+`docs/qa-team/roster.json` **and** into the `model:` line of the arena's
+`.claude/agents/<role>.md`, so the two always agree; every `claude` call gets
+`--model` explicitly, and `cost.tsv` records what was really passed. The
+repository's `roster.json` and agent files are never edited - the settings
+override for one run, in the arena, nothing else.
+
+How to compare two models for one role: change the model on the Team tab,
+save, run the agents, and read the per-role numbers in `cost.json` / the cost
+report (`node scripts/cost-report.ts`) - tokens in and out, cache read and
+creation, minutes, turns, usd, and the models each role really ran on. The
+basis is named everywhere: with an API key the usd is **billed**; on a login
+it is **api-equivalent** (nothing is billed per token, the usage counts
+against the plan limits).
+
+Reading on the command line: `demo-bench.sh` and the arena read the settings
+only when `TEAM_CONFIG` is set in the environment (without it nothing
+changes); `run-agent.sh` never reads the file - it takes the model from the
+roster of the folder it runs in and the lock from `QA_API_LOCK=1`.
+
+## Opening the apps yourself
+
+Before any test you can open the apps by hand - the **Apps** tab in the page
+shows the addresses, what is up, the simulators found on the machine and the
+exact commands (each with a copy button). It only looks; it starts nothing.
+The Stack button at the top starts and stops the stack.
+
+1. **Start the stack** (the Stack button, or):
+
+   ```bash
+   node control/cli.ts stack start
+   ```
+
+   It builds the web app, starts the backend (4010), the payment (4021),
+   sellers (4022) and shipping (4023) mock services and the web preview
+   (5173), applies the active scenario and runs the catalog sync. It takes
+   about half a minute; the Apps tab shows what came up.
+
+2. **The web site**: <http://127.0.0.1:5173> - the Apps tab has the link.
+   Sign in with any e-mail address (use `name@example.test`) and the one-time
+   code `123456`. The other four services are what the web app talks to:
+   the backend (the shop's API), the payment provider mock, the sellers feed
+   mock and the shipping mock - you rarely open them directly, but the Apps
+   tab lists their addresses and whether they answer.
+
+3. **The iOS simulator**:
+
+   ```bash
+   xcrun simctl list devices available    # the simulators on the machine
+   xcrun simctl boot "<name>"             # or open Simulator.app and pick one
+   cd mobile && npx expo run:ios
+   ```
+
+   The first `expo run:ios` builds a native project (CocoaPods needs
+   `LANG=en_US.UTF-8` on some machines) and installs the app on the booted
+   simulator - the first build can take several minutes; later ones are much
+   faster. The app reaches the stack at `localhost` (see `mobile/src/config.ts`);
+   if you changed ports, override the address with `EXPO_PUBLIC_API_URL`.
+   Verified on this machine: the simulator list and the build commands work;
+   the full build was not repeated during this phase.
+
+4. **The Android emulator** - **not verified on the development machine**
+   (no emulator image was installed while this was written), so follow these
+   steps as the plan, not as a tested path:
+
+   - Install Android Studio, an SDK and an emulator image; set `ANDROID_HOME`
+     if the SDK is not at `~/Library/Android/sdk` (the Apps tab shows what it
+     found: `adb`, an `emulator` command, the SDK folder).
+   - Create a virtual device (Android Studio's Device Manager) and boot it.
+   - Then:
+
+     ```bash
+     adb devices                                  # the emulator is listed
+     cd mobile && npx expo prebuild --platform android
+     cd mobile && npx expo run:android
+     ```
+
+   The emulator reaches the host as `10.0.2.2` - the app picks that address
+   on its own (`mobile/src/config.ts`).
+
+5. **Something does not work**: a port is busy (something else holds it -
+   look with `lsof -i :<port>` and stop your own thing, never the owner's),
+   the stack is down (the Apps tab shows every service down - start it
+   again), the simulator is not booted (`xcrun simctl list` shows its state),
+   `adb` is not found (Android Studio's SDK platform-tools are not on the
+   PATH; the Apps tab says so in words).
+
 ## Read the scorecard
 
 `scorecard.md` (and `.json`) holds: the **score** (0-100 over the applicable

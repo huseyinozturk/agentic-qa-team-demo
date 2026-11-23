@@ -420,6 +420,7 @@ test('GET /api/apps: addresses, what is up, simulators, Android tools', async ()
   const ports = { web: await freePort(), be: await freePort(), payment: await freePort(), sellers: await freePort(), shipping: await freePort() };
   const listener = http.createServer((_q, s) => { s.writeHead(200); s.end('ok'); });
   await new Promise<void>((r) => listener.listen(ports.web, '127.0.0.1', () => r()));
+  listener.unref(); // a failing assertion must not keep the gate process alive
   const sdk = tmpdir('d6-sdk-');
   fs.mkdirSync(path.join(sdk, 'emulator'));
   fs.writeFileSync(path.join(sdk, 'emulator', 'emulator'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });

@@ -30,6 +30,7 @@ import { loadTracker, mergeOverlay, viewAt } from '../control/tracker.ts';
 import { loadChatChannels, mergeChatOverlay, flattenChannel } from '../control/chat.ts';
 import { sourcesEffective } from '../control/sources.ts';
 import { redact } from './redact.ts';
+import { readTeam, effectiveModel } from './team-config.ts';
 
 const ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
 const BRIEFS = path.join(ROOT, 'scripts', 'bench', 'briefs');
@@ -183,6 +184,29 @@ function build(name: string, outDir: string): number {
     if (!fs.existsSync(brief)) fail(`missing brief: ${brief}`);
     const text = fs.readFileSync(brief, 'utf8').replaceAll('<date>', date);
     write(path.join('docs', 'qa-team', 'lead', 'tasks', `${date}-bench-${role}.md`), text);
+  }
+
+  // team settings (phase 6D): only when TEAM_CONFIG names a file, and only the
+  // models - the arena carries the effective roster so run-agent.sh and the
+  // agent files always agree. Without TEAM_CONFIG the arena is byte-identical
+  // to a build without this block.
+  if ((process.env.TEAM_CONFIG ?? '').trim()) {
+    const settings = readTeam();
+    if (settings.problems.length) fail(settings.problems.join('\n'));
+    if (settings.config) {
+      const rosterPath = path.join(dir, 'docs', 'qa-team', 'roster.json');
+      const rosterJson = JSON.parse(fs.readFileSync(rosterPath, 'utf8')) as { roles: Record<string, { model: string }> };
+      for (const [role, spec] of Object.entries(rosterJson.roles)) spec.model = effectiveModel(role, settings.config);
+      fs.writeFileSync(rosterPath, JSON.stringify(rosterJson, null, 2) + '\n');
+      // and the model: line of the arena's agent files, so the two agree
+      for (const role of ROLES) {
+        const agentFile = path.join(dir, '.claude', 'agents', `${role}.md`);
+        if (!fs.existsSync(agentFile)) continue;
+        const model = effectiveModel(role, settings.config);
+        fs.writeFileSync(agentFile, fs.readFileSync(agentFile, 'utf8').replace(/^model:.*$/m, `model: ${model}`));
+      }
+      console.log(`arena team settings: models from ${settings.config.models ? Object.keys(settings.config.models).join(', ') : '(none overridden)'}`);
+    }
   }
 
   // the effective sources, byte for byte what `control sources effective` writes

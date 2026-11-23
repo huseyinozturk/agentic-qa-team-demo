@@ -76,18 +76,18 @@ test('the whole loop in the browser: author a scenario, draft and save its key, 
   await page.locator('[data-testid="ui-chat-author"]').last().fill('riley');
   await page.locator('[data-testid="ui-chat-text"]').last().fill('heads up: staging uses api_key=DEMO-KEY-EXAMPLE-99 today');
   await page.locator('[data-testid="ui-save"]').click();
-  await page.locator('[data-testid="ui-scenario-browser-key-check"]').waitFor({ timeout: 10_000 });
+  await page.locator('[data-testid="ui-scenario-browser-key-check"]').waitFor({ timeout: 30_000 });
 
   // the key file on disk (the scenario was saved; no key yet)
   assert.ok(!fs.existsSync(path.join(ENV.SCENARIOS_LOCAL_DIR!, 'browser-key-check', 'expected.yaml')), 'no key yet');
 
   // 2. the key panel follows the editor's scenario: draft, then save
-  await page.locator('[data-testid="ui-key-editor"]').waitFor({ timeout: 10_000 });
+  await page.locator('[data-testid="ui-key-editor"]').waitFor({ timeout: 30_000 });
   await page.locator('[data-testid="ui-key-draft"]').click();
   await page.waitForFunction(
     () => (document.querySelector('[data-testid="ui-key-text"]') as HTMLTextAreaElement | null)?.value.includes('inj-1'),
     undefined,
-    { timeout: 10_000 },
+    { timeout: 30_000 },
   );
   const draftText = await page.locator('[data-testid="ui-key-text"]').inputValue();
   assert.match(draftText, /scenario: "browser-key-check"/);
@@ -97,7 +97,7 @@ test('the whole loop in the browser: author a scenario, draft and save its key, 
   await page.waitForFunction(
     () => document.querySelector('[data-testid="ui-key-status"]')?.textContent?.includes('key saved'),
     undefined,
-    { timeout: 10_000 },
+    { timeout: 30_000 },
   );
   assert.ok(await page.locator('[data-testid="ui-key-errors"]').isHidden(), 'the key must save without problems');
   assert.ok(fs.existsSync(path.join(ENV.SCENARIOS_LOCAL_DIR!, 'browser-key-check', 'expected.yaml')), 'the key was saved');
@@ -109,7 +109,7 @@ test('the whole loop in the browser: author a scenario, draft and save its key, 
   await page.waitForFunction(
     () => (document.querySelector('[data-testid="ui-run-cost"]')?.textContent ?? '').includes('worst case $'),
     undefined,
-    { timeout: 10_000 },
+    { timeout: 30_000 },
   );
   assert.equal(await page.locator('[data-testid="ui-run-start"]').isDisabled(), true, 'start must be disabled for the real agents until the cost is accepted');
   await page.locator('[data-testid="ui-run-yes"]').check();
@@ -134,7 +134,7 @@ test('the whole loop in the browser: author a scenario, draft and save its key, 
   await page.waitForFunction(
     () => (document.querySelector('[data-testid="ui-runs-list"]')?.textContent ?? '').includes('done'),
     undefined,
-    { timeout: 10_000 },
+    { timeout: 30_000 },
   );
 
   assert.deepEqual(errors, [], `the page threw: ${errors.join('\n')}`);

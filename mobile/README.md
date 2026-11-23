@@ -29,6 +29,12 @@ node control/cli.ts stack start      # from the repository root
 - Override the address with `EXPO_PUBLIC_API_URL` and the build id with
   `EXPO_PUBLIC_BUILD_ID`.
 
+Before any test you can also open the apps yourself: the stack command, the
+web site's address and sign-in code, the iOS simulator steps and the Android
+emulator steps (with what must be installed first) are in the owner's guide,
+"Opening the apps yourself" (`docs/mock-project-guide.md`), and in the
+**Apps** tab of the control page.
+
 The token lives in memory only: after an app restart the user signs in again
 (e-mail + code `123456`, as in every mock of this project).
 

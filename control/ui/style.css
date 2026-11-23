@@ -332,6 +332,17 @@ section { margin-bottom: var(--space-6); }
 .runs-list button:hover { background: var(--soft); }
 .runs-list .meta { color: var(--muted-fg); font-family: var(--mono); font-size: 0.78rem; }
 
+/* the apps and team panels */
+.apps-services { list-style: none; margin: 0 0 var(--space-3); padding: 0; display: flex; flex-direction: column; gap: var(--space-1); }
+.apps-services li { font-size: 0.9rem; }
+.apps-services .up { color: var(--accent); font-weight: 700; }
+.apps-services .down { color: var(--danger); font-weight: 700; }
+.apps-services code { font-family: var(--mono); font-size: 0.8rem; }
+.cmd-row { display: flex; align-items: center; gap: var(--space-2); margin: var(--space-1) 0; }
+.cmd-row code { background: var(--soft); border: 1px solid var(--border); border-radius: var(--radius); padding: 2px var(--space-2); font-family: var(--mono); font-size: 0.8rem; }
+.disabled-link { color: var(--muted-fg); pointer-events: none; opacity: 0.5; }
+#ui-team label, #ui-apps label { margin-bottom: var(--space-2); }
+
 .save-row { display: flex; gap: var(--space-3); margin-top: var(--space-5); flex-wrap: wrap; }
 
 @media (prefers-reduced-motion: reduce) {
