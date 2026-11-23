@@ -41,11 +41,15 @@ import {
   initWorkspace,
   refreshWorkspace,
   resetWorkspace,
+  strategyView,
+  strategyDecide,
+  strategyGate,
 } from '../../scripts/workspace.ts';
 
 const WORKSPACE_ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
+const WORKSPACE_BRIEFS = [...WORKSPACE_ROLES, 'qa-lead-strategy'];
 const WS_RUN_ID_RE = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
-type CurrentRoleRun = { id: string; role: string; auth: string; startedAt: string; child: import('node:child_process').ChildProcess };
+type CurrentRoleRun = { id: string; role: string; auth: string; step?: string; startedAt: string; child: import('node:child_process').ChildProcess };
 let currentRoleRun: CurrentRoleRun | null = null;
 
 const UI_DIR = path.join(ROOT, 'control', 'ui');
@@ -1232,6 +1236,33 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     return;
   }
 
+  // ---- the test strategy (phase 7B-2) ----
+  if (route === '/api/workspace/strategy') {
+    if (method === 'GET') {
+      send(res, 200, strategyView() as Json);
+      return;
+    }
+    if (method === 'PUT') {
+      const body = await readJson(req);
+      let input: { accept: true } | { doc: unknown };
+      if (body?.accept === true) input = { accept: true };
+      else if (Array.isArray(body?.groups)) input = { doc: body };
+      else {
+        send(res, 400, { error: 'the body needs "accept": true or "groups": [...]', problems: [] });
+        return;
+      }
+      const r = strategyDecide(input);
+      if (r.code !== 0) {
+        send(res, 400, { error: r.message, problems: r.problems });
+        return;
+      }
+      send(res, 200, (r.view ?? strategyView()) as Json);
+      return;
+    }
+    send(res, 405, { error: `method ${method} is not supported here`, problems: [] });
+    return;
+  }
+
   if (method === 'POST' && route === '/api/workspace/init') {
     const body = await readJson(req);
     const scenario = typeof body?.scenario === 'string' ? body.scenario : '';
@@ -1287,7 +1318,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
   const briefMatch = /^\/api\/workspace\/brief\/([a-z-]+)$/.exec(route);
   if (briefMatch) {
     const role = briefMatch[1];
-    if (!WORKSPACE_ROLES.includes(role)) {
+    if (!WORKSPACE_BRIEFS.includes(role)) {
       send(res, 404, { error: `unknown role: ${role}` });
       return;
     }
@@ -1325,8 +1356,24 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       send(res, 400, { error: `unknown role: ${role} (${WORKSPACE_ROLES.join(', ')})`, problems: [] });
       return;
     }
+    const step = typeof body?.step === 'string' ? body.step : undefined;
+    if (body?.step !== undefined && step !== 'strategy') {
+      send(res, 400, { error: `unknown step: ${String(body.step)} (only "strategy")`, problems: [] });
+      return;
+    }
+    if (step === 'strategy' && role !== 'qa-lead') {
+      send(res, 400, { error: 'the strategy step is only for qa-lead', problems: [] });
+      return;
+    }
     if (!readMarker()) {
       send(res, 400, { error: 'no workspace - create one first', problems: [] });
+      return;
+    }
+    // the owner decides the strategy before the analyst may start: checked here,
+    // before any process is spawned
+    const gate = strategyGate(workspacePath(), role);
+    if (gate) {
+      send(res, 400, { error: gate, problems: [] });
       return;
     }
     if (currentRoleRun || currentRun) {
@@ -1347,13 +1394,21 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       return;
     }
     if (resolved.auth === 'api' && body?.yes !== true) {
-      const view = statusView() as { roles?: { role: string }[] };
-      void view;
       send(res, 400, { error: 'the real agents cost money on the API: send "yes": true (or run on the Claude login)', problems: [] });
       return;
     }
     const id = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}-${crypto.randomBytes(2).toString('hex')}`;
-    const args = ['scripts/workspace.ts', 'run-role', role, '--auth', resolved.auth, '--run-id', id, ...(resolved.auth === 'api' ? ['--yes'] : [])];
+    const args = [
+      'scripts/workspace.ts',
+      'run-role',
+      role,
+      '--auth',
+      resolved.auth,
+      '--run-id',
+      id,
+      ...(step ? ['--step', step] : []),
+      ...(resolved.auth === 'api' ? ['--yes'] : []),
+    ];
     const env = {
       ...process.env,
       QA_WORKSPACE: workspacePath(),
@@ -1363,11 +1418,11 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     };
     const child = spawn(process.execPath, args, { cwd: ROOT, env, detached: true, stdio: ['ignore', 'ignore', 'ignore'] });
     child.unref();
-    currentRoleRun = { id, role, auth: resolved.auth, startedAt: new Date().toISOString(), child };
+    currentRoleRun = { id, role, auth: resolved.auth, ...(step ? { step } : {}), startedAt: new Date().toISOString(), child };
     child.once('exit', () => {
       if (currentRoleRun?.id === id) currentRoleRun = null;
     });
-    send(res, 202, { id, role, status: 'running', auth: resolved.auth });
+    send(res, 202, { id, role, status: 'running', auth: resolved.auth, ...(step ? { step } : {}) });
     return;
   }
 
@@ -1395,6 +1450,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       usd: null,
       turns: null,
       durationMs: null,
+      ...(currentRoleRun.step ? { step: currentRoleRun.step } : {}),
     };
     writeWorkspaceRun(dir, {
       id,
@@ -1408,6 +1464,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       turns: (rec.turns as number | null) ?? null,
       durationMs: (rec.durationMs as number | null) ?? null,
       exitCode: null,
+      ...(rec.step ? { step: String(rec.step) } : {}),
       costRow: (rec.costRow as string | null) ?? null,
     });
     try {
@@ -1438,6 +1495,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
         turns: null,
         durationMs: null,
         exitCode: null,
+        ...(currentRoleRun.step ? { step: currentRoleRun.step } : {}),
         costRow: null,
         log: null,
       };

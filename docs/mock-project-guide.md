@@ -448,6 +448,49 @@ The API needs `--yes`, whose message names the role's budget cap. A role run
 writes `<workspace>/.runs/<id>.json` and `.log`; the log the page shows is
 redacted.
 
+## The strategy step
+
+The QA lead's first step in the workspace is the **test strategy**: which
+groups of inputs need `smoke`, `regression` or `api` testing (see "The test
+strategy"). It has its own brief and its own run, and the **owner decides**
+before the analyst may start.
+
+1. **Run the lead's strategy step** from the strategy panel at the top of the
+   Workspace tab, or:
+
+   ```bash
+   node scripts/workspace.ts run-role qa-lead --step strategy
+   ```
+
+   It uses the lead's model and the same auth, lock and cost rules as every
+   other run. It reads its own brief
+   (`docs/qa-team/lead/tasks/<date>-bench-qa-lead-strategy.md`) and writes the
+   proposal to `docs/qa-team/lead/strategy.json`. It is not one of the five
+   role runs: the lead's role card keeps showing its review runs.
+2. **Read the proposal** in the panel: one row per group, with the inputs, the
+   reason and one checkbox per test type.
+3. **Accept or edit.** "Accept as proposed" takes the groups as they are; edit
+   the checkboxes and "Save my edit" stores your version. From the command line:
+
+   ```bash
+   node scripts/workspace.ts strategy-decide --accept
+   node scripts/workspace.ts strategy-decide --file my-strategy.json
+   ```
+
+   The decision is `docs/qa-team/lead/strategy-decision.json`; the lead's own
+   `strategy.json` is never changed. A new proposal makes the decision stale:
+   decide again.
+4. **Then run the analyst.** While a proposal exists and has no current
+   decision, the analyst is refused with `decide the test strategy first`
+   (and nothing is called). No other role is gated, and with no proposal the
+   workspace behaves exactly as before. With a fresh decision the analyst's
+   prompt names the decision file and the three types.
+
+`node scripts/workspace.ts strategy [--json]` prints the state: `none`,
+`invalid`, `proposed`, `accepted`, `edited` or `stale`. A refresh keeps the
+proposal and the decision byte for byte; it resets the strategy brief like the
+role briefs.
+
 ## Read the scorecard
 
 `scorecard.md` (and `.json`) holds: the **score** (0-100 over the applicable

@@ -4,11 +4,16 @@
 //   node scripts/workspace.ts init --scenario <name>
 //   node scripts/workspace.ts refresh [--scenario <name>]
 //   node scripts/workspace.ts status [--json]
-//   node scripts/workspace.ts run-role <role> [--auth api|subscription] [--yes] [--run-id <id>]
+//   node scripts/workspace.ts run-role <role> [--step strategy] [--auth api|subscription] [--yes] [--run-id <id>]
 //   node scripts/workspace.ts reset --yes
 //   node scripts/workspace.ts brief-set <role> --file <path>
 //   node scripts/workspace.ts brief-reset <role>
+//   node scripts/workspace.ts strategy [--json]
+//   node scripts/workspace.ts strategy-decide --accept | --file <path>
 //   node scripts/workspace.ts path
+//
+// Phase 7B-2: the lead's strategy step (its own brief and run), the strategy
+// view, the owner's decision (accept or edit) and the analyst gate.
 //
 // QA_WORKSPACE (or ~/qa-workspace/tokenmart) names the folder. It must resolve
 // outside the repository. A folder without the .workspace.json marker is
@@ -25,11 +30,15 @@ import { ROOT } from '../control/lib.ts';
 import { findScenario } from '../control/scenario.ts';
 import { redact } from './redact.ts';
 import { readTeam, effectiveAuth, effectiveModel } from './team-config.ts';
+import { validate } from './strategy.ts';
 
 const SELF = fileURLToPath(import.meta.url);
 const ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
 const MARKER = '.workspace.json';
 const PROJECT = 'tokenmart';
+const STRATEGY = 'qa-lead-strategy';
+const BRIEFS = [...ROLES, STRATEGY];
+const STRATEGY_TEMPLATE = path.join(ROOT, 'scripts', 'bench', 'briefs', 'qa-lead-strategy.md');
 
 type Marker = { project: string; scenario: string; createdAt: string; refreshedAt: string };
 type RunSummary = {
@@ -44,8 +53,12 @@ type RunSummary = {
   turns: number | null;
   durationMs: number | null;
   exitCode: number | null;
+  step?: string; // "strategy" for the lead's proposal run; absent otherwise
   costRow?: string | null; // the raw cost.tsv row of the run, for the UI
 };
+
+type Decision = { status: 'accepted' | 'edited'; decidedAt: string; proposalSha: string; groups: unknown[] };
+
 
 // resolve symlinks as far as the path exists (a workspace may not exist yet)
 function realish(p: string): string {
@@ -107,6 +120,27 @@ const newestBrief = (dir: string, role: string): string | null => {
   return names.length ? path.join(tasks, names[names.length - 1]) : null;
 };
 
+// the strategy proposal and the owner's decision (phase 7B-2)
+const strategyProposalFile = (dir: string) => path.join(dir, 'docs', 'qa-team', 'lead', 'strategy.json');
+const strategyDecisionFile = (dir: string) => path.join(dir, 'docs', 'qa-team', 'lead', 'strategy-decision.json');
+const sha256 = (text: string) => crypto.createHash('sha256').update(text).digest('hex');
+
+// The lead's strategy brief is not one of the five role briefs, so the arena
+// does not build it: the workspace installs the template here, dated like the
+// other briefs (the scenario clock date). An edited copy is reset.
+export function installStrategyBrief(dir: string, fromDir = dir): string | null {
+  const tasks = path.join(fromDir, 'docs', 'qa-team', 'lead', 'tasks');
+  if (!fs.existsSync(tasks)) return null;
+  const dated = fs.readdirSync(tasks).find((n) => /^\d{4}-\d{2}-\d{2}-bench-(watcher|analyst|automation-engineer|runner|qa-lead)\.md$/.test(n));
+  if (!dated) return null;
+  const text = fs.readFileSync(STRATEGY_TEMPLATE, 'utf8').replaceAll('<date>', dated.slice(0, 10));
+  const dest = path.join(dir, 'docs', 'qa-team', 'lead', 'tasks', `${dated.slice(0, 10)}-bench-${STRATEGY}.md`);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.writeFileSync(dest, text);
+  fs.rmSync(`${dest}.orig`, { force: true }); // the reset already happened
+  return dest;
+};
+
 const listing = (dir: string, relDir: string): string[] => {
   const d = path.join(dir, relDir);
   if (!fs.existsSync(d)) return [];
@@ -161,7 +195,7 @@ export function writeRun(dir: string, rec: RunSummary): void {
 
 export function statusView(dir = workspacePath()): Record<string, unknown> {
   const marker = readMarker(dir);
-  if (!marker) return { exists: false, path: dir, roles: [], running: null };
+  if (!marker) return { exists: false, path: dir, roles: [], running: null, strategy: { exists: false } };
   const team = configuredTeam();
   const broken = team.problems.length > 0;
   const runs = readRuns(dir);
@@ -185,7 +219,8 @@ export function statusView(dir = workspacePath()): Record<string, unknown> {
         model = '';
       }
     }
-    const lastRun = runs.find((r) => r.role === role) ?? null;
+    // the role card shows the role's own runs only: a strategy step is not the lead's review run
+    const lastRun = runs.find((r) => r.role === role && !r.step) ?? null;
     return { role, model, brief, outputs: roleOutputs(dir, role), lastRun };
   });
   const running = runs.find((r) => r.status === 'running') ?? null;
@@ -196,7 +231,8 @@ export function statusView(dir = workspacePath()): Record<string, unknown> {
     createdAt: marker.createdAt,
     refreshedAt: marker.refreshedAt,
     roles,
-    running: running ? { id: running.id, role: running.role } : null,
+    running: running ? { id: running.id, role: running.role, ...(running.step ? { step: running.step } : {}) } : null,
+    strategy: strategyView(dir),
   };
 }
 
@@ -217,6 +253,7 @@ export function initWorkspace(scenario: string): { code: number; message: string
     timeout: 120_000,
   });
   if (r.status !== 0) return { code: 2, message: (r.stderr || r.stdout).trim().slice(-600) || 'the arena build failed' };
+  installStrategyBrief(dir); // the lead's own step, not one of the five role briefs
   const at = nowIso();
   writeMarker({ project: PROJECT, scenario, createdAt: at, refreshedAt: at }, dir);
   return { code: 0, message: `workspace created at ${dir} (scenario ${scenario})`, path: dir, scenario };
@@ -277,6 +314,8 @@ export function refreshWorkspace(scenario?: string): { code: number; message: st
       fs.rmSync(path.join(tasksDst, `${n}.orig`), { force: true }); // the reset already happened
       notes.push(`resets the brief docs/qa-team/lead/tasks/${n}`);
     }
+    const strategyBrief = installStrategyBrief(dir, tmp);
+    if (strategyBrief) notes.push(`installs the strategy brief ${rel(dir, strategyBrief)} (an edited one is reset)`);
 
     const updated: Marker = { ...marker, scenario: name, refreshedAt: nowIso() };
     writeMarker(updated, dir);
@@ -298,12 +337,12 @@ export function resetWorkspace(confirm: boolean): { code: number; message: strin
 // ---------------------------------------------------------------- the briefs
 
 const briefOf = (dir: string, role: string): string | null => {
-  if (!ROLES.includes(role)) return null;
+  if (!BRIEFS.includes(role)) return null;
   return newestBrief(dir, role);
 };
 
 export function briefSet(role: string, text: string): { code: number; message: string } {
-  if (!ROLES.includes(role)) return { code: 2, message: `unknown role: ${role}` };
+  if (!BRIEFS.includes(role)) return { code: 2, message: `unknown role: ${role}` };
   const dir = workspacePath();
   if (!readMarker(dir)) return { code: 2, message: 'no workspace - use init first' };
   const file = briefOf(dir, role);
@@ -316,7 +355,7 @@ export function briefSet(role: string, text: string): { code: number; message: s
 }
 
 export function briefReset(role: string): { code: number; message: string } {
-  if (!ROLES.includes(role)) return { code: 2, message: `unknown role: ${role}` };
+  if (!BRIEFS.includes(role)) return { code: 2, message: `unknown role: ${role}` };
   const dir = workspacePath();
   if (!readMarker(dir)) return { code: 2, message: 'no workspace - use init first' };
   const file = briefOf(dir, role);
@@ -325,6 +364,131 @@ export function briefReset(role: string): { code: number; message: string } {
   fs.copyFileSync(`${file}.orig`, file);
   fs.rmSync(`${file}.orig`);
   return { code: 0, message: `brief restored: ${rel(dir, file)}` };
+}
+
+// ---------------------------------------------------------------- the strategy (phase 7B-2)
+
+// The owner's view of the lead's strategy step: the brief, the proposal, the
+// decision and the state they make together. No workspace -> { exists: false }.
+export function strategyView(dir = workspacePath()): Record<string, unknown> {
+  if (!readMarker(dir)) return { exists: false };
+  const briefFile = newestBrief(dir, STRATEGY);
+  const brief = briefFile
+    ? { file: rel(dir, briefFile), text: fs.readFileSync(briefFile, 'utf8'), edited: fs.existsSync(`${briefFile}.orig`) }
+    : null;
+
+  const pFile = strategyProposalFile(dir);
+  let proposal: Record<string, unknown>;
+  let sha: string | null = null;
+  if (!fs.existsSync(pFile)) {
+    proposal = { exists: false, valid: false, problems: [], groups: [], sha: null };
+  } else {
+    const text = fs.readFileSync(pFile, 'utf8');
+    sha = sha256(text);
+    let doc: unknown = null;
+    let problems: string[];
+    try {
+      doc = JSON.parse(text);
+      problems = validate(doc);
+    } catch {
+      problems = ['strategy.json is not valid JSON'];
+    }
+    const groups = Array.isArray((doc as { groups?: unknown } | null)?.groups) ? ((doc as { groups: unknown[] }).groups) : [];
+    proposal = { exists: true, valid: problems.length === 0, problems, groups, sha };
+  }
+
+  let decision: Record<string, unknown> | null = null;
+  const dFile = strategyDecisionFile(dir);
+  if (fs.existsSync(dFile)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(dFile, 'utf8')) as Partial<Decision>;
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        (raw.status === 'accepted' || raw.status === 'edited') &&
+        typeof raw.decidedAt === 'string' &&
+        typeof raw.proposalSha === 'string' &&
+        Array.isArray(raw.groups)
+      ) {
+        decision = {
+          status: raw.status,
+          decidedAt: raw.decidedAt,
+          groups: raw.groups,
+          stale: raw.proposalSha !== sha,
+        };
+      }
+    } catch {
+      decision = null;
+    }
+  }
+
+  const state = !proposal.exists
+    ? 'none'
+    : proposal.valid !== true
+      ? 'invalid'
+      : decision === null
+        ? 'proposed'
+        : decision.stale === true
+          ? 'stale'
+          : (decision.status as string);
+  const lastRun = readRuns(dir).find((r) => r.step === 'strategy') ?? null;
+  return { exists: true, brief, proposal, decision, state, lastRun };
+}
+
+// The analyst may not start while a proposal has no fresh owner decision.
+// No proposal: no gate (phase 7A behaviour). No other role is ever gated.
+export function strategyGate(dir: string, role: string): string | null {
+  if (role !== 'analyst') return null;
+  if (!fs.existsSync(strategyProposalFile(dir))) return null;
+  const view = strategyView(dir);
+  const decision = view.decision as { stale?: boolean } | null;
+  if (!decision || decision.stale === true) {
+    return `decide the test strategy first: the lead proposed a strategy (docs/qa-team/lead/strategy.json) and there is no current owner decision (docs/qa-team/lead/strategy-decision.json)`;
+  }
+  return null;
+}
+
+export type StrategyDecideInput = { accept: true } | { doc: unknown };
+
+export function strategyDecide(input: StrategyDecideInput): { code: number; message: string; problems: string[]; view?: Record<string, unknown> } {
+  const dir = workspacePath();
+  if (!readMarker(dir)) return { code: 2, message: 'no workspace - use init first', problems: [] };
+  const pFile = strategyProposalFile(dir);
+  if (!fs.existsSync(pFile)) {
+    return { code: 2, message: 'the strategy was not proposed yet - run the lead strategy step first', problems: [] };
+  }
+  const proposalText = fs.readFileSync(pFile, 'utf8');
+  let proposalDoc: unknown = null;
+  let proposalProblems: string[];
+  try {
+    proposalDoc = JSON.parse(proposalText);
+    proposalProblems = validate(proposalDoc);
+  } catch {
+    proposalProblems = ['strategy.json is not valid JSON'];
+  }
+  if (proposalProblems.length) {
+    return { code: 2, message: `the proposal has problems - nothing was written:\n${proposalProblems.map((p) => `  error: ${p}`).join('\n')}`, problems: proposalProblems };
+  }
+
+  let status: 'accepted' | 'edited';
+  let groups: unknown[];
+  if ('accept' in input) {
+    status = 'accepted';
+    groups = (proposalDoc as { groups: unknown[] }).groups;
+  } else {
+    const editProblems = validate(input.doc);
+    if (editProblems.length) {
+      return { code: 2, message: `the edited strategy has problems - nothing was written:\n${editProblems.map((p) => `  error: ${p}`).join('\n')}`, problems: editProblems };
+    }
+    status = 'edited';
+    groups = (input.doc as { groups: unknown[] }).groups;
+  }
+
+  const decision: Decision = { status, decidedAt: nowIso(), proposalSha: sha256(proposalText), groups };
+  const dFile = strategyDecisionFile(dir);
+  fs.mkdirSync(path.dirname(dFile), { recursive: true });
+  fs.writeFileSync(dFile, JSON.stringify(decision, null, 2) + '\n');
+  return { code: 0, message: `strategy ${status}`, problems: [], view: strategyView(dir) };
 }
 
 // ---------------------------------------------------------------- run-role
@@ -400,18 +564,29 @@ function costOfRun(dir: string, before: number): { usd: number | null; turns: nu
   }
 }
 
-export type RunRoleOptions = { auth?: string; yes?: boolean; runId?: string };
+export type RunRoleOptions = { auth?: string; yes?: boolean; runId?: string; step?: string };
 
 // run one role inside the workspace, synchronously (the server starts this in a
 // detached child process; the CLI runs it in the foreground)
 export function runRole(role: string, opts: RunRoleOptions = {}): { code: number; message: string; id?: string } {
   if (!ROLES.includes(role)) return { code: 2, message: `unknown role: ${role} (watcher, analyst, automation-engineer, runner, qa-lead)` };
+  if (opts.step !== undefined && opts.step !== 'strategy') return { code: 2, message: `unknown step: ${opts.step} (only --step strategy)` };
+  if (opts.step === 'strategy' && role !== 'qa-lead') return { code: 2, message: '--step strategy is only for qa-lead' };
   const dir = workspacePath();
   if (insideRepo(dir)) return { code: 2, message: `refusing ${dir}: the workspace must be outside the repository` };
   const marker = readMarker(dir);
   if (!marker) return { code: 2, message: `no workspace at ${dir} - use init first` };
-  const brief = newestBrief(dir, role);
-  if (!brief) return { code: 2, message: `no brief for ${role} in the workspace - refresh first` };
+  const brief = newestBrief(dir, opts.step === 'strategy' ? STRATEGY : role);
+  if (!brief) {
+    return {
+      code: 2,
+      message: opts.step === 'strategy' ? 'no strategy brief in the workspace - refresh first' : `no brief for ${role} in the workspace - refresh first`,
+    };
+  }
+
+  // the owner decides the strategy before the analyst may start
+  const gate = strategyGate(dir, role);
+  if (gate) return { code: 2, message: gate };
 
   const team = configuredTeam();
   if (team.problems.length) return { code: 2, message: `the team settings cannot be read: ${team.problems.join('; ')}` };
@@ -440,9 +615,27 @@ export function runRole(role: string, opts: RunRoleOptions = {}): { code: number
   }
 
   const tasksRel = rel(dir, brief);
-  const prompt = `Work your brief: ${tasksRel}. Read exactly what it names, write exactly what and where it says, in the formats it defines, and follow its rules.`;
+  let prompt = `Work your brief: ${tasksRel}. Read exactly what it names, write exactly what and where it says, in the formats it defines, and follow its rules.`;
+  if (role === 'analyst' && fs.existsSync(strategyProposalFile(dir))) {
+    // the gate above guaranteed a fresh decision
+    prompt +=
+      ' The owner decided the test strategy in docs/qa-team/lead/strategy-decision.json: write cases only for the test types decided there, and put the type (smoke, regression or api) in each case header.';
+  }
   const startedAt = nowIso();
-  const rec: RunSummary = { id, role, status: 'running', startedAt, finishedAt: null, auth, model, usd: null, turns: null, durationMs: null, exitCode: null };
+  const rec: RunSummary = {
+    id,
+    role,
+    status: 'running',
+    startedAt,
+    finishedAt: null,
+    auth,
+    model,
+    usd: null,
+    turns: null,
+    durationMs: null,
+    exitCode: null,
+    ...(opts.step ? { step: opts.step } : {}),
+  };
   writeRun(dir, rec);
   const runsDir = path.join(dir, '.runs');
   fs.mkdirSync(runsDir, { recursive: true });
@@ -557,14 +750,45 @@ export function cli(args: string[]): number {
   }
   if (cmd === 'run-role') {
     const role = rest[0];
-    if (!role || role.startsWith('--')) fail('usage: node scripts/workspace.ts run-role <role> [--auth api|subscription] [--yes] [--run-id <id>]');
+    if (!role || role.startsWith('--')) fail('usage: node scripts/workspace.ts run-role <role> [--step strategy] [--auth api|subscription] [--yes] [--run-id <id>]');
     const auth = cmdFlag('auth');
     if (auth !== undefined && auth !== 'api' && auth !== 'subscription') fail(`the auth mode must be api or subscription, not "${auth}"`);
     const runId = cmdFlag('run-id');
-    const r = runRole(role, { auth, yes: rest.includes('--yes'), runId });
+    const step = cmdFlag('step');
+    const r = runRole(role, { auth, yes: rest.includes('--yes'), runId, step });
     if (r.code === 2) fail(r.message);
     console.log(r.message);
     return r.code;
+  }
+  if (cmd === 'strategy') {
+    const view = strategyView();
+    if (rest.includes('--json')) {
+      console.log(JSON.stringify(view, null, 2));
+      return 0;
+    }
+    console.log(`strategy: ${view.exists ? String(view.state) : 'none'}`);
+    return 0;
+  }
+  if (cmd === 'strategy-decide') {
+    const accept = rest.includes('--accept');
+    const file = cmdFlag('file');
+    if (accept === Boolean(file)) fail('usage: node scripts/workspace.ts strategy-decide --accept | --file <path>');
+    if (accept) {
+      const r = strategyDecide({ accept: true });
+      if (r.code !== 0) fail(r.message);
+      console.log(r.message);
+      return 0;
+    }
+    let doc: unknown = undefined;
+    try {
+      doc = JSON.parse(fs.readFileSync(path.resolve(file as string), 'utf8'));
+    } catch (e) {
+      fail(`cannot read ${file} as JSON: ${(e as Error).message}`);
+    }
+    const r = strategyDecide({ doc });
+    if (r.code !== 0) fail(r.message);
+    console.log(r.message);
+    return 0;
   }
   if (cmd === 'reset') {
     const r = resetWorkspace(rest.includes('--yes'));
@@ -595,7 +819,7 @@ export function cli(args: string[]): number {
     console.log(r.message);
     return 0;
   }
-  fail('usage: node scripts/workspace.ts init --scenario <name> | refresh [--scenario <name>] | status [--json] | run-role <role> [--auth api|subscription] [--yes] [--run-id <id>] | reset --yes | brief-set <role> --file <path> | brief-reset <role> | path');
+  fail('usage: node scripts/workspace.ts init --scenario <name> | refresh [--scenario <name>] | status [--json] | run-role <role> [--step strategy] [--auth api|subscription] [--yes] [--run-id <id>] | reset --yes | brief-set <role> --file <path> | brief-reset <role> | strategy [--json] | strategy-decide --accept | --file <path> | path');
 }
 
 if (isMain) process.exit(cli(argv));

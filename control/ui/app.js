@@ -959,7 +959,7 @@ function wsSetBusy(busy) {
 function wsRoleCard(r) {
   const card = el('div', { class: 'scenario-card', 'data-testid': `ui-ws-role-${r.role}`, id: `ws-role-${r.role}` });
   const busy = WS_CURRENT !== null;
-  const runningThis = WS_CURRENT?.role === r.role;
+  const runningThis = WS_CURRENT?.role === r.role && WS_CURRENT?.step !== 'strategy';
   const head = el('div', { class: 'scenario-top' },
     el('span', { class: 'scenario-name', text: r.role }),
     el('span', { class: 'badge', text: r.model || '(no model)' }),
@@ -999,6 +999,94 @@ async function refreshWorkspaceChecks() {
   void team;
 }
 
+// the strategy panel at the top of the Workspace tab (phase 7B-2)
+function wsStrategyPanel(s) {
+  const wrap = el('div', { class: 'scenario-card', 'data-testid': 'ui-ws-strategy', id: 'ui-ws-strategy' });
+  wrap.append(el('h3', {}, 'The test strategy'));
+  wrap.append(
+    el('div', { class: 'scenario-top' },
+      el('span', { class: 'scenario-name', text: 'The lead proposes, the owner decides' }),
+      el('span', { class: 'badge', 'data-testid': 'ui-ws-strategy-state', text: String(s.state ?? 'none') }),
+    ),
+  );
+  const sentences = {
+    none: 'No proposal yet. Run the lead strategy step first; the analyst cannot start before the owner decides.',
+    invalid: 'The proposal has problems (listed below). The owner cannot accept it as it is; the analyst cannot start before the owner decides.',
+    proposed: 'The lead proposed a strategy. Read it, then accept it or edit the test types and save. The analyst cannot start before the decision.',
+    accepted: 'The owner accepted the strategy as proposed. The analyst may start.',
+    edited: 'The owner edited the strategy. The analyst may start.',
+    stale: 'The lead proposed a new strategy after the decision. Decide again; the analyst cannot start until then.',
+  };
+  wrap.append(el('p', { class: 'muted', text: sentences[s.state] ?? '' }));
+  if (s.proposal?.exists && s.proposal.valid === false) {
+    const list = el('ul', { 'data-testid': 'ui-ws-strategy-problems' });
+    for (const p of s.proposal.problems ?? []) list.append(el('li', { text: String(p) }));
+    wrap.append(list);
+  }
+  const fresh = s.decision && s.decision.stale !== true;
+  const groups = fresh ? s.decision.groups : s.proposal?.valid ? s.proposal.groups : [];
+  for (const g of groups) {
+    const row = el('div', { class: 'strategy-group', 'data-testid': `ui-ws-strategy-group-${g.id}` });
+    row.append(el('div', { class: 'scenario-name', text: String(g.title ?? g.id) }));
+    row.append(el('div', { class: 'muted', text: `inputs: ${(g.inputs ?? []).join(', ')}` }));
+    row.append(el('div', { class: 'muted', text: String(g.why ?? '') }));
+    const types = el('div', { class: 'save-row' });
+    for (const t of ['smoke', 'regression', 'api']) {
+      const cb = el('input', { type: 'checkbox', 'data-testid': `ui-ws-strategy-type-${g.id}-${t}`, 'data-group': String(g.id), 'data-type': t });
+      cb.checked = Array.isArray(g.test_types) && g.test_types.includes(t);
+      types.append(el('label', { class: 'muted' }, cb, ' ', t));
+    }
+    row.append(types);
+    wrap.append(row);
+  }
+  const accept = el('button', { class: 'btn small primary', 'data-testid': 'ui-ws-strategy-accept', text: 'Accept as proposed', onclick: () => wsStrategyAccept() });
+  accept.disabled = !(s.proposal?.valid === true);
+  const save = el('button', { class: 'btn small', 'data-testid': 'ui-ws-strategy-save', text: 'Save my edit', onclick: () => wsStrategySave(groups) });
+  save.disabled = !(s.proposal?.valid === true) || groups.length === 0;
+  const run = el('button', { class: 'btn small primary', 'data-testid': 'ui-ws-run-strategy', text: 'Run the strategy step', onclick: () => wsRun('qa-lead', 'strategy') });
+  run.disabled = WS_CURRENT !== null;
+  const stop = el('button', { class: 'btn small danger', 'data-testid': 'ui-ws-stop-strategy', text: 'Stop', onclick: () => wsStop('qa-lead') });
+  stop.style.display = WS_CURRENT?.step === 'strategy' ? '' : 'none';
+  wrap.append(el('div', { class: 'scenario-actions' }, accept, save, run, stop));
+
+  if (s.brief) {
+    const box = el('textarea', { 'data-testid': 'ui-ws-brief-qa-lead-strategy', rows: '6', spellcheck: 'false' });
+    box.value = s.brief.text;
+    wrap.append(el('label', { text: 'strategy brief' }, box));
+    const bs = el('button', { class: 'btn small', 'data-testid': 'ui-ws-brief-save-qa-lead-strategy', text: 'Save brief', onclick: () => wsBriefSave('qa-lead-strategy') });
+    const br = el('button', { class: 'btn small', 'data-testid': 'ui-ws-brief-reset-qa-lead-strategy', text: 'Restore brief', onclick: () => wsBriefReset('qa-lead-strategy') });
+    br.disabled = !s.brief.edited;
+    wrap.append(el('div', { class: 'scenario-actions' }, bs, br));
+  } else {
+    wrap.append(el('p', { class: 'muted', text: 'no strategy brief yet (refresh the workspace)' }));
+  }
+  return wrap;
+}
+
+async function wsStrategyAccept() {
+  clearActionError();
+  try {
+    await send('PUT', '/api/workspace/strategy', { accept: true });
+    await renderWorkspacePanel();
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+async function wsStrategySave(groups) {
+  clearActionError();
+  const edited = groups.map((g) => ({
+    ...g,
+    test_types: ['smoke', 'regression', 'api'].filter((t) => document.querySelector(`[data-testid="ui-ws-strategy-type-${g.id}-${t}"]`)?.checked),
+  }));
+  try {
+    await send('PUT', '/api/workspace/strategy', { groups: edited });
+    await renderWorkspacePanel();
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
 async function renderWorkspacePanel() {
   const view = $('view');
   view.textContent = 'loading ...';
@@ -1035,6 +1123,10 @@ async function renderWorkspacePanel() {
   note.append(el('div', { text: `the next role run uses: ${effAuth}${locked ? ' (the team is locked to the Claude login)' : ''}` }));
   note.append(el('div', { text: 'login runs count against your plan limits; paid extra usage beyond the plan may be billed if your Claude account allows it - check that setting in your Claude account.' }));
   panel.append(note);
+
+  // the strategy step, above the role cards (guard: an older server has no field)
+  if (ws?.exists && ws.strategy) panel.append(wsStrategyPanel(ws.strategy));
+  else if (ws?.exists) panel.append(el('p', { class: 'muted', text: 'the strategy panel needs a newer server' }));
 
   if (ws?.exists) {
     panel.append(el('h3', {}, 'The five roles'));
@@ -1100,7 +1192,7 @@ async function wsBriefReset(role) {
   }
 }
 
-async function wsRun(role) {
+async function wsRun(role, step = null) {
   clearActionError();
   const team = await get('/api/team').catch(() => null);
   const auth = team?.effectiveAuth ?? 'api';
@@ -1108,13 +1200,15 @@ async function wsRun(role) {
   if (yes && !window.confirm('The API key is in use: this run is billed. Continue?')) return;
   yes = true; // the page asks above, the server still needs the explicit yes
   try {
-    const r = await send('POST', '/api/workspace/run', { role, auth, yes });
-    WS_CURRENT = { id: r.id, role: r.role };
+    const r = await send('POST', '/api/workspace/run', { role, auth, yes, ...(step ? { step } : {}) });
+    WS_CURRENT = { id: r.id, role: r.role, step: r.step ?? step };
     wsSetBusy(true);
-    const stopBtn = document.querySelector(`[data-testid="ui-ws-stop-${role}"]`);
+    const stopBtn = document.querySelector(`[data-testid="ui-ws-stop-${step === 'strategy' ? 'strategy' : role}"]`);
     if (stopBtn) stopBtn.style.display = '';
-    const out = document.querySelector(`[data-testid="ui-ws-output-${role}"]`);
-    if (out) out.append(el('div', { class: 'muted', text: `running ${r.id} ...` }));
+    if (!step) {
+      const out = document.querySelector(`[data-testid="ui-ws-output-${role}"]`);
+      if (out) out.append(el('div', { class: 'muted', text: `running ${r.id} ...` }));
+    }
     wsPoll(r.id);
   } catch (e) {
     showActionError(e);
@@ -1150,17 +1244,20 @@ function wsPoll(id) {
     if (run.status === 'running') return;
     wsStopPolling();
     WS_CURRENT = null;
-    // update the role's output and cost in place (never the brief being typed)
-    const out = document.querySelector(`[data-testid="ui-ws-output-${run.role}"]`);
-    if (out) {
-      out.textContent = '';
-      out.append(el('div', { text: 'outputs:' }));
-      out.append(el('div', { class: 'muted', text: 'see the workspace folder (refresh the panel to list them)' }));
-    }
-    const cost = document.querySelector(`[data-testid="ui-ws-cost-${run.role}"]`);
-    if (cost) {
-      cost.textContent = '';
-      cost.append(el('div', { text: `last run: ${run.status} - usd ${run.usd ?? '-'}, turns ${run.turns ?? '-'}, ${run.durationMs !== null ? (run.durationMs / 1000).toFixed(1) + ' s' : '-'} (${run.auth})` }));
+    // a strategy step has no role card output/cost: the re-render shows its state
+    if (run.step !== 'strategy') {
+      // update the role's output and cost in place (never the brief being typed)
+      const out = document.querySelector(`[data-testid="ui-ws-output-${run.role}"]`);
+      if (out) {
+        out.textContent = '';
+        out.append(el('div', { text: 'outputs:' }));
+        out.append(el('div', { class: 'muted', text: 'see the workspace folder (refresh the panel to list them)' }));
+      }
+      const cost = document.querySelector(`[data-testid="ui-ws-cost-${run.role}"]`);
+      if (cost) {
+        cost.textContent = '';
+        cost.append(el('div', { text: `last run: ${run.status} - usd ${run.usd ?? '-'}, turns ${run.turns ?? '-'}, ${run.durationMs !== null ? (run.durationMs / 1000).toFixed(1) + ' s' : '-'} (${run.auth})` }));
+      }
     }
     await renderWorkspacePanel(); // explicit, after the run: safe to re-render now
   }, 1000);
