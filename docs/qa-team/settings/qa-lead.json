@@ -3,7 +3,7 @@
     "defaultMode": "dontAsk",
     "allow": [
       "Read(./**)", "Grep(./**)", "Glob(./**)",
-      "Edit(docs/qa-team/lead/**)", "Write(docs/qa-team/lead/**)", "Write(e2e/test-plan.json)",
+      "Edit(docs/qa-team/lead/**)", "Write(docs/qa-team/lead/**)", "Edit(e2e/test-plan.json)", "Write(e2e/test-plan.json)",
       "Bash(node runner/src/cli.ts lint)", "Bash(node runner/src/cli.ts list)", "Bash(node runner/src/cli.ts plan)",
       "Bash(node runner/src/cli.ts report:*)", "Bash(node scripts/intake.ts:*)", "Bash(node scripts/lead-check.ts:*)",
       "Bash(node scripts/file-tickets.ts)"
