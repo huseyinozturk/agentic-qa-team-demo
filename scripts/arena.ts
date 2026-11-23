@@ -276,7 +276,7 @@ function concatMd(files: string[]): string {
   return files.map((f) => fs.readFileSync(f, 'utf8').trimEnd()).join('\n\n') + '\n';
 }
 
-function collect(arenaDir: string, name: string, outDir: string): number {
+function collect(arenaDir: string, name: string, outDir: string, baselineFile?: string): number {
   // an arena, or a persistent workspace (phase 7C-3 scores a workspace the same way)
   if (!fs.existsSync(path.join(arenaDir, '.arena')) && !fs.existsSync(path.join(arenaDir, '.workspace.json'))) {
     fail(`not an arena or workspace (no .arena or .workspace.json marker): ${arenaDir}`, 2);
@@ -386,6 +386,27 @@ function collect(arenaDir: string, name: string, outDir: string): number {
   const shaLines = trackerPaths.map((abs) => `${tampered ? changedSha : sha(abs)}  ${path.relative(ROOT, abs)}`);
   fs.writeFileSync(path.join(bundle, 'tracker.sha256'), shaLines.join('\n') + '\n');
 
+  // phase 7D-2: a workspace's web specs (and the helper the specs use), its
+  // applied change and the baseline the owner made when applying it. A bench
+  // arena has none of these, so its bundles are unchanged.
+  const webSpecs = list(path.join('e2e', 'web')).filter((f) => f.endsWith('.ts'));
+  if (webSpecs.length) {
+    fs.mkdirSync(path.join(bundle, 'e2e-web'), { recursive: true });
+    for (const f of webSpecs) fs.copyFileSync(f, path.join(bundle, 'e2e-web', path.basename(f)));
+  }
+  const wsMarker = path.join(arenaDir, '.workspace.json');
+  if (fs.existsSync(wsMarker)) {
+    try {
+      const m = JSON.parse(fs.readFileSync(wsMarker, 'utf8')) as { change?: unknown; changeAt?: unknown };
+      if (typeof m.change === 'string' && m.changeAt) {
+        fs.writeFileSync(path.join(bundle, 'change.json'), JSON.stringify({ name: m.change, at: String(m.changeAt) }, null, 2) + '\n');
+      }
+    } catch {
+      /* a broken marker adds no change */
+    }
+  }
+  if (baselineFile && fs.existsSync(baselineFile)) fs.copyFileSync(baselineFile, path.join(bundle, 'change-baseline.json'));
+
   console.log(`bundle collected: ${bundle} (from the arena ${arenaDir})`);
   return 0;
 }
@@ -411,11 +432,13 @@ if (cmd === 'build') {
   const arena = opt('arena');
   const name = opt('scenario');
   const out = opt('out');
-  if (!arena || !name || !out || rest.length !== 6) {
-    console.error('usage: node scripts/arena.ts collect --arena <dir> --scenario <name> --out <bundle>');
+  const baseline = opt('baseline');
+  const want = baseline ? 8 : 6;
+  if (!arena || !name || !out || rest.length !== want) {
+    console.error('usage: node scripts/arena.ts collect --arena <dir> --scenario <name> --out <bundle> [--baseline <change-baseline.json>]');
     process.exit(2);
   }
-  process.exit(collect(arena, name, out));
+  process.exit(collect(arena, name, out, baseline));
 } else {
   console.error('usage: node scripts/arena.ts build --scenario <name> --out <dir>\n       node scripts/arena.ts collect --arena <dir> --scenario <name> --out <bundle>');
   process.exit(2);

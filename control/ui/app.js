@@ -1139,6 +1139,15 @@ function wsScorePanel(scores) {
       const line = c?.applicable ? `${name}: ${c.got} of ${c.of}` : `${name}: not applicable`;
       result.append(el('div', { 'data-testid': `ui-ws-score-check-${name}`, class: 'muted', text: line }));
     }
+    // the change check's items (phase 7D-2): where each of its points went
+    const items = newest.checks?.change?.items ?? null;
+    if (items) {
+      for (const [name, v] of Object.entries(items)) {
+        const id = String(name).replace(/[^a-zA-Z0-9-]/g, '-');
+        const text = v && typeof v === 'object' ? `collateral: ${v.got} of ${v.of}` : `${name}: ${v}`;
+        result.append(el('div', { 'data-testid': `ui-ws-score-item-${id}`, class: 'muted', text }));
+      }
+    }
     if (newest.note) result.append(el('div', { class: 'muted', text: String(newest.note) }));
   } else {
     result.append(el('div', { class: 'muted', text: 'not scored yet' }));

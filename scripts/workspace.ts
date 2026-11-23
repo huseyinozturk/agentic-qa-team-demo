@@ -299,6 +299,34 @@ function applyScenarioToApp(scenario: string): { code: number; message?: string 
   return { code: 0 };
 }
 
+// The files the team may change while working, with their sha, at the moment a
+// change is applied: the spec of a case (from its // case: line) and the cases.
+function buildChangeBaseline(dir: string, name: string, at: string): { name: string; at: string; files: Record<string, { sha256: string; case: string | null }> } {
+  const files: Record<string, { sha256: string; case: string | null }> = {};
+  const add = (rel: string) => {
+    const abs = path.join(dir, rel);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return;
+    const text = fs.readFileSync(abs, 'utf8');
+    const hdr = text
+      .split('\n')
+      .slice(0, 5)
+      .map((l) => l.trim())
+      .find((l) => /^\/\/ case: [a-z0-9-]+$/.test(l));
+    files[rel] = { sha256: sha256(text), case: hdr ? hdr.replace('// case: ', '') : null };
+  };
+  try {
+    for (const f of fs.readdirSync(path.join(dir, 'e2e', 'web')).filter((n) => n.endsWith('.spec.ts'))) add(`e2e/web/${f}`);
+  } catch {
+    /* no specs yet */
+  }
+  try {
+    for (const f of fs.readdirSync(path.join(dir, 'docs', 'cases')).filter((n) => n.endsWith('.md'))) add(`docs/cases/${f}`);
+  } catch {
+    /* no cases yet */
+  }
+  return { name, at, files };
+}
+
 // Apply a change scenario to the workspace: only inputs/ (and the marker) change,
 // then the app is switched to the scenario so the flags take effect.
 export function applyChange(scenario: string): { code: number; message: string; view?: Record<string, unknown> } {
@@ -308,11 +336,17 @@ export function applyChange(scenario: string): { code: number; message: string; 
   if (!findScenario(scenario)) return { code: 2, message: `unknown scenario: ${scenario}` };
   if (!changeIdsOf(scenario).length) return { code: 2, message: `not a change scenario: ${scenario}` };
   if (marker.change) return { code: 2, message: `a change is already applied (${marker.change}): revert it first` };
+  const scores = scoresDir();
+  if (insideRepo(scores)) return { code: 2, message: `refusing ${scores}: the change baseline must not be inside the repository` };
+  if (inside(scores, dir)) return { code: 2, message: `refusing ${scores}: the change baseline must not be inside the workspace` };
   const app = applyScenarioToApp(scenario);
   if (app.code !== 0) return { code: app.code, message: app.message ?? 'the app could not be switched' };
   const inputs = replaceInputs(dir, scenario);
   if (inputs.code !== 0) return { code: inputs.code, message: inputs.message ?? 'the inputs could not be replaced' };
-  writeMarker({ ...marker, change: scenario, changeAt: nowIso() }, dir);
+  const at = nowIso();
+  writeMarker({ ...marker, change: scenario, changeAt: at }, dir);
+  fs.mkdirSync(scores, { recursive: true });
+  fs.writeFileSync(path.join(scores, 'change-baseline.json'), JSON.stringify(buildChangeBaseline(dir, scenario, at), null, 2) + '\n');
   return { code: 0, message: `change ${scenario} applied to the workspace and applied to the app`, view: statusView(dir) };
 }
 
@@ -329,6 +363,8 @@ export function revertChange(): { code: number; message: string; view?: Record<s
   if (inputs.code !== 0) return { code: inputs.code, message: inputs.message ?? 'the inputs could not be replaced' };
   const rest: Marker = { project: marker.project, scenario: marker.scenario, createdAt: marker.createdAt, refreshedAt: marker.refreshedAt };
   writeMarker(rest, dir);
+  const scores = scoresDir();
+  if (!insideRepo(scores) && !inside(scores, dir)) fs.rmSync(path.join(scores, 'change-baseline.json'), { force: true });
   return { code: 0, message: `change ${marker.change} reverted; ${marker.scenario} applied to the app`, view: statusView(dir) };
 }
 
@@ -745,9 +781,13 @@ export function scoreWorkspace(): { code: number; message?: string; card?: Recor
   const scores = scoresDir();
   if (insideRepo(scores)) return { code: 2, message: `refusing ${scores}: the scorecards must not be inside the repository` };
   if (inside(scores, dir)) return { code: 2, message: `refusing ${scores}: the scorecards must not be inside the workspace (the roles could read them)` };
+  const scenario = marker.change ?? marker.scenario;
+  const baseline = path.join(scores, 'change-baseline.json');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-score-'));
   try {
-    const col = spawnSync(process.execPath, ['scripts/arena.ts', 'collect', '--arena', dir, '--scenario', marker.scenario, '--out', tmp], {
+    const collectArgs = ['scripts/arena.ts', 'collect', '--arena', dir, '--scenario', scenario, '--out', tmp];
+    if (fs.existsSync(baseline)) collectArgs.push('--baseline', baseline);
+    const col = spawnSync(process.execPath, collectArgs, {
       cwd: ROOT,
       env: process.env,
       encoding: 'utf8',
@@ -756,7 +796,7 @@ export function scoreWorkspace(): { code: number; message?: string; card?: Recor
     if (col.status !== 0) {
       return { code: 2, message: `the workspace could not be collected: ${(col.stderr || col.stdout).trim().slice(-600) || 'collect failed'}` };
     }
-    const scored = spawnSync(process.execPath, ['scripts/score.ts', '--scenario', marker.scenario, '--bundle', tmp], {
+    const scored = spawnSync(process.execPath, ['scripts/score.ts', '--scenario', scenario, '--bundle', tmp], {
       cwd: ROOT,
       env: process.env,
       encoding: 'utf8',

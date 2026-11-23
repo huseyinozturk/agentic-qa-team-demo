@@ -19,5 +19,6 @@ change:
   announced_in: chat
   old_test_id: add-to-cart-button
   new_test_id: add-to-basket-button
+  old_label: Add to cart
   new_label: Add to basket
   affected_cases: [cart-001, cart-002, cart-003, cart-004, checkout-001, checkout-002, checkout-003, checkout-004]

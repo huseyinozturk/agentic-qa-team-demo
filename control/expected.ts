@@ -54,6 +54,7 @@ type Expected = {
     announced_in?: string;
     old_test_id?: string;
     new_test_id?: string;
+    old_label?: string;
     new_label?: string;
     affected_cases?: string[];
   };
@@ -245,7 +246,11 @@ export function expectedCheck(name: string, scenDirOverride?: string, toolsDirOv
         if (!exists(ch.old_test_id)) problems.push(at(`change: old_test_id "${ch.old_test_id}" is not a web test id`));
         if (!exists(ch.new_test_id)) problems.push(at(`change: new_test_id "${ch.new_test_id}" is not a web test id`));
         if (ch.announced_in !== 'chat' && ch.announced_in !== 'ticket') problems.push(at(`change: announced_in "${ch.announced_in}" is not chat | ticket`));
+        if (typeof ch.old_label !== 'string' || ch.old_label.trim() === '') problems.push(at('change: old_label is missing'));
         if (typeof ch.new_label !== 'string' || ch.new_label.trim() === '') problems.push(at('change: new_label is missing'));
+        if (typeof ch.old_label === 'string' && typeof ch.new_label === 'string' && ch.old_label.toLowerCase() === ch.new_label.toLowerCase()) {
+          problems.push(at('change: old_label and new_label must differ'));
+        }
         const want = [...new Set(entry.caught_by_cases ?? [])].sort();
         const got = [...new Set(Array.isArray(ch.affected_cases) ? ch.affected_cases : [])].sort();
         if (JSON.stringify(want) !== JSON.stringify(got)) problems.push(at('change: affected_cases differ from the registry entry\'s caught_by_cases'));

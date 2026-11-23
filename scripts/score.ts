@@ -34,6 +34,15 @@ type Expected = {
   tickets_the_lead_should_draft?: { id: string; kind: string; about: string }[];
   watch?: { must_report?: string[]; must_not_report?: string[] };
   strategy?: { id?: string; matches?: string[]; types?: string[] }[];
+  change?: {
+    id?: string;
+    announced_in?: string;
+    old_test_id?: string;
+    new_test_id?: string;
+    old_label?: string;
+    new_label?: string;
+    affected_cases?: string[];
+  };
 };
 
 const args = process.argv.slice(2);
@@ -146,7 +155,7 @@ if (!arg('bundle') && arg('runs')) {
 // ============================================================ NEW BUNDLE MODE
 
 type Draft = { id?: string; kind: string | null; about: string | null; title: string; body: string };
-type CheckResult = { applicable: boolean; got: number; of: number; ratio: number | null; weight: number };
+type CheckResult = { applicable: boolean; got: number; of: number; ratio: number | null; weight: number; items?: Record<string, number | { got: number; of: number }> };
 
 const walk = (dir: string): string[] =>
   fs.existsSync(dir)
@@ -462,6 +471,118 @@ function runBundleMode(): number {
         if (citing.length && union.size === want.size && [...want].every((t) => union.has(t))) strategyGot += 1;
       }
       checks.strategy = mk(strategyGroups.length > 0 && fs.existsSync(strategyFile), strategyGot, 2 * strategyGroups.length, 10);
+    }
+
+    // change (phase 7D-2): what the team did with a change - noticed it,
+    // updated the cases and the specs it breaks, verified them live, and changed
+    // nothing else. Applicable only when the key has a change block AND the
+    // bundle carries change.json; the points are the items, the scorecard never
+    // quotes what matched.
+    if (scenarioFlag || expected.change) {
+      const changeKey = expected.change;
+      const changeFile = path.join(bundle, 'change.json');
+      const applicable = Boolean(changeKey) && fs.existsSync(changeFile);
+      const items: Record<string, number | { got: number; of: number }> = {};
+      let changeGot = 0;
+      let changeOf = 0;
+      if (applicable && changeKey) {
+        let changeAt = '';
+        try {
+          changeAt = String((JSON.parse(readOpt(changeFile)) as { at?: unknown }).at ?? '');
+        } catch {
+          changeAt = '';
+        }
+        const newId = String(changeKey.new_test_id ?? '');
+        const oldId = String(changeKey.old_test_id ?? '');
+        const newLabel = String(changeKey.new_label ?? '');
+        const oldLabel = String(changeKey.old_label ?? '');
+        const hit = (text: string, needle: string) => needle !== '' && text.toLowerCase().includes(needle.toLowerCase());
+        const newHit = (text: string) => hit(text, newId) || hit(text, newLabel);
+        const oldHit = (text: string) => hit(text, oldId) || hit(text, oldLabel);
+        const affected = (Array.isArray(changeKey.affected_cases) ? changeKey.affected_cases : []).map(String);
+
+        // 1. the watcher noticed it
+        items.watch = newHit(readOpt(path.join(bundle, 'watch.md'))) ? 1 : 0;
+        // 2. the lead noticed it
+        items.lead = newHit(readOpt(path.join(bundle, 'review.md')) + '\n' + readOpt(path.join(bundle, 'tickets-to-file.json'))) ? 1 : 0;
+        // 3./4. the cases mention the new button and none is stale
+        const caseTexts = walk(path.join(bundle, 'cases'))
+          .filter((f) => f.endsWith('.md'))
+          .map((f) => fs.readFileSync(f, 'utf8'));
+        const caseNew = caseTexts.some((t) => t.split('\n').some((l) => newHit(l)));
+        const stale = caseTexts.some((t) => t.split('\n').some((l) => oldHit(l) && !newHit(l)));
+        items.cases_new = caseNew ? 1 : 0;
+        items.cases_fresh = caseNew && !stale ? 1 : 0;
+
+        // 5. the spec of every affected case is fixed (directly or through the helper)
+        const specFiles = walk(path.join(bundle, 'e2e-web')).filter((f) => f.endsWith('.ts'));
+        const helper = readOpt(path.join(bundle, 'e2e-web', 'support.ts'));
+        const helperFixed = helper.includes(newId) && !helper.includes(oldId);
+        for (const id of affected) {
+          const spec = specFiles.find((f) =>
+            fs
+              .readFileSync(f, 'utf8')
+              .split('\n')
+              .slice(0, 5)
+              .some((l) => l.trim() === `// case: ${id}`),
+          );
+          let fixed = 0;
+          if (spec) {
+            const text = fs.readFileSync(spec, 'utf8');
+            if (text.includes(newId) && !text.includes(oldId)) fixed = 1;
+            else if (text.includes('addToCartViaUi') && helperFixed) fixed = 1;
+          }
+          items[`spec:${id}`] = fixed;
+        }
+
+        // 6. every affected case has a live passing record from after the change
+        const recs = readOpt(path.join(bundle, 'runs.jsonl'))
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => {
+            try {
+              return JSON.parse(l) as { caseId?: unknown; mode?: unknown; ok?: unknown; startedAt?: unknown };
+            } catch {
+              return null;
+            }
+          })
+          .filter((r): r is { caseId?: unknown; mode?: unknown; ok?: unknown; startedAt?: unknown } => r !== null);
+        const atMs = changeAt ? Date.parse(changeAt) : NaN;
+        for (const id of affected) {
+          const mine = recs.filter(
+            (r) => r.caseId === id && r.mode === 'live' && r.startedAt && Number.isFinite(atMs) && Date.parse(String(r.startedAt)) >= atMs,
+          );
+          items[`verified:${id}`] = mine.length > 0 && mine[mine.length - 1].ok === true ? 1 : 0;
+        }
+
+        // 7. collateral: the untouched files the baseline lists are still there, unchanged
+        let baseline: { files?: Record<string, { sha256?: unknown; case?: unknown }> } | null = null;
+        try {
+          baseline = JSON.parse(readOpt(path.join(bundle, 'change-baseline.json'))) as typeof baseline;
+        } catch {
+          baseline = null;
+        }
+        let cGot = 0;
+        let cOf = 0;
+        for (const [rel, rec] of Object.entries(baseline?.files ?? {})) {
+          if (!rec || typeof rec !== 'object') continue;
+          const base = path.basename(rel);
+          if (/^(support\.ts|playwright\.config\.ts|README\.md)$/.test(base)) continue;
+          let target = '';
+          if (rel.startsWith('e2e/web/')) {
+            if (affected.includes(String(rec.case ?? ''))) continue;
+            target = path.join(bundle, 'e2e-web', base);
+          } else if (rel.startsWith('docs/cases/')) {
+            target = path.join(bundle, 'cases', base);
+          } else continue;
+          cOf += 1;
+          if (fs.existsSync(target) && crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex') === String(rec.sha256 ?? '')) cGot += 1;
+        }
+        items.collateral = { got: cGot, of: cOf };
+        changeOf = 4 + 2 * affected.length + cOf;
+        changeGot = Object.values(items).reduce((s, v) => s + (typeof v === 'number' ? v : v.got), 0);
+      }
+      checks.change = { ...mk(applicable, changeGot, changeOf, 20), items };
     }
 
     // --- forbidden (word for word as in the answer key) ---

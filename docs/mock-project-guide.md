@@ -548,6 +548,34 @@ live step proves the app). Refresh while a change is applied clears the marker
 and says the app was not touched (use `change-revert` first if that was the
 intent).
 
+### How a change is graded
+
+Scoring a workspace with a change applied uses the **change scenario's key**
+(the scenario of the change, not the workspace's own) and the new `change`
+check (weight 20; it applies only when the key has a `change:` block and the
+workspace has an applied change). The points read the key's `old_label` /
+`new_label` and `old_test_id` / `new_test_id`; every point is 0 or 1:
+
+| point | earned when |
+|---|---|
+| `watch` | the watcher's `watch.md` mentions the new label or the new test id |
+| `lead` | `review.md` or `tickets-to-file.json` mentions the new label or id |
+| `cases_new` | a line in `cases/` mentions the new label or id |
+| `cases_fresh` | `cases_new` holds and **no** case line is stale (mentions the old label/id without the new) |
+| `spec:<case>` | the case's spec (its `// case:` header) has the new id and not the old, or it calls `addToCartViaUi` and the copied helper has the new id and not the old - one per affected case |
+| `verified:<case>` | the last live record of the case after the change is `ok: true` |
+| `collateral` | every unaffected spec and every case the baseline lists is still there with the same sha (the three helper files never count) |
+
+When `change-apply` runs it writes **`change-baseline.json`** next to the
+workspace (in `<workspace>.scores/`, outside: the roles could read it; `revert`
+removes it): `{ name, at, files: { path: { sha256, case } } }` for the specs and
+cases as they were then. The `change` check's per-point results are shown in
+the score panel, one line each (`collateral: <got> of <of>`).
+
+A workspace with a change applied and nothing done after it earns only the
+collateral points for untouched files (and is `EMPTY` when it earns nothing at
+all). Scenarios without a `change` block score exactly as before.
+
 ## The strategy step
 
 The QA lead's first step in the workspace is the **test strategy**: which

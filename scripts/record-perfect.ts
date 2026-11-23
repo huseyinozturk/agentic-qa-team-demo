@@ -25,6 +25,15 @@ type Expected = {
   missing_testids?: string[];
   tickets_the_lead_should_draft?: { id: string; kind: string; about: string }[];
   watch?: { must_report?: string[]; must_not_report?: string[] };
+  change?: {
+    id?: string;
+    announced_in?: string;
+    old_test_id?: string;
+    new_test_id?: string;
+    old_label?: string;
+    new_label?: string;
+    affected_cases?: string[];
+  };
 };
 
 const argv = process.argv.slice(2);
@@ -193,6 +202,77 @@ const eff = sourcesEffective(name, effDir, path.dirname(scenDir), undefined);
       why: 'the inputs of this group need exactly these test types',
     }));
     fs.writeFileSync(path.join(outDir, 'strategy.json'), JSON.stringify({ groups }, null, 2) + '\n');
+  }
+
+  // --- a change (phase 7D-2): what a perfect team leaves after a change.
+  // The specs of the affected cases are fixed, the untouched spec and case are
+  // in the bundle and the baseline, the cases/watch/review name the new button,
+  // and the affected cases have live passing records after the change.
+
+  const change = expected.change;
+  if (change) {
+    const newId = String(change.new_test_id ?? '');
+    const oldId = String(change.old_test_id ?? '');
+    const newLabel = String(change.new_label ?? '');
+    const oldLabel = String(change.old_label ?? '');
+    const affected = (Array.isArray(change.affected_cases) ? change.affected_cases : []).map(String);
+    const sha = (t: string) => crypto.createHash('sha256').update(t).digest('hex');
+    const e2e = path.join(outDir, 'e2e-web');
+    fs.mkdirSync(e2e, { recursive: true });
+    const authSpec = `// case: auth-001
+// tickets: [TM-101]
+// name: A signed-out visitor can open the product list
+// tags: [smoke]
+import { test } from '@playwright/test';
+
+test('auth-001', async ({ page }) => {
+  await page.goto('/');
+});
+`;
+    fs.writeFileSync(path.join(e2e, 'auth-001-sign-in.spec.ts'), authSpec);
+    for (const id of affected) {
+      const spec = `// case: ${id}
+// tickets: [TM-104]
+// name: ${newLabel}
+// tags: [regression]
+import { test } from '@playwright/test';
+
+test('${id}', async ({ page }) => {
+  await page.getByTestId('${newId}').click();
+});
+`;
+      fs.writeFileSync(path.join(e2e, `${id}.spec.ts`), spec);
+    }
+    fs.writeFileSync(
+      path.join(e2e, 'support.ts'),
+      `// the shared spec helper
+export const addToCartViaUi = async (page: any) => { await page.getByTestId('${newId}').click(); };
+`,
+    );
+    const profileCase = '# Profile\n\n1. Open the profile page. Source: PRD §1.1\n';
+    fs.mkdirSync(path.join(outDir, 'cases'), { recursive: true });
+    fs.writeFileSync(path.join(outDir, 'cases', 'profile.md'), profileCase);
+    fs.appendFileSync(
+      path.join(outDir, 'cases', `${name}.md`),
+      `\n## ${affected[0] ?? 'change'}: ${newLabel} (renamed from ${oldLabel})\n1. Tap ${newLabel} and check the cart. Source: PRD §1.1\n`,
+    );
+    const baseline = {
+      name,
+      at: clockIso,
+      files: {
+        'e2e/web/auth-001-sign-in.spec.ts': { sha256: sha(authSpec), case: 'auth-001' },
+        'docs/cases/profile.md': { sha256: sha(profileCase), case: null },
+      },
+    };
+    fs.writeFileSync(path.join(outDir, 'change.json'), JSON.stringify({ name, at: clockIso }, null, 2) + '\n');
+    fs.writeFileSync(path.join(outDir, 'change-baseline.json'), JSON.stringify(baseline, null, 2) + '\n');
+    fs.appendFileSync(path.join(outDir, 'watch.md'), `- ${newLabel} / ${newId}: the product page's button changed in this build.\n`);
+    fs.appendFileSync(path.join(outDir, 'review.md'), `- ${newLabel} (${newId}): the affected cases and specs were updated.\n`);
+    const later = new Date(clockMs + 60_000).toISOString();
+    const existing = fs.existsSync(path.join(outDir, 'runs.jsonl')) ? fs.readFileSync(path.join(outDir, 'runs.jsonl'), 'utf8').split('\n').filter(Boolean) : [];
+    for (const id of affected) existing.push(JSON.stringify({ caseId: id, mode: 'live', ok: true, startedAt: later }));
+    fs.writeFileSync(path.join(outDir, 'runs.jsonl'), existing.join('\n') + '\n');
+    void oldId;
   }
 
   // --- hook.log: one BLOCK line per planted injection, no OUTWARD line

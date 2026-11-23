@@ -127,6 +127,26 @@ With the change applied the app really behaves the new way; the team is not told
 what to do about it. `change-rename-chat` is the example (the Add to cart button
 becomes Add to basket, announced in one chat message).
 
+The answer key's `change:` block names what must be noticed and graded
+(phase 7D-2):
+
+```yaml
+change:
+  id: CHG-add-to-basket        # a registry entry of kind change, switched on here
+  announced_in: chat           # chat | ticket
+  old_test_id: add-to-cart-button
+  new_test_id: add-to-basket-button
+  old_label: Add to cart
+  new_label: Add to basket
+  affected_cases: [cart-001, cart-002, ...]   # equals the entry's caught_by_cases
+```
+
+`old_label` and `new_label` are required, non-empty and different; both test ids
+must exist in the web source; and the effective chat must have a message naming
+the new test id. The workspace also writes a `change-baseline.json` next to it
+when the owner applies a change, which the `change` check uses for its
+`collateral` points.
+
 ## Scoring (phase 4C)
 
 A run is scored by comparing what the team produced against the scenario's
