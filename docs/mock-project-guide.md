@@ -362,6 +362,61 @@ The Stack button at the top starts and stops the stack.
    `adb` is not found (Android Studio's SDK platform-tools are not on the
    PATH; the Apps tab says so in words).
 
+## Working in the workspace
+
+The bench runs rebuild a throw-away arena per run. The **workspace** is the
+other way to work: one folder that stays, new inputs that arrive in it, and
+one role at a time.
+
+- **Where:** `~/qa-workspace/tokenmart` (override with `QA_WORKSPACE`). It
+  must be **outside the repository** - a path inside it is refused. It is
+  never committed, and a folder that is not a workspace (no `.workspace.json`
+  marker) is never touched.
+- **Create** it from a scenario (the Workspace tab, or):
+
+  ```bash
+  QA_WORKSPACE=~/qa-workspace/tokenmart node scripts/workspace.ts init --scenario baseline-clean
+  ```
+
+  It gets exactly what an arena gets - the effective sources, the tracker and
+  chat, the designs, the flows, the test ids, the defect catalog, the five
+  role briefs - and never the answer key.
+- **Refresh** brings new inputs in: the inputs, the sources, the settings,
+  the scripts and the briefs are replaced; everything the roles produced (the
+  cases, the watch report, the nightly report, the reviews, the ticket drafts,
+  the testid requests, the flows, the cost log, the run records) stays byte
+  for byte. A refresh **resets an edited brief** (its text comes from the
+  scenario again).
+- **Run one role** from its card in the tab (or `run-role <role>`): the
+  brief can be edited before the run (Save brief / Restore brief), the card
+  shows the model the run will use, its outputs and the cost of its last run
+  (usd, turns, duration). One role run at a time - the bench runs and the role
+  runs never overlap.
+- **What a role run costs:** the same rules as the Team tab. With the login
+  nothing is billed per token but the usage counts against your plan limits;
+  paid extra usage beyond the plan may be billed if your Claude account allows
+  it - check that setting in your Claude account. On the API key the run is
+  billed, and the tab asks you to confirm before it starts.
+- **Reset** deletes the workspace folder (the tab asks for a confirmation):
+  `QA_WORKSPACE=... node scripts/workspace.ts reset --yes`.
+
+The command line mirrors the tab, one command per line:
+
+```bash
+node scripts/workspace.ts init --scenario <name>
+node scripts/workspace.ts refresh [--scenario <name>]
+node scripts/workspace.ts status [--json]
+node scripts/workspace.ts run-role <role> [--auth api|subscription] [--yes] [--run-id <id>]
+node scripts/workspace.ts brief-set <role> --file <path>
+node scripts/workspace.ts brief-reset <role>
+node scripts/workspace.ts reset --yes
+node scripts/workspace.ts path
+```
+
+The API needs `--yes`, whose message names the role's budget cap. A role run
+writes `<workspace>/.runs/<id>.json` and `.log`; the log the page shows is
+redacted.
+
 ## Read the scorecard
 
 `scorecard.md` (and `.json`) holds: the **score** (0-100 over the applicable

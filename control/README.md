@@ -55,6 +55,16 @@ local `Host`, else 403 and nothing changes):
 | `PUT /api/team` | `{ "auth"?, "lockApi"?, "models"? }` - validated whole, written only when everything passes (400 with problems otherwise) |
 | `DELETE /api/team` | removes the settings file (idempotent), answers like GET |
 | `GET /api/apps` | the read-only apps view: services with addresses and up/down, the simulators, the Android findings, the commands |
+| `GET /api/workspace` | the workspace status view plus `locked` and `effectiveAuth`; never errors for a missing workspace |
+| `POST /api/workspace/init` | `{ "scenario" }` creates the workspace (201; 409 when it already exists; 400 for an unknown scenario or a refusal) |
+| `POST /api/workspace/refresh` | `{ "scenario"? }` brings new inputs in, keeping the role outputs (409 while a role run goes) |
+| `POST /api/workspace/reset` | `{ "confirm": true }` deletes the workspace (400 without the confirmation) |
+| `PUT /api/workspace/brief/<role>` | `{ "text" }` edits a role's brief (1 to 20000 characters) |
+| `DELETE /api/workspace/brief/<role>` | restores the brief's original (400 when it was not edited) |
+| `POST /api/workspace/run` | `{ "role", "auth"?, "yes"? }` starts one role in the workspace (202; 400/409 for the refusals) |
+| `GET /api/workspace/run/<id>` | the run record with its redacted log tail and its cost row |
+| `POST /api/workspace/run/<id>/stop` | stops a running role (its whole process group; the record says stopped) |
+| `GET /api/workspace/runs` | the workspace run history, newest first |
 | `GET /api/stack` | `{ "running", "services": [{ "name", "up" }] }` |
 | `POST /api/stack` | `{ "action": "start" \| "stop" }`, run as the CLI runs it |
 

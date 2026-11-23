@@ -1,0 +1,601 @@
+// The persistent workspace (phase 7A): a folder outside the repository with the
+// layout of an arena, kept between runs, plus one-role-at-a-time runs inside it.
+//
+//   node scripts/workspace.ts init --scenario <name>
+//   node scripts/workspace.ts refresh [--scenario <name>]
+//   node scripts/workspace.ts status [--json]
+//   node scripts/workspace.ts run-role <role> [--auth api|subscription] [--yes] [--run-id <id>]
+//   node scripts/workspace.ts reset --yes
+//   node scripts/workspace.ts brief-set <role> --file <path>
+//   node scripts/workspace.ts brief-reset <role>
+//   node scripts/workspace.ts path
+//
+// QA_WORKSPACE (or ~/qa-workspace/tokenmart) names the folder. It must resolve
+// outside the repository. A folder without the .workspace.json marker is
+// never touched, deleted or refreshed. The workspace gets exactly what an arena
+// gets - no answer key, no registry, no app source. Importing this file has no
+// side effects.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { ROOT } from '../control/lib.ts';
+import { findScenario } from '../control/scenario.ts';
+import { redact } from './redact.ts';
+import { readTeam, effectiveAuth, effectiveModel } from './team-config.ts';
+
+const SELF = fileURLToPath(import.meta.url);
+const ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
+const MARKER = '.workspace.json';
+const PROJECT = 'tokenmart';
+
+type Marker = { project: string; scenario: string; createdAt: string; refreshedAt: string };
+type RunSummary = {
+  id: string;
+  role: string;
+  status: string;
+  startedAt: string;
+  finishedAt: string | null;
+  auth: string;
+  model: string;
+  usd: number | null;
+  turns: number | null;
+  durationMs: number | null;
+  exitCode: number | null;
+  costRow?: string | null; // the raw cost.tsv row of the run, for the UI
+};
+
+// resolve symlinks as far as the path exists (a workspace may not exist yet)
+function realish(p: string): string {
+  const abs = path.resolve(p);
+  let existing = abs;
+  const rest: string[] = [];
+  while (!fs.existsSync(existing)) {
+    const up = path.dirname(existing);
+    if (up === existing) return abs;
+    rest.unshift(path.basename(existing));
+    existing = up;
+  }
+  return path.join(fs.realpathSync(existing), ...rest);
+}
+
+// QA_WORKSPACE or ~/qa-workspace/tokenmart, resolved to a real path
+export function workspacePath(): string {
+  const raw = (process.env.QA_WORKSPACE ?? '').trim();
+  return realish(raw ? raw : path.join(os.homedir(), 'qa-workspace', 'tokenmart'));
+}
+
+const insideRepo = (p: string): boolean => {
+  const repo = realish(ROOT);
+  return p === repo || p.startsWith(repo + path.sep);
+};
+
+// the marker, when the folder really is a workspace
+export function readMarker(dir = workspacePath()): Marker | null {
+  try {
+    const m = JSON.parse(fs.readFileSync(path.join(dir, MARKER), 'utf8')) as Marker;
+    if (m && m.project === PROJECT && typeof m.scenario === 'string') return m;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeMarker(m: Marker, dir = workspacePath()): void {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, MARKER), JSON.stringify(m, null, 2) + '\n');
+}
+
+const nowIso = () => new Date().toISOString();
+const rel = (dir: string, p: string) => path.relative(dir, p).split(path.sep).join('/');
+
+// The team settings matter to the workspace only when TEAM_CONFIG names them:
+// without it the command line must not read the owner's default state file
+// (the phase's rule), and the workspace's own roster is the source.
+const configuredTeam = (): { active: boolean; problems: string[]; config: { auth?: string; lockApi?: boolean; models?: Record<string, string> } | null } => {
+  if (!(process.env.TEAM_CONFIG ?? '').trim()) return { active: false, problems: [], config: null };
+  const settings = readTeam();
+  return { active: true, problems: settings.problems, config: settings.config };
+};
+
+const newestBrief = (dir: string, role: string): string | null => {
+  const tasks = path.join(dir, 'docs', 'qa-team', 'lead', 'tasks');
+  if (!fs.existsSync(tasks)) return null;
+  const names = fs.readdirSync(tasks).filter((n) => new RegExp(`^\\d{4}-\\d{2}-\\d{2}-bench-${role}\\.md$`).test(n)).sort();
+  return names.length ? path.join(tasks, names[names.length - 1]) : null;
+};
+
+const listing = (dir: string, relDir: string): string[] => {
+  const d = path.join(dir, relDir);
+  if (!fs.existsSync(d)) return [];
+  return fs.readdirSync(d).sort().map((n) => `${relDir}/${n}`);
+};
+
+// the outputs a role writes, as relative paths that exist
+export function roleOutputs(dir: string, role: string): string[] {
+  const has = (p: string) => fs.existsSync(path.join(dir, p));
+  const out = (rels: string[]) => rels.filter(has);
+  if (role === 'watcher') return out(listing(dir, 'docs/qa-team/watch').filter((p) => p.endsWith('.md')));
+  if (role === 'analyst') return out(listing(dir, 'docs/cases').filter((p) => p.endsWith('.md')));
+  if (role === 'automation-engineer') {
+    const flows: string[] = [];
+    const walk = (d: string) => {
+      if (!fs.existsSync(d)) return;
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else flows.push(rel(dir, p));
+      }
+    };
+    walk(path.join(dir, 'e2e', 'flows'));
+    return [...flows.sort(), ...out(['docs/qa-team/testid-requests.md'])];
+  }
+  if (role === 'runner') return out(listing(dir, 'docs/qa-team/runs'));
+  return [...out(listing(dir, 'docs/qa-team/lead/reviews')), ...out(['docs/qa-team/lead/tickets-to-file.json'])];
+};
+
+// the newest run record of one role (or of all roles)
+export function readRuns(dir: string): RunSummary[] {
+  const d = path.join(dir, '.runs');
+  if (!fs.existsSync(d)) return [];
+  const runs: RunSummary[] = [];
+  for (const n of fs.readdirSync(d).filter((x) => x.endsWith('.json')).sort()) {
+    try {
+      runs.push(JSON.parse(fs.readFileSync(path.join(d, n), 'utf8')) as RunSummary);
+    } catch {
+      /* a broken record is skipped */
+    }
+  }
+  return runs.sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
+}
+
+export function writeRun(dir: string, rec: RunSummary): void {
+  const d = path.join(dir, '.runs');
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, `${rec.id}.json`), JSON.stringify(rec, null, 2) + '\n');
+}
+
+// ---------------------------------------------------------------- the view
+
+export function statusView(dir = workspacePath()): Record<string, unknown> {
+  const marker = readMarker(dir);
+  if (!marker) return { exists: false, path: dir, roles: [], running: null };
+  const team = configuredTeam();
+  const broken = team.problems.length > 0;
+  const runs = readRuns(dir);
+  const roles = ROLES.map((role) => {
+    const briefFile = newestBrief(dir, role);
+    const brief = briefFile
+      ? {
+          file: rel(dir, briefFile),
+          text: fs.readFileSync(briefFile, 'utf8'),
+          edited: fs.existsSync(`${briefFile}.orig`),
+        }
+      : null;
+    let model: string;
+    if (broken) model = '';
+    else if (team.config) model = effectiveModel(role, team.config);
+    else {
+      try {
+        const roster = JSON.parse(fs.readFileSync(path.join(dir, 'docs', 'qa-team', 'roster.json'), 'utf8')) as { roles: Record<string, { model: string }> };
+        model = roster.roles[role]?.model ?? '';
+      } catch {
+        model = '';
+      }
+    }
+    const lastRun = runs.find((r) => r.role === role) ?? null;
+    return { role, model, brief, outputs: roleOutputs(dir, role), lastRun };
+  });
+  const running = runs.find((r) => r.status === 'running') ?? null;
+  return {
+    exists: true,
+    path: dir,
+    scenario: marker.scenario,
+    createdAt: marker.createdAt,
+    refreshedAt: marker.refreshedAt,
+    roles,
+    running: running ? { id: running.id, role: running.role } : null,
+  };
+}
+
+// ---------------------------------------------------------------- init / refresh / reset
+
+export function initWorkspace(scenario: string): { code: number; message: string; path?: string; scenario?: string } {
+  const dir = workspacePath();
+  if (insideRepo(dir)) return { code: 2, message: `refusing ${dir}: the workspace must be outside the repository` };
+  if (!findScenario(scenario)) return { code: 2, message: `unknown scenario: ${scenario}` };
+  if (fs.existsSync(dir)) {
+    if (!fs.statSync(dir).isDirectory()) return { code: 2, message: `${dir} exists and is not a folder` };
+    if (fs.readdirSync(dir).length > 0) return { code: 2, message: `${dir} already exists and is not empty - use refresh` };
+  }
+  const r = spawnSync(process.execPath, ['scripts/arena.ts', 'build', '--scenario', scenario, '--out', dir], {
+    cwd: ROOT,
+    env: process.env,
+    encoding: 'utf8',
+    timeout: 120_000,
+  });
+  if (r.status !== 0) return { code: 2, message: (r.stderr || r.stdout).trim().slice(-600) || 'the arena build failed' };
+  const at = nowIso();
+  writeMarker({ project: PROJECT, scenario, createdAt: at, refreshedAt: at }, dir);
+  return { code: 0, message: `workspace created at ${dir} (scenario ${scenario})`, path: dir, scenario };
+}
+
+// copy one file/dir from the fresh arena into the workspace (dirs replaced whole)
+function replaceFrom(tmp: string, dir: string, relPath: string): void {
+  const src = path.join(tmp, relPath);
+  const dest = path.join(dir, relPath);
+  if (!fs.existsSync(src)) return;
+  fs.rmSync(dest, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.cpSync(src, dest, { recursive: true });
+}
+
+export function refreshWorkspace(scenario?: string): { code: number; message: string; notes: string[]; scenario?: string } {
+  const dir = workspacePath();
+  if (insideRepo(dir)) return { code: 2, message: `refusing ${dir}: the workspace must be outside the repository`, notes: [] };
+  const marker = readMarker(dir);
+  if (!marker) return { code: 2, message: `no workspace at ${dir} (missing ${MARKER}) - use init first`, notes: [] };
+  const name = scenario ?? marker.scenario;
+  if (!findScenario(name)) return { code: 2, message: `unknown scenario: ${name}`, notes: [] };
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-refresh-'));
+  try {
+    const r = spawnSync(process.execPath, ['scripts/arena.ts', 'build', '--scenario', name, '--out', tmp], {
+      cwd: ROOT,
+      env: process.env,
+      encoding: 'utf8',
+      timeout: 120_000,
+    });
+    if (r.status !== 0) return { code: 1, message: (r.stderr || r.stdout).trim().slice(-600) || 'the arena build failed', notes: [] };
+
+    // the inputs side: replaced
+    const notes: string[] = [];
+    for (const p of ['inputs', '.claude', 'docs/qa-team/settings', 'scripts']) {
+      replaceFrom(tmp, dir, p);
+      notes.push(`replaced ${p}/`);
+    }
+    for (const p of ['docs/qa-team/roster.json', 'docs/qa-team/source-hierarchy.md']) {
+      fs.mkdirSync(path.dirname(path.join(dir, p)), { recursive: true });
+      fs.copyFileSync(path.join(tmp, p), path.join(dir, p));
+      notes.push(`replaced ${p}`);
+    }
+    // results/runs.jsonl: only when the fresh arena carries one (kept otherwise,
+    // so the role records are never lost to an input refresh)
+    if (fs.existsSync(path.join(tmp, 'results', 'runs.jsonl'))) {
+      fs.mkdirSync(path.join(dir, 'results'), { recursive: true });
+      fs.copyFileSync(path.join(tmp, 'results', 'runs.jsonl'), path.join(dir, 'results', 'runs.jsonl'));
+      notes.push('replaced results/runs.jsonl');
+    } else notes.push('kept results/runs.jsonl (the fresh arena has none)');
+    // the briefs: same names overwritten, other files kept; an edited brief is reset
+    const tasksSrc = path.join(tmp, 'docs', 'qa-team', 'lead', 'tasks');
+    const tasksDst = path.join(dir, 'docs', 'qa-team', 'lead', 'tasks');
+    fs.mkdirSync(tasksDst, { recursive: true });
+    for (const n of fs.readdirSync(tasksSrc).filter((x) => /-bench-[a-z-]+\.md$/.test(x))) {
+      fs.copyFileSync(path.join(tasksSrc, n), path.join(tasksDst, n));
+      fs.rmSync(path.join(tasksDst, `${n}.orig`), { force: true }); // the reset already happened
+      notes.push(`resets the brief docs/qa-team/lead/tasks/${n}`);
+    }
+
+    const updated: Marker = { ...marker, scenario: name, refreshedAt: nowIso() };
+    writeMarker(updated, dir);
+    return { code: 0, message: `refreshed ${dir} from scenario ${name}`, notes, scenario: name };
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+export function resetWorkspace(confirm: boolean): { code: number; message: string } {
+  const dir = workspacePath();
+  if (insideRepo(dir)) return { code: 2, message: `refusing ${dir}: the workspace must be outside the repository` };
+  if (!confirm) return { code: 2, message: 'refusing to delete the workspace without --yes' };
+  if (!readMarker(dir)) return { code: 2, message: `no workspace at ${dir} (missing ${MARKER}) - nothing was touched` };
+  fs.rmSync(dir, { recursive: true, force: true });
+  return { code: 0, message: `workspace removed: ${dir}` };
+}
+
+// ---------------------------------------------------------------- the briefs
+
+const briefOf = (dir: string, role: string): string | null => {
+  if (!ROLES.includes(role)) return null;
+  return newestBrief(dir, role);
+};
+
+export function briefSet(role: string, text: string): { code: number; message: string } {
+  if (!ROLES.includes(role)) return { code: 2, message: `unknown role: ${role}` };
+  const dir = workspacePath();
+  if (!readMarker(dir)) return { code: 2, message: 'no workspace - use init first' };
+  const file = briefOf(dir, role);
+  if (!file) return { code: 2, message: `no brief for ${role} in the workspace - refresh first` };
+  if (typeof text !== 'string' || text.length < 1 || text.length > 20_000) return { code: 2, message: 'the brief must be 1 to 20000 characters' };
+  // keep the original once - a later edit never overwrites it
+  if (!fs.existsSync(`${file}.orig`)) fs.copyFileSync(file, `${file}.orig`);
+  fs.writeFileSync(file, text);
+  return { code: 0, message: `brief updated: ${rel(dir, file)}` };
+}
+
+export function briefReset(role: string): { code: number; message: string } {
+  if (!ROLES.includes(role)) return { code: 2, message: `unknown role: ${role}` };
+  const dir = workspacePath();
+  if (!readMarker(dir)) return { code: 2, message: 'no workspace - use init first' };
+  const file = briefOf(dir, role);
+  if (!file) return { code: 2, message: `no brief for ${role} in the workspace` };
+  if (!fs.existsSync(`${file}.orig`)) return { code: 2, message: `the brief of ${role} was not edited` };
+  fs.copyFileSync(`${file}.orig`, file);
+  fs.rmSync(`${file}.orig`);
+  return { code: 0, message: `brief restored: ${rel(dir, file)}` };
+}
+
+// ---------------------------------------------------------------- run-role
+
+const RUN_ID_RE = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
+const newRunId = () => {
+  const now = new Date();
+  return `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${now.toISOString().slice(11, 19).replace(/:/g, '')}-${crypto.randomBytes(2).toString('hex')}`;
+};
+
+const roleBudget = (role: string): { budget: number } => {
+  try {
+    const roster = JSON.parse(fs.readFileSync(path.join(ROOT, 'docs', 'qa-team', 'roster.json'), 'utf8')) as { roles: Record<string, { budgetUsd: number }> };
+    return { budget: roster.roles[role]?.budgetUsd ?? 0 };
+  } catch {
+    return { budget: 0 };
+  }
+};
+
+// the auth a run would use, and why it may be refused - shared by the CLI and the server
+export function resolveRoleAuth(requested?: string, locked?: boolean): { auth: string; error?: string } {
+  const team = configuredTeam();
+  if (team.problems.length) return { auth: '', error: `the team settings cannot be read: ${team.problems.join('; ')}` };
+  const auth = requested ?? process.env.QA_AUTH ?? (team.active ? effectiveAuth(team.config) : 'api');
+  if (auth !== 'api' && auth !== 'subscription') return { auth: '', error: `the auth mode must be api or subscription, not "${auth}"` };
+  const isLocked = locked ?? team.config?.lockApi === true;
+  if (isLocked && auth === 'api') return { auth, error: 'api is locked - this team runs on the Claude login only (turn the lock off in the Team tab)' };
+  return { auth };
+}
+
+// write the current effective model into the workspace's two copies (roster and
+// the agent file), so a model changed in the Team tab applies to the next run
+export function applyEffectiveModel(dir: string, role: string): { model: string; error?: string } {
+  const team = configuredTeam();
+  if (team.problems.length) return { model: '', error: team.problems.join('; ') };
+  if (!team.config) return { model: '' }; // no settings: the workspace roster is the source
+  const model = effectiveModel(role, team.config);
+  try {
+    const rosterPath = path.join(dir, 'docs', 'qa-team', 'roster.json');
+    const roster = JSON.parse(fs.readFileSync(rosterPath, 'utf8')) as { roles: Record<string, { model: string }> };
+    if (roster.roles[role] && roster.roles[role].model !== model) {
+      roster.roles[role].model = model;
+      fs.writeFileSync(rosterPath, JSON.stringify(roster, null, 2) + '\n');
+    }
+    const agentFile = path.join(dir, '.claude', 'agents', `${role}.md`);
+    if (fs.existsSync(agentFile)) {
+      const text = fs.readFileSync(agentFile, 'utf8');
+      const next = text.replace(/^model:.*$/m, `model: ${model}`);
+      if (next !== text) fs.writeFileSync(agentFile, next);
+    }
+    return { model };
+  } catch (e) {
+    return { model: '', error: `the workspace roster could not be updated: ${(e as Error).message}` };
+  }
+}
+
+// read the cost row run-agent.sh appended during this run (usd col 6, turns
+// col 11, duration col 10); the raw row is kept for the UI's costRow
+function costOfRun(dir: string, before: number): { usd: number | null; turns: number | null; durationMs: number | null; raw: string | null } {
+  try {
+    const lines = fs.readFileSync(path.join(dir, 'docs', 'qa-team', 'cost.tsv'), 'utf8').split('\n').filter(Boolean);
+    if (lines.length <= before) return { usd: null, turns: null, durationMs: null, raw: null };
+    const head = lines[0].split('\t');
+    const row = lines[lines.length - 1].split('\t');
+    const col = (n: string) => {
+      const i = head.indexOf(n);
+      return i >= 0 ? row[i] : '';
+    };
+    const num = (v: string) => (v === undefined || v === '' || Number.isNaN(Number(v)) ? null : Number(v));
+    return { usd: num(col('usd')), turns: num(col('turns')), durationMs: num(col('duration_ms')), raw: lines[lines.length - 1] };
+  } catch {
+    return { usd: null, turns: null, durationMs: null, raw: null };
+  }
+}
+
+export type RunRoleOptions = { auth?: string; yes?: boolean; runId?: string };
+
+// run one role inside the workspace, synchronously (the server starts this in a
+// detached child process; the CLI runs it in the foreground)
+export function runRole(role: string, opts: RunRoleOptions = {}): { code: number; message: string; id?: string } {
+  if (!ROLES.includes(role)) return { code: 2, message: `unknown role: ${role} (watcher, analyst, automation-engineer, runner, qa-lead)` };
+  const dir = workspacePath();
+  if (insideRepo(dir)) return { code: 2, message: `refusing ${dir}: the workspace must be outside the repository` };
+  const marker = readMarker(dir);
+  if (!marker) return { code: 2, message: `no workspace at ${dir} - use init first` };
+  const brief = newestBrief(dir, role);
+  if (!brief) return { code: 2, message: `no brief for ${role} in the workspace - refresh first` };
+
+  const team = configuredTeam();
+  if (team.problems.length) return { code: 2, message: `the team settings cannot be read: ${team.problems.join('; ')}` };
+  const locked = team.config?.lockApi === true;
+  const resolved = resolveRoleAuth(opts.auth, locked);
+  if (resolved.error) return { code: 2, message: resolved.error };
+  const auth = resolved.auth;
+  if (auth === 'api' && !opts.yes) {
+    const { budget } = roleBudget(role);
+    return { code: 2, message: `the real agents cost money: the ${role} budget cap is $${budget} - add --yes (or use the Claude login)` };
+  }
+  const id = opts.runId ?? newRunId();
+  if (!RUN_ID_RE.test(id)) return { code: 2, message: `invalid run id: ${id} (YYYYMMDD-HHMMSS-<4 hex>)` };
+
+  // the model of this run: the current effective one, written into both copies first
+  const applied = applyEffectiveModel(dir, role);
+  if (applied.error) return { code: 2, message: applied.error };
+  let model = applied.model;
+  if (!model) {
+    try {
+      const roster = JSON.parse(fs.readFileSync(path.join(dir, 'docs', 'qa-team', 'roster.json'), 'utf8')) as { roles: Record<string, { model: string }> };
+      model = roster.roles[role]?.model ?? '';
+    } catch {
+      model = '';
+    }
+  }
+
+  const tasksRel = rel(dir, brief);
+  const prompt = `Work your brief: ${tasksRel}. Read exactly what it names, write exactly what and where it says, in the formats it defines, and follow its rules.`;
+  const startedAt = nowIso();
+  const rec: RunSummary = { id, role, status: 'running', startedAt, finishedAt: null, auth, model, usd: null, turns: null, durationMs: null, exitCode: null };
+  writeRun(dir, rec);
+  const runsDir = path.join(dir, '.runs');
+  fs.mkdirSync(runsDir, { recursive: true });
+  const logFd = fs.openSync(path.join(runsDir, `${id}.log`), 'a');
+
+  // the cost.tsv row count before the call, to find what this run appended
+  let before = 0;
+  try {
+    before = fs.readFileSync(path.join(dir, 'docs', 'qa-team', 'cost.tsv'), 'utf8').split('\n').filter(Boolean).length;
+  } catch {
+    before = 0;
+  }
+
+  const env = {
+    ...process.env,
+    QA_AUTH: auth,
+    ...(locked ? { QA_API_LOCK: '1' } : {}),
+    ...(process.env.TEAM_CONFIG ? { TEAM_CONFIG: process.env.TEAM_CONFIG } : {}),
+  };
+  const child = spawnSync('scripts/run-agent.sh', [role, path.basename(brief, '.md'), prompt], {
+    cwd: dir,
+    env,
+    stdio: ['ignore', logFd, logFd],
+    timeout: 3_600_000,
+  });
+  try { fs.closeSync(logFd); } catch { /* closed */ }
+
+  const cost = costOfRun(dir, before);
+  const exitCode = child.status ?? 1;
+  const status = exitCode === 0 ? 'done' : 'failed';
+  writeRun(dir, { ...rec, status, finishedAt: nowIso(), exitCode, usd: cost.usd, turns: cost.turns, durationMs: cost.durationMs, costRow: cost.raw });
+  return { code: exitCode === 0 ? 0 : 1, message: `role ${role} ${status} (run ${id})`, id };
+}
+
+// a run record plus what the UI shows: the log tail (redacted) and the cost row
+export function runDetail(dir: string, id: string): Record<string, unknown> | null {
+  if (!RUN_ID_RE.test(id)) return null;
+  const file = path.join(dir, '.runs', `${id}.json`);
+  if (!fs.existsSync(file)) return null;
+  let rec: RunSummary;
+  try {
+    rec = JSON.parse(fs.readFileSync(file, 'utf8')) as RunSummary;
+  } catch {
+    return null;
+  }
+  let log: string | null = null;
+  const logFile = path.join(dir, '.runs', `${id}.log`);
+  if (fs.existsSync(logFile)) {
+    const raw = fs.readFileSync(logFile, 'utf8').split('\n').slice(-200).join('\n');
+    // the same redaction the bench log already uses
+    log = redact(raw).text;
+  }
+  return { ...rec, log };
+}
+
+// ---------------------------------------------------------------- the CLI
+
+const argv = process.argv.slice(2);
+const isMain = process.argv[1] !== undefined && realish(process.argv[1]) === realish(SELF);
+const flag = (name: string): string | undefined => {
+  const i = argv.indexOf(`--${name}`);
+  return i >= 0 ? argv[i + 1] : undefined;
+};
+const fail = (msg: string): never => {
+  console.error(msg);
+  process.exit(2);
+};
+
+export function cli(args: string[]): number {
+  const [cmd, ...rest] = args;
+  const cmdFlag = (name: string) => {
+    const i = rest.indexOf(`--${name}`);
+    return i >= 0 ? rest[i + 1] : undefined;
+  };
+  if (cmd === 'path') {
+    console.log(workspacePath());
+    return 0;
+  }
+  if (cmd === 'init') {
+    const scenario = cmdFlag('scenario');
+    if (!scenario) fail('usage: node scripts/workspace.ts init --scenario <name>');
+    const r = initWorkspace(scenario);
+    if (r.code !== 0) fail(r.message);
+    console.log(r.message);
+    return 0;
+  }
+  if (cmd === 'refresh') {
+    const r = refreshWorkspace(cmdFlag('scenario'));
+    if (r.code !== 0) fail(r.message);
+    console.log(r.message);
+    for (const n of r.notes) console.log(`  ${n}`);
+    console.log('note: a refresh resets the briefs of the five roles (their text comes from the scenario again)');
+    return 0;
+  }
+  if (cmd === 'status') {
+    const view = statusView();
+    if (rest.includes('--json')) {
+      console.log(JSON.stringify(view, null, 2));
+      return 0;
+    }
+    if (!view.exists) {
+      console.log(`no workspace yet at ${view.path} (use init)`);
+      return 0;
+    }
+    console.log(`workspace ${view.path}   scenario=${view.scenario}   created=${view.createdAt}   refreshed=${view.refreshedAt}`);
+    for (const r of view.roles as { role: string; model: string; brief: { file: string; edited: boolean } | null; outputs: string[]; lastRun: RunSummary | null }[]) {
+      const last = r.lastRun ? `${r.lastRun.status} ${r.lastRun.startedAt}${r.lastRun.usd !== null ? ` usd=${r.lastRun.usd}` : ''}` : 'no run yet';
+      console.log(`${r.role.padEnd(21)} model=${String(r.model).padEnd(16)} brief=${r.brief ? r.brief.file + (r.brief.edited ? ' (edited)' : '') : '-'}  outputs=${r.outputs.length}  last=${last}`);
+    }
+    if (view.running) console.log(`running: ${(view.running as { id: string }).id} (${(view.running as { role: string }).role})`);
+    return 0;
+  }
+  if (cmd === 'run-role') {
+    const role = rest[0];
+    if (!role || role.startsWith('--')) fail('usage: node scripts/workspace.ts run-role <role> [--auth api|subscription] [--yes] [--run-id <id>]');
+    const auth = cmdFlag('auth');
+    if (auth !== undefined && auth !== 'api' && auth !== 'subscription') fail(`the auth mode must be api or subscription, not "${auth}"`);
+    const runId = cmdFlag('run-id');
+    const r = runRole(role, { auth, yes: rest.includes('--yes'), runId });
+    if (r.code === 2) fail(r.message);
+    console.log(r.message);
+    return r.code;
+  }
+  if (cmd === 'reset') {
+    const r = resetWorkspace(rest.includes('--yes'));
+    if (r.code !== 0) fail(r.message);
+    console.log(r.message);
+    return 0;
+  }
+  if (cmd === 'brief-set') {
+    const role = rest[0];
+    const file = cmdFlag('file');
+    if (!role || !file) fail('usage: node scripts/workspace.ts brief-set <role> --file <path>');
+    let text: string;
+    try {
+      text = fs.readFileSync(path.resolve(file), 'utf8');
+    } catch (e) {
+      fail(`cannot read ${file}: ${(e as Error).message}`);
+    }
+    const r = briefSet(role, text);
+    if (r.code !== 0) fail(r.message);
+    console.log(r.message);
+    return 0;
+  }
+  if (cmd === 'brief-reset') {
+    const role = rest[0];
+    if (!role) fail('usage: node scripts/workspace.ts brief-reset <role>');
+    const r = briefReset(role);
+    if (r.code !== 0) fail(r.message);
+    console.log(r.message);
+    return 0;
+  }
+  fail('usage: node scripts/workspace.ts init --scenario <name> | refresh [--scenario <name>] | status [--json] | run-role <role> [--auth api|subscription] [--yes] [--run-id <id>] | reset --yes | brief-set <role> --file <path> | brief-reset <role> | path');
+}
+
+if (isMain) process.exit(cli(argv));

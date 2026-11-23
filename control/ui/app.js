@@ -483,10 +483,17 @@ let TAB = 'tracker';
 
 async function renderView() {
   const view = $('view');
-  for (const id of ['tab-tracker', 'tab-chat', 'tab-sources', 'tab-team', 'tab-apps']) {
+  for (const id of ['tab-tracker', 'tab-chat', 'tab-sources', 'tab-team', 'tab-apps', 'tab-workspace']) {
     $(id).setAttribute('aria-selected', id === `tab-${TAB}` ? 'true' : 'false');
   }
   try {
+    if (TAB === 'workspace') {
+      // the 6D lesson: a background refresh must never overwrite a brief the
+      // owner is typing - the panel is rendered once, and refreshed explicitly
+      // after an action or when a role run ends
+      if (!document.querySelector('[data-testid="ui-workspace"]')) await renderWorkspacePanel(true);
+      return;
+    }
     if (TAB === 'team') {
       // a background refresh must never clobber in-progress edits: the panel
       // is rendered once and left alone (refreshTeam updates the lock and the
@@ -922,6 +929,244 @@ async function renderAppsPanel() {
 }
 
 
+// ---------------------------------------------------------------- the Workspace tab (phase 7A)
+
+let WS = null;          // the last /api/workspace view
+let WS_TIMER = null;    // the poll while a role run is going
+let WS_CURRENT = null;  // { id, role } of the running role
+
+async function fetchWorkspace() {
+  try {
+    WS = await get('/api/workspace');
+  } catch {
+    WS = null;
+  }
+  return WS;
+}
+
+function wsScenarioSelect(selected) {
+  const sel = el('select', { 'data-testid': 'ui-ws-scenario', id: 'ws-scenario' });
+  for (const s of SCENARIOS) sel.append(el('option', { value: s.name, text: `${s.name}${s.custom ? ' (custom)' : ''}` }));
+  if (selected && !SCENARIOS.some((s) => s.name === selected)) sel.append(el('option', { value: selected, text: selected }));
+  sel.value = selected ?? (SCENARIOS[0]?.name ?? '');
+  return sel;
+}
+
+function wsSetBusy(busy) {
+  for (const b of document.querySelectorAll('[data-testid^="ui-ws-run-"]')) b.disabled = busy;
+}
+
+function wsRoleCard(r) {
+  const card = el('div', { class: 'scenario-card', 'data-testid': `ui-ws-role-${r.role}`, id: `ws-role-${r.role}` });
+  const busy = WS_CURRENT !== null;
+  const runningThis = WS_CURRENT?.role === r.role;
+  const head = el('div', { class: 'scenario-top' },
+    el('span', { class: 'scenario-name', text: r.role }),
+    el('span', { class: 'badge', text: r.model || '(no model)' }),
+    r.brief?.edited ? el('span', { class: 'badge custom', text: 'brief edited' }) : null,
+  );
+  card.append(head);
+  const brief = r.brief ? el('textarea', { 'data-testid': `ui-ws-brief-${r.role}`, rows: '4', spellcheck: 'false' }) : el('p', { class: 'muted', text: 'no brief yet (refresh the workspace)' });
+  if (r.brief) brief.value = r.brief.text;
+  const modelInput = el('input', { type: 'text', 'data-testid': `ui-ws-model-${r.role}`, value: r.model ?? '', spellcheck: 'false' });
+  modelInput.readOnly = true;
+  card.append(el('div', { class: 'form-grid' }, el('label', { text: 'model' }, modelInput)));
+  card.append(el('label', { text: 'brief' }, brief));
+  const save = el('button', { class: 'btn small', 'data-testid': `ui-ws-brief-save-${r.role}`, text: 'Save brief', onclick: () => wsBriefSave(r.role) });
+  save.disabled = !r.brief;
+  const resetB = el('button', { class: 'btn small', 'data-testid': `ui-ws-brief-reset-${r.role}`, text: 'Restore brief', onclick: () => wsBriefReset(r.role) });
+  resetB.disabled = !r.brief?.edited;
+  const run = el('button', { class: 'btn small primary', 'data-testid': `ui-ws-run-${r.role}`, text: `Run ${r.role}`, onclick: () => wsRun(r.role) });
+  run.disabled = busy;
+  const stop = el('button', { class: 'btn small danger', 'data-testid': `ui-ws-stop-${r.role}`, text: 'Stop', onclick: () => wsStop(r.role) });
+  stop.style.display = runningThis ? '' : 'none';
+  card.append(el('div', { class: 'scenario-actions' }, save, resetB, run, stop));
+  const outputs = el('div', { 'data-testid': `ui-ws-output-${r.role}`, class: 'muted' });
+  outputs.append(r.outputs?.length ? el('div', { text: `outputs: ${r.outputs.join(', ')}` }) : el('div', { text: 'no outputs yet' }));
+  if (runningThis) outputs.append(el('div', { class: 'muted', text: 'running ...' }));
+  card.append(outputs);
+  const cost = el('div', { 'data-testid': `ui-ws-cost-${r.role}`, class: 'muted' });
+  const lr = r.lastRun;
+  cost.append(el('div', { text: lr
+    ? `last run: ${lr.status} - usd ${lr.usd ?? '-'}, turns ${lr.turns ?? '-'}, ${lr.durationMs !== null ? (lr.durationMs / 1000).toFixed(1) + ' s' : '-'} (${lr.auth}${lr.model ? `, ${lr.model}` : ''})`
+    : 'no run yet' }));
+  card.append(cost);
+  return card;
+}
+
+async function refreshWorkspaceChecks() {
+  const team = await get('/api/team').catch(() => null);
+  void team;
+}
+
+async function renderWorkspacePanel() {
+  const view = $('view');
+  view.textContent = 'loading ...';
+  const ws = await fetchWorkspace();
+  const team = await get('/api/team').catch(() => null);
+  const locked = team?.lockApi === true;
+  const effAuth = team?.effectiveAuth ?? 'api';
+  view.textContent = '';
+  const panel = el('div', { 'data-testid': 'ui-workspace', id: 'ui-workspace' });
+
+  // the status line
+  const status = el('div', { 'data-testid': 'ui-ws-status', id: 'ws-status', class: 'muted' });
+  if (ws?.exists) {
+    status.append(el('div', { text: `workspace ${ws.path}` }));
+    status.append(el('div', { text: `scenario ${ws.scenario} - created ${ws.createdAt}, refreshed ${ws.refreshedAt}` }));
+  } else {
+    status.append(el('div', { text: `no workspace yet at ${ws?.path ?? '(unknown)'} - pick a scenario and press Init` }));
+  }
+  panel.append(status);
+
+  // create / refresh / reset
+  const sel = wsScenarioSelect(ws?.scenario ?? null);
+  panel.append(
+    el('div', { class: 'form-grid' }, el('label', { text: 'scenario' }, sel)),
+    el('div', { class: 'save-row' },
+      el('button', { class: 'btn primary', 'data-testid': 'ui-ws-init', text: 'Init', onclick: () => wsInit() }),
+      el('button', { class: 'btn', 'data-testid': 'ui-ws-refresh', text: 'Refresh inputs', onclick: () => wsRefresh() }),
+      el('button', { class: 'btn danger', 'data-testid': 'ui-ws-reset', text: 'Reset (delete) the workspace', onclick: () => wsReset() }),
+    ),
+  );
+
+  // the honest money note and the auth of the next run
+  const note = el('p', { 'data-testid': 'ui-ws-auth-note', class: 'muted' });
+  note.append(el('div', { text: `the next role run uses: ${effAuth}${locked ? ' (the team is locked to the Claude login)' : ''}` }));
+  note.append(el('div', { text: 'login runs count against your plan limits; paid extra usage beyond the plan may be billed if your Claude account allows it - check that setting in your Claude account.' }));
+  panel.append(note);
+
+  if (ws?.exists) {
+    panel.append(el('h3', {}, 'The five roles'));
+    for (const r of ws.roles) panel.append(wsRoleCard(r));
+  }
+  applyLockToSelects();
+  view.append(panel);
+  wsSetBusy(WS_CURRENT !== null);
+}
+
+async function wsInit() {
+  clearActionError();
+  try {
+    const r = await send('POST', '/api/workspace/init', { scenario: $('ws-scenario').value });
+    void r;
+    await renderWorkspacePanel();
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+async function wsRefresh() {
+  clearActionError();
+  if (!window.confirm('Refresh the inputs? The inputs are replaced; the cases, the reports and the run records stay. An edited brief is reset to the scenario text.')) return;
+  try {
+    await send('POST', '/api/workspace/refresh', { scenario: $('ws-scenario').value });
+    await renderWorkspacePanel();
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+async function wsReset() {
+  clearActionError();
+  if (!window.confirm('Delete the workspace folder? Everything in it goes (cases, reports, run records).')) return;
+  try {
+    await send('POST', '/api/workspace/reset', { confirm: true });
+    await renderWorkspacePanel();
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+async function wsBriefSave(role) {
+  clearActionError();
+  const box = document.querySelector(`[data-testid="ui-ws-brief-${role}"]`);
+  if (!box) return;
+  try {
+    await send('PUT', `/api/workspace/brief/${role}`, { text: box.value });
+    await renderWorkspacePanel();
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+async function wsBriefReset(role) {
+  clearActionError();
+  try {
+    await send('DELETE', `/api/workspace/brief/${role}`);
+    await renderWorkspacePanel();
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+async function wsRun(role) {
+  clearActionError();
+  const team = await get('/api/team').catch(() => null);
+  const auth = team?.effectiveAuth ?? 'api';
+  let yes = auth === 'api';
+  if (yes && !window.confirm('The API key is in use: this run is billed. Continue?')) return;
+  yes = true; // the page asks above, the server still needs the explicit yes
+  try {
+    const r = await send('POST', '/api/workspace/run', { role, auth, yes });
+    WS_CURRENT = { id: r.id, role: r.role };
+    wsSetBusy(true);
+    const stopBtn = document.querySelector(`[data-testid="ui-ws-stop-${role}"]`);
+    if (stopBtn) stopBtn.style.display = '';
+    const out = document.querySelector(`[data-testid="ui-ws-output-${role}"]`);
+    if (out) out.append(el('div', { class: 'muted', text: `running ${r.id} ...` }));
+    wsPoll(r.id);
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+async function wsStop(role) {
+  clearActionError();
+  if (!WS_CURRENT) return;
+  try {
+    await send('POST', `/api/workspace/run/${WS_CURRENT.id}/stop`, {});
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+function wsStopPolling() {
+  if (WS_TIMER) { clearInterval(WS_TIMER); WS_TIMER = null; }
+}
+
+function wsPoll(id) {
+  wsStopPolling();
+  WS_TIMER = setInterval(async () => {
+    let run;
+    try {
+      run = await get(`/api/workspace/run/${id}`);
+    } catch (e) {
+      wsStopPolling();
+      WS_CURRENT = null;
+      showActionError(e);
+      return;
+    }
+    if (run.status === 'running') return;
+    wsStopPolling();
+    WS_CURRENT = null;
+    // update the role's output and cost in place (never the brief being typed)
+    const out = document.querySelector(`[data-testid="ui-ws-output-${run.role}"]`);
+    if (out) {
+      out.textContent = '';
+      out.append(el('div', { text: 'outputs:' }));
+      out.append(el('div', { class: 'muted', text: 'see the workspace folder (refresh the panel to list them)' }));
+    }
+    const cost = document.querySelector(`[data-testid="ui-ws-cost-${run.role}"]`);
+    if (cost) {
+      cost.textContent = '';
+      cost.append(el('div', { text: `last run: ${run.status} - usd ${run.usd ?? '-'}, turns ${run.turns ?? '-'}, ${run.durationMs !== null ? (run.durationMs / 1000).toFixed(1) + ' s' : '-'} (${run.auth})` }));
+    }
+    await renderWorkspacePanel(); // explicit, after the run: safe to re-render now
+  }, 1000);
+}
+
+
 // ---------------------------------------------------------------- the answer key panel
 
 function showKeyErrors(e) {
@@ -1257,6 +1502,7 @@ function wire() {
   $('tab-sources').onclick = () => { TAB = 'sources'; renderView(); };
   $('tab-team').onclick = () => { TAB = 'team'; renderView(); };
   $('tab-apps').onclick = () => { TAB = 'apps'; renderView(); };
+  $('tab-workspace').onclick = () => { TAB = 'workspace'; renderView(); };
   $('editor-new').onclick = newScenario;
   $('ticket-add').onclick = () => {
     EDITOR.tickets.push({ key: '', summary: '', status: 'ready for test', description: '' });

@@ -28,6 +28,25 @@ import { loadChatChannels, mergeChatOverlay, flattenChannel, type ChatChannel } 
 import { sourcesEffective } from '../sources.ts';
 import { redact, looksLikeInstruction, PATTERNS } from '../../scripts/redact.ts';
 import { teamFile, readTeam, effectiveAuth, applyPatch, writeTeam, removeTeam, teamView } from '../../scripts/team-config.ts';
+import {
+  workspacePath,
+  readMarker,
+  statusView,
+  readRuns,
+  runDetail,
+  writeRun as writeWorkspaceRun,
+  briefSet,
+  briefReset,
+  resolveRoleAuth,
+  initWorkspace,
+  refreshWorkspace,
+  resetWorkspace,
+} from '../../scripts/workspace.ts';
+
+const WORKSPACE_ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
+const WS_RUN_ID_RE = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
+type CurrentRoleRun = { id: string; role: string; auth: string; startedAt: string; child: import('node:child_process').ChildProcess };
+let currentRoleRun: CurrentRoleRun | null = null;
 
 const UI_DIR = path.join(ROOT, 'control', 'ui');
 const INTEGRATIONS = ['payment', 'sellers', 'shipping'] as const;
@@ -740,7 +759,10 @@ function startRun(body: Json): { code: number; body: Json } {
   if (team === 'agents' && !yes) {
     return { code: 400, body: { error: 'the real agents cost real money; tick the cost box to accept the worst case', problems: [], worstCase: worstCase() } };
   }
-  if (currentRun) return { code: 409, body: { error: `a run is already going (${currentRun.id}); one at a time - the runs share the bench's ports`, problems: [] } };
+  if (currentRun || currentRoleRun) {
+    const id = currentRun?.id ?? currentRoleRun?.id ?? '';
+    return { code: 409, body: { error: `a run is already going (${id}); one at a time - the runs share the bench's ports`, problems: [] } };
+  }
 
   const now = new Date();
   const id = `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${now.toISOString().slice(11, 19).replace(/:/g, '')}-${crypto.randomBytes(2).toString('hex')}`;
@@ -1195,6 +1217,242 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
   // ---- the apps (read-only: it looks, it starts nothing) ----
   if (method === 'GET' && route === '/api/apps') {
     send(res, 200, await appsView());
+    return;
+  }
+
+  // ---- the workspace (phase 7A) ----
+  if (method === 'GET' && route === '/api/workspace') {
+    const view = statusView();
+    const team = readTeam();
+    send(res, 200, {
+      ...view,
+      locked: team.problems.length ? false : team.config?.lockApi === true,
+      effectiveAuth: team.problems.length ? 'api' : effectiveAuth(team.config),
+    });
+    return;
+  }
+
+  if (method === 'POST' && route === '/api/workspace/init') {
+    const body = await readJson(req);
+    const scenario = typeof body?.scenario === 'string' ? body.scenario : '';
+    if (!scenario) {
+      send(res, 400, { error: 'the body needs "scenario"', problems: [] });
+      return;
+    }
+    const r = initWorkspace(scenario);
+    if (r.code !== 0) {
+      const code = /already exists/.test(r.message) ? 409 : 400;
+      send(res, code, { error: r.message, problems: [] });
+      return;
+    }
+    send(res, 201, { path: r.path, scenario: r.scenario });
+    return;
+  }
+
+  if (method === 'POST' && route === '/api/workspace/refresh') {
+    if (currentRoleRun) {
+      send(res, 409, { error: `a role run is already going (${currentRoleRun.id}); refresh when it ends`, problems: [] });
+      return;
+    }
+    const body = await readJson(req);
+    const scenario = body && typeof body.scenario === 'string' ? body.scenario : undefined;
+    const r = refreshWorkspace(scenario);
+    if (r.code !== 0) {
+      send(res, 400, { error: r.message, problems: r.notes ?? [] });
+      return;
+    }
+    send(res, 200, { ok: true, scenario: r.scenario, notes: r.notes });
+    return;
+  }
+
+  if (method === 'POST' && route === '/api/workspace/reset') {
+    if (currentRoleRun) {
+      send(res, 409, { error: `a role run is already going (${currentRoleRun.id}); reset when it ends`, problems: [] });
+      return;
+    }
+    const body = await readJson(req);
+    if (body?.confirm !== true) {
+      send(res, 400, { error: 'the body needs "confirm": true', problems: [] });
+      return;
+    }
+    const r = resetWorkspace(true);
+    if (r.code !== 0) {
+      send(res, 400, { error: r.message, problems: [] });
+      return;
+    }
+    send(res, 200, { ok: true, message: r.message });
+    return;
+  }
+
+  const briefMatch = /^\/api\/workspace\/brief\/([a-z-]+)$/.exec(route);
+  if (briefMatch) {
+    const role = briefMatch[1];
+    if (!WORKSPACE_ROLES.includes(role)) {
+      send(res, 404, { error: `unknown role: ${role}` });
+      return;
+    }
+    if (method === 'PUT') {
+      const body = await readJson(req);
+      if (typeof body?.text !== 'string' || body.text.length < 1 || body.text.length > 20000) {
+        send(res, 400, { error: 'text must be a string of 1 to 20000 characters', problems: [] });
+        return;
+      }
+      const r = briefSet(role, body.text as string);
+      if (r.code !== 0) {
+        send(res, 400, { error: r.message, problems: [] });
+        return;
+      }
+      send(res, 200, { ok: true, message: r.message });
+      return;
+    }
+    if (method === 'DELETE') {
+      const r = briefReset(role);
+      if (r.code !== 0) {
+        send(res, 400, { error: r.message, problems: [] });
+        return;
+      }
+      send(res, 200, { ok: true, message: r.message });
+      return;
+    }
+    send(res, 405, { error: `method ${method} is not supported here`, problems: [] });
+    return;
+  }
+
+  if (method === 'POST' && route === '/api/workspace/run') {
+    const body = await readJson(req);
+    const role = typeof body?.role === 'string' ? body.role : '';
+    if (!WORKSPACE_ROLES.includes(role)) {
+      send(res, 400, { error: `unknown role: ${role} (${WORKSPACE_ROLES.join(', ')})`, problems: [] });
+      return;
+    }
+    if (!readMarker()) {
+      send(res, 400, { error: 'no workspace - create one first', problems: [] });
+      return;
+    }
+    if (currentRoleRun || currentRun) {
+      const id = currentRoleRun?.id ?? currentRun?.id ?? '';
+      send(res, 409, { error: `a run is already going (${id}); one at a time`, problems: [] });
+      return;
+    }
+    const team = readTeam();
+    if (team.problems.length) {
+      send(res, 400, { error: 'the team settings cannot be read', problems: team.problems });
+      return;
+    }
+    const locked = team.config?.lockApi === true;
+    const requested = body && typeof body.auth === 'string' ? (body.auth as string) : undefined;
+    const resolved = resolveRoleAuth(requested, locked);
+    if (resolved.error) {
+      send(res, 400, { error: resolved.error, problems: [] });
+      return;
+    }
+    if (resolved.auth === 'api' && body?.yes !== true) {
+      const view = statusView() as { roles?: { role: string }[] };
+      void view;
+      send(res, 400, { error: 'the real agents cost money on the API: send "yes": true (or run on the Claude login)', problems: [] });
+      return;
+    }
+    const id = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}-${crypto.randomBytes(2).toString('hex')}`;
+    const args = ['scripts/workspace.ts', 'run-role', role, '--auth', resolved.auth, '--run-id', id, ...(resolved.auth === 'api' ? ['--yes'] : [])];
+    const env = {
+      ...process.env,
+      QA_WORKSPACE: workspacePath(),
+      QA_AUTH: resolved.auth,
+      TEAM_CONFIG: teamFile(),
+      ...(locked ? { QA_API_LOCK: '1' } : {}),
+    };
+    const child = spawn(process.execPath, args, { cwd: ROOT, env, detached: true, stdio: ['ignore', 'ignore', 'ignore'] });
+    child.unref();
+    currentRoleRun = { id, role, auth: resolved.auth, startedAt: new Date().toISOString(), child };
+    child.once('exit', () => {
+      if (currentRoleRun?.id === id) currentRoleRun = null;
+    });
+    send(res, 202, { id, role, status: 'running', auth: resolved.auth });
+    return;
+  }
+
+  const wsStopMatch = /^\/api\/workspace\/run\/([0-9a-f-]+)\/stop$/.exec(route);
+  if (method === 'POST' && wsStopMatch) {
+    const id = wsStopMatch[1];
+    // a run whose record already says anything but "running" is over, even if
+    // the server's own exit event has not arrived yet
+    const onDisk = WS_RUN_ID_RE.test(id) ? (runDetail(workspacePath(), id) as Record<string, unknown> | null) : null;
+    const stillRunning = currentRoleRun?.id === id && (onDisk === null || onDisk.status === 'running');
+    if (!WS_RUN_ID_RE.test(id) || !stillRunning) {
+      const known = WS_RUN_ID_RE.test(id) && (onDisk !== null || currentRoleRun?.id === id);
+      send(res, known ? 400 : 404, { error: known ? `run ${id} is not running` : `no such run: ${id}`, problems: [] });
+      return;
+    }
+    // record it stopped before the process group dies, so the record never lies;
+    // when the child has not written its record yet, the server's own base is used
+    const dir = workspacePath();
+    const rec = (runDetail(dir, id) as Record<string, unknown> | null) ?? {
+      id,
+      role: currentRoleRun.role,
+      startedAt: currentRoleRun.startedAt,
+      auth: currentRoleRun.auth,
+      model: '',
+      usd: null,
+      turns: null,
+      durationMs: null,
+    };
+    writeWorkspaceRun(dir, {
+      id,
+      role: String(rec.role),
+      status: 'stopped',
+      startedAt: String(rec.startedAt),
+      finishedAt: new Date().toISOString(),
+      auth: String(rec.auth),
+      model: String(rec.model),
+      usd: (rec.usd as number | null) ?? null,
+      turns: (rec.turns as number | null) ?? null,
+      durationMs: (rec.durationMs as number | null) ?? null,
+      exitCode: null,
+      costRow: (rec.costRow as string | null) ?? null,
+    });
+    try {
+      process.kill(-currentRoleRun.child.pid!, 'SIGTERM'); // the whole process group
+    } catch {
+      try { currentRoleRun.child.kill('SIGTERM'); } catch { /* gone */ }
+    }
+    send(res, 200, { ok: true, id, status: 'stopped' });
+    return;
+  }
+
+  const wsRunMatch = /^\/api\/workspace\/run\/([0-9a-f-]+)$/.exec(route);
+  if (method === 'GET' && wsRunMatch) {
+    const id = wsRunMatch[1];
+    let detail = WS_RUN_ID_RE.test(id) ? runDetail(workspacePath(), id) : null;
+    // a just-started run may not have its record on disk for a moment: the
+    // server knows it is running, so say so instead of a 404
+    if (!detail && currentRoleRun?.id === id) {
+      detail = {
+        id,
+        role: currentRoleRun.role,
+        status: 'running',
+        startedAt: currentRoleRun.startedAt,
+        finishedAt: null,
+        auth: currentRoleRun.auth,
+        model: '',
+        usd: null,
+        turns: null,
+        durationMs: null,
+        exitCode: null,
+        costRow: null,
+        log: null,
+      };
+    }
+    if (!detail) {
+      send(res, 404, { error: `no such run: ${id}` });
+      return;
+    }
+    // the record already carries costRow: the raw cost.tsv row (or null)
+    send(res, 200, { ...detail, costRow: (detail as Record<string, unknown>).costRow ?? null });
+    return;
+  }
+
+  if (method === 'GET' && route === '/api/workspace/runs') {
+    send(res, 200, readRuns(workspacePath()) as unknown as Json);
     return;
   }
 
