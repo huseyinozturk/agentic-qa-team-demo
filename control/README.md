@@ -62,6 +62,8 @@ local `Host`, else 403 and nothing changes):
 | `POST /api/workspace/refresh` | `{ "scenario"? }` brings new inputs in, keeping the role outputs (409 while a role run goes) |
 | `POST /api/workspace/reset` | `{ "confirm": true }` deletes the workspace (400 without the confirmation) |
 | `GET /api/workspace/app` | whether the app is up: the five services (web and api are required), from the stack's ports at request time |
+| `POST /api/workspace/score` | collects the workspace into a temporary bundle and scores it against its scenario's key; returns the stored card (400 without a workspace, 409 while a run goes) |
+| `GET /api/workspace/scores` | the workspace score history, newest first (`[]` when none) |
 | `PUT /api/workspace/brief/<role>` | `{ "text" }` edits a role or step brief (1 to 20000 characters) |
 | `DELETE /api/workspace/brief/<role>` | restores the brief's original (400 when it was not edited) |
 | `POST /api/workspace/run` | `{ "role", "step"?, "auth"?, "yes"? }` starts one role or step (202; 400/409 for the refusals). The steps are `qa-lead`/`strategy`, `automation-engineer`/`web` and `runner`/`live`; `web` and `live` are refused while the app is down, and the analyst is refused until the owner decides the strategy. |

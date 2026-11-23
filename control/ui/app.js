@@ -954,6 +954,8 @@ function wsScenarioSelect(selected) {
 
 function wsSetBusy(busy) {
   for (const b of document.querySelectorAll('[data-testid^="ui-ws-run-"]')) b.disabled = busy;
+  const score = document.querySelector('[data-testid="ui-ws-score-run"]');
+  if (score) score.disabled = busy;
 }
 
 function wsRoleCard(r) {
@@ -1076,6 +1078,45 @@ function wsStepsPanel(steps, app) {
 }
 
 // the strategy panel at the top of the Workspace tab (phase 7B-2)
+function wsScorePanel(scores) {
+  const wrap = el('div', { class: 'scenario-card', 'data-testid': 'ui-ws-score', id: 'ui-ws-score' });
+  wrap.append(el('h3', {}, 'How well did the team do?'));
+  const run = el('button', { class: 'btn primary', 'data-testid': 'ui-ws-score-run', text: 'Score the workspace', onclick: () => wsScore() });
+  run.disabled = WS_CURRENT !== null;
+  wrap.append(el('div', { class: 'scenario-actions' }, run));
+
+  const newest = Array.isArray(scores) && scores.length ? scores[0] : null;
+  const result = el('div', { 'data-testid': 'ui-ws-score-result', id: 'ws-score-result' });
+  if (newest) {
+    result.append(el('div', { class: 'scenario-name', text: `${newest.score} / 100 - ${newest.verdict}` }));
+    for (const [name, c] of Object.entries(newest.checks ?? {})) {
+      const line = c?.applicable ? `${name}: ${c.got} of ${c.of}` : `${name}: not applicable`;
+      result.append(el('div', { 'data-testid': `ui-ws-score-check-${name}`, class: 'muted', text: line }));
+    }
+    if (newest.note) result.append(el('div', { class: 'muted', text: String(newest.note) }));
+  } else {
+    result.append(el('div', { class: 'muted', text: 'not scored yet' }));
+  }
+  wrap.append(result);
+
+  const history = el('div', { 'data-testid': 'ui-ws-score-history', id: 'ws-score-history', class: 'muted' });
+  if (Array.isArray(scores)) {
+    for (const c of scores) history.append(el('div', { text: `${c.id}  ${c.score}  ${c.verdict}  ${c.scenario ?? c.workspaceScenario ?? ''}` }));
+  }
+  wrap.append(history);
+  return wrap;
+}
+
+async function wsScore() {
+  clearActionError();
+  try {
+    await send('POST', '/api/workspace/score', {});
+    await renderWorkspacePanel();
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
 function wsStrategyPanel(s) {
   const wrap = el('div', { class: 'scenario-card', 'data-testid': 'ui-ws-strategy', id: 'ui-ws-strategy' });
   wrap.append(el('h3', {}, 'The test strategy'));
@@ -1169,6 +1210,7 @@ async function renderWorkspacePanel() {
   const ws = await fetchWorkspace();
   const team = await get('/api/team').catch(() => null);
   const app = ws?.exists ? await get('/api/workspace/app').catch(() => null) : null;
+  const scores = ws?.exists ? await get('/api/workspace/scores').catch(() => []) : [];
   const locked = team?.lockApi === true;
   const effAuth = team?.effectiveAuth ?? 'api';
   view.textContent = '';
@@ -1207,6 +1249,9 @@ async function renderWorkspacePanel() {
 
   // the app state and the two steps that use it (phase 7C-2)
   if (ws?.exists && ws.steps) panel.append(wsStepsPanel(ws.steps, app));
+
+  // the score of the workspace (phase 7C-3)
+  if (ws?.exists) panel.append(wsScorePanel(scores));
 
   if (ws?.exists) {
     panel.append(el('h3', {}, 'The five roles'));

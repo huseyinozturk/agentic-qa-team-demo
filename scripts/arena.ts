@@ -277,7 +277,10 @@ function concatMd(files: string[]): string {
 }
 
 function collect(arenaDir: string, name: string, outDir: string): number {
-  if (!fs.existsSync(path.join(arenaDir, '.arena'))) fail(`not an arena (no .arena marker): ${arenaDir}`, 2);
+  // an arena, or a persistent workspace (phase 7C-3 scores a workspace the same way)
+  if (!fs.existsSync(path.join(arenaDir, '.arena')) && !fs.existsSync(path.join(arenaDir, '.workspace.json'))) {
+    fail(`not an arena or workspace (no .arena or .workspace.json marker): ${arenaDir}`, 2);
+  }
   let sc: { tracker?: string } = {};
   let scFile = '';
   try {

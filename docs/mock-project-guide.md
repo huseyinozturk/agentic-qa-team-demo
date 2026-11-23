@@ -556,6 +556,33 @@ before the analyst may start.
 proposal and the decision byte for byte; it resets the strategy brief like the
 role briefs.
 
+## Scoring the workspace
+
+The owner can ask **how well the team did** for a workspace; the score is the
+bench's own (`scripts/score.ts` against the scenario's answer key), computed on
+what the roles left there. The roles never see it and the key never enters the
+workspace.
+
+```bash
+node scripts/workspace.ts score            # scored: 100 PASS (20261123-135917-9a33)
+node scripts/workspace.ts score --json     # the stored card
+node scripts/workspace.ts scores           # the history, newest first
+```
+
+The workspace is collected like an arena into a temporary bundle, that bundle is
+scored, and the temporary folder is removed - the workspace is not changed, not
+even one byte. The scorecards live **next to** it, in `<workspace>.scores/`
+(never inside: the roles could read them), or in `QA_WORKSPACE_SCORES`; a scores
+folder inside the repository or inside the workspace is refused. Each score is
+two files, `<id>.json` (the card plus its id, time and scenario) and `<id>.md`
+(the markdown card).
+
+A workspace where nothing the key asks for has been earned is **`EMPTY`** with
+score 0, never a pass; the card says `nothing the answer key asks for has been
+earned yet`. The Workspace tab's score panel shows the newest card (the verdict
+and one line per check) and the history, and scores on demand without reloading
+the page.
+
 ## Read the scorecard
 
 `scorecard.md` (and `.json`) holds: the **score** (0-100 over the applicable

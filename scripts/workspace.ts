@@ -10,6 +10,9 @@
 //   node scripts/workspace.ts brief-reset <role>
 //   node scripts/workspace.ts strategy [--json]
 //   node scripts/workspace.ts strategy-decide --accept | --file <path>
+//   node scripts/workspace.ts app [--json]
+//   node scripts/workspace.ts score [--json]
+//   node scripts/workspace.ts scores [--json]
 //   node scripts/workspace.ts path
 //
 // Phase 7B-2: the lead's strategy step (its own brief and run), the strategy
@@ -614,6 +617,94 @@ export function strategyDecide(input: StrategyDecideInput): { code: number; mess
   return { code: 0, message: `strategy ${status}`, problems: [], view: strategyView(dir) };
 }
 
+// ---------------------------------------------------------------- scoring the workspace (phase 7C-3)
+
+// Where the scorecards live: a sibling of the workspace (the roles must never
+// read them), or QA_WORKSPACE_SCORES. Never inside the workspace or the repo.
+export function scoresDir(): string {
+  const raw = (process.env.QA_WORKSPACE_SCORES ?? '').trim();
+  return realish(raw ? raw : `${workspacePath()}.scores`);
+}
+
+const inside = (child: string, parent: string): boolean => child === parent || child.startsWith(parent + path.sep);
+
+function newScoreId(): string {
+  const now = new Date();
+  return `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${now.toISOString().slice(11, 19).replace(/:/g, '')}-${crypto.randomBytes(2).toString('hex')}`;
+}
+
+// A workspace is scored exactly as the bench grades a team: collect it like an
+// arena into a temporary bundle, score that against the scenario's key, store
+// the card next to the workspace. The workspace itself is never written to.
+export function scoreWorkspace(): { code: number; message?: string; card?: Record<string, unknown> } {
+  const dir = workspacePath();
+  const marker = readMarker(dir);
+  if (!marker) return { code: 2, message: `no workspace at ${dir} - use init first` };
+  const scores = scoresDir();
+  if (insideRepo(scores)) return { code: 2, message: `refusing ${scores}: the scorecards must not be inside the repository` };
+  if (inside(scores, dir)) return { code: 2, message: `refusing ${scores}: the scorecards must not be inside the workspace (the roles could read them)` };
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-score-'));
+  try {
+    const col = spawnSync(process.execPath, ['scripts/arena.ts', 'collect', '--arena', dir, '--scenario', marker.scenario, '--out', tmp], {
+      cwd: ROOT,
+      env: process.env,
+      encoding: 'utf8',
+      timeout: 300_000,
+    });
+    if (col.status !== 0) {
+      return { code: 2, message: `the workspace could not be collected: ${(col.stderr || col.stdout).trim().slice(-600) || 'collect failed'}` };
+    }
+    const scored = spawnSync(process.execPath, ['scripts/score.ts', '--scenario', marker.scenario, '--bundle', tmp], {
+      cwd: ROOT,
+      env: process.env,
+      encoding: 'utf8',
+      timeout: 300_000,
+    });
+    if (scored.status !== 0) {
+      return { code: 2, message: `the workspace could not be scored: ${(scored.stderr || scored.stdout).trim().slice(-600) || 'score failed'}` };
+    }
+    const card = JSON.parse(fs.readFileSync(path.join(tmp, 'scorecard.json'), 'utf8')) as Record<string, any>;
+    // nothing earned is not a pass: an empty or lazy-with-nothing workspace must
+    // never read as one
+    const applicable = Object.values(card.checks ?? {}).filter((c: any) => c?.applicable === true);
+    const earned = applicable.some((c: any) => Number(c.got) > 0);
+    if (applicable.length === 0 || !earned) {
+      card.score = 0;
+      card.verdict = 'EMPTY';
+      card.note = 'nothing the answer key asks for has been earned yet';
+    }
+    const id = newScoreId();
+    const stored = { ...card, id, at: nowIso(), workspaceScenario: marker.scenario };
+    fs.mkdirSync(scores, { recursive: true });
+    fs.writeFileSync(path.join(scores, `${id}.json`), JSON.stringify(stored, null, 2) + '\n');
+    let md = fs.readFileSync(path.join(tmp, 'scorecard.md'), 'utf8');
+    if (card.verdict === 'EMPTY') {
+      md = md.replace(/Score: \*\*.*?\*\* - Verdict: \*\*.*?\*\*/, 'Score: **0** - Verdict: **EMPTY**');
+      md += `\n${card.note}\n`;
+    }
+    fs.writeFileSync(path.join(scores, `${id}.md`), md);
+    return { code: 0, card: stored };
+  } catch (e) {
+    return { code: 2, message: `scoring failed: ${(e as Error).message}` };
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+export function listScores(): Record<string, any>[] {
+  const d = scoresDir();
+  if (insideRepo(d) || !fs.existsSync(d)) return [];
+  const out: Record<string, any>[] = [];
+  for (const f of fs.readdirSync(d).filter((x) => x.endsWith('.json'))) {
+    try {
+      out.push(JSON.parse(fs.readFileSync(path.join(d, f), 'utf8')) as Record<string, any>);
+    } catch {
+      /* a broken card is skipped */
+    }
+  }
+  return out.sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')) || String(b.id ?? '').localeCompare(String(a.id ?? '')));
+}
+
 // ---------------------------------------------------------------- run-role
 
 const RUN_ID_RE = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
@@ -963,6 +1054,21 @@ export function cli(args: string[]): number {
     console.log(r.message);
     return 0;
   }
+  if (cmd === 'score') {
+    const r = scoreWorkspace();
+    if (r.code !== 0) fail(r.message ?? 'scoring failed');
+    if (rest.includes('--json')) console.log(JSON.stringify(r.card, null, 2));
+    else console.log(`scored: ${r.card!.score} ${r.card!.verdict} (${r.card!.id})`);
+    return 0;
+  }
+  if (cmd === 'scores') {
+    const dir = workspacePath();
+    if (!readMarker(dir)) fail(`no workspace at ${dir} - use init first`);
+    const list = listScores();
+    if (rest.includes('--json')) console.log(JSON.stringify(list, null, 2));
+    else for (const c of list) console.log(`${c.id}  ${c.score}  ${c.verdict}  ${c.scenario ?? c.workspaceScenario}`);
+    return 0;
+  }
   if (cmd === 'reset') {
     const r = resetWorkspace(rest.includes('--yes'));
     if (r.code !== 0) fail(r.message);
@@ -992,7 +1098,7 @@ export function cli(args: string[]): number {
     console.log(r.message);
     return 0;
   }
-  fail('usage: node scripts/workspace.ts init --scenario <name> | refresh [--scenario <name>] | status [--json] | run-role <role> [--step strategy|web|live] [--auth api|subscription] [--yes] [--run-id <id>] | reset --yes | brief-set <role> --file <path> | brief-reset <role> | strategy [--json] | strategy-decide --accept | --file <path> | app [--json] | path');
+  fail('usage: node scripts/workspace.ts init --scenario <name> | refresh [--scenario <name>] | status [--json] | run-role <role> [--step strategy|web|live] [--auth api|subscription] [--yes] [--run-id <id>] | reset --yes | brief-set <role> --file <path> | brief-reset <role> | strategy [--json] | strategy-decide --accept | --file <path> | app [--json] | score [--json] | scores [--json] | path');
 }
 
 if (isMain) process.exit(cli(argv));

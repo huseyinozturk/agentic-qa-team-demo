@@ -47,6 +47,8 @@ import {
   appStatus,
   appDownMessage,
   STEPS,
+  scoreWorkspace,
+  listScores,
 } from '../../scripts/workspace.ts';
 
 const WORKSPACE_ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
@@ -1242,6 +1244,31 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
   // ---- is the app up? (phase 7C-2) ----
   if (method === 'GET' && route === '/api/workspace/app') {
     send(res, 200, appStatus() as unknown as Json);
+    return;
+  }
+
+  // ---- scoring the workspace (phase 7C-3) ----
+  if (route === '/api/workspace/score') {
+    if (method !== 'POST') {
+      send(res, 405, { error: `method ${method} is not supported here`, problems: [] });
+      return;
+    }
+    if (currentRoleRun || currentRun) {
+      const id = currentRoleRun?.id ?? currentRun?.id ?? '';
+      send(res, 409, { error: `a run is already going (${id}); score when it ends`, problems: [] });
+      return;
+    }
+    const r = scoreWorkspace();
+    if (r.code !== 0) {
+      send(res, 400, { error: r.message ?? 'scoring failed', problems: [] });
+      return;
+    }
+    send(res, 200, (r.card ?? {}) as Json);
+    return;
+  }
+
+  if (method === 'GET' && route === '/api/workspace/scores') {
+    send(res, 200, listScores() as unknown as Json);
     return;
   }
 
