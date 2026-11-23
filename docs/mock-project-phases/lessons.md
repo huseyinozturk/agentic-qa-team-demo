@@ -44,3 +44,11 @@ The mobile app passed every gate in phases 3C and 3D and still failed 11 of 11 f
 - Every phase that touches UI ends with a "device check" task for the owner or supervisor: boot a simulator, run the flows live, look at one screenshot per screen. List what was not run.
 - When a gate and the phase text disagree, stop and write it in `docs/mock-project-questions.md` (the chain did this correctly in 3D). Never loosen a gate.
 - Never commit generated native projects, build output, or `node_modules`.
+
+## 9. Commits (decided by the owner, 2026-11-23)
+- The builder (GLM) may commit its own phase work, but **only after** the handoff channel has a `CLAUDE COMMIT-OK` line from the supervisor. That line comes after `CLAUDE SWEEP-DONE` and `CLAUDE ACCEPTED` and names the exact files to add and the commit message. Until then do not commit anything.
+- Add exactly those files with one `git add <explicit paths>` and make one `git commit -m "<that message>"`. Never `git add -A`, `git add .` or `git commit -a`. Never add anything under `gates/`, `.claude/` or `.mock-state/`, and never a file that is not on the list. Files in the working tree that are not on the list are left alone; ask with `GLM QUESTION`.
+- After committing write `GLM COMMITTED <short hash>` on the handoff and stop.
+- Never push, amend, rebase or change git config. The owner pushes, and only after real-agent testing.
+- `CLAUDE FINDINGS` instead of `COMMIT-OK` means: fix the findings, write `GLM READY-FOR-SWEEP` again and wait again.
+- Phase prompts and gates (`docs/mock-project-phases/*`, `gates/*`) are committed by the owner, not by the builder.
