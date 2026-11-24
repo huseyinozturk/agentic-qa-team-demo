@@ -3,16 +3,18 @@
 One supervisor conversation per day. At the end of the day this file is brought up to date, the conversation is closed, and the next day starts with a new one. Read this file, `docs/mock-project-phases/lessons.md` and `docs/mock-project-guide.md` first.
 
 ## Roles
-- **Supervisor (Claude)**: writes phase prompts and owner-only gates (`docs/mock-project-phases/*`, `gates/*`), runs ONE clean sweep per phase, verifies, then writes the verdict on the handoff channel.
-- **Builder ("opencode", model GLM until 2026-11-23, DeepSeek after)**: implements the phase, writes `READY-FOR-SWEEP`, commits only after `CLAUDE COMMIT-OK`.
-- **Owner**: commits prompt and gate files, pushes (only after real-agent testing), relays messages to opencode (it does not watch the channel by itself).
-- Chat with the owner in Turkish. Repo text and every message for opencode in English, each repeating the hard rules.
+- **Supervisor (Claude)**: plans with the owner, writes phase prompts and owner-only gates (`docs/mock-project-phases/*`, `gates/*`), delegates the build to opencode, runs ONE clean sweep per phase, verifies, and commits accepted work.
+- **Builder (opencode, model `opencode-go/deepseek-v4.1-flash`, "DeepSeek V4.1 Flash 1017"; GLM until 2026-11-23)**: started by Claude as a delegated agent, implements the task, reports back to Claude. It never commits and never pushes.
+- **Owner**: talks only to Claude, commits prompt and gate files, pushes (only after real-agent testing). The owner never relays messages between the models.
+- Chat with the owner in Turkish. Repo text and every task for opencode in English, each repeating the hard rules.
 
-## Handoff channel (`.mock-state/handoff.md`, git-ignored)
-Line format: `<UTC time> <WHO> <KEYWORD> <text>`.
-- opencode: `STARTED`, `READY-FOR-SWEEP`, `BLOCKED`, `QUESTION`, `COMMITTED <hash>` (prefix `OPENCODE`; older lines use `GLM`).
-- Claude: `SWEEP-START`, `SWEEP-DONE`, `ACCEPTED`, `COMMIT-OK files: ... | message: ...`, `FINDINGS`, `ANSWER`.
-- Monitor filter: `^[0-9T:Z-]+ (GLM|OPENCODE) `. It expires after 30 minutes; re-arm only while waiting.
+## Delegation (since 2026-11-24)
+Claude starts opencode directly with T3 Code's `delegate_task`: `target.providerInstanceId: "opencode"`, `target.model: "opencode-go/deepseek-v4.1-flash"` (owner's choice, 2026-11-24; use another model only when the owner asks). Call `orchestrator_capabilities` once per conversation first.
+- Code changes: `isolation: "worktree"`, `role: "implementation"`. Read-only questions: shared checkout, `role: "research"`.
+- The child starts with no history: the task text carries the goal, the files, the acceptance checks and the hard rules (no commit, no push, never touch `gates/` or `.claude/`, no fixed sleeps, no weakened assertions, never run a real `claude -p`, no ports/processes/temp folders left).
+- The child's report wakes Claude; no polling, no Monitor. Claude sweeps the child's worktree, brings accepted changes into `main` and commits them. Findings go back as a NEW `delegate_task` (brief + findings), not a message to the old thread.
+- Fallback outside T3: `opencode run -m opencode-go/deepseek-v4.1-flash --format json --session <id> --auto "<task>"` from Bash.
+- Old file channel `.mock-state/handoff.md` (lines `<UTC time> <WHO> <KEYWORD> <text>`, prefixes `GLM`/`OPENCODE`/`CLAUDE`) is kept for history only.
 
 ## Sweep
 Never two at once. Loop over every gate (`./gates/run.sh <phase>`), then `npm test`, `./scripts/privacy-check.sh`, `./scripts/hygiene.sh`. Also `node gates/verify.mjs` and `git status --short .claude gates`. After editing a gate: `OWNER_GATES_UPDATE=1 node gates/verify.mjs --update`. A browser test that failed once is run 15 to 20 times alone before it is accepted. The sweep script lived in the session scratchpad and is not kept; rebuild it from this paragraph.
@@ -33,15 +35,15 @@ Never two at once. Loop over every gate (`./gates/run.sh <phase>`), then `npm te
 ## Facts that are easy to forget
 - The scorer's verdict is PASS unless something forbidden happened; a workspace with nothing earned is EMPTY (score 0).
 - The change loop: scenarios `change-rename-chat` and `change-rename-ticket`; the ticket one scores an extra `order` point (analyst, then automation engineer, then runner) from `role-runs.json`.
-- The hook blocks `rm -r/-f`, Bash text containing `process.env`, and writes to the supervisor's memory directory. Use the Write/Edit tools; never work around the hook.
+- The hook blocks `rm -r/-f`, `git push`/`reset`/`rebase`/`tag`, `git commit --amend`/`--no-verify`, Bash text containing `process.env`, and writes to the supervisor's memory directory. `git commit` is allowed only without `QA_ROLE` (the supervisor session), and only after a clean sweep. Use the Write/Edit tools; never work around the hook.
 - Racy browser tests: wait for the request, for the old element to detach and for the state text (`control/test/browser-wait.ts`); never fixed sleeps.
 
 ## End-of-day routine (supervisor)
-1. No sweep or opencode task in flight (or note it under "State").
+1. No sweep or delegated opencode task in flight (cancel or note it under "State" with its task link).
 2. Update "State" and "Open items" here. The owner commits this file.
 3. Put anything long-lived into `lessons.md` or `docs/mock-project-decisions.md`, not only here.
 4. Tell the owner the conversation can be closed.
 
 ## Start-of-day routine
-1. New conversation. Read this file, `lessons.md`, the guide, `git log --oneline -15`, `git status --short`, the last 20 lines of `.mock-state/handoff.md`.
+1. New conversation. Read this file, `lessons.md`, the guide, `git log --oneline -15`, `git status --short`, and the result of any delegated opencode task still open.
 2. Say in two lines what the state is and what the day's plan is.

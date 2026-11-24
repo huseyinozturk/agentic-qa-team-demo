@@ -8,8 +8,8 @@ The team has five agents and one human owner. The rule is simple: **agents draft
 |---|---|---|
 | Narrow tools | Each role has a tool allowlist. The Watcher and Analyst have no Bash and no network. | `.claude/agents/*.md`, checked by `scripts/check-agents.ts` |
 | Per-role permissions | Headless runs use `dontAsk` with explicit allow rules; everything else is refused. | `docs/qa-team/settings/<role>.json` |
-| Project deny rules | No `rm -rf`, git writes, curl, sudo, or edits to `.claude/`. | `.claude/settings.json` |
-| PreToolUse hook | Blocks dangerous commands, owner-only files, device use while the lock is held, and outward actions (tools that send, post, comment, create) unless the owner approved that one action. | `.claude/hooks/pretool-guard.mjs` (self-test in the demo) |
+| Project deny rules | No `rm -rf`, `git push`, `git reset`, curl, sudo, or edits to `.claude/`. | `.claude/settings.json` |
+| PreToolUse hook | Blocks dangerous commands, git push and history rewrites for everyone, `git commit` for team agents (any run with `QA_ROLE` set; only the supervisor session commits, after a clean sweep), owner-only files, device use while the lock is held, and outward actions (tools that send, post, comment, create) unless the owner approved that one action. | `.claude/hooks/pretool-guard.mjs` (self-test in the demo) |
 | Split of duties | Only `scripts/fetch.ts` reads the tracker and chat. Agents read a redacted JSON file. | `scripts/fetch.ts`, `scripts/redact.ts` |
 | Redaction | JWTs, auth headers, `key=value` secrets and vendor-prefixed keys are replaced before any agent sees the data. | `scripts/redact.ts` |
 | Run lock | One device, one driver. The lock records owner, start time and PID; stale locks are reported, never removed by agents. | `runner/src/lock.ts` |
