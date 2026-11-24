@@ -3,7 +3,6 @@
     "deny": [
       "Bash(rm -rf:*)",
       "Bash(git push:*)",
-      "Bash(git commit:*)",
       "Bash(git reset:*)",
       "Bash(curl:*)",
       "Bash(wget:*)",

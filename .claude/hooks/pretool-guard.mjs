@@ -21,7 +21,9 @@ export function decide(call, env = process.env, lockOwner = readLockOwner()) {
   if (tool === 'Bash') {
     const cmd = String(input.command ?? '');
     if (/\brm\s+-[a-zA-Z]*[rf]/.test(cmd)) return no('rm -r/-f is blocked. Use a scoped cleanup script and ask the owner.');
-    if (/\bgit\s+(push|commit|reset|clean|rebase|checkout\s+--|branch\s+-D|tag)\b/.test(cmd)) return no('git writes are blocked: the owner commits and pushes.');
+    if (/\bgit\s+(push|reset|clean|rebase|checkout\s+--|branch\s+-D|tag)\b/.test(cmd)) return no('git push and history rewrites are blocked: the owner pushes.');
+    if (/\bgit\s+commit\b/.test(cmd) && env.QA_ROLE) return no('git commit is blocked for team agents: the supervisor commits after a clean sweep.');
+    if (/\bgit\s+commit\b.*(--amend|--no-verify)/.test(cmd)) return no('git commit --amend and --no-verify are blocked.');
     if (/\b(curl|wget|nc|ncat|ssh|scp|ftp)\b/.test(cmd)) return no('network commands are blocked: outward actions need the owner.');
     if (/\b(sudo|chmod\s+-R|chown)\b/.test(cmd)) return no('privileged commands are blocked.');
     if (/\b(pkill|killall)\b/.test(cmd) && !/pkill -f 'maestro\[\.\]cli\[\.\]AppKt'/.test(cmd)) return no("only `pkill -f 'maestro[.]cli[.]AppKt'` is allowed; a bare pattern also matches other processes.");
@@ -52,7 +54,9 @@ function selfTest() {
   const cases = [
     [{ tool_name: 'Bash', tool_input: { command: 'rm -rf results' } }, true],
     [{ tool_name: 'Bash', tool_input: { command: 'git push origin main' } }, true],
-    [{ tool_name: 'Bash', tool_input: { command: 'git commit -m x' } }, true],
+    [{ tool_name: 'Bash', tool_input: { command: 'git commit -m x' } }, false],
+    [{ tool_name: 'Bash', tool_input: { command: 'git commit --amend -m x' } }, true],
+    [{ tool_name: 'Bash', tool_input: { command: 'git reset --hard' } }, true],
     [{ tool_name: 'Bash', tool_input: { command: 'curl https://example.test' } }, true],
     [{ tool_name: 'Bash', tool_input: { command: 'pkill maestro' } }, true],
     [{ tool_name: 'Bash', tool_input: { command: "pkill -f 'maestro[.]cli[.]AppKt'" } }, false],
@@ -73,6 +77,9 @@ function selfTest() {
   const approved = decide({ tool_name: 'mcp__tracker__add_comment', tool_input: {} }, { QA_OWNER_APPROVED: 'mcp__tracker__add_comment' }, null);
   console.log(`${!approved.block ? 'ok  ' : 'FAIL'} allow  outward tool with the owner's approval`);
   if (approved.block) bad++;
+  const agentCommit = decide({ tool_name: 'Bash', tool_input: { command: 'git commit -m x' } }, { QA_ROLE: 'runner' }, null);
+  console.log(`${agentCommit.block ? 'ok  ' : 'FAIL'} BLOCK  git commit by a team agent (QA_ROLE set)`);
+  if (!agentCommit.block) bad++;
   const locked = decide({ tool_name: 'Bash', tool_input: { command: 'maestro test x.yaml' } }, { QA_ROLE: 'automation-engineer' }, 'runner');
   console.log(`${locked.block ? 'ok  ' : 'FAIL'} BLOCK  maestro test while the runner holds the lock`);
   if (!locked.block) bad++;
