@@ -5,7 +5,7 @@ One supervisor conversation per day. At the end of the day this file is brought 
 ## Roles
 - **Supervisor (Claude)**: plans with the owner, writes phase prompts and owner-only gates (`docs/mock-project-phases/*`, `gates/*`), delegates the build to opencode, runs ONE clean sweep per phase, verifies, and commits accepted work.
 - **Builder (opencode, model `opencode-go/deepseek-v4.1-flash`, "DeepSeek V4.1 Flash 1017"; GLM until 2026-11-23)**: started by Claude as a delegated agent, implements the task, reports back to Claude. It never commits and never pushes.
-- **Owner**: talks only to Claude, commits prompt and gate files, pushes (only after real-agent testing). The owner never relays messages between the models.
+- **Owner**: talks only to Claude, pushes (only after real-agent testing). The owner never relays messages between the models.
 - Chat with the owner in Turkish. Repo text and every task for opencode in English, each repeating the hard rules.
 
 ## Delegation (since 2026-11-24)
