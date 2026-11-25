@@ -53,6 +53,7 @@ Evidence is the runner's result line.
 
 ## Rules
 
+- Run one command per Bash call, from the workspace root: no `cd`, `;`, `&&`, pipes or loops. Compound commands are refused. To read files, use Read, Grep and Glob instead of `cat`, `ls` or `find`.
 - When something slowed you down or was missing (a fact you had to guess, a command you could not run, a file that was not where you expected), append one line to `docs/qa-team/papercuts.md` in the format shown at the top of that file. Never remove or rewrite another line. At most three lines per run.
 - If a tool call or a command is denied, write the exact command and the error text in your report. Never write only "denied".
 - A failing case is a result: never weaken an expectation, skip a test or add
