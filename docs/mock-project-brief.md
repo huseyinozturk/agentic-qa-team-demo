@@ -192,7 +192,7 @@ version: 3
 ## Elements
 | Element | testID | Notes |
 |---|---|---|
-| Pay button | pay-button | Label "Pay now"; disabled until a method is chosen |
+| Pay button | pay-button | Label "Pay now"; enabled when the checkout opens (card is the only method and is pre-selected) |
 ## States
 ...
 ## Copy

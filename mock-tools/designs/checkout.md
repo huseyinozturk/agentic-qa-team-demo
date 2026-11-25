@@ -4,7 +4,7 @@ Owner: Design (a fake role). Fourth in the source hierarchy, after PRD, API spec
 
 ## Elements
 - `checkout-total-text`: the total to pay
-- `payment-method-select`: the payment method (card)
+- `payment-method-select`: the payment method (card, the only one, selected by default)
 - `pay-button`: pays
 - `checkout-error-text`: the payment error line
 

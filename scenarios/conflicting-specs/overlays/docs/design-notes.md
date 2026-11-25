@@ -19,7 +19,7 @@ Owner: Design (Riley Chen, a fake role). Third in the source hierarchy: it must 
 
 ### §4 Checkout screen
 
-§4.1 The checkout shows the cart total, the campaign field and a "Pay now" button; the button is disabled until a payment method is chosen.
+§4.1 The checkout shows the cart total, the campaign field, the payment method and a "Pay now" button. Card is the only payment method and is selected by default, so the button is enabled as soon as the checkout opens.
 
 ### §5 Order view
 
