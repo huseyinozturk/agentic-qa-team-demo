@@ -27,7 +27,7 @@ Never two at once. Loop over every gate (`./gates/run.sh <phase>`), then `npm te
 ## Open items
 1. **Joint testing and UI walkthrough** with the owner (next step): the owner asks, Claude answers, component by component. Start the UI with `node control/cli.ts ui` in a persistent terminal (port 4030, currently not running). Steps that use real models and plan limits must be listed before they are run.
 2. Possible need of a real Playwright browser install on the first real step run.
-3. `catalog-003` web spec is flaky. `ui-team-apps-browser.test.ts` ("the run panel follows the lock") failed once under load, passed alone.
+3. `catalog-003` web spec is flaky. `ui-team-apps-browser.test.ts` ("the run panel follows the lock") failed once under load, passed alone. `ui-run-browser.test.ts` ("the whole loop in the browser", the 30 s wait for "key saved" at line ~97) failed once in the full sweep on 2026-11-25, then 15/15 alone.
 4. Android emulator is not set up.
 5. Owner housekeeping: `sudo pmset -a disablesleep 0` (undo), stray `tmp.*` folders, CV update, review of the answer keys, final public push (GitHub huseyinozturk/agentic-qa-team-demo).
 6. Scratch copies of the repo lack `vite`, so a few old gates fail only in copies, never in the real repo.
