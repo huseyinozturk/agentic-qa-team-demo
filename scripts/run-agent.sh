@@ -6,7 +6,8 @@
 # login (`claude auth login`), not a key, and no ANTHROPIC_API_KEY reaches the agent in
 # that mode (a key in the environment would silently switch the billing to the API).
 # Every call, in both modes, is isolated from the owner's own setup: only project and
-# local settings, MCP only from the project config, no skills, no session persistence.
+# local settings (so the owner's own skills stay out; the workspace's team skills in
+# .claude/skills load), MCP only from the project config, no session persistence.
 # The cost row goes to docs/qa-team/cost.tsv (override with COST_TSV; tests use it).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -59,7 +60,7 @@ echo "run-agent: $role (model $model, budget cap \$$budget) task $task"
 # Clean environment on purpose: the agent inherits nothing but PATH, HOME, its role
 # name and - in api mode only - the key. A subscription run gets NO key.
 # The isolation flags: project+local settings only (not the owner's user-level ones),
-# MCP only from the project config, no skills or slash commands, no session files.
+# MCP only from the project config, the project's skills only, no session files.
 # The model comes from the roster of THIS folder (the arena carries the effective
 # one) and is passed explicitly, so what cost.tsv records is what was really used.
 if [ "$AUTH" = "api" ]; then
@@ -68,7 +69,6 @@ if [ "$AUTH" = "api" ]; then
     --settings "docs/qa-team/settings/$role.json" \
     --setting-sources project,local \
     --strict-mcp-config \
-    --disable-slash-commands \
     --no-session-persistence \
     --model "$model" \
     --max-budget-usd "$budget" \
@@ -82,7 +82,6 @@ else
     --settings "docs/qa-team/settings/$role.json" \
     --setting-sources project,local \
     --strict-mcp-config \
-    --disable-slash-commands \
     --no-session-persistence \
     --model "$model" \
     --max-budget-usd "$budget" \

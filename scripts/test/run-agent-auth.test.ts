@@ -109,9 +109,11 @@ test('the five isolation flags are on every call, in both modes', () => {
     const r = run(['watcher', `t-${name}`, 'p'], { ...env, ...(name === 'subscription' ? { QA_AUTH: 'subscription' } : {}) });
     assert.equal(r.status, 0, `${name}: ${r.stderr}`);
     const argv = callLines(fake.calls).filter((l) => l.startsWith('argv: -p')).join(' ');
-    for (const flag of ['--settings docs/qa-team/settings/watcher.json', '--setting-sources project,local', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence', '--max-budget-usd 1', '--output-format json', '--agent watcher']) {
+    for (const flag of ['--settings docs/qa-team/settings/watcher.json', '--setting-sources project,local', '--strict-mcp-config', '--no-session-persistence', '--max-budget-usd 1', '--output-format json', '--agent watcher']) {
       assert.ok(argv.includes(flag), `${name}: the call must carry ${flag} (argv: ${argv})`);
     }
+    // the team's skills must load: this flag turns every skill off without a word
+    assert.ok(!argv.includes('--disable-slash-commands'), `${name}: skills must not be disabled (argv: ${argv})`);
   }
 });
 

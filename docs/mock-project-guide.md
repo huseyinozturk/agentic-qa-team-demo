@@ -214,8 +214,9 @@ one.
 
 What the isolation flags do: every agent call (both modes) starts with
 `--setting-sources project,local` (your user-level settings do not reach the
-agents), `--strict-mcp-config` (no MCP servers but the project's own),
-`--disable-slash-commands` (no skills) and `--no-session-persistence` (the
+agents, and neither do your own skills; the workspace's team skills in
+`.claude/skills/` do), `--strict-mcp-config` (no MCP servers but the project's
+own) and `--no-session-persistence` (the
 bench does not fill your session history). What still reaches the agents: the
 project and local settings of the working folder (that is the point - the
 arena's own configuration), the environment the runner passes, and CLAUDE.md
@@ -541,8 +542,8 @@ whole, the same way they install the Lead's check script. The first two are
 example data, the run lock) and `classify-failures` (how to decide a failing
 case's class from the records). Every role's permission file under
 `docs/qa-team/settings/` denies the fifteen built-in Claude Code skills, so
-only the team's own skills can be used. The rollout, the current
-`--disable-slash-commands` gate and the order of the next skills are in
+only the team's own skills can be used. The rollout, the verified facts and
+the order of the next skills are in
 [`docs/skills-plan.md`](skills-plan.md).
 
 ## The change loop

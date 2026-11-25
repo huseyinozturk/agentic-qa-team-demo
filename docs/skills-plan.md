@@ -19,7 +19,7 @@ Rol dosyası (`.claude/agents/<rol>.md`) "nasıl çalışırım" kısmını tuta
 | Ajan tanımındaki `skills:` ön yüklemesi işe yarıyor mu? | `--agent` ile başlatılan ana oturumda hayır, bayrak açık da olsa kapalı da olsa. |
 | Lead'in `node scripts/lead-check.ts` komutu reddediliyor mu? | **Hayır.** Lead'in izin dosyası ve workspace hook'u ile, `--agent qa-lead` ile ve onsuz denendi. Düz hâli, `2>&1`, `| head`, `cd … &&`, `ls`, `cat`, `wc` hepsi çalıştı. Round 4 incelemesindeki "Bash was denied" cümlesi büyük olasılıkla round 3'ten taşınmış: Lead aynı dosyayı güncelliyor ve round 3'te script workspace'te yoktu. Brief artık incelemenin her turda sıfırdan yazılmasını ve lead-check çıktısının yapıştırılmasını istiyor. `denials.log` bir sonraki gerçek koşuda kesin cevabı verecek. |
 
-## Engel: gate 6C
+## Engel: gate 6C (2026-11-25'te sahip kaldırdı, bayrak `run-agent.sh`'tan çıktı)
 
 `gates/phase-6c.test.ts:112`, ajan komutunda `--disable-slash-commands` bayrağının olmasını şart koşuyor. Bu bayrağın amacı sahibin kişisel skill'lerini dışarıda tutmaktı. Bu iş artık `--setting-sources project,local` ile yapılıyor (yukarıda doğrulandı). Bayrak kalkmadan takım hiçbir skill kullanamaz. Gate'i yalnızca sahip değiştirir:
 
