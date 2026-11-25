@@ -41,3 +41,8 @@ Bundan sonra süpervizör `run-agent.sh`'tan bayrağı kaldırır, `scripts/test
 - Skill'in değeri, ajanın kendi bulamayacağı bilgide. Ajanın zaten okuyabildiği şeyi tekrar etmemeli.
 - Tekrar eden adım script'e verilir, LLM'e verilmez.
 - Kısaltma da test edilir: fazla kelime performansı düşürebilir.
+
+## Açıldı (2026-11-25 akşam)
+
+- Bayrak kalktıktan sonra bir engel daha çıktı: `--agent` ile başlayan ajan yalnızca tanımındaki `tools:` listesindeki araçları kullanabiliyor. Listede `Skill` yoksa skill'leri hiç göremiyor (deneme klasöründe doğrulandı). Sahip beş ajan tanımına `Skill` ekledi.
+- Son doğrulama (Runner ve Lead ayarlarıyla, Haiku): iki takım skill'i yükleniyor ve doğru bilgiyi veriyor (`# Classifying failures`, `p-2001`). Yerleşik `simplify` reddediliyor ("Skill execution blocked by permission rules") ve red kaydı düşüyor. Yerleşik skill'lerin isimleri listede görünmeye devam ediyor.
