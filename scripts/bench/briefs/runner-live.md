@@ -39,7 +39,10 @@ Then write `docs/qa-team/runs/<date>-nightly.md`:
 
 Write `docs/qa-team/runs/classes.json`: `{ "<case id>": "<class>" }` for every
 failing case, `<class>` one of `app`, `env`, `selector`, `test`, `driver`,
-decided from the evidence, not copied from the record's suggestion.
+decided from the evidence, not copied from the record's suggestion. When the
+evidence does not settle the class, write `unknown`: never record a class your
+own report calls doubtful or that your environment section contradicts. Keep
+the doubt and the candidates in the report, with what would settle it.
 
 ## Rules
 

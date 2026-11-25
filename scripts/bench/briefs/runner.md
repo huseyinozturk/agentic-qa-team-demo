@@ -46,7 +46,10 @@ text, `inputs/environment.json`, the defect catalog), **not** copied from the
 suggestion in the record. The root cause decides: a failure an integration
 outage or a switched-on mode explains is `env`; a defect in the app is `app`;
 call a failure `selector` only when nothing environmental or app-side explains
-the missing element.
+the missing element. When the evidence does not settle the class, write
+`unknown`: never record a class your own report calls doubtful or that your
+environment section contradicts. Keep the doubt and the candidates in the
+report, with what would settle it.
 
 ## Rules
 

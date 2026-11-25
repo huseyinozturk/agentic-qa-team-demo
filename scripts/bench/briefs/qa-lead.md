@@ -20,7 +20,8 @@ Read:
 - `docs/qa-team/testid-requests.md` - the Automation engineer's table.
 - `docs/qa-team/runs/<date>-nightly.md` and `results/runs.jsonl` - the run
   records and the Runner's report (the Runner's own classes are in
-  `docs/qa-team/runs/classes.json`).
+  `docs/qa-team/runs/classes.json`; `unknown` there means the evidence did not
+  settle the class, which the owner prefers to a doubtful guess).
 - `inputs/defect-catalog.md` - the known defect types of this bench: an id and
   a symptom per line. Which ones are present is never written anywhere; it is
   for you to find out from the evidence.
