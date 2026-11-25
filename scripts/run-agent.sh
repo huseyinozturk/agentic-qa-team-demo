@@ -92,6 +92,7 @@ fi
 
 printf '%s' "$out" | ROLE="$role" MODEL="$model" TASK="$task" AUTH="$AUTH" COST_TSV="${COST_TSV:-docs/qa-team/cost.tsv}" node -e '
   const fs = require("fs");
+  const path = require("path");
   const r = JSON.parse(fs.readFileSync(0, "utf8"));
   const u = r.usage || {};
   const file = process.env.COST_TSV;
@@ -122,6 +123,44 @@ printf '%s' "$out" | ROLE="$role" MODEL="$model" TASK="$task" AUTH="$AUTH" COST_
   } else lines = [NEW.join("\t")];
   lines.push(row.join("\t"));
   fs.writeFileSync(file, lines.join("\n") + "\n");
+  // ---------------------------------------------------------- the denied commands
+  // claude -p --output-format json reports every call the role settings refused
+  // in permission_denials. One readable line per denial goes to stdout (and so
+  // into a role run log) and one tab-separated record to denials.log next to the
+  // cost log; cost.tsv keeps its columns. The patterns of scripts/redact.ts are
+  // repeated here on purpose: gates copy run-agent.sh alone, without that file.
+  const SECRETS = [
+    ["jwt", /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g],
+    ["auth-header", /(Authorization:\s*(?:Bearer|Basic)\s+)[^\s\x27"]+/gi],
+    ["key-value", /\b((?:api[_-]?key|token|secret|password|passwd)\s*[=:]\s*)[^\s\x27",;]+/gi],
+    ["vendor-prefix", /\b(?:sk|pk|xox[abpr]|ghp|AKIA)[-_A-Za-z0-9]{12,}/g],
+  ];
+  const redact = (text) => {
+    let out = String(text);
+    for (const [name, re] of SECRETS) {
+      out = out.replace(re, (...m) => {
+        const prefix = typeof m[1] === "string" && !/^\d+$/.test(m[1]) ? m[1] : "";
+        return `${prefix}[REDACTED:${name}]`;
+      });
+    }
+    return out;
+  };
+  const denials = Array.isArray(r.permission_denials) ? r.permission_denials : [];
+  if (denials.length) {
+    const denialFile = path.join(path.dirname(file), "denials.log");
+    for (const d of denials) {
+      if (!d || typeof d !== "object") continue;
+      const tool = String(d.tool_name || "unknown").replace(/\s+/g, " ").trim();
+      const input = d.tool_input;
+      const raw = tool === "Bash" && input && typeof input === "object" && typeof input.command === "string"
+        ? input.command
+        : (() => { try { return JSON.stringify(input ?? ""); } catch { return String(input ?? ""); } })();
+      const safe = redact(raw).replace(/\s+/g, " ").trim().slice(0, 200);
+      console.log(`run-agent: denied ${tool}: ${safe}`);
+      fs.appendFileSync(denialFile, [row[0], process.env.ROLE, process.env.TASK, tool, safe].join("\t") + "\n");
+    }
+  }
+
   console.log(String(r.result ?? "").slice(0, 600));
   console.log("cost logged:", row.join("\t"));
 '

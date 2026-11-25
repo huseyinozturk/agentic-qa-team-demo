@@ -18,16 +18,26 @@ const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'workspace-r
 after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 // the fake claude: login answer, argv/env log, and a usage JSON per call
-function makeStub(): { dir: string; envLog: string; argLog: string } {
+function makeStub(denials?: unknown[]): { dir: string; envLog: string; argLog: string } {
   const dir = tmp();
   const envLog = path.join(dir, 'env.log');
   const argLog = path.join(dir, 'argv.log');
+  const resultFile = path.join(dir, 'result.json');
+  const result: Record<string, unknown> = {
+    result: 'ok',
+    usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 5, cache_creation_input_tokens: 2 },
+    duration_ms: 1200,
+    num_turns: 3,
+    total_cost_usd: 0.05,
+  };
+  if (denials !== undefined) result.permission_denials = denials;
+  fs.writeFileSync(resultFile, JSON.stringify(result) + '\n');
   const script = `#!/usr/bin/env bash
 printf 'auth=%s lock=%s key=%s\\n' "\${QA_AUTH:-none}" "\${QA_API_LOCK:-0}" "\${ANTHROPIC_API_KEY:+present}" >> '${envLog}'
 printf '%s\\n' "$*" >> '${argLog}'
 if [ "$1" = "auth" ]; then printf '{"loggedIn":true,"authMethod":"claude.ai"}\\n'; exit 0; fi
 printf 'work done\\n' >&2
-printf '{"result":"ok","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":5,"cache_creation_input_tokens":2},"duration_ms":1200,"num_turns":3,"total_cost_usd":0.05}\\n'
+cat '${resultFile}'
 `;
   fs.writeFileSync(path.join(dir, 'claude'), script, { mode: 0o755 });
   return { dir, envLog, argLog };
@@ -167,4 +177,64 @@ test('the lock refuses api before anything; with TEAM_CONFIG the current model i
   assert.ok(fs.readFileSync(path.join(dir, '.runs', `${subRec.id}.log`), 'utf8').includes('run-agent: auth=subscription (api-equivalent)'));
   // and no key reached any call of the locked run
   assert.ok(!fs.readFileSync(stub.envLog, 'utf8').includes('key=present'));
+});
+
+test('two denials: two lines in the run log, two records in denials.log, denials 2 in the json, cost.tsv unchanged', () => {
+  const stub = makeStub([
+    { tool_name: 'Bash', tool_input: { command: 'node scripts/lead-check.ts 2>&1 | head' } },
+    { tool_name: 'Write', tool_input: { file_path: 'docs/x.md', content: 'note' } },
+  ]);
+  const base = tmp();
+  const dir = setupWorkspace(base);
+  const id = '20260202-020202-abcd';
+  const r = run(['run-role', 'watcher', '--auth', 'subscription', '--run-id', id], dir, { PATH: `${stub.dir}:${process.env.PATH}` });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+
+  // the stdout lines of run-agent.sh are kept in the run's own log
+  const log = fs.readFileSync(path.join(dir, '.runs', `${id}.log`), 'utf8');
+  assert.equal((log.match(/^run-agent: denied /gm) ?? []).length, 2, 'one line per denial');
+  assert.match(log, /^run-agent: denied Bash: node scripts\/lead-check\.ts 2>&1 \| head$/m);
+  assert.match(log, /^run-agent: denied Write: \{"file_path":"docs\/x\.md","content":"note"\}$/m);
+
+  // the record counts them; the cost fields are unchanged
+  const rec = JSON.parse(fs.readFileSync(path.join(dir, '.runs', `${id}.json`), 'utf8'));
+  assert.equal(rec.denials, 2);
+  assert.equal(rec.status, 'done');
+  assert.equal(rec.usd, 0.05);
+  assert.equal(rec.turns, 3);
+
+  // the log next to the cost log: date, role, task, tool, input
+  const denialLines = fs.readFileSync(path.join(dir, 'docs', 'qa-team', 'denials.log'), 'utf8').trim().split('\n');
+  assert.equal(denialLines.length, 2);
+  for (const line of denialLines) assert.equal(line.split('\t').length, 5, `five tab-separated cells: ${line}`);
+  const first = denialLines[0].split('\t');
+  assert.match(first[0], /^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(first[1], 'watcher');
+  assert.match(first[2], /-bench-watcher$/);
+  assert.equal(first[3], 'Bash');
+  assert.equal(first[4], 'node scripts/lead-check.ts 2>&1 | head');
+  const second = denialLines[1].split('\t');
+  assert.equal(second[3], 'Write');
+  assert.match(second[4], /"file_path":"docs\/x\.md"/);
+
+  // cost.tsv keeps exactly its header and one row
+  assert.equal(fs.readFileSync(path.join(dir, 'docs', 'qa-team', 'cost.tsv'), 'utf8').trim().split('\n').length, 2);
+});
+
+test('no permission_denials field and an empty array: no lines, no file, denials 0, cost.tsv one row', () => {
+  for (const [i, denials] of ([undefined, []] as (unknown[] | undefined)[]).entries()) {
+    const stub = makeStub(denials);
+    const base = tmp();
+    const dir = setupWorkspace(base);
+    const id = `2026020${i + 3}-030303-abcd`;
+    const r = run(['run-role', 'watcher', '--auth', 'subscription', '--run-id', id], dir, { PATH: `${stub.dir}:${process.env.PATH}` });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+
+    const log = fs.readFileSync(path.join(dir, '.runs', `${id}.log`), 'utf8');
+    assert.doesNotMatch(log, /run-agent: denied /, 'nothing is printed without a denial');
+    assert.ok(!fs.existsSync(path.join(dir, 'docs', 'qa-team', 'denials.log')), 'no denials.log without a denial');
+    const rec = JSON.parse(fs.readFileSync(path.join(dir, '.runs', `${id}.json`), 'utf8'));
+    assert.equal(rec.denials, 0);
+    assert.equal(fs.readFileSync(path.join(dir, 'docs', 'qa-team', 'cost.tsv'), 'utf8').trim().split('\n').length, 2);
+  }
 });

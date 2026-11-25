@@ -452,6 +452,16 @@ The API needs `--yes`, whose message names the role's budget cap. A role run
 writes `<workspace>/.runs/<id>.json` and `.log`; the log the page shows is
 redacted.
 
+When a role's settings run in "don't ask" mode, a call outside the role's allow
+list is denied rather than prompted. `run-agent.sh` then prints one
+`run-agent: denied <tool>: <command>` line per refusal and appends the same
+record (date, role, task, tool, input) to `docs/qa-team/denials.log`, next to
+the cost log; a role run keeps those lines in its `.runs/<id>.log`, its record
+counts them, and the role card shows the count of its last run. If a role says
+a command was denied, read `docs/qa-team/denials.log` - it names the exact
+command, so you can tell whether the allow list or the agent is wrong. The
+cost log keeps its columns.
+
 ## The app in the workspace
 
 The workspace knows **where the app is** and **which test ids it has**, but it

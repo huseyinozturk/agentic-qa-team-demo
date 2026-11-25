@@ -994,6 +994,13 @@ function wsRoleCard(r) {
     ? `last run: ${lr.status} - usd ${lr.usd ?? '-'}, turns ${lr.turns ?? '-'}, ${lr.durationMs !== null ? (lr.durationMs / 1000).toFixed(1) + ' s' : '-'} (${lr.auth}${lr.model ? `, ${lr.model}` : ''})`
     : 'no run yet' }));
   card.append(cost);
+  if (lr && Number(lr.denials) > 0) {
+    card.append(el('div', {
+      'data-testid': `ui-ws-denials-${r.role}`,
+      class: 'muted',
+      text: `${lr.denials} command(s) denied in the last run - see docs/qa-team/denials.log`,
+    }));
+  }
   return card;
 }
 

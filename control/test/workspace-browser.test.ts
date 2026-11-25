@@ -28,7 +28,7 @@ fs.writeFileSync(
   `#!/usr/bin/env bash
 if [ "$1" = "auth" ]; then printf '{"loggedIn":true,"authMethod":"claude.ai"}\\n'; exit 0; fi
 sleep 1
-printf '{"result":"ok","usage":{"input_tokens":100,"output_tokens":10},"duration_ms":1000,"num_turns":2,"total_cost_usd":0.05}\\n'
+printf '{"result":"ok","usage":{"input_tokens":100,"output_tokens":10},"duration_ms":1000,"num_turns":2,"total_cost_usd":0.05,"permission_denials":[{"tool_name":"Bash","tool_input":{"command":"node scripts/lead-check.ts 2>&1 | head"}},{"tool_name":"Bash","tool_input":{"command":"cd app && npm test"}}]}\\n'
 `,
   { mode: 0o755 },
 );
@@ -127,10 +127,18 @@ test('the Workspace tab: create, edit a brief, run a role, see its cost', async 
   const cost = (await page.locator('[data-testid="ui-ws-cost-watcher"]').textContent()) ?? '';
   assert.match(cost, /last run: done/);
   assert.match(cost, /turns 2/);
+  // the denied calls of that run are counted on the card
+  const denials = (await page.locator('[data-testid="ui-ws-denials-watcher"]').textContent()) ?? '';
+  assert.match(denials, /2 command\(s\) denied/);
+  assert.match(denials, /docs\/qa-team\/denials\.log/);
   // the record is on disk
   const runs = fs.readdirSync(path.join(WS_DIR, '.runs')).filter((n) => n.endsWith('.json'));
   assert.equal(runs.length, 1);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(WS_DIR, '.runs', runs[0]), 'utf8')).role, 'watcher');
+  const rec = JSON.parse(fs.readFileSync(path.join(WS_DIR, '.runs', runs[0]), 'utf8'));
+  assert.equal(rec.role, 'watcher');
+  assert.equal(rec.denials, 2);
+  // and the log next to the cost log has the two records
+  assert.equal(fs.readFileSync(path.join(WS_DIR, 'docs', 'qa-team', 'denials.log'), 'utf8').trim().split('\n').length, 2);
 
   assert.deepEqual(errors, [], `the page threw: ${errors.join('\n')}`);
 });

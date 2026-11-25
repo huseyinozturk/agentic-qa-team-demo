@@ -79,6 +79,7 @@ type RunSummary = {
   exitCode: number | null;
   step?: string; // "strategy" for the lead's proposal run; absent otherwise
   costRow?: string | null; // the raw cost.tsv row of the run, for the UI
+  denials?: number; // the calls of this run the role settings refused (missing on old records)
 };
 
 type Decision = { status: 'accepted' | 'edited'; decidedAt: string; proposalSha: string; groups: unknown[] };
@@ -932,6 +933,15 @@ function costOfRun(dir: string, before: number): { usd: number | null; turns: nu
   }
 }
 
+// the denied calls run-agent.sh printed into this run's own log, one line each
+function countDenials(logFile: string): number {
+  try {
+    return fs.readFileSync(logFile, 'utf8').split('\n').filter((l) => l.startsWith('run-agent: denied ')).length;
+  } catch {
+    return 0;
+  }
+}
+
 export type RunRoleOptions = { auth?: string; yes?: boolean; runId?: string; step?: string };
 
 // run one role inside the workspace, synchronously (the server starts this in a
@@ -1035,7 +1045,8 @@ export function runRole(role: string, opts: RunRoleOptions = {}): { code: number
   writeRun(dir, rec);
   const runsDir = path.join(dir, '.runs');
   fs.mkdirSync(runsDir, { recursive: true });
-  const logFd = fs.openSync(path.join(runsDir, `${id}.log`), 'a');
+  const logFile = path.join(runsDir, `${id}.log`);
+  const logFd = fs.openSync(logFile, 'a');
 
   // the cost.tsv row count before the call, to find what this run appended
   let before = 0;
@@ -1074,7 +1085,8 @@ export function runRole(role: string, opts: RunRoleOptions = {}): { code: number
   const cost = costOfRun(dir, before);
   const exitCode = childStatus ?? 1;
   const status = exitCode === 0 ? 'done' : 'failed';
-  writeRun(dir, { ...rec, status, finishedAt: nowIso(), exitCode, usd: cost.usd, turns: cost.turns, durationMs: cost.durationMs, costRow: cost.raw });
+  // the denials are already in this run's log; the record keeps only the count
+  writeRun(dir, { ...rec, status, finishedAt: nowIso(), exitCode, usd: cost.usd, turns: cost.turns, durationMs: cost.durationMs, costRow: cost.raw, denials: countDenials(logFile) });
   return { code: exitCode === 0 ? 0 : 1, message: `role ${role} ${status} (run ${id})`, id };
 }
 
