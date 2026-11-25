@@ -61,6 +61,10 @@ Rules for the file:
   and you file nothing.
 - Write no test cases, no tickets, no reviews - just the proposal.
 
+## Rules
+
+- When something slowed you down or was missing (a fact you had to guess, a command you could not run, a file that was not where you expected), append one line to `docs/qa-team/papercuts.md` in the format shown at the top of that file. Never remove or rewrite another line. At most three lines per run.
+
 ## Result
 
 - `docs/qa-team/lead/strategy.json`

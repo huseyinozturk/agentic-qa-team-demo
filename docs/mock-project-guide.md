@@ -546,6 +546,14 @@ only the team's own skills can be used. The rollout, the verified facts and
 the order of the next skills are in
 [`docs/skills-plan.md`](skills-plan.md).
 
+Every role also keeps a **papercut log** in `docs/qa-team/papercuts.md`: when
+something slowed it down or was missing, it appends one line in the form
+`- <YYYY-MM-DD> | <role> | <what slowed you down or was missing> | <what would have helped>`,
+at most three per run, and never rewrites another line. `init` creates the file
+with its header and `refresh` keeps it; the round report lists the round's
+papercuts per role, next to the lines of `docs/qa-team/denials.log`, so the
+owner can improve the team's skills and allow lists.
+
 ## The change loop
 
 A **change** is a legitimate product change the team must notice by itself, not

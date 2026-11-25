@@ -46,6 +46,7 @@ the doubt and the candidates in the report, with what would settle it.
 
 ## Rules
 
+- When something slowed you down or was missing (a fact you had to guess, a command you could not run, a file that was not where you expected), append one line to `docs/qa-team/papercuts.md` in the format shown at the top of that file. Never remove or rewrite another line. At most three lines per run.
 - If a tool call or a command is denied, write the exact command and the error text in your report. Never write only "denied".
 - A failing case is a result, not an error: report it, never rerun it until it
   passes and never edit a spec.

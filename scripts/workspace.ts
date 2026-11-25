@@ -44,6 +44,11 @@ const SELF = fileURLToPath(import.meta.url);
 const ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
 const MARKER = '.workspace.json';
 const PROJECT = 'tokenmart';
+// The papercut log: one line per thing that slowed a role down or was missing.
+// init creates it empty (header only); refresh never resets it.
+export const PAPERCUTS = 'docs/qa-team/papercuts.md';
+export const PAPERCUTS_HEADER =
+  '# Papercuts - append one line per run as `- <YYYY-MM-DD> | <role> | <what slowed you down or was missing> | <what would have helped>`; never remove or rewrite another line (at most three lines per run)';
 // A step is not a role: its own brief, its own run, and the role that does it.
 // The order here is the order of `status.steps` and the panel.
 const STEPS = [
@@ -125,6 +130,38 @@ export function readMarker(dir = workspacePath()): Marker | null {
 export function writeMarker(m: Marker, dir = workspacePath()): void {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, MARKER), JSON.stringify(m, null, 2) + '\n');
+}
+
+// The papercut log exists from init on, header only, and is never reset.
+export function ensurePapercuts(dir: string): void {
+  const file = path.join(dir, PAPERCUTS);
+  if (fs.existsSync(file)) return;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, PAPERCUTS_HEADER + '\n');
+}
+
+type Papercut = { date: string; role: string; text: string; help: string; line: string };
+
+// The papercut lines of the round: one line is
+// `- <YYYY-MM-DD> | <role> | <what slowed you down or was missing> | <what would have helped>`.
+// A line before the round start date is left out; anything unreadable is skipped.
+export function readPapercuts(dir: string, since: string | null): Papercut[] {
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(dir, PAPERCUTS), 'utf8');
+  } catch {
+    return [];
+  }
+  const sinceDate = since ? since.slice(0, 10) : '';
+  const out: Papercut[] = [];
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    const m = /^-\s+(\d{4}-\d{2}-\d{2})\s*\|\s*([^|]+?)\s*\|\s*(.*?)\s*\|\s*(.*?)$/.exec(line);
+    if (!m) continue;
+    if (sinceDate && m[1] < sinceDate) continue;
+    out.push({ date: m[1], role: m[2], text: m[3], help: m[4], line });
+  }
+  return out;
 }
 
 const nowIso = () => new Date().toISOString();
@@ -526,6 +563,7 @@ export function initWorkspace(scenario: string): { code: number; message: string
   if (r.status !== 0) return { code: 2, message: (r.stderr || r.stdout).trim().slice(-600) || 'the arena build failed' };
   installStepBriefs(dir); // the three step briefs, not the five role briefs
   installApp(dir); // the app facts, the runner and the web spec rules (no app source)
+  ensurePapercuts(dir); // the team's papercut log, header only
   const at = nowIso();
   writeMarker({ project: PROJECT, scenario, createdAt: at, refreshedAt: at }, dir);
   return { code: 0, message: `workspace created at ${dir} (scenario ${scenario})`, path: dir, scenario };
@@ -902,6 +940,9 @@ export type RoundReport = {
   totals: { durationMs: number; usd: number; wallMs: number | null; from: string | null; to: string | null };
   review: { file: string | null; verdicts: Record<string, string> };
   roles: ReportRole[];
+  papercuts: { since: string; total: number; counts: Record<string, number>; byRole: Record<string, string[]>; lines: string[] };
+  denialLog: { exists: boolean; dated: boolean; lines: string[]; note: string | null };
+  denials: string[];
   missing: string[];
 };
 
@@ -1175,6 +1216,28 @@ function deniedLinesOf(dir: string, id: string): string[] {
   }
 }
 
+// docs/qa-team/denials.log: one tab-separated record per refused call, its first
+// cell a date (date, role, task, tool, input). Dated lines are filtered to the
+// round; lines without a date fall back to the last 20, and the report says so.
+function readDenialLog(dir: string, since: string): { exists: boolean; dated: boolean; lines: string[]; note: string | null } {
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(dir, 'docs', 'qa-team', 'denials.log'), 'utf8');
+  } catch {
+    return { exists: false, dated: false, lines: [], note: null };
+  }
+  const all = text.split('\n').map((l) => l.trimEnd()).filter((l) => l.trim() !== '');
+  if (!all.length) return { exists: true, dated: false, lines: [], note: null };
+  const dateRe = /^(\d{4}-\d{2}-\d{2})\t/;
+  const dated = all.length > 0 && all.every((l) => dateRe.test(l));
+  if (dated) {
+    const sinceDate = since.slice(0, 10);
+    const lines = all.filter((l) => (dateRe.exec(l) as RegExpExecArray)[1] >= sinceDate);
+    return { exists: true, dated: true, lines, note: null };
+  }
+  return { exists: true, dated: false, lines: all.slice(-20), note: 'the lines do not all carry a date: the last 20 lines are shown' };
+}
+
 // The round is every run since the last refresh (refresh resets the briefs);
 // a step run (the lead's strategy, the engineer's web, the runner's live) counts.
 const inRound = (r: RunSummary, since: string) => String(r.startedAt ?? '') >= since;
@@ -1273,6 +1336,15 @@ export function buildRoundReport(dir = workspacePath()): {
     });
   }
 
+  const papercutItems = readPapercuts(dir, since);
+  const papercutCounts: Record<string, number> = {};
+  const papercutByRole: Record<string, string[]> = {};
+  for (const p of papercutItems) {
+    papercutCounts[p.role] = (papercutCounts[p.role] ?? 0) + 1;
+    (papercutByRole[p.role] ??= []).push(p.line);
+  }
+  const denialLog = readDenialLog(dir, since);
+
   const report: RoundReport = {
     generatedAt,
     scenario: marker.scenario,
@@ -1282,6 +1354,15 @@ export function buildRoundReport(dir = workspacePath()): {
     totals: { durationMs, usd, wallMs, from, to },
     review,
     roles,
+    papercuts: {
+      since: since.slice(0, 10),
+      total: papercutItems.length,
+      counts: papercutCounts,
+      byRole: papercutByRole,
+      lines: papercutItems.map((p) => p.line),
+    },
+    denialLog,
+    denials: denialLog.lines,
     missing: [...new Set(missingAll)],
   };
 
@@ -1374,6 +1455,30 @@ export function buildRoundReport(dir = workspacePath()): {
       L.push(`Missing: ${[...new Set(r.missing)].join(', ')}`);
       L.push('');
     }
+  }
+
+  L.push('## Papercuts', '');
+  if (!papercutItems.length) L.push('no papercuts this round', '');
+  else {
+    const order = [
+      ...ROLES.filter((role) => papercutByRole[role]),
+      ...Object.keys(papercutByRole).filter((role) => !ROLES.includes(role)).sort(),
+    ];
+    for (const role of order) {
+      const list = papercutByRole[role];
+      L.push(`### ${role} (${list.length})`, '');
+      for (const line of list) L.push(line);
+      L.push('');
+    }
+  }
+
+  if (denialLog.exists) {
+    L.push('## Denials', '');
+    L.push('From `docs/qa-team/denials.log`.', '');
+    if (!denialLog.lines.length) L.push(denialLog.dated ? 'none in this round' : 'none', '');
+    else for (const line of denialLog.lines) L.push(`- \`${line}\``);
+    if (denialLog.note) L.push('', denialLog.note);
+    L.push('');
   }
 
   const md = L.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
