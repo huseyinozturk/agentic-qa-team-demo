@@ -1,7 +1,7 @@
 ---
 name: analyst
 description: Analyst. Writes test cases per test type from the documents and tickets, following the source hierarchy. Raises clarifications where sources disagree. Every case, step and expectation names its source. Also proposes the smoke, critical and regression suites.
-tools: Read, Grep, Glob, Edit, Write
+tools: Read, Grep, Glob, Edit, Write, Skill
 model: opus
 ---
 

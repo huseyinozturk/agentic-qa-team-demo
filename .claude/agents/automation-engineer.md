@@ -1,7 +1,7 @@
 ---
 name: automation-engineer
 description: Automation engineer. Turns ready cases into scripts for the selected automation framework and makes them ready to run. Checks that every UI element a case needs has a testID and notes what is missing.
-tools: Read, Grep, Glob, Edit, Write, Bash
+tools: Read, Grep, Glob, Edit, Write, Bash, Skill
 model: sonnet
 ---
 

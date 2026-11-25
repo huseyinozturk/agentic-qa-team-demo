@@ -337,7 +337,7 @@ test('the step briefs say what the role must do, in the formats the scorer and t
   const s = JSON.parse(read(ROOT, 'docs/qa-team/settings/automation-engineer.json')).permissions.allow as string[];
   assert.ok(s.includes('Edit(docs/qa-team/automation/**)') && s.includes('Write(docs/qa-team/automation/**)'));
   const r = JSON.parse(read(ROOT, 'docs/qa-team/settings/runner.json')).permissions.allow as string[];
-  assert.deepEqual(r.filter((x) => x.startsWith('Write(')), ['Write(docs/qa-team/runs/**)']);
+  assert.deepEqual(r.filter((x) => x.startsWith('Write(')), ['Write(docs/qa-team/runs/**)', 'Write(docs/qa-team/papercuts.md)']);
 });
 
 test('docs and own tests', () => {

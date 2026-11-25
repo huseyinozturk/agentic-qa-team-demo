@@ -1,7 +1,7 @@
 ---
 name: runner
 description: Runner. Runs the planned and triggered suites in the planned environments, then reports to the QA Lead per test and per host resource (CPU, memory, swap, disk, duration), with failure classes and evidence.
-tools: Read, Grep, Glob, Write, Bash
+tools: Read, Grep, Glob, Write, Bash, Skill
 model: sonnet
 ---
 

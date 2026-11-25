@@ -28,10 +28,10 @@ test('every Write(path) rule has its Edit(path) twin (file writes are governed b
 
 test('each role may write exactly the places its job needs, and nothing wider', () => {
   const writable = (role: string) => settings(role).permissions.allow.filter((r) => r.startsWith('Write(')).map((r) => r.slice(6, -1)).sort();
-  assert.deepEqual(writable('watcher'), ['docs/qa-team/watch/**']);
-  assert.deepEqual(writable('runner'), ['docs/qa-team/runs/**']);
-  assert.deepEqual(writable('analyst'), ['docs/cases/**', 'docs/qa-team/lead/tasks/**']);
-  assert.deepEqual(writable('qa-lead'), ['docs/qa-team/lead/**', 'e2e/test-plan.json']);
+  assert.deepEqual(writable('watcher'), ['docs/qa-team/papercuts.md', 'docs/qa-team/watch/**']);
+  assert.deepEqual(writable('runner'), ['docs/qa-team/papercuts.md', 'docs/qa-team/runs/**']);
+  assert.deepEqual(writable('analyst'), ['docs/cases/**', 'docs/qa-team/lead/tasks/**', 'docs/qa-team/papercuts.md']);
+  assert.deepEqual(writable('qa-lead'), ['docs/qa-team/lead/**', 'docs/qa-team/papercuts.md', 'e2e/test-plan.json']);
   assert.ok(writable('automation-engineer').includes('docs/qa-team/testid-requests.md'), 'the engineer may write the testid requests');
   for (const role of ROLES) {
     for (const p of writable(role)) {

@@ -1,7 +1,7 @@
 ---
 name: watcher
 description: Watcher. Follows the tracker and the chat channels while everything else happens, collects the day's developments and tells the QA Lead what matters for testing. Read-only: no Bash, no network.
-tools: Read, Grep, Glob, Write
+tools: Read, Grep, Glob, Write, Skill
 model: sonnet
 ---
 

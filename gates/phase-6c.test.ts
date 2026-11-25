@@ -109,7 +109,7 @@ test('every call is isolated from the owner\'s own setup (both modes)', () => {
   assert.equal(calls.length, 2);
   for (const c of calls) {
     assert.match(c.args, /--setting-sources project,local/);
-    for (const f of ['--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence', '--agent watcher', '--max-budget-usd 1', '--output-format json']) assert.ok(c.args.includes(f), `missing ${f} in: ${c.args}`);
+    for (const f of ['--strict-mcp-config', '--no-session-persistence', '--agent watcher', '--max-budget-usd 1', '--output-format json']) assert.ok(c.args.includes(f), `missing ${f} in: ${c.args}`);
     assert.ok(!c.args.includes('--bare'), '--bare skips the login and must not be used');
   }
 });
