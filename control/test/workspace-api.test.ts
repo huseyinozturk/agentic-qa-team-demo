@@ -29,7 +29,7 @@ fs.writeFileSync(
 printf 'key=%s\\n' "\${ANTHROPIC_API_KEY:+present}" >> '${envLog}'
 if [ "$1" = "auth" ]; then printf '{"loggedIn":true,"authMethod":"claude.ai"}\\n'; exit 0; fi
 sleep 1
-printf '{"result":"ok","usage":{"input_tokens":100,"output_tokens":10},"duration_ms":1000,"num_turns":2,"total_cost_usd":0.05}\\n'
+printf '{"type":"result","result":"ok","usage":{"input_tokens":100,"output_tokens":10},"duration_ms":1000,"num_turns":2,"total_cost_usd":0.05}\\n'
 `,
   { mode: 0o755 },
 );

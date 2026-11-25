@@ -47,6 +47,8 @@ const PROJECT = 'tokenmart';
 // The papercut log: one line per thing that slowed a role down or was missing.
 // init creates it empty (header only); refresh never resets it.
 export const PAPERCUTS = 'docs/qa-team/papercuts.md';
+const DENIALS_LOG = 'docs/qa-team/denials.log';
+const TOOLS_LOG = 'docs/qa-team/tools.log';
 export const PAPERCUTS_HEADER =
   '# Papercuts - append one line per run as `- <YYYY-MM-DD> | <role> | <what slowed you down or was missing> | <what would have helped>`; never remove or rewrite another line (at most three lines per run)';
 // A step is not a role: its own brief, its own run, and the role that does it.
@@ -70,7 +72,8 @@ const APP_E2E_FILES = [
   'e2e/web/README.md',
 ];
 
-type Marker = { project: string; scenario: string; createdAt: string; refreshedAt: string; change?: string; changeAt?: string };
+type LogMarks = { papercuts: number; denials: number; tools: number };
+type Marker = { project: string; scenario: string; createdAt: string; refreshedAt: string; change?: string; changeAt?: string; logMarks?: LogMarks };
 type RunSummary = {
   id: string;
   role: string;
@@ -140,25 +143,54 @@ export function ensurePapercuts(dir: string): void {
   fs.writeFileSync(file, PAPERCUTS_HEADER + '\n');
 }
 
+// The non-empty lines of a log, or null when the file does not exist. A mark is
+// one count of these lines; only the lines written after it belong to the round.
+function logLinesOf(dir: string, relPath: string): string[] | null {
+  try {
+    return fs
+      .readFileSync(path.join(dir, relPath), 'utf8')
+      .split('\n')
+      .map((l) => l.trimEnd())
+      .filter((l) => l.trim() !== '');
+  } catch {
+    return null;
+  }
+}
+
+const logLineCount = (dir: string, relPath: string): number => logLinesOf(dir, relPath)?.length ?? 0;
+
+// The line count of each dated log at refresh/init time. The report shows only
+// the lines after these marks, because an agent writes its local date and a
+// date filter would show lines of an earlier round.
+const currentLogMarks = (dir: string): LogMarks => ({
+  papercuts: logLineCount(dir, PAPERCUTS),
+  denials: logLineCount(dir, DENIALS_LOG),
+  tools: logLineCount(dir, TOOLS_LOG),
+});
+
+const validLogMarks = (marks: unknown): marks is LogMarks => {
+  if (!marks || typeof marks !== 'object') return false;
+  const m = marks as Record<string, unknown>;
+  return (['papercuts', 'denials', 'tools'] as const).every((k) => Number.isInteger(m[k]) && (m[k] as number) >= 0);
+};
+
 type Papercut = { date: string; role: string; text: string; help: string; line: string };
 
 // The papercut lines of the round: one line is
 // `- <YYYY-MM-DD> | <role> | <what slowed you down or was missing> | <what would have helped>`.
-// A line before the round start date is left out; anything unreadable is skipped.
-export function readPapercuts(dir: string, since: string | null): Papercut[] {
-  let text: string;
-  try {
-    text = fs.readFileSync(path.join(dir, PAPERCUTS), 'utf8');
-  } catch {
-    return [];
-  }
+// With a mark only the lines after it count (the date is the agent's local one);
+// without one an older workspace falls back to the round-start date. Anything
+// unreadable is skipped.
+export function readPapercuts(dir: string, since: string | null, mark: number | null = null): Papercut[] {
+  const all = logLinesOf(dir, PAPERCUTS);
+  if (all === null) return [];
   const sinceDate = since ? since.slice(0, 10) : '';
   const out: Papercut[] = [];
-  for (const raw of text.split('\n')) {
+  for (const raw of mark === null ? all : all.slice(mark)) {
     const line = raw.trim();
     const m = /^-\s+(\d{4}-\d{2}-\d{2})\s*\|\s*([^|]+?)\s*\|\s*(.*?)\s*\|\s*(.*?)$/.exec(line);
     if (!m) continue;
-    if (sinceDate && m[1] < sinceDate) continue;
+    if (mark === null && sinceDate && m[1] < sinceDate) continue;
     out.push({ date: m[1], role: m[2], text: m[3], help: m[4], line });
   }
   return out;
@@ -430,7 +462,13 @@ export function revertChange(): { code: number; message: string; view?: Record<s
   if (app.code !== 0) return { code: app.code, message: app.message ?? 'the app could not be switched back' };
   const inputs = replaceInputs(dir, marker.scenario);
   if (inputs.code !== 0) return { code: inputs.code, message: inputs.message ?? 'the inputs could not be replaced' };
-  const rest: Marker = { project: marker.project, scenario: marker.scenario, createdAt: marker.createdAt, refreshedAt: marker.refreshedAt };
+  const rest: Marker = {
+    project: marker.project,
+    scenario: marker.scenario,
+    createdAt: marker.createdAt,
+    refreshedAt: marker.refreshedAt,
+    ...(marker.logMarks ? { logMarks: marker.logMarks } : {}),
+  };
   writeMarker(rest, dir);
   const scores = scoresDir();
   if (!insideRepo(scores) && !inside(scores, dir)) fs.rmSync(path.join(scores, 'change-baseline.json'), { force: true });
@@ -565,7 +603,7 @@ export function initWorkspace(scenario: string): { code: number; message: string
   installApp(dir); // the app facts, the runner and the web spec rules (no app source)
   ensurePapercuts(dir); // the team's papercut log, header only
   const at = nowIso();
-  writeMarker({ project: PROJECT, scenario, createdAt: at, refreshedAt: at }, dir);
+  writeMarker({ project: PROJECT, scenario, createdAt: at, refreshedAt: at, logMarks: currentLogMarks(dir) }, dir);
   return { code: 0, message: `workspace created at ${dir} (scenario ${scenario})`, path: dir, scenario };
 }
 
@@ -650,7 +688,7 @@ export function refreshWorkspace(scenario?: string): { code: number; message: st
 
     // a refresh never re-applies or reverts the change; it only clears the marker
     const appliedChange = marker.change;
-    const updated: Marker = { project: marker.project, scenario: name, createdAt: marker.createdAt, refreshedAt: nowIso() };
+    const updated: Marker = { project: marker.project, scenario: name, createdAt: marker.createdAt, refreshedAt: nowIso(), logMarks: currentLogMarks(dir) };
     writeMarker(updated, dir);
     if (appliedChange) notes.push('the applied change was reset (the app was not touched: use change-revert first next time)');
     return { code: 0, message: `refreshed ${dir} from scenario ${name}`, notes, scenario: name };
@@ -936,11 +974,12 @@ export type RoundReport = {
   scenario: string;
   workspace: string;
   score: { id: string; score: number; verdict: string; at: string; checks: ReportCheck[] } | null;
-  round: { since: string };
+  round: { since: string; logFilter: 'marks' | 'date'; logMarks: LogMarks | null };
   totals: { durationMs: number; usd: number; wallMs: number | null; from: string | null; to: string | null };
   review: { file: string | null; verdicts: Record<string, string> };
   roles: ReportRole[];
   papercuts: { since: string; total: number; counts: Record<string, number>; byRole: Record<string, string[]>; lines: string[] };
+  tools: Record<string, { counts: Record<string, number>; skills: string[] }>;
   denialLog: { exists: boolean; dated: boolean; lines: string[]; note: string | null };
   denials: string[];
   missing: string[];
@@ -980,45 +1019,72 @@ function readReview(dir: string): { file: string | null; verdicts: Record<string
   } catch {
     return { file: null, verdicts };
   }
-  const summary = lines.findIndex((l) => /^##\s+Summary\s*$/i.test(l.trim()));
-  if (summary < 0) return { file: rel(dir, file), verdicts };
-  let headerAt = -1;
-  for (let i = summary + 1; i < lines.length; i++) {
-    if (/^##\s+/.test(lines[i].trim())) break;
-    if (lines[i].trim().startsWith('|')) {
-      headerAt = i;
-      break;
+  // The table wins when both layouts exist; with no table the layout the lead
+  // writes now is read: `## Watcher: <what was reviewed>: accepted`.
+  const tableVerdicts = (): Record<string, string> | null => {
+    const summary = lines.findIndex((l) => /^##\s+Summary\s*$/i.test(l.trim()));
+    if (summary < 0) return null;
+    let headerAt = -1;
+    for (let i = summary + 1; i < lines.length; i++) {
+      if (/^##\s+/.test(lines[i].trim())) break;
+      if (lines[i].trim().startsWith('|')) {
+        headerAt = i;
+        break;
+      }
     }
+    if (headerAt < 0) return null;
+    const cellsOf = (line: string) =>
+      line
+        .trim()
+        .replace(/^\|/, '')
+        .replace(/\|$/, '')
+        .split('|')
+        .map((c) => c.trim());
+    const header = cellsOf(lines[headerAt]).map((c) => c.toLowerCase());
+    const hi = header.indexOf('handoff');
+    const vi = header.indexOf('verdict');
+    if (hi < 0 || vi < 0) return null;
+    const rows: { handoff: string; verdict: string }[] = [];
+    for (let i = headerAt + 1; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line.startsWith('|')) break;
+      const cells = cellsOf(line);
+      if (cells.every((c) => /^:?-{3,}:?$/.test(c))) continue;
+      const handoff = cells[hi] ?? '';
+      const verdict = cells[vi] ?? '';
+      if (handoff) rows.push({ handoff, verdict });
+    }
+    const parsed: Record<string, string> = {};
+    for (const [role, re] of REVIEW_ROLES) {
+      const matched = rows.filter((r) => re.test(r.handoff));
+      if (!matched.length) continue;
+      parsed[role] = matched
+        .map((r) => (matched.length > 1 ? `${r.verdict || '?'} (${r.handoff})` : r.verdict || '?'))
+        .join('; ');
+    }
+    return parsed;
+  };
+  const fromTable = tableVerdicts();
+  if (fromTable) return { file: rel(dir, file), verdicts: fromTable };
+
+  const HEADING_ROLES: [string, RegExp][] = [
+    ['watcher', /^watcher\b/i],
+    ['analyst', /^analyst\b/i],
+    ['automation-engineer', /^automation(?:[-\s]+engineer)?\b/i],
+    ['runner', /^runner\b/i],
+  ];
+  const headingVerdicts: Record<string, string[]> = {};
+  for (const line of lines) {
+    const m = /^##\s+(.+?)\s*$/.exec(line.trim());
+    if (!m) continue;
+    const heading = m[1].trim();
+    const v = /\b(accepted|rejected)\s*$/i.exec(heading);
+    if (!v) continue;
+    const role = HEADING_ROLES.find(([, re]) => re.test(heading))?.[0];
+    if (!role) continue;
+    (headingVerdicts[role] ??= []).push(v[1].toLowerCase());
   }
-  if (headerAt < 0) return { file: rel(dir, file), verdicts };
-  const cellsOf = (line: string) =>
-    line
-      .trim()
-      .replace(/^\|/, '')
-      .replace(/\|$/, '')
-      .split('|')
-      .map((c) => c.trim());
-  const header = cellsOf(lines[headerAt]).map((c) => c.toLowerCase());
-  const hi = header.indexOf('handoff');
-  const vi = header.indexOf('verdict');
-  if (hi < 0 || vi < 0) return { file: rel(dir, file), verdicts };
-  const rows: { handoff: string; verdict: string }[] = [];
-  for (let i = headerAt + 1; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line.startsWith('|')) break;
-    const cells = cellsOf(line);
-    if (cells.every((c) => /^:?-{3,}:?$/.test(c))) continue;
-    const handoff = cells[hi] ?? '';
-    const verdict = cells[vi] ?? '';
-    if (handoff) rows.push({ handoff, verdict });
-  }
-  for (const [role, re] of REVIEW_ROLES) {
-    const matched = rows.filter((r) => re.test(r.handoff));
-    if (!matched.length) continue;
-    verdicts[role] = matched
-      .map((r) => (matched.length > 1 ? `${r.verdict || '?'} (${r.handoff})` : r.verdict || '?'))
-      .join('; ');
-  }
+  for (const [role, list] of Object.entries(headingVerdicts)) verdicts[role] = list.join('; ');
   return { file: rel(dir, file), verdicts };
 }
 
@@ -1217,25 +1283,47 @@ function deniedLinesOf(dir: string, id: string): string[] {
 }
 
 // docs/qa-team/denials.log: one tab-separated record per refused call, its first
-// cell a date (date, role, task, tool, input). Dated lines are filtered to the
-// round; lines without a date fall back to the last 20, and the report says so.
-function readDenialLog(dir: string, since: string): { exists: boolean; dated: boolean; lines: string[]; note: string | null } {
-  let text: string;
-  try {
-    text = fs.readFileSync(path.join(dir, 'docs', 'qa-team', 'denials.log'), 'utf8');
-  } catch {
-    return { exists: false, dated: false, lines: [], note: null };
-  }
-  const all = text.split('\n').map((l) => l.trimEnd()).filter((l) => l.trim() !== '');
+// cell a date (date, role, task, tool, input). With a mark only the lines after
+// it count; an older workspace falls back to the date filter. Lines without a
+// date fall back to the last 20, and the report says so.
+function readDenialLog(dir: string, since: string, mark: number | null): { exists: boolean; dated: boolean; lines: string[]; note: string | null } {
+  const all = logLinesOf(dir, DENIALS_LOG);
+  if (all === null) return { exists: false, dated: false, lines: [], note: null };
   if (!all.length) return { exists: true, dated: false, lines: [], note: null };
   const dateRe = /^(\d{4}-\d{2}-\d{2})\t/;
   const dated = all.length > 0 && all.every((l) => dateRe.test(l));
+  if (mark !== null) return { exists: true, dated, lines: all.slice(mark), note: null };
   if (dated) {
     const sinceDate = since.slice(0, 10);
     const lines = all.filter((l) => (dateRe.exec(l) as RegExpExecArray)[1] >= sinceDate);
     return { exists: true, dated: true, lines, note: null };
   }
   return { exists: true, dated: false, lines: all.slice(-20), note: 'the lines do not all carry a date: the last 20 lines are shown' };
+}
+
+type ToolLogLine = { date: string; role: string; task: string; seq: string; tool: string; summary: string };
+
+const parseToolLine = (line: string): ToolLogLine | null => {
+  const cells = line.split('\t');
+  if (cells.length < 6) return null;
+  const [date, role, task, seq, tool, ...rest] = cells;
+  return { date, role, task, seq, tool, summary: rest.join('\t') };
+};
+
+// docs/qa-team/tools.log: date, role, task, sequence, tool, short input. With a
+// mark only the lines after it count; an older workspace falls back to the date
+// in the first cell. A missing file means the run had no trace at all.
+function readToolLog(dir: string, since: string, mark: number | null): { exists: boolean; lines: string[]; note: string | null } {
+  const all = logLinesOf(dir, TOOLS_LOG);
+  if (all === null) return { exists: false, lines: [], note: null };
+  if (!all.length) return { exists: true, lines: [], note: null };
+  if (mark !== null) return { exists: true, lines: all.slice(mark), note: null };
+  const dateRe = /^(\d{4}-\d{2}-\d{2})\t/;
+  if (all.every((l) => dateRe.test(l))) {
+    const sinceDate = since.slice(0, 10);
+    return { exists: true, lines: all.filter((l) => (dateRe.exec(l) as RegExpExecArray)[1] >= sinceDate), note: null };
+  }
+  return { exists: true, lines: all.slice(-20), note: 'the tool lines do not all carry a date: the last 20 lines are shown' };
 }
 
 // The round is every run since the last refresh (refresh resets the briefs);
@@ -1262,6 +1350,9 @@ export function buildRoundReport(dir = workspacePath()): {
   const runs = readRuns(dir);
   const review = readReview(dir);
   const since = marker.refreshedAt || marker.createdAt;
+  // the log line marks of this round; an older workspace has none and falls
+  // back to the date filter in every log
+  const marks = validLogMarks(marker.logMarks) ? marker.logMarks : null;
   const roundRuns = runs.filter((r) => inRound(r, since)); // newest first
   const roleRuns = new Map<string, RunSummary[]>(ROLES.map((role) => [role, roundRuns.filter((r) => r.role === role).reverse()]));
 
@@ -1336,21 +1427,30 @@ export function buildRoundReport(dir = workspacePath()): {
     });
   }
 
-  const papercutItems = readPapercuts(dir, since);
+  const papercutItems = readPapercuts(dir, since, marks ? marks.papercuts : null);
   const papercutCounts: Record<string, number> = {};
   const papercutByRole: Record<string, string[]> = {};
   for (const p of papercutItems) {
     papercutCounts[p.role] = (papercutCounts[p.role] ?? 0) + 1;
     (papercutByRole[p.role] ??= []).push(p.line);
   }
-  const denialLog = readDenialLog(dir, since);
+  const denialLog = readDenialLog(dir, since, marks ? marks.denials : null);
+  const toolLog = readToolLog(dir, since, marks ? marks.tools : null);
+  const tools: RoundReport['tools'] = {};
+  for (const line of toolLog.lines) {
+    const call = parseToolLine(line);
+    if (!call) continue;
+    const entry = (tools[call.role] ??= { counts: {}, skills: [] });
+    entry.counts[call.tool] = (entry.counts[call.tool] ?? 0) + 1;
+    if (call.tool === 'Skill') entry.skills.push(call.summary);
+  }
 
   const report: RoundReport = {
     generatedAt,
     scenario: marker.scenario,
     workspace: dir,
     score,
-    round: { since },
+    round: { since, logFilter: marks ? 'marks' : 'date', logMarks: marks },
     totals: { durationMs, usd, wallMs, from, to },
     review,
     roles,
@@ -1361,6 +1461,7 @@ export function buildRoundReport(dir = workspacePath()): {
       byRole: papercutByRole,
       lines: papercutItems.map((p) => p.line),
     },
+    tools,
     denialLog,
     denials: denialLog.lines,
     missing: [...new Set(missingAll)],
@@ -1372,6 +1473,11 @@ export function buildRoundReport(dir = workspacePath()): {
   L.push(`- workspace: ${dir}`);
   L.push(`- generated: ${generatedAt}`);
   L.push(`- round: the runs since the last refresh (${since})`);
+  L.push(
+    marks
+      ? `- logs: only the lines after the last refresh (papercuts ${marks.papercuts}, denials ${marks.denials}, tools ${marks.tools})`
+      : '- logs: the marker has no log marks (older workspace), so the date filter is used',
+  );
   L.push('');
   L.push('## Score', '');
   if (score) {
@@ -1456,6 +1562,27 @@ export function buildRoundReport(dir = workspacePath()): {
       L.push('');
     }
   }
+
+  L.push('## Tool calls', '');
+  L.push('From `docs/qa-team/tools.log`.', '');
+  if (!toolLog.exists) L.push('no trace', '');
+  else if (!Object.keys(tools).length) L.push('no tool calls this round', '');
+  else {
+    const order = [
+      ...ROLES.filter((role) => tools[role]),
+      ...Object.keys(tools).filter((role) => !ROLES.includes(role)).sort(),
+    ];
+    for (const role of order) {
+      const entry = tools[role];
+      L.push(`### ${role}`, '');
+      const counts = Object.entries(entry.counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      for (const [name, count] of counts) L.push(`- ${name}: ${count}`);
+      L.push('');
+      L.push(`Skill calls (in order): ${entry.skills.length ? entry.skills.join(', ') : 'none'}`);
+      L.push('');
+    }
+  }
+  if (toolLog.note) L.push(toolLog.note, '');
 
   L.push('## Papercuts', '');
   if (!papercutItems.length) L.push('no papercuts this round', '');
@@ -1724,6 +1851,7 @@ export function runRole(role: string, opts: RunRoleOptions = {}): { code: number
   const env = {
     ...process.env,
     QA_AUTH: auth,
+    QA_TRACE: '1', // workspace role runs record their tool calls in docs/qa-team/tools.log
     ...(locked ? { QA_API_LOCK: '1' } : {}),
     ...(process.env.TEAM_CONFIG ? { TEAM_CONFIG: process.env.TEAM_CONFIG } : {}),
   };

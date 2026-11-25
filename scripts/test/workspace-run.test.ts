@@ -24,6 +24,7 @@ function makeStub(denials?: unknown[]): { dir: string; envLog: string; argLog: s
   const argLog = path.join(dir, 'argv.log');
   const resultFile = path.join(dir, 'result.json');
   const result: Record<string, unknown> = {
+    type: 'result',
     result: 'ok',
     usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 5, cache_creation_input_tokens: 2 },
     duration_ms: 1200,
@@ -31,7 +32,13 @@ function makeStub(denials?: unknown[]): { dir: string; envLog: string; argLog: s
     total_cost_usd: 0.05,
   };
   if (denials !== undefined) result.permission_denials = denials;
-  fs.writeFileSync(resultFile, JSON.stringify(result) + '\n');
+  const stream = [
+    { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'node scripts/lead-check.ts 2>&1 | head' } }] } },
+    result,
+  ]
+    .map((e) => JSON.stringify(e))
+    .join('\n') + '\n';
+  fs.writeFileSync(resultFile, stream);
   const script = `#!/usr/bin/env bash
 printf 'auth=%s lock=%s key=%s\\n' "\${QA_AUTH:-none}" "\${QA_API_LOCK:-0}" "\${ANTHROPIC_API_KEY:+present}" >> '${envLog}'
 printf '%s\\n' "$*" >> '${argLog}'
@@ -112,6 +119,16 @@ test('a subscription run with the fake claude: done, the record and the log, the
   assert.match(log, /cost logged:/);
   // the prompt is the bench prompt, the brief is named
   assert.match(fs.readFileSync(stub.argLog, 'utf8'), /Work your brief: docs\/qa-team\/lead\/tasks\/2026-03-16-bench-watcher\.md/);
+  // a workspace run is traced: the stream format and the tool row
+  assert.match(fs.readFileSync(stub.argLog, 'utf8'), /--output-format stream-json --verbose/);
+  const toolRows = fs.readFileSync(path.join(dir, 'docs', 'qa-team', 'tools.log'), 'utf8').trim().split('\n');
+  assert.equal(toolRows.length, 1);
+  const toolCells = toolRows[0].split('\t');
+  assert.equal(toolCells.length, 6);
+  assert.equal(toolCells[1], 'watcher');
+  assert.equal(toolCells[3], '1');
+  assert.equal(toolCells[4], 'Bash');
+  assert.equal(toolCells[5], 'node scripts/lead-check.ts 2>&1 | head');
   // no key reached any call of the subscription run
   assert.ok(!fs.readFileSync(stub.envLog, 'utf8').includes('key=present'));
 

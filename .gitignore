@@ -2,6 +2,7 @@ results/
 docs/qa-team/run.lock
 docs/qa-team/cost.tsv
 docs/qa-team/denials.log
+docs/qa-team/tools.log
 docs/qa-team/watch/*
 !docs/qa-team/watch/.gitkeep
 docs/qa-team/runs/*-nightly.md

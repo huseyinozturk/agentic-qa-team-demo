@@ -316,6 +316,112 @@ test('refusals: no workspace, a scores folder inside the workspace or the reposi
   assert.ok(!fs.existsSync(path.join(w, '.scores')));
 });
 
+test('the tool calls of the round: counts per tool and the ordered Skill calls from tools.log', () => {
+  const { w, env } = freshWorkspace();
+  write(
+    w,
+    'docs/qa-team/tools.log',
+    [
+      '2026-11-25\twatcher\tt-1\t1\tRead\tdocs/qa-team/watch/2026-03-16.md',
+      '2026-11-25\twatcher\tt-1\t2\tSkill\ttest-environment',
+      '2026-11-25\twatcher\tt-1\t3\tSkill\tclassify-failures',
+      '2026-11-25\tanalyst\tt-2\t1\tRead\tdocs/cases/auth.md',
+      '2026-11-25\tanalyst\tt-2\t2\tBash\tnode -e 1',
+      'not a tool line',
+    ].join('\n') + '\n',
+  );
+
+  const r = ws(['report'], env);
+  assert.equal(r.status, 0, out(r));
+  const file = reportPath(r.stdout);
+  const md = fs.readFileSync(file, 'utf8');
+  assert.match(md, /^## Tool calls$/m);
+  assert.match(md, /### watcher[\s\S]*- Skill: 2[\s\S]*- Read: 1/);
+  assert.match(md, /### watcher[\s\S]*Skill calls \(in order\): test-environment, classify-failures/);
+  assert.match(md, /### analyst[\s\S]*- Read: 1[\s\S]*- Bash: 1/);
+  assert.doesNotMatch(md, /not a tool line/, 'an unreadable line is skipped');
+  const json = JSON.parse(fs.readFileSync(file.replace(/\.md$/, '.json'), 'utf8'));
+  assert.deepEqual(json.tools, {
+    watcher: { counts: { Read: 1, Skill: 2 }, skills: ['test-environment', 'classify-failures'] },
+    analyst: { counts: { Read: 1, Bash: 1 }, skills: [] },
+  });
+});
+
+test('the lead heading layout is read without a Summary table, and the table wins when both exist', () => {
+  const { w, env } = freshWorkspace();
+  const review = path.join(w, 'docs', 'qa-team', 'lead', 'reviews', `${DATE}-review.md`);
+  const headings = [
+    '# Review',
+    '',
+    '## Watcher: docs/qa-team/watch/2026-03-16.md: accepted',
+    '',
+    '## Analyst: docs/cases/ and docs/cases/clarifications.md: rejected',
+    '',
+    '## Automation engineer: e2e/web: accepted',
+    '',
+    '## Runner: results: rejected',
+    '',
+  ];
+  write(w, `docs/qa-team/lead/reviews/${DATE}-review.md`, headings.join('\n'));
+
+  const r = ws(['report'], env);
+  assert.equal(r.status, 0, out(r));
+  const file = reportPath(r.stdout);
+  const md = fs.readFileSync(file, 'utf8');
+  assert.match(md, /### watcher[\s\S]*Lead verdict: accepted/);
+  assert.match(md, /### analyst[\s\S]*Lead verdict: rejected/);
+  assert.match(md, /### automation-engineer[\s\S]*Lead verdict: accepted/);
+  assert.match(md, /### runner[\s\S]*Lead verdict: rejected/);
+  const json = JSON.parse(fs.readFileSync(file.replace(/\.md$/, '.json'), 'utf8'));
+  assert.deepEqual(json.review.verdicts, {
+    watcher: 'accepted',
+    analyst: 'rejected',
+    'automation-engineer': 'accepted',
+    runner: 'rejected',
+  });
+
+  // both layouts: the Summary table must decide, even where a heading disagrees
+  write(
+    w,
+    `docs/qa-team/lead/reviews/${DATE}-review.md`,
+    [
+      '# Review',
+      '',
+      '## Summary',
+      '',
+      '| Handoff | Verdict |',
+      '| --- | --- |',
+      '| Watcher report | accepted |',
+      '| Analyst cases | rejected |',
+      '| Automation engineer | accepted |',
+      '| Runner | accepted |',
+      '',
+      '## Watcher: docs/qa-team/watch/2026-03-16.md: rejected',
+      '## Runner: results: rejected',
+      '',
+    ].join('\n'),
+  );
+  const both = ws(['report'], env);
+  assert.equal(both.status, 0, out(both));
+  const bothFile = reportPath(both.stdout);
+  const bothMd = fs.readFileSync(bothFile, 'utf8');
+  assert.match(bothMd, /### watcher[\s\S]*Lead verdict: accepted/);
+  assert.match(bothMd, /### runner[\s\S]*Lead verdict: accepted/);
+  const bothJson = JSON.parse(fs.readFileSync(bothFile.replace(/\.md$/, '.json'), 'utf8'));
+  assert.equal(bothJson.review.verdicts.watcher, 'accepted');
+  assert.equal(bothJson.review.verdicts.runner, 'accepted');
+  assert.ok(fs.existsSync(review));
+});
+
+test('a workspace without tools.log says no trace in the tool-call section', () => {
+  const { w, env } = freshWorkspace();
+  const r = ws(['report'], env);
+  assert.equal(r.status, 0, out(r));
+  const md = fs.readFileSync(reportPath(r.stdout), 'utf8');
+  assert.match(md, /^## Tool calls$/m);
+  assert.match(md, /## Tool calls\s+From `docs\/qa-team\/tools\.log`\.\s+no trace/);
+});
+
 test('the round: runs before the last refresh are left out, step runs count, a role with two runs lists both', () => {
   const { w, env } = freshWorkspace(); // the refresh is at 09:00
   const rec = (id: string, role: string, startedAt: string, durationMs: number, usd: number, step?: string) =>

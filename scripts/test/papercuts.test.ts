@@ -110,7 +110,9 @@ test('the report lists the round papercuts per role with counts, and the dated d
   // the round starts at the refresh; the fixture runs and lines are 2026-11-25
   const markerFile = path.join(w, '.workspace.json');
   const marker = JSON.parse(fs.readFileSync(markerFile, 'utf8'));
-  fs.writeFileSync(markerFile, JSON.stringify({ ...marker, refreshedAt: '2026-11-25T09:00:00.000Z' }, null, 2) + '\n');
+  // an older workspace has no log marks: the report falls back to the date filter
+  const { logMarks: _marks, ...oldMarker } = marker;
+  fs.writeFileSync(markerFile, JSON.stringify({ ...oldMarker, refreshedAt: '2026-11-25T09:00:00.000Z' }, null, 2) + '\n');
 
   const file = path.join(w, PAPERCUTS);
   const kept = fs.readFileSync(file, 'utf8');
@@ -179,8 +181,57 @@ test('the report handles a missing papercut log and denial log without crashing'
   assert.deepEqual(json.denials, []);
 });
 
+test('refresh records the log marks and the report shows only the lines after them, whatever their dates', () => {
+  const w = freshWorkspace();
+  // lines written after the refresh, deliberately dated before the round: a date
+  // filter would drop them, the line marks must not
+  fs.appendFileSync(path.join(w, PAPERCUTS), '- 2000-01-01 | watcher | written after the refresh | nothing\n');
+  write(w, 'docs/qa-team/denials.log', '2000-01-01\twatcher\tt-1\tBash\tcat old.txt\n');
+  write(w, 'docs/qa-team/tools.log', '2000-01-01\twatcher\tt-1\t1\tBash\tcat old.txt\n');
+
+  const first = ws(['report'], w);
+  assert.equal(first.status, 0, out(first));
+  const firstPath = reportPath(first.stdout);
+  const firstMd = fs.readFileSync(firstPath, 'utf8');
+  const firstJson = JSON.parse(fs.readFileSync(firstPath.replace(/\.md$/, '.json'), 'utf8'));
+  assert.equal(firstJson.round.logFilter, 'marks');
+  assert.equal(firstJson.papercuts.total, 1);
+  assert.match(firstMd, /written after the refresh/);
+  assert.deepEqual(firstJson.denials, ['2000-01-01\twatcher\tt-1\tBash\tcat old.txt']);
+  assert.deepEqual(firstJson.tools, { watcher: { counts: { Bash: 1 }, skills: [] } });
+
+  // refresh records the current lines as the round's starting point
+  const refresh = ws(['refresh'], w);
+  assert.equal(refresh.status, 0, out(refresh));
+  const marker = JSON.parse(fs.readFileSync(path.join(w, '.workspace.json'), 'utf8'));
+  assert.deepEqual(marker.logMarks, { papercuts: 2, denials: 1, tools: 1 });
+
+  fs.appendFileSync(path.join(w, PAPERCUTS), '- 2000-01-02 | analyst | written after the second refresh | nothing\n');
+  write(w, 'docs/qa-team/denials.log', '2000-01-01\twatcher\tt-1\tBash\tcat old.txt\n2000-01-02\tanalyst\tt-2\tRead\tdocs\/x.md\n');
+  write(w, 'docs/qa-team/tools.log', '2000-01-01\twatcher\tt-1\t1\tBash\tcat old.txt\n2000-01-02\tanalyst\tt-2\t1\tSkill\tweb-testing\n');
+
+  const second = ws(['report'], w);
+  assert.equal(second.status, 0, out(second));
+  const secondPath = reportPath(second.stdout);
+  const secondMd = fs.readFileSync(secondPath, 'utf8');
+  const secondJson = JSON.parse(fs.readFileSync(secondPath.replace(/\.md$/, '.json'), 'utf8'));
+  assert.equal(secondJson.papercuts.total, 1);
+  assert.match(secondMd, /written after the second refresh/);
+  assert.doesNotMatch(secondMd, /written after the refresh/);
+  assert.deepEqual(secondJson.denials, ['2000-01-02\tanalyst\tt-2\tRead\tdocs/x.md']);
+  assert.doesNotMatch(secondMd, /cat old\.txt/);
+  assert.deepEqual(secondJson.tools, { analyst: { counts: { Skill: 1 }, skills: ['web-testing'] } });
+  assert.match(secondMd, /### analyst[\s\S]*- Skill: 1/);
+  assert.match(secondMd, /Skill calls \(in order\): web-testing/);
+});
+
 test('an undated denial log falls back to the last 20 lines and the report says so', () => {
   const w = freshWorkspace();
+  // an older workspace without marks uses the undated fallback, not line marks
+  const markerFile = path.join(w, '.workspace.json');
+  const marker = JSON.parse(fs.readFileSync(markerFile, 'utf8'));
+  const { logMarks: _marks, ...oldMarker } = marker;
+  fs.writeFileSync(markerFile, JSON.stringify(oldMarker, null, 2) + '\n');
   const lines = Array.from({ length: 25 }, (_, i) => `legacy denial ${i + 1}`);
   write(w, 'docs/qa-team/denials.log', lines.join('\n') + '\n');
 

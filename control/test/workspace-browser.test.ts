@@ -28,7 +28,7 @@ fs.writeFileSync(
   `#!/usr/bin/env bash
 if [ "$1" = "auth" ]; then printf '{"loggedIn":true,"authMethod":"claude.ai"}\\n'; exit 0; fi
 sleep 1
-printf '{"result":"ok","usage":{"input_tokens":100,"output_tokens":10},"duration_ms":1000,"num_turns":2,"total_cost_usd":0.05,"permission_denials":[{"tool_name":"Bash","tool_input":{"command":"node scripts/lead-check.ts 2>&1 | head"}},{"tool_name":"Bash","tool_input":{"command":"cd app && npm test"}}]}\\n'
+printf '{"type":"result","result":"ok","usage":{"input_tokens":100,"output_tokens":10},"duration_ms":1000,"num_turns":2,"total_cost_usd":0.05,"permission_denials":[{"tool_name":"Bash","tool_input":{"command":"node scripts/lead-check.ts 2>&1 | head"}},{"tool_name":"Bash","tool_input":{"command":"cd app && npm test"}}]}\\n'
 `,
   { mode: 0o755 },
 );

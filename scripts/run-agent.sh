@@ -9,12 +9,23 @@
 # local settings (so the owner's own skills stay out; the workspace's team skills in
 # .claude/skills load), MCP only from the project config, no session persistence.
 # The cost row goes to docs/qa-team/cost.tsv (override with COST_TSV; tests use it).
+# QA_TRACE=1 is opt-in: the call streams its events instead of one json result, and
+# every tool call is appended to docs/qa-team/tools.log (one tab-separated line).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 role=${1:?role (qa-lead|watcher|analyst|automation-engineer|runner)}
 task=${2:?task id}
 prompt=${3:?prompt}
+
+# the output format: json stays the default (an owner gate pins it); the stream is
+# used only when QA_TRACE=1, so a normal call and its arguments are unchanged
+TRACE="${QA_TRACE:-0}"
+if [ "$TRACE" = "1" ]; then
+  OUTPUT_FLAGS=(--output-format stream-json --verbose)
+else
+  OUTPUT_FLAGS=(--output-format json)
+fi
 
 # ---------------------------------------------------------------- the auth mode (opt-in, never automatic)
 
@@ -72,7 +83,7 @@ if [ "$AUTH" = "api" ]; then
     --no-session-persistence \
     --model "$model" \
     --max-budget-usd "$budget" \
-    --output-format json \
+    "${OUTPUT_FLAGS[@]}" \
     "$prompt") || { echo "run-agent: claude exited non-zero"; exit 1; }
 else
   # USER and LOGNAME are not secrets; on macOS the login lives in the keychain and
@@ -85,14 +96,42 @@ else
     --no-session-persistence \
     --model "$model" \
     --max-budget-usd "$budget" \
-    --output-format json \
+    "${OUTPUT_FLAGS[@]}" \
     "$prompt") || { echo "run-agent: claude exited non-zero"; exit 1; }
 fi
 
-printf '%s' "$out" | ROLE="$role" MODEL="$model" TASK="$task" AUTH="$AUTH" COST_TSV="${COST_TSV:-docs/qa-team/cost.tsv}" node -e '
+printf '%s' "$out" | ROLE="$role" MODEL="$model" TASK="$task" AUTH="$AUTH" TRACE="$TRACE" COST_TSV="${COST_TSV:-docs/qa-team/cost.tsv}" node -e '
   const fs = require("fs");
   const path = require("path");
-  const r = JSON.parse(fs.readFileSync(0, "utf8"));
+  const raw = fs.readFileSync(0, "utf8");
+  // trace mode: one json event per line; a line that does not parse is skipped.
+  // The last result event carries the same fields the single json result has.
+  const toolCalls = [];
+  let r;
+  if (process.env.TRACE === "1") {
+    const events = [];
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const e = JSON.parse(line);
+        if (e && typeof e === "object") events.push(e);
+      } catch { /* an unparsable line is skipped */ }
+    }
+    r = [...events].reverse().find((e) => e.type === "result");
+    if (!r) {
+      // the same failure a broken json result gives: no cost row, exit non-zero
+      console.error("run-agent: the stream has no result event");
+      process.exit(1);
+    }
+    for (const e of events) {
+      if (e.type !== "assistant" || !e.message || !Array.isArray(e.message.content)) continue;
+      for (const item of e.message.content) {
+        if (item && item.type === "tool_use" && typeof item.name === "string") toolCalls.push(item);
+      }
+    }
+  } else {
+    r = JSON.parse(raw);
+  }
   const u = r.usage || {};
   const file = process.env.COST_TSV;
   // the 8 original columns in their original order, then the 5 new ones
@@ -144,6 +183,19 @@ printf '%s' "$out" | ROLE="$role" MODEL="$model" TASK="$task" AUTH="$AUTH" COST_
     }
     return out;
   };
+  // the short, redacted input of a tool call: the command for Bash, the path for
+  // Read/Write/Edit, the name for Skill, the json input otherwise
+  const summarize = (tool, input) => {
+    let text;
+    if (tool === "Bash" && input && typeof input === "object" && typeof input.command === "string") text = input.command;
+    else if ((tool === "Read" || tool === "Write" || tool === "Edit") && input && typeof input === "object" && typeof input.file_path === "string") text = input.file_path;
+    else if (tool === "Skill" && input && typeof input === "object" && typeof (input.skill ?? input.name) === "string") text = input.skill ?? input.name;
+    else {
+      try { text = JSON.stringify(input ?? ""); }
+      catch { text = String(input ?? ""); }
+    }
+    return redact(text).replace(/\s+/g, " ").trim().slice(0, 200);
+  };
   const denials = Array.isArray(r.permission_denials) ? r.permission_denials : [];
   if (denials.length) {
     const denialFile = path.join(path.dirname(file), "denials.log");
@@ -158,6 +210,21 @@ printf '%s' "$out" | ROLE="$role" MODEL="$model" TASK="$task" AUTH="$AUTH" COST_
       console.log(`run-agent: denied ${tool}: ${safe}`);
       fs.appendFileSync(denialFile, [row[0], process.env.ROLE, process.env.TASK, tool, safe].join("\t") + "\n");
     }
+  }
+  // ---------------------------------------------------------- the tool calls
+  // one tab-separated line per tool_use, in call order, next to cost.tsv:
+  // date, role, task, sequence, tool, short input. Tools.log exists only when
+  // the run made a tool call (trace mode records the whole stream).
+  if (toolCalls.length) {
+    const toolFile = path.join(path.dirname(file), "tools.log");
+    const rows = [];
+    toolCalls.forEach((call, i) => {
+      const tool = String(call.name).replace(/\s+/g, " ").trim();
+      const summary = summarize(tool, call.input);
+      rows.push([row[0], process.env.ROLE, process.env.TASK, String(i + 1), tool, summary].join("\t"));
+      if (tool === "Skill") console.log(`run-agent: skill ${summary}`);
+    });
+    fs.appendFileSync(toolFile, rows.join("\n") + "\n");
   }
 
   console.log(String(r.result ?? "").slice(0, 600));
