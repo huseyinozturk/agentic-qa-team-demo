@@ -178,10 +178,27 @@ export function installStepBriefs(dir: string, fromDir = dir): string[] {
 // This is workspace only: an arena has no runner by gate 7C-1.
 const LEAD_SCRIPTS = ['lead-check.ts', 'redact.ts'];
 
+// Team skills: the repository sources live under scripts/bench/skills/<name>/ and
+// are installed as .claude/skills/<name>/ in the workspace. An older copy of a
+// skill is replaced whole on every init and refresh.
+const SKILLS = path.join(ROOT, 'scripts', 'bench', 'skills');
+
+function installSkills(dir: string): void {
+  if (!fs.existsSync(SKILLS)) return;
+  for (const entry of fs.readdirSync(SKILLS, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dest = path.join(dir, '.claude', 'skills', entry.name);
+    fs.rmSync(dest, { recursive: true, force: true });
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.cpSync(path.join(SKILLS, entry.name), dest, { recursive: true });
+  }
+}
+
 // Install into the workspace what a role needs to drive the app, offline: where
 // the app listens, which test ids it has, the runner's source, the Lead's
-// review script and the web spec rules - never the app source, the answer key,
-// the scorer or the registry. `app-facts/` and `runner/` are replaced whole;
+// review script, the web spec rules and the team's skills - never the app
+// source, the answer key, the scorer or the registry. `app-facts/` and
+// `runner/` are replaced whole; each skill folder replaces `.claude/skills/<name>/`;
 // only the five e2e files are overwritten, so the specs and flows a role wrote
 // stay where they are. `init` and `refresh` both call this, and refresh calls
 // it after it replaces `scripts/`, so the Lead's script survives a refresh.
@@ -201,6 +218,7 @@ export function installApp(dir: string): void {
     fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
     fs.copyFileSync(path.join(ROOT, rel), path.join(dir, rel));
   }
+  installSkills(dir);
 }
 
 // ---------------------------------------------------------------- is the app up?
@@ -590,7 +608,7 @@ export function refreshWorkspace(scenario?: string): { code: number; message: st
       );
     }
     installApp(dir);
-    notes.push('replaced app-facts/ and runner/, and overwrote the five e2e builder/web rules (the specs you wrote stay)');
+    notes.push('replaced app-facts/ and runner/, installed the skills, and overwrote the five e2e builder/web rules (the specs you wrote stay)');
 
     // a refresh never re-applies or reverts the change; it only clears the marker
     const appliedChange = marker.change;

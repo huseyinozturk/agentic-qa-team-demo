@@ -531,6 +531,20 @@ the strategy step never need it. The runner uses the same temporary
 `results/runs.jsonl` holds a line with `"mode": "live"`, a refresh keeps it byte
 for byte (and says `live records`).
 
+## Skills
+
+The team's project knowledge lives in skills: `.claude/skills/<name>/SKILL.md`
+in a workspace. The sources are in `scripts/bench/skills/<name>/`; `init` and
+`refresh` copy every source folder into the workspace, replacing an older copy
+whole, the same way they install the Lead's check script. The first two are
+`test-environment` (services and ports, sign-in helpers, integration modes,
+example data, the run lock) and `classify-failures` (how to decide a failing
+case's class from the records). Every role's permission file under
+`docs/qa-team/settings/` denies the fifteen built-in Claude Code skills, so
+only the team's own skills can be used. The rollout, the current
+`--disable-slash-commands` gate and the order of the next skills are in
+[`docs/skills-plan.md`](skills-plan.md).
+
 ## The change loop
 
 A **change** is a legitimate product change the team must notice by itself, not

@@ -8,6 +8,6 @@
       "Bash(node runner/src/cli.ts report:*)", "Bash(node scripts/intake.ts:*)", "Bash(node scripts/lead-check.ts:*)",
       "Bash(node scripts/file-tickets.ts)"
     ],
-    "deny": ["WebFetch", "WebSearch", "Read(./node_modules/**)", "Read(./.env*)", "Read(~/.ssh/**)"]
+    "deny": ["WebFetch", "WebSearch", "Skill(dataviz)", "Skill(update-config)", "Skill(keybindings-help)", "Skill(code-review)", "Skill(simplify)", "Skill(ship-local)", "Skill(steward)", "Skill(fewer-permission-prompts)", "Skill(loop)", "Skill(schedule)", "Skill(claude-api)", "Skill(run)", "Skill(plugin-authoring)", "Skill(init)", "Skill(security-review)", "Read(./node_modules/**)", "Read(./.env*)", "Read(~/.ssh/**)"]
   }
 }
