@@ -345,6 +345,15 @@ section { margin-bottom: var(--space-6); }
 
 .save-row { display: flex; gap: var(--space-3); margin-top: var(--space-5); flex-wrap: wrap; }
 
+/* the round report and the file viewer */
+.output-link { color: var(--focus); }
+#ws-viewer-body pre { max-height: 420px; overflow: auto; white-space: pre-wrap; }
+#ws-viewer-body .md { max-height: 520px; overflow: auto; }
+#ws-viewer-body .md h1, #ws-viewer-body .md h2, #ws-viewer-body .md h3, #ws-viewer-body .md h4 { text-transform: none; letter-spacing: 0; margin: var(--space-3) 0 var(--space-1); }
+#ws-viewer-body .md table { border-collapse: collapse; margin: var(--space-2) 0; font-size: 0.85rem; }
+#ws-viewer-body .md th, #ws-viewer-body .md td { border: 1px solid var(--border); padding: 2px var(--space-2); text-align: left; }
+#ws-viewer-body .md ul { margin: var(--space-1) 0; padding-left: var(--space-5); }
+
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }

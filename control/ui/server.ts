@@ -49,6 +49,8 @@ import {
   STEPS,
   scoreWorkspace,
   listScores,
+  buildRoundReport,
+  readWorkspaceFile,
   listChanges,
   appliedChange,
   applyChange,
@@ -1312,6 +1314,27 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
 
   if (method === 'GET' && route === '/api/workspace/scores') {
     send(res, 200, listScores() as unknown as Json);
+    return;
+  }
+
+  // ---- the round report and a workspace file's text (phase 7E) ----
+  if (method === 'GET' && route === '/api/workspace/report') {
+    const r = buildRoundReport();
+    if (r.code !== 0) {
+      send(res, 400, { error: r.message ?? 'the report could not be built', problems: [] });
+      return;
+    }
+    send(res, 200, { markdown: r.md, report: r.json, path: r.path, jsonPath: r.jsonPath } as unknown as Json);
+    return;
+  }
+  if (method === 'GET' && route === '/api/workspace/file') {
+    const r = readWorkspaceFile(url.searchParams.get('path') ?? '');
+    if (r.code !== 0) {
+      send(res, r.code, { error: r.message ?? 'the file could not be read', problems: [] });
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(r.text ?? '');
     return;
   }
 

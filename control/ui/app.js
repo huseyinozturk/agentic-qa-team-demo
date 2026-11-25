@@ -985,7 +985,20 @@ function wsRoleCard(r) {
   stop.style.display = runningThis ? '' : 'none';
   card.append(el('div', { class: 'scenario-actions' }, save, resetB, run, stop));
   const outputs = el('div', { 'data-testid': `ui-ws-output-${r.role}`, class: 'muted' });
-  outputs.append(r.outputs?.length ? el('div', { text: `outputs: ${r.outputs.join(', ')}` }) : el('div', { text: 'no outputs yet' }));
+  if (r.outputs?.length) {
+    const line = el('div', {}, el('span', { text: 'outputs: ' }));
+    r.outputs.forEach((file, i) => {
+      if (i) line.append(el('span', { text: ', ' }));
+      line.append(el('a', {
+        href: '#',
+        class: 'output-link',
+        'data-testid': `ui-ws-output-link-${r.role}-${i}`,
+        text: file,
+        onclick: (e) => { e.preventDefault(); wsOpenFile(file); },
+      }));
+    });
+    outputs.append(line);
+  } else outputs.append(el('div', { text: 'no outputs yet' }));
   if (runningThis) outputs.append(el('div', { class: 'muted', text: 'running ...' }));
   card.append(outputs);
   const cost = el('div', { 'data-testid': `ui-ws-cost-${r.role}`, class: 'muted' });
@@ -1166,6 +1179,8 @@ function wsScorePanel(scores) {
     for (const c of scores) history.append(el('div', { text: `${c.id}  ${c.score}  ${c.verdict}  ${c.scenario ?? c.workspaceScenario ?? ''}` }));
   }
   wrap.append(history);
+  const round = el('button', { class: 'btn', 'data-testid': 'ui-ws-report-open', text: 'Round report', onclick: () => wsOpenReport() });
+  wrap.append(el('div', { class: 'scenario-actions' }, round));
   return wrap;
 }
 
@@ -1174,6 +1189,132 @@ async function wsScore() {
   try {
     await send('POST', '/api/workspace/score', {});
     await renderWorkspacePanel();
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+// ---------------------------------------------------------------- the viewer and a minimal markdown renderer
+
+function wsViewerPanel() {
+  return el('div', { class: 'scenario-card', 'data-testid': 'ui-ws-viewer', id: 'ui-ws-viewer' },
+    el('h3', {}, 'Viewer'),
+    el('div', { 'data-testid': 'ui-ws-viewer-body', id: 'ws-viewer-body', class: 'muted' },
+      el('div', { text: 'open the round report or an output file' }),
+    ),
+  );
+}
+
+function wsShowViewer(content) {
+  const body = $('ws-viewer-body');
+  if (!body) return;
+  body.textContent = '';
+  body.append(content);
+}
+
+function mdTableRows(lines, start) {
+  const rows = [];
+  let i = start;
+  while (i < lines.length && lines[i].trim().startsWith('|')) {
+    const cells = lines[i].trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+    rows.push(cells);
+    i += 1;
+  }
+  return { rows, next: i };
+}
+
+function renderMarkdown(text) {
+  const root = el('div', { class: 'md' });
+  const lines = String(text).split('\n');
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^```/.test(line.trim())) {
+      const code = [];
+      i += 1;
+      while (i < lines.length && !/^```/.test(lines[i].trim())) {
+        code.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      root.append(el('pre', {}, el('code', { text: code.join('\n') })));
+      continue;
+    }
+    if (!line.trim()) { i += 1; continue; }
+    const h = /^(#{1,4})\s+(.*)$/.exec(line);
+    if (h) {
+      root.append(el(`h${h[1].length}`, { text: h[2] }));
+      i += 1;
+      continue;
+    }
+    if (line.trim().startsWith('|')) {
+      const { rows, next } = mdTableRows(lines, i);
+      i = next;
+      if (rows.length) {
+        const table = el('table');
+        const thead = el('thead');
+        const head = el('tr');
+        for (const c of rows[0]) head.append(el('th', { text: c }));
+        thead.append(head);
+        table.append(thead);
+        const body = el('tbody');
+        for (const row of rows.slice(1)) {
+          if (row.every((c) => /^:?-{3,}:?$/.test(c))) continue;
+          const tr = el('tr');
+          for (const c of row) tr.append(el('td', { text: c }));
+          body.append(tr);
+        }
+        table.append(body);
+        root.append(table);
+      }
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const ul = el('ul');
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        ul.append(el('li', { text: lines[i].replace(/^\s*[-*]\s+/, '') }));
+        i += 1;
+      }
+      root.append(ul);
+      continue;
+    }
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !/^(#{1,4})\s|^\s*\||^\s*[-*]\s|^```/.test(lines[i])) {
+      para.push(lines[i]);
+      i += 1;
+    }
+    if (para.length) root.append(el('p', { text: para.join(' ') }));
+  }
+  return root;
+}
+
+async function wsOpenReport() {
+  clearActionError();
+  try {
+    const r = await get('/api/workspace/report');
+    const view = el('div', { 'data-testid': 'ui-ws-report-view' });
+    view.append(el('div', { class: 'scenario-name', text: 'Round report' }));
+    view.append(renderMarkdown(String(r.markdown ?? '')));
+    wsShowViewer(view);
+  } catch (e) {
+    showActionError(e);
+  }
+}
+
+async function wsOpenFile(file) {
+  clearActionError();
+  try {
+    const res = await fetch(`/api/workspace/file?path=${encodeURIComponent(file)}`);
+    const text = await res.text();
+    if (!res.ok) {
+      let message = `${res.status} from ${file}`;
+      try { message = JSON.parse(text).error ?? message; } catch { /* plain error */ }
+      throw new Error(message);
+    }
+    const view = el('pre', { 'data-testid': 'ui-ws-file-view' });
+    view.append(el('div', { class: 'scenario-name', text: file }));
+    view.append(el('code', { text }));
+    wsShowViewer(view);
   } catch (e) {
     showActionError(e);
   }
@@ -1330,8 +1471,9 @@ async function renderWorkspacePanel() {
   // the change loop (phase 7D-1), before the score panel
   if (ws?.exists && changes) panel.append(wsChangePanel(changes));
 
-  // the score of the workspace (phase 7C-3)
+  // the score of the workspace (phase 7C-3) and the report/file viewer (phase 7E)
   if (ws?.exists) panel.append(wsScorePanel(scores));
+  if (ws?.exists) panel.append(wsViewerPanel());
 
   if (ws?.exists) {
     panel.append(el('h3', {}, 'The five roles'));

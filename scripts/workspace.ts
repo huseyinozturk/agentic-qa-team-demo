@@ -13,6 +13,7 @@
 //   node scripts/workspace.ts app [--json]
 //   node scripts/workspace.ts score [--json]
 //   node scripts/workspace.ts scores [--json]
+//   node scripts/workspace.ts report [--json]
 //   node scripts/workspace.ts changes [--json]
 //   node scripts/workspace.ts change-apply <scenario>
 //   node scripts/workspace.ts change-revert
@@ -860,6 +861,547 @@ export function listScores(): Record<string, any>[] {
   return out.sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')) || String(b.id ?? '').localeCompare(String(a.id ?? '')));
 }
 
+// ---------------------------------------------------------------- the round report (phase 7E)
+
+type ReportCheck = { name: string; got: number; of: number };
+type ReportRole = {
+  role: string;
+  run: RunSummary | null; // the newest run of the role in this round
+  runs: RunSummary[]; // every run of the role in this round (a step run included), oldest first
+  earlier: RunSummary | null; // the newest run before this round, when none is in it
+  outputs: string[];
+  denials: string[];
+  verdict: string | null;
+  summary: Record<string, unknown>;
+  missing: string[];
+};
+export type RoundReport = {
+  generatedAt: string;
+  scenario: string;
+  workspace: string;
+  score: { id: string; score: number; verdict: string; at: string; checks: ReportCheck[] } | null;
+  round: { since: string };
+  totals: { durationMs: number; usd: number; wallMs: number | null; from: string | null; to: string | null };
+  review: { file: string | null; verdicts: Record<string, string> };
+  roles: ReportRole[];
+  missing: string[];
+};
+
+const fmtDuration = (ms: number): string => (ms >= 60_000 ? `${(ms / 60_000).toFixed(1)} min` : `${(ms / 1000).toFixed(1)} s`);
+const fmtUsd = (n: number): string => `$${n.toFixed(2)}`;
+
+// The newest scorecard in scoresDir(); a report JSON and the change baseline
+// share the folder but carry no score, verdict or checks, so they are skipped.
+function newestScorecard(): Record<string, any> | null {
+  for (const card of listScores()) {
+    if (card && typeof card.score === 'number' && typeof card.verdict === 'string' && card.checks && typeof card.checks === 'object') return card;
+  }
+  return null;
+}
+
+// The lead's Review Summary table: one row per handoff, columns Handoff | Verdict.
+const REVIEW_ROLES: [string, RegExp][] = [
+  ['watcher', /watcher/i],
+  ['analyst', /analyst/i],
+  ['automation-engineer', /automation/i],
+  ['runner', /runner/i],
+];
+
+function readReview(dir: string): { file: string | null; verdicts: Record<string, string> } {
+  const relDir = 'docs/qa-team/lead/reviews';
+  const verdicts: Record<string, string> = {};
+  const d = path.join(dir, relDir);
+  if (!fs.existsSync(d)) return { file: null, verdicts };
+  const files = fs.readdirSync(d).filter((n) => n.endsWith('.md')).sort();
+  if (!files.length) return { file: null, verdicts };
+  const file = path.join(d, files[files.length - 1]);
+  let lines: string[];
+  try {
+    lines = fs.readFileSync(file, 'utf8').split('\n');
+  } catch {
+    return { file: null, verdicts };
+  }
+  const summary = lines.findIndex((l) => /^##\s+Summary\s*$/i.test(l.trim()));
+  if (summary < 0) return { file: rel(dir, file), verdicts };
+  let headerAt = -1;
+  for (let i = summary + 1; i < lines.length; i++) {
+    if (/^##\s+/.test(lines[i].trim())) break;
+    if (lines[i].trim().startsWith('|')) {
+      headerAt = i;
+      break;
+    }
+  }
+  if (headerAt < 0) return { file: rel(dir, file), verdicts };
+  const cellsOf = (line: string) =>
+    line
+      .trim()
+      .replace(/^\|/, '')
+      .replace(/\|$/, '')
+      .split('|')
+      .map((c) => c.trim());
+  const header = cellsOf(lines[headerAt]).map((c) => c.toLowerCase());
+  const hi = header.indexOf('handoff');
+  const vi = header.indexOf('verdict');
+  if (hi < 0 || vi < 0) return { file: rel(dir, file), verdicts };
+  const rows: { handoff: string; verdict: string }[] = [];
+  for (let i = headerAt + 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line.startsWith('|')) break;
+    const cells = cellsOf(line);
+    if (cells.every((c) => /^:?-{3,}:?$/.test(c))) continue;
+    const handoff = cells[hi] ?? '';
+    const verdict = cells[vi] ?? '';
+    if (handoff) rows.push({ handoff, verdict });
+  }
+  for (const [role, re] of REVIEW_ROLES) {
+    const matched = rows.filter((r) => re.test(r.handoff));
+    if (!matched.length) continue;
+    verdicts[role] = matched
+      .map((r) => (matched.length > 1 ? `${r.verdict || '?'} (${r.handoff})` : r.verdict || '?'))
+      .join('; ');
+  }
+  return { file: rel(dir, file), verdicts };
+}
+
+// The analyst's cases: per file, the case count and the ready/blocked split.
+function analystSummary(dir: string): { files: { file: string; cases: number; ready: number; blocked: number }[]; clarifications: number | null; missing: string[] } {
+  const missing: string[] = [];
+  const relDir = 'docs/cases';
+  const d = path.join(dir, relDir);
+  const files: { file: string; cases: number; ready: number; blocked: number }[] = [];
+  if (!fs.existsSync(d)) missing.push(relDir);
+  else {
+    for (const name of fs.readdirSync(d).filter((n) => n.endsWith('.md') && n !== 'clarifications.md').sort()) {
+      let text = '';
+      try {
+        text = fs.readFileSync(path.join(d, name), 'utf8');
+      } catch {
+        missing.push(`${relDir}/${name}`);
+        continue;
+      }
+      const lines = text.split('\n');
+      let cases = 0;
+      let ready = 0;
+      let blocked = 0;
+      for (let i = 0; i < lines.length; i++) {
+        if (!/^##\s+\S/.test(lines[i])) continue;
+        cases += 1;
+        for (let j = i + 1; j < lines.length && !/^##\s+\S/.test(lines[j]); j++) {
+          const m = /status:\s*(ready|blocked)\b/i.exec(lines[j]);
+          if (m) {
+            if (m[1].toLowerCase() === 'ready') ready += 1;
+            else blocked += 1;
+            break;
+          }
+        }
+      }
+      files.push({ file: `${relDir}/${name}`, cases, ready, blocked });
+    }
+  }
+  const clar = path.join(d, 'clarifications.md');
+  let clarifications: number | null = null;
+  if (!fs.existsSync(clar)) missing.push(`${relDir}/clarifications.md`);
+  else {
+    try {
+      clarifications = fs.readFileSync(clar, 'utf8').split('\n').filter((l) => /^##\s+\S/.test(l)).length;
+    } catch {
+      missing.push(`${relDir}/clarifications.md`);
+    }
+  }
+  return { files, clarifications, missing };
+}
+
+function automationSummary(dir: string): { specs: string[]; testidRequests: boolean; missing: string[] } {
+  const missing: string[] = [];
+  const specs: string[] = [];
+  const d = path.join(dir, 'e2e', 'web');
+  if (!fs.existsSync(d)) missing.push('e2e/web');
+  else {
+    try {
+      for (const name of fs.readdirSync(d).filter((n) => n.endsWith('.spec.ts')).sort()) specs.push(`e2e/web/${name}`);
+    } catch {
+      missing.push('e2e/web');
+    }
+  }
+  const testidRequests = fs.existsSync(path.join(dir, 'docs', 'qa-team', 'testid-requests.md'));
+  return { specs, testidRequests, missing };
+}
+
+// The batch of a run record: the record's batchId when it has one, else the
+// first part of runId (the timestamp the runner stamps every run of a batch
+// with), else none (then the last record per case decides).
+function batchOfRecord(rec: Record<string, unknown>): string | null {
+  if (typeof rec.batchId === 'string' && rec.batchId.trim()) return rec.batchId.trim();
+  if (typeof rec.runId === 'string' && rec.runId.trim()) {
+    const id = rec.runId.trim();
+    const parts = id.split('_');
+    return parts.length > 1 ? parts[0] : id;
+  }
+  return null;
+}
+
+function runnerSummary(dir: string): {
+  batch: string | null;
+  passed: number;
+  failed: number;
+  total: number;
+  failedCases: string[];
+  classes: Record<string, unknown> | null;
+  missing: string[];
+} {
+  const missing: string[] = [];
+  const file = path.join(dir, 'results', 'runs.jsonl');
+  const records: Record<string, unknown>[] = [];
+  if (!fs.existsSync(file)) missing.push('results/runs.jsonl');
+  else {
+    let bad = false;
+    try {
+      for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const rec = JSON.parse(line) as unknown;
+          if (rec && typeof rec === 'object' && !Array.isArray(rec)) records.push(rec as Record<string, unknown>);
+          else bad = true;
+        } catch {
+          bad = true;
+        }
+      }
+    } catch {
+      bad = true;
+    }
+    if (bad && !records.length) missing.push('results/runs.jsonl');
+    else if (bad) missing.push('results/runs.jsonl (unreadable records skipped)');
+  }
+  const groups = new Map<string, { id: string | null; rows: { rec: Record<string, unknown>; at: number; startedAt: string }[] }>();
+  records.forEach((rec, at) => {
+    const id = batchOfRecord(rec);
+    const key = id ?? '\u0000none';
+    const g = groups.get(key) ?? { id, rows: [] };
+    g.rows.push({ rec, at, startedAt: typeof rec.startedAt === 'string' ? rec.startedAt : '' });
+    groups.set(key, g);
+  });
+  let chosen: { id: string | null; rows: { rec: Record<string, unknown>; at: number; startedAt: string }[] } | null = null;
+  for (const g of groups.values()) {
+    if (!chosen) {
+      chosen = g;
+      continue;
+    }
+    const gStart = g.rows.reduce((m, r) => (r.startedAt > m ? r.startedAt : m), '');
+    const cStart = chosen.rows.reduce((m, r) => (r.startedAt > m ? r.startedAt : m), '');
+    const gLast = Math.max(...g.rows.map((r) => r.at));
+    const cLast = Math.max(...chosen.rows.map((r) => r.at));
+    if (gStart > cStart || (gStart === cStart && gLast > cLast)) chosen = g;
+  }
+  const lastPerCase = new Map<string, Record<string, unknown>>();
+  for (const { rec } of chosen?.rows ?? []) {
+    const caseId = typeof rec.caseId === 'string' ? rec.caseId : '';
+    if (!caseId) continue;
+    lastPerCase.set(caseId, rec);
+  }
+  let passed = 0;
+  let failed = 0;
+  const failedCases: string[] = [];
+  for (const [caseId, rec] of lastPerCase) {
+    if (rec.ok === true) passed += 1;
+    else if (rec.ok === false) {
+      failed += 1;
+      failedCases.push(caseId);
+    }
+  }
+  let classes: Record<string, unknown> | null = null;
+  const classesFile = path.join(dir, 'docs', 'qa-team', 'runs', 'classes.json');
+  if (!fs.existsSync(classesFile)) missing.push('docs/qa-team/runs/classes.json');
+  else {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(classesFile, 'utf8')) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) classes = parsed as Record<string, unknown>;
+      else missing.push('docs/qa-team/runs/classes.json');
+    } catch {
+      missing.push('docs/qa-team/runs/classes.json');
+    }
+  }
+  return { batch: chosen?.id ?? null, passed, failed, total: passed + failed, failedCases, classes, missing };
+}
+
+function leadSummary(dir: string): { drafts: { id: string; kind: string; about: string; title: string }[]; missing: string[] } {
+  const missing: string[] = [];
+  const relFile = 'docs/qa-team/lead/tickets-to-file.json';
+  const file = path.join(dir, relFile);
+  if (!fs.existsSync(file)) return { drafts: [], missing: [relFile] };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { drafts?: unknown };
+    if (!parsed || !Array.isArray(parsed.drafts)) return { drafts: [], missing: [relFile] };
+    const drafts = parsed.drafts
+      .filter((d): d is Record<string, unknown> => Boolean(d) && typeof d === 'object')
+      .map((d) => ({
+        id: String(d.id ?? ''),
+        kind: String(d.kind ?? ''),
+        about: String(d.about ?? ''),
+        title: String(d.title ?? ''),
+      }));
+    return { drafts, missing };
+  } catch {
+    return { drafts: [], missing: [relFile] };
+  }
+}
+
+function deniedLinesOf(dir: string, id: string): string[] {
+  try {
+    return fs
+      .readFileSync(path.join(dir, '.runs', `${id}.log`), 'utf8')
+      .split('\n')
+      .filter((l) => l.startsWith('run-agent: denied '))
+      .map((l) => l.trim());
+  } catch {
+    return [];
+  }
+}
+
+// The round is every run since the last refresh (refresh resets the briefs);
+// a step run (the lead's strategy, the engineer's web, the runner's live) counts.
+const inRound = (r: RunSummary, since: string) => String(r.startedAt ?? '') >= since;
+
+// Build the round report from the workspace as it is now. Writes the markdown
+// and the JSON next to the scorecards (never inside the workspace or repo).
+export function buildRoundReport(dir = workspacePath()): {
+  code: number;
+  message?: string;
+  md?: string;
+  json?: RoundReport;
+  path?: string;
+  jsonPath?: string;
+} {
+  const marker = readMarker(dir);
+  if (!marker) return { code: 2, message: `no workspace at ${dir} - use init first` };
+  const scores = scoresDir();
+  if (insideRepo(scores)) return { code: 2, message: `refusing ${scores}: the report must not be inside the repository` };
+  if (inside(scores, dir)) return { code: 2, message: `refusing ${scores}: the report must not be inside the workspace (the roles could read it)` };
+
+  const generatedAt = nowIso();
+  const runs = readRuns(dir);
+  const review = readReview(dir);
+  const since = marker.refreshedAt || marker.createdAt;
+  const roundRuns = runs.filter((r) => inRound(r, since)); // newest first
+  const roleRuns = new Map<string, RunSummary[]>(ROLES.map((role) => [role, roundRuns.filter((r) => r.role === role).reverse()]));
+
+  let durationMs = 0;
+  let usd = 0;
+  const starts: string[] = [];
+  const finishes: string[] = [];
+  for (const run of roundRuns) {
+    if (typeof run.durationMs === 'number' && Number.isFinite(run.durationMs)) durationMs += run.durationMs;
+    if (typeof run.usd === 'number' && Number.isFinite(run.usd)) usd += run.usd;
+    if (run.startedAt) starts.push(run.startedAt);
+    if (run.finishedAt) finishes.push(run.finishedAt);
+  }
+  starts.sort();
+  finishes.sort();
+  const from = starts.length ? starts[0] : null;
+  const to = finishes.length ? finishes[finishes.length - 1] : null;
+  const wallMs = from && to ? Math.max(0, Date.parse(to) - Date.parse(from)) : null;
+
+  const card = newestScorecard();
+  const checks: ReportCheck[] = card
+    ? Object.entries((card.checks ?? {}) as Record<string, any>)
+        .filter(([, c]) => c && c.applicable === true)
+        .map(([name, c]) => ({ name, got: Number(c.got) || 0, of: Number(c.of) || 0 }))
+    : [];
+  const score: RoundReport['score'] = card
+    ? { id: String(card.id ?? ''), score: Number(card.score) || 0, verdict: String(card.verdict), at: String(card.at ?? ''), checks }
+    : null;
+
+  const missingAll: string[] = [];
+  const roles: ReportRole[] = [];
+  for (const role of ROLES) {
+    const list = roleRuns.get(role) ?? [];
+    const run = list.length ? list[list.length - 1] : null;
+    const summary: Record<string, unknown> = {};
+    const roleMissing: string[] = [];
+    if (role === 'analyst') {
+      const s = analystSummary(dir);
+      summary.files = s.files;
+      summary.clarifications = s.clarifications;
+      roleMissing.push(...s.missing);
+    } else if (role === 'automation-engineer') {
+      const s = automationSummary(dir);
+      summary.specs = s.specs;
+      summary.testidRequests = s.testidRequests;
+      roleMissing.push(...s.missing);
+    } else if (role === 'runner') {
+      const s = runnerSummary(dir);
+      summary.batch = s.batch;
+      summary.passed = s.passed;
+      summary.failed = s.failed;
+      summary.total = s.total;
+      summary.failedCases = s.failedCases;
+      summary.classes = s.classes;
+      roleMissing.push(...s.missing);
+    } else if (role === 'qa-lead') {
+      const s = leadSummary(dir);
+      summary.drafts = s.drafts;
+      roleMissing.push(...s.missing);
+    }
+    missingAll.push(...roleMissing);
+    roles.push({
+      role,
+      run,
+      runs: list,
+      earlier: run ? null : runs.find((r) => r.role === role && !inRound(r, since)) ?? null,
+      outputs: roleOutputs(dir, role),
+      denials: list.flatMap((x) => deniedLinesOf(dir, x.id)),
+      verdict: role === 'qa-lead' ? null : review.verdicts[role] ?? null,
+      summary,
+      missing: roleMissing,
+    });
+  }
+
+  const report: RoundReport = {
+    generatedAt,
+    scenario: marker.scenario,
+    workspace: dir,
+    score,
+    round: { since },
+    totals: { durationMs, usd, wallMs, from, to },
+    review,
+    roles,
+    missing: [...new Set(missingAll)],
+  };
+
+  // ---- markdown, in the documented order
+  const L: string[] = ['# Round report', ''];
+  L.push(`- scenario: ${marker.scenario}`);
+  L.push(`- workspace: ${dir}`);
+  L.push(`- generated: ${generatedAt}`);
+  L.push(`- round: the runs since the last refresh (${since})`);
+  L.push('');
+  L.push('## Score', '');
+  if (score) {
+    L.push(`Score: ${score.score} / 100 - ${score.verdict} (${score.id})`, '');
+    if (score.checks.length) {
+      L.push('| Check | Got | Of |', '| --- | --- | --- |');
+      for (const c of score.checks) L.push(`| ${c.name} | ${c.got} | ${c.of} |`);
+    } else L.push('No applicable checks.');
+  } else L.push('not scored yet');
+  L.push('');
+  L.push('## Totals', '');
+  L.push(`- time: ${fmtDuration(durationMs)}`);
+  L.push(`- usd: ${fmtUsd(usd)}`);
+  L.push(`- wall time: ${wallMs === null ? 'missing (no finished run yet)' : `${fmtDuration(wallMs)} (${from} -> ${to})`}`);
+  L.push('');
+  L.push('## Roles', '');
+  for (const r of roles) {
+    L.push(`### ${r.role}`, '');
+    if (!r.runs.length) {
+      L.push(r.earlier ? `not run this round (last run ${r.earlier.startedAt})` : 'not run', '');
+    }
+    for (const run of r.runs) {
+      if (r.runs.length > 1) L.push(`#### ${run.step ? `step ${run.step}` : 'run'} (${run.startedAt})`, '');
+      else if (run.step) L.push(`- step: ${run.step}`);
+      L.push(`- model: ${run.model || '(none)'}`);
+      L.push(`- auth: ${run.auth || '(none)'}`);
+      L.push(`- status: ${run.status}`);
+      L.push(`- exit code: ${run.exitCode === null || run.exitCode === undefined ? '-' : run.exitCode}`);
+      L.push(`- duration: ${typeof run.durationMs === 'number' ? fmtDuration(run.durationMs) : '-'}`);
+      L.push(`- turns: ${run.turns ?? '-'}`);
+      L.push(`- usd: ${typeof run.usd === 'number' ? fmtUsd(run.usd) : '-'}`);
+      const lines = deniedLinesOf(dir, run.id);
+      L.push(`- denials: ${typeof run.denials === 'number' ? run.denials : lines.length}`);
+      for (const line of lines) L.push(`  - \`${line}\``);
+      L.push('');
+    }
+    L.push('Outputs:', '');
+    if (r.outputs.length) for (const o of r.outputs) L.push(`- ${o}`);
+    else L.push('- none');
+    L.push('');
+    if (r.role === 'analyst') {
+      const files = r.summary.files as { file: string; cases: number; ready: number; blocked: number }[];
+      L.push('Cases:', '');
+      if (files.length) for (const f of files) L.push(`- ${f.file}: ${f.cases} cases (${f.ready} ready, ${f.blocked} blocked)`);
+      else L.push('- no case files yet');
+      const clar = r.summary.clarifications as number | null;
+      L.push(`- clarifications: ${clar === null ? 'missing' : `${clar} block(s)`}`);
+    } else if (r.role === 'automation-engineer') {
+      L.push('Specs:', '');
+      const specs = r.summary.specs as string[];
+      L.push(`- specs: ${specs.length ? specs.join(', ') : 'none yet'}`);
+      L.push(`- testid-requests.md: ${r.summary.testidRequests === true ? 'yes' : 'no'}`);
+    } else if (r.role === 'runner') {
+      L.push('Newest batch:', '');
+      const batch = r.summary.batch as string | null;
+      L.push(`- batch: ${batch ?? '(no batch ids)'}`);
+      L.push(`- result: ${r.summary.passed} passed, ${r.summary.failed} failed (of ${r.summary.total})`);
+      const failedCases = r.summary.failedCases as string[];
+      if (failedCases.length) L.push(`- failed cases: ${failedCases.join(', ')}`);
+      const classes = r.summary.classes as Record<string, unknown> | null;
+      L.push('- classes:');
+      L.push('```json');
+      L.push(classes ? JSON.stringify(classes, null, 2) : 'missing (docs/qa-team/runs/classes.json)');
+      L.push('```');
+    } else if (r.role === 'qa-lead') {
+      L.push('Drafts:', '');
+      const drafts = r.summary.drafts as { id: string; kind: string; about: string; title: string }[];
+      L.push(`- drafts: ${drafts.length}`, '');
+      if (drafts.length) {
+        L.push('| Id | Kind | About | Title |', '| --- | --- | --- | --- |');
+        for (const d of drafts) L.push(`| ${d.id} | ${d.kind} | ${d.about} | ${d.title} |`);
+      } else L.push('no drafts');
+      L.push('');
+    }
+    if (r.role !== 'qa-lead') {
+      if (L[L.length - 1] !== '') L.push('');
+      L.push(`Lead verdict: ${r.verdict ?? 'no review yet'}`);
+      L.push('');
+    }
+    if (r.missing.length) {
+      L.push(`Missing: ${[...new Set(r.missing)].join(', ')}`);
+      L.push('');
+    }
+  }
+
+  const md = L.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
+  const stamp = generatedAt.replace(/[-:]/g, '').replace('.', '');
+  const base = path.join(scores, `report-${stamp}`);
+  fs.mkdirSync(scores, { recursive: true });
+  fs.writeFileSync(`${base}.md`, md);
+  fs.writeFileSync(`${base}.json`, JSON.stringify(report, null, 2) + '\n');
+  return { code: 0, md, json: report, path: `${base}.md`, jsonPath: `${base}.json` };
+}
+
+// A text file from inside the workspace only. Absolute paths, "..", symlinks
+// that leave the workspace, folders and files over 1 MB are refused.
+export function readWorkspaceFile(requested: string, dir = workspacePath()): { code: number; message?: string; text?: string; file?: string } {
+  if (typeof requested !== 'string' || !requested.trim()) return { code: 400, message: 'the body needs "path"' };
+  if (requested.includes('\0')) return { code: 400, message: 'the path has a NUL byte' };
+  if (path.isAbsolute(requested) || /^[A-Za-z]:[\\/]/.test(requested)) return { code: 403, message: 'absolute paths are refused' };
+  const parts = requested.replace(/\\/g, '/').split('/').filter((p) => p !== '' && p !== '.');
+  if (parts.includes('..')) return { code: 403, message: 'the path must stay inside the workspace' };
+  if (!readMarker(dir)) return { code: 404, message: `no workspace at ${dir}` };
+  const root = path.resolve(dir);
+  const abs = path.resolve(root, ...parts);
+  if (!inside(abs, root)) return { code: 403, message: 'the path must stay inside the workspace' };
+  let realFile: string;
+  try {
+    realFile = fs.realpathSync(abs);
+  } catch {
+    return { code: 404, message: `no such file: ${requested}` };
+  }
+  const realRoot = fs.realpathSync(root);
+  if (!inside(realFile, realRoot)) return { code: 403, message: 'the file resolves outside the workspace' };
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(realFile);
+  } catch {
+    return { code: 404, message: `no such file: ${requested}` };
+  }
+  if (!st.isFile()) return { code: 404, message: `not a file: ${requested}` };
+  if (st.size > 1_000_000) return { code: 413, message: 'the file is larger than 1 MB' };
+  try {
+    return { code: 0, text: fs.readFileSync(realFile, 'utf8'), file: rel(realRoot, realFile) };
+  } catch {
+    return { code: 404, message: `the file could not be read: ${requested}` };
+  }
+}
+
 // ---------------------------------------------------------------- run-role
 
 const RUN_ID_RE = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
@@ -1235,6 +1777,13 @@ export function cli(args: string[]): number {
     else for (const c of list) console.log(`${c.id}  ${c.score}  ${c.verdict}  ${c.scenario ?? c.workspaceScenario}`);
     return 0;
   }
+  if (cmd === 'report') {
+    const r = buildRoundReport();
+    if (r.code !== 0) fail(r.message ?? 'the report could not be built');
+    if (rest.includes('--json')) console.log(JSON.stringify(r.json, null, 2));
+    console.log(`report: ${r.path}`);
+    return 0;
+  }
   if (cmd === 'changes') {
     const dir = workspacePath();
     if (!readMarker(dir)) fail(`no workspace at ${dir} - use init first`);
@@ -1290,7 +1839,7 @@ export function cli(args: string[]): number {
     console.log(r.message);
     return 0;
   }
-  fail('usage: node scripts/workspace.ts init --scenario <name> | refresh [--scenario <name>] | status [--json] | run-role <role> [--step strategy|web|live] [--auth api|subscription] [--yes] [--run-id <id>] | reset --yes | brief-set <role> --file <path> | brief-reset <role> | strategy [--json] | strategy-decide --accept | --file <path> | app [--json] | score [--json] | scores [--json] | changes [--json] | change-apply <scenario> | change-revert | path');
+  fail('usage: node scripts/workspace.ts init --scenario <name> | refresh [--scenario <name>] | status [--json] | run-role <role> [--step strategy|web|live] [--auth api|subscription] [--yes] [--run-id <id>] | reset --yes | brief-set <role> --file <path> | brief-reset <role> | strategy [--json] | strategy-decide --accept | --file <path> | app [--json] | score [--json] | scores [--json] | report [--json] | changes [--json] | change-apply <scenario> | change-revert | path');
 }
 
 if (isMain) process.exit(cli(argv));

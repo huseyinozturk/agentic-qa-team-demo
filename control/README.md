@@ -64,6 +64,8 @@ local `Host`, else 403 and nothing changes):
 | `GET /api/workspace/app` | whether the app is up: the five services (web and api are required), from the stack's ports at request time |
 | `POST /api/workspace/score` | collects the workspace into a temporary bundle and scores it against its scenario's key; returns the stored card (400 without a workspace, 409 while a run goes) |
 | `GET /api/workspace/scores` | the workspace score history, newest first (`[]` when none) |
+| `GET /api/workspace/report` | builds the round report from the workspace as it is now and answers `{ markdown, report, path, jsonPath }`; the files are written next to the scorecards, never inside the workspace or the repository (400 without a workspace or with a scores folder in either) |
+| `GET /api/workspace/file?path=<relative>` | the text of one file inside the workspace (absolute paths, `..`, symlinks that leave the workspace, folders and files over 1 MB are refused) |
 | `GET /api/workspace/changes` | `{ changes: [{ name, description, ids }], applied: { name, at } | null }` |
 | `POST /api/workspace/change` | `{ "scenario" }` applies a change scenario to the workspace inputs, the marker and the app (400 no workspace / not a change / already applied; 409 while a run goes; 200 with the status) |
 | `DELETE /api/workspace/change` | reverts the applied change (400 nothing applied; 409 while a run goes; 200 with the status) |
@@ -75,6 +77,22 @@ local `Host`, else 403 and nothing changes):
 | `GET /api/workspace/runs` | the workspace run history, newest first |
 | `GET /api/stack` | `{ "running", "services": [{ "name", "up" }] }` |
 | `POST /api/stack` | `{ "action": "start" \| "stop" }`, run as the CLI runs it |
+
+### The round report
+
+`node scripts/workspace.ts report [--json]` builds the round report from the
+workspace as it is now: the newest scorecard (or "not scored yet"), the totals
+of the newest run of every role, and one section per role in pipeline order
+with the run's model/auth/status/cost/denials, its output files, its work
+summary (cases, specs, the newest runner batch and its classes, the lead's
+drafts) and the lead's verdict for its handoff. Missing or unparsable files are
+reported as missing, never crash. The `.md` and `.json` files are written as
+`report-<timestamp>.md|json` next to the scorecards (outside the workspace and
+the repository) and the command prints `report: <path>` last.
+
+The Workspace tab's score panel has a **Round report** button that fetches the
+same report and shows it in the page's viewer; each output file name in a role
+card opens that file's text in the same viewer.
 
 Answer keys live beside their custom scenario (`scenarios-local/<name>/expected.yaml`);
 runs under `results/ui-runs/` (override `UI_RUNS_DIR`). `./scripts/demo-agents.sh
