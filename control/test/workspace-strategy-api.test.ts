@@ -146,6 +146,8 @@ test('the strategy view: no workspace, the header rule, the refusals and the dec
   assert.equal(acc.status, 200, acc.text);
   assert.equal(acc.body.state, 'accepted');
   assert.equal(acc.body.decision.stale, false);
+  assert.equal(typeof acc.body.decision.decidedAt, 'string', 'the view carries the decision time for the panel');
+  assert.ok(!Number.isNaN(Date.parse(acc.body.decision.decidedAt)), 'the decision time is an ISO date');
 
   const bad = await control('PUT', '/api/workspace/strategy', { groups: [group({ test_types: ['security'] })] });
   assert.equal(bad.status, 400, bad.text);

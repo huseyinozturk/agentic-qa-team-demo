@@ -38,10 +38,11 @@ export default function Home({
     api.categories().then(setCategories).catch(() => setCategories([]));
   }, [api]);
 
-  // search runs after 300 ms of no typing
+  // search runs after 300 ms of no typing; the page goes back to 1 only when
+  // the search really changed, so a remount (back from a product) keeps the page
   useEffect(() => {
     const t = setTimeout(() => {
-      setFilters((f) => (f.search === typed && f.page === 1 ? f : { ...f, search: typed, page: 1 }));
+      setFilters((f) => (f.search === typed ? f : { ...f, search: typed, page: 1 }));
     }, 300);
     return () => clearTimeout(t);
   }, [typed, setFilters]);

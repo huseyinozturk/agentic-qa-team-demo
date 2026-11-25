@@ -122,7 +122,7 @@ tickets:
     updated_at: 2026-03-06T12:00:00Z
   - key: TM-106
     type: story
-    summary: Checkout with delivery address and card payment
+    summary: Checkout with card payment
     created_at: 2026-03-04T09:00:00Z
     initial_status: to-do
     status: in progress
@@ -131,13 +131,15 @@ tickets:
     assignee: sam
     sprint: S12
     description: |
-      Checkout takes a delivery address and a card payment. Orders over 50 USD
-      ship free, otherwise a flat 5 USD fee is added. A declined payment shows
-      an error and no order is created.
+      Checkout takes a card payment method and creates the order from the cart's
+      lines and total. An approved payment pays the order, lowers the stock by
+      the bought quantities and empties the cart. A declined payment leaves the
+      order unpaid with status payment_declined: it shows an error and keeps the
+      cart.
     acceptance_criteria:
-      - "AC1: checkout takes a delivery address and a card payment"
-      - "AC2: orders over 50 USD ship free, otherwise a flat 5 USD fee is added"
-      - "AC3: a declined payment shows an error and no order is created"
+      - "AC1: checkout takes a card payment method and creates the order from the cart"
+      - "AC2: an approved payment pays the order and empties the cart"
+      - "AC3: a declined payment leaves the order unpaid with status payment_declined, shows an error and keeps the cart"
     comments: []
     history:
       - { at: 2026-03-05T09:00:00Z, field: status, from: to-do, to: in progress }
@@ -166,7 +168,7 @@ tickets:
     updated_at: 2026-03-07T11:00:00Z
   - key: TM-108
     type: story
-    summary: Order status and shipment tracking
+    summary: Order payment status and shipment tracking
     created_at: 2026-03-09T10:00:00Z
     initial_status: to-do
     status: to-do
@@ -175,11 +177,15 @@ tickets:
     assignee: sam
     sprint: S13
     description: |
-      An order shows its status (placed, shipped, delivered). A shipped order
-      shows a tracking code and the latest scan.
+      An order shows its payment status (pending, paid, payment_declined,
+      payment_timeout, requires_action). A paid order shows its tracking code and
+      its current tracking status (created, in transit, delivered, lost). When
+      the carrier has a problem the order page says the tracking is not
+      available.
     acceptance_criteria:
-      - "AC1: an order shows its status: placed, shipped, delivered"
-      - "AC2: a shipped order shows a tracking code and the latest scan"
+      - "AC1: an order shows its payment status: pending, paid, payment_declined, payment_timeout, requires_action"
+      - "AC2: a paid order shows its tracking code and its current tracking status: created, in transit, delivered, lost"
+      - "AC3: when the carrier has a problem the order page says the tracking is not available"
     comments: []
     history: []
     updated_at: 2026-03-09T10:00:00Z

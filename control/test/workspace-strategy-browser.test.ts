@@ -104,6 +104,11 @@ test('the strategy panel: accept the proposal, then edit a type and save', async
     }
   }
   assert.equal(await page.locator('[data-testid="ui-ws-strategy-accept"]').isDisabled(), false);
+  assert.equal(
+    (await page.locator('[data-testid="ui-ws-strategy-state-line"]').textContent()) ?? '',
+    'Proposed - read it, then accept it or edit and save.',
+    'the state line next to the buttons explains the proposed state',
+  );
 
   // accept as proposed: wait for the PUT and for the panel's own re-render (the
   // old group row is detached and a fresh one appears) before touching the
@@ -121,6 +126,19 @@ test('the strategy panel: accept the proposal, then edit a type and save', async
     { timeout: 30_000 },
   );
   assert.equal((await page.locator('[data-testid="ui-ws-strategy-state"]').textContent()) ?? '', 'accepted');
+  // the line next to the buttons shows the decision and its local time, and
+  // the accept button is disabled now that this proposal is already accepted
+  await page.waitForFunction(
+    () => /^Accepted at .+ - the analyst may start\.$/.test(document.querySelector('[data-testid="ui-ws-strategy-state-line"]')?.textContent ?? ''),
+    undefined,
+    { timeout: 30_000 },
+  );
+  assert.match(
+    (await page.locator('[data-testid="ui-ws-strategy-state-line"]').textContent()) ?? '',
+    /^Accepted at .+ - the analyst may start\.$/,
+    'the accepted state line has the decided time',
+  );
+  assert.equal(await page.locator('[data-testid="ui-ws-strategy-accept"]').isDisabled(), true, 'accept is disabled once accepted');
   const decisionFile = path.join(WS_DIR, 'docs/qa-team/lead/strategy-decision.json');
   const accepted = JSON.parse(fs.readFileSync(decisionFile, 'utf8'));
   assert.equal(accepted.status, 'accepted');
@@ -151,6 +169,17 @@ test('the strategy panel: accept the proposal, then edit a type and save', async
   assert.equal(saved.status(), 200, 'the save answered');
   assert.deepEqual((saved.request().postDataJSON() as { groups: { test_types: string[] }[] }).groups[0].test_types.sort(), ['regression', 'smoke']);
   await page.waitForFunction(() => (document.querySelector('[data-testid="ui-ws-strategy-state"]')?.textContent ?? '') === 'edited', undefined, { timeout: 30_000 });
+  await page.waitForFunction(
+    () => /^Edited at .+ - the analyst may start\.$/.test(document.querySelector('[data-testid="ui-ws-strategy-state-line"]')?.textContent ?? ''),
+    undefined,
+    { timeout: 30_000 },
+  );
+  assert.match(
+    (await page.locator('[data-testid="ui-ws-strategy-state-line"]').textContent()) ?? '',
+    /^Edited at .+ - the analyst may start\.$/,
+    'the edited state line has the decided time',
+  );
+  assert.equal(await page.locator('[data-testid="ui-ws-strategy-accept"]').isDisabled(), false, 'accept is enabled again after an edit');
   const edited = JSON.parse(fs.readFileSync(decisionFile, 'utf8'));
   assert.equal(edited.status, 'edited');
   assert.deepEqual(edited.groups[0].test_types.sort(), ['regression', 'smoke']);

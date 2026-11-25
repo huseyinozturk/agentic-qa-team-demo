@@ -1211,8 +1211,22 @@ function wsStrategyPanel(s) {
     row.append(types);
     wrap.append(row);
   }
+  // the owner's feedback sits next to the buttons: the badge at the top of a
+  // long panel is too far away to show that the click did something
+  const decidedAt = typeof s.decision?.decidedAt === 'string' ? new Date(s.decision.decidedAt) : null;
+  const at = decidedAt && !Number.isNaN(decidedAt.getTime()) ? ` at ${decidedAt.toLocaleString()}` : '';
+  const stateLines = {
+    none: 'No proposal yet - run the strategy step first.',
+    invalid: 'The proposal has problems - the owner cannot accept it as it is.',
+    proposed: 'Proposed - read it, then accept it or edit and save.',
+    accepted: `Accepted${at} - the analyst may start.`,
+    edited: `Edited${at} - the analyst may start.`,
+    stale: 'Stale - the lead proposed again; decide again.',
+  };
+  wrap.append(el('p', { class: 'muted', 'data-testid': 'ui-ws-strategy-state-line', text: stateLines[s.state] ?? '' }));
+
   const accept = el('button', { class: 'btn small primary', 'data-testid': 'ui-ws-strategy-accept', text: 'Accept as proposed', onclick: () => wsStrategyAccept() });
-  accept.disabled = !(s.proposal?.valid === true);
+  accept.disabled = !(s.proposal?.valid === true) || s.state === 'accepted';
   const save = el('button', { class: 'btn small', 'data-testid': 'ui-ws-strategy-save', text: 'Save my edit', onclick: () => wsStrategySave(groups) });
   save.disabled = !(s.proposal?.valid === true) || groups.length === 0;
   const run = el('button', { class: 'btn small primary', 'data-testid': 'ui-ws-run-strategy', text: 'Run the strategy step', onclick: () => wsRun('qa-lead', 'strategy') });
