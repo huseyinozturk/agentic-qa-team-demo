@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { ROOT, RESULTS_DIR, appendRun, readJson, arg, BUILD_ID, type RunRecord, type HostMetrics } from './lib.ts';
+import { ROOT, RESULTS_DIR, appendRun, readJson, walk, arg, BUILD_ID, type RunRecord, type HostMetrics, type IntegrationModes } from './lib.ts';
 import { classify } from './classify.ts';
 import { acquire, release } from './lock.ts';
 import { loadWebFlows, suiteWebFlows, webDir, type WebFlow } from './webflows.ts';
@@ -21,6 +21,83 @@ type Recording = {
 
 const stamp = (iso: string) => iso.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+
+// Where Playwright writes its artifacts: PW_OUTPUT_DIR, or the config default.
+// A relative value resolves from the config file's folder, as Playwright does.
+export function playwrightOutputDir(): string {
+  const raw = process.env.PW_OUTPUT_DIR ?? '.mock-state/playwright-output';
+  return path.isAbsolute(raw) ? raw : path.join(webDir(), raw);
+}
+
+// The newest error-context.md (a page snapshot) Playwright wrote since a spec
+// started; none when the folder has no fresh one.
+export function findErrorContext(outputDir: string, sinceMs: number): string | null {
+  const found = walk(outputDir)
+    .filter((p) => path.basename(p) === 'error-context.md')
+    .map((p) => ({ p, mtime: fs.statSync(p).mtimeMs }))
+    .filter((x) => x.mtime >= sinceMs)
+    .sort((a, b) => b.mtime - a.mtime);
+  return found[0]?.p ?? null;
+}
+
+// Copy a failing case's snapshot next to its log and return the record fields.
+export function copyErrorContext(runId: string, source: string): { contextPath: string; pageText: string } {
+  const dir = path.join(RESULTS_DIR, 'artifacts', runId);
+  fs.mkdirSync(dir, { recursive: true });
+  const dest = path.join(dir, 'error-context.md');
+  fs.copyFileSync(source, dest);
+  return { contextPath: path.relative(ROOT, dest), pageText: fs.readFileSync(dest, 'utf8').slice(0, 400) };
+}
+
+// The integration URLs: an explicit port wins, then the workspace's app facts,
+// then the stack's default port (the same places the runner already uses).
+export function integrationUrls(): { payment: string; sellers: string; shipping: string } {
+  const at = (port: string) => `http://127.0.0.1:${port}`;
+  let facts: { payment?: unknown; sellers?: unknown; shipping?: unknown } = {};
+  const file = path.join(ROOT, 'app-facts', 'urls.json');
+  if (fs.existsSync(file)) {
+    try {
+      facts = readJson<typeof facts>(file);
+    } catch {
+      facts = {};
+    }
+  }
+  const pick = (name: 'payment' | 'sellers' | 'shipping', envName: string, fallback: string): string => {
+    const port = process.env[envName];
+    if (port !== undefined) return at(port);
+    const fromFacts = facts[name];
+    return typeof fromFacts === 'string' && fromFacts ? fromFacts : at(fallback);
+  };
+  return {
+    payment: pick('payment', 'PAYMENT_PORT', '4021'),
+    sellers: pick('sellers', 'SELLERS_PORT', '4022'),
+    shipping: pick('shipping', 'SHIPPING_PORT', '4023'),
+  };
+}
+
+async function readMode(base: string): Promise<string> {
+  try {
+    const res = await fetch(`${base}/admin/state`, { signal: AbortSignal.timeout(1500) });
+    if (!res.ok) return 'unknown';
+    const body = (await res.json()) as { mode?: unknown };
+    return typeof body.mode === 'string' ? body.mode : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+// The three modes at the start of a live batch; a silent service is "unknown"
+// and never fails the batch.
+export async function readIntegrationModes(
+  urls: { payment: string; sellers: string; shipping: string } = integrationUrls(),
+): Promise<IntegrationModes> {
+  const [payment, sellers, shipping] = await Promise.all([
+    readMode(urls.payment),
+    readMode(urls.sellers),
+    readMode(urls.shipping),
+  ]);
+  return { payment, sellers, shipping };
+}
 
 export async function runWeb(args: string[]): Promise<number> {
   const suite = arg(args, 'suite');
@@ -63,10 +140,15 @@ export async function runWeb(args: string[]): Promise<number> {
     console.log(`environment: ${env}, platform: ${platform}, ${flows.length} web specs`);
     const saved: Recording = { startedAt, platform, flows: {} };
     let failed = 0;
+    // A live batch records the environment it ran under, once for all its cases.
+    const integrationModes = rec ? null : await readIntegrationModes();
+    if (integrationModes)
+      console.log(`integration modes: payment ${integrationModes.payment}, sellers ${integrationModes.sellers}, shipping ${integrationModes.shipping}`);
 
     for (const f of flows) {
       const runId = `${stamp(startedAt)}_${f.caseId}_${platform}`;
       let ok: boolean, durationMs: number, error: string | null = null;
+      let context: { contextPath: string; pageText: string } | null = null;
       if (rec) {
         const r = rec.flows[f.caseId];
         if (!r) {
@@ -80,6 +162,7 @@ export async function runWeb(args: string[]): Promise<number> {
         ok = res.ok;
         error = res.error;
         durationMs = res.durationMs;
+        if (!ok && res.errorContext) context = copyErrorContext(runId, res.errorContext);
         saved.flows[f.caseId] = ok ? { ok, durationMs } : { ok, durationMs, error: error ?? undefined };
       }
       const failureClass = ok ? null : classify(error ?? '', {});
@@ -91,6 +174,8 @@ export async function runWeb(args: string[]): Promise<number> {
         runId, batchId, startedAt, suite: label, caseId: f.caseId, flow: path.basename(f.file), platform,
         surface: 'web', build: BUILD_ID,
         ok, durationMs, failureClass, error, logPath, backendMode: 'none', mode, env, host: rec?.host,
+        ...(integrationModes ? { integrationModes } : {}),
+        ...(context ?? {}),
       };
       appendRun(record);
       if (!ok) failed++;
@@ -109,7 +194,9 @@ export async function runWeb(args: string[]): Promise<number> {
 }
 
 // One spec, one `npx playwright test` with the JSON reporter.
-async function runSpecLive(f: WebFlow): Promise<{ ok: boolean; error: string | null; durationMs: number }> {
+async function runSpecLive(
+  f: WebFlow,
+): Promise<{ ok: boolean; error: string | null; durationMs: number; errorContext: string | null }> {
   const be = process.env.BE_PORT ?? '4010';
   const payment = process.env.PAYMENT_PORT ?? '4021';
   const sellers = process.env.SELLERS_PORT ?? '4022';
@@ -124,9 +211,17 @@ async function runSpecLive(f: WebFlow): Promise<{ ok: boolean; error: string | n
   );
   const durationMs = Date.now() - t0;
 
+  // A fresh page snapshot from this spec; older ones belong to earlier cases.
+  const errorContext = () => findErrorContext(playwrightOutputDir(), t0);
+
   if (!fs.existsSync(outFile)) {
     const tail = ((res.stderr ?? '') + (res.stdout ?? '')).slice(-300).trim();
-    return { ok: false, error: `playwright driver failed: ${stripAnsi(tail) || `npx playwright test exited with ${res.status}`}`, durationMs };
+    return {
+      ok: false,
+      error: `playwright driver failed: ${stripAnsi(tail) || `npx playwright test exited with ${res.status}`}`,
+      durationMs,
+      errorContext: errorContext(),
+    };
   }
   try {
     const j = JSON.parse(fs.readFileSync(outFile, 'utf8')) as {
@@ -153,9 +248,20 @@ async function runSpecLive(f: WebFlow): Promise<{ ok: boolean; error: string | n
     };
     walkSuites(j.suites);
     fs.rmSync(outFile, { force: true });
-    if (count === 0) return { ok: false, error: 'playwright reported no test results for this spec', durationMs };
-    return { ok: allOk, error: allOk ? null : firstError ?? 'playwright exited non-zero', durationMs };
+    if (count === 0)
+      return { ok: false, error: 'playwright reported no test results for this spec', durationMs, errorContext: errorContext() };
+    return {
+      ok: allOk,
+      error: allOk ? null : firstError ?? 'playwright exited non-zero',
+      durationMs,
+      errorContext: allOk ? null : errorContext(),
+    };
   } catch (e) {
-    return { ok: false, error: `playwright driver failed: ${stripAnsi(String((e as Error).message))}`, durationMs };
+    return {
+      ok: false,
+      error: `playwright driver failed: ${stripAnsi(String((e as Error).message))}`,
+      durationMs,
+      errorContext: errorContext(),
+    };
   }
 }

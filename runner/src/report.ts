@@ -44,6 +44,9 @@ export function nightlyReport(): { text: string; date: string } {
     const rs = cur.runs.filter((r) => r.platform === p);
     L.push(`- **${p}**: Pass: ${rs.filter((r) => r.ok).length} / Fail: ${rs.filter((r) => !r.ok).length} (of ${rs.length})`);
   }
+  const modes = cur.runs.find((r) => r.integrationModes)?.integrationModes;
+  if (modes)
+    L.push(`- **Integration modes**: payment \`${modes.payment}\`, sellers \`${modes.sellers}\`, shipping \`${modes.shipping}\` (read once at the start of the batch)`);
   L.push('', '## Failure classes (suggested)', '', '| Class | Count |', '|---|---|');
   for (const c of FAILURE_CLASSES) L.push(`| ${c} | ${failed.filter((r) => r.failureClass === c).length} |`);
   L.push('', '## Failures', '', '| Case | Tickets | Suggested class | Evidence | Status |', '|---|---|---|---|---|');
@@ -86,5 +89,13 @@ export function latestTable(suite?: string): string {
   const bs = batches(suite ?? 'regression');
   if (!bs.length) return 'no runs yet';
   const cur = bs[bs.length - 1];
-  return [`batch ${cur.id}`, ...cur.runs.map((r) => `${r.ok ? 'PASS' : 'FAIL'}  ${r.caseId.padEnd(14)} ${sec(r.durationMs).padStart(7)}  ${r.failureClass ?? ''}`)].join('\n');
+  return [
+    `batch ${cur.id}`,
+    ...cur.runs.map(
+      (r) =>
+        `${r.ok ? 'PASS' : 'FAIL'}  ${r.caseId.padEnd(14)} ${sec(r.durationMs).padStart(7)}  ${r.failureClass ?? ''}${
+          !r.ok && r.contextPath ? `  context: ${r.contextPath}` : ''
+        }`,
+    ),
+  ].join('\n');
 }

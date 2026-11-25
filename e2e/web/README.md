@@ -76,3 +76,8 @@ names the same way, but a spec must not call it directly (the lint checks this).
 
 **A spec that changes shared service state restores it; never leave the provider
 in another mode.**
+
+**A spec must not neutralise the payment mode in effect.** Never wrap a spec in
+`withPaymentMode('none')` to get back to normal; `withPaymentMode` is only for a
+case whose subject is that payment outcome (for example a declined payment), so
+otherwise run under the mode in effect and report the failure.

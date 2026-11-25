@@ -23,11 +23,16 @@ it passes.
 
 1. `results/runs.jsonl` - one JSON record per case with `caseId`, `ok`,
    `error`, `logPath` and a suggested `failureClass` (`runner/src/lib.ts`,
-   `runner/src/webrun.ts`). Never edit this file
-  .
+   `runner/src/webrun.ts`). A live web record also carries the batch's
+   `integrationModes` (`payment`, `sellers`, `shipping` read at its start; a
+   service that did not answer is `unknown`), and a failing case may carry
+   `contextPath` (its Playwright page snapshot copied to
+   `results/artifacts/<runId>/error-context.md`) and `pageText` (the first 400
+   characters of it). Read them before blaming the app. Never edit this file.
 2. The case's log under `results/artifacts/<runId>/playwright.log` - the full
-   error text and call log (`runner/src/webrun.ts`). Read the record's error
-   text and this log together.
+   error text and call log (`runner/src/webrun.ts`), and the `contextPath`
+   snapshot when the record names one. Read the record's error text, this log
+   and the snapshot together.
 3. `inputs/environment.json` - `services` for `payment`, `sellers` and
    `shipping`, each with `health` and `mode`.
 4. `inputs/defect-catalog.md` - the known defect types, one id and symptom per

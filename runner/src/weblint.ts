@@ -82,6 +82,8 @@ export function lintWeb(): { errors: string[]; specs: number; ids: number } {
     if (/\.only\(/.test(body)) at('.only() runs just one test - not allowed');
     if (/waitForTimeout/.test(body)) at('waitForTimeout hides flakiness - wait with an assertion');
     if (/page\.pause/.test(body)) at('page.pause is not allowed in committed specs');
+    if (/\bwithPaymentMode\s*\(\s*(['"`])none\1/.test(body))
+      at("withPaymentMode('none') is refused: a spec must not neutralise the payment mode in effect; run under it and report the failure");
     if (/\bsetPaymentMode\s*\(/.test(body))
       at('setPaymentMode() changes shared payment state - use withPaymentMode(mode, fn) so the mode is restored');
     for (const m of body.matchAll(/\b(?:withPaymentMode|setPaymentMode)\s*\(\s*(['"])([^'"]*)\1/g)) {

@@ -44,12 +44,19 @@ export type RunRecord = {
   mode: 'recorded' | 'live';
   env: string;
   host?: HostMetrics;
+  integrationModes?: IntegrationModes; // live web batch: the modes at its start
+  contextPath?: string; // failing live web case: the copied Playwright page snapshot
+  pageText?: string; // the first 400 characters of that snapshot
 };
 
 // The build a run executed against (from BUILD_ID, default "dev").
 export const BUILD_ID = process.env.BUILD_ID ?? 'dev';
 
 export type HostMetrics = { peakCpuPct: number; minFreeMemMb: number; swapGb: number; diskFreeGb: number };
+
+// The three integration modes read at the start of a live web batch; a service
+// that did not answer is "unknown".
+export type IntegrationModes = { payment: string; sellers: string; shipping: string };
 
 export type Config = {
   appId: string;

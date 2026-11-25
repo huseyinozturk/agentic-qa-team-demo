@@ -8,6 +8,12 @@ description: Use when a Playwright spec must reach the TokenMart app or prepare 
 Run every command from the workspace root. The ports are in
 `app-facts/urls.json` and exported by `e2e/web/support.ts`.
 
+## Looking around
+
+This Claude Code version has no Glob or Grep tool. To list or search, run one
+read-only command per Bash call: `ls`, `cat`, `head`, `tail`, `wc`, `grep`. Do
+not use `find`; it can delete files.
+
 ## Services and ports
 
 | Service | URL |
@@ -51,6 +57,13 @@ sets the requested one, and restores the mode it found in `finally`, even when
 refused before any request. The web lint refuses a direct `setPaymentMode(...)`
 call in a spec (`runner/src/weblint.ts`), so never leave the provider in a
 different mode.
+
+The modes in `inputs/environment.json` are the environment in effect for the
+run, not leftovers from an earlier one: never switch a mode back to `none` in
+a spec. `withPaymentMode` is only for a case whose subject is that payment
+outcome (for example a declined payment); otherwise run under the mode that is
+in effect and report the failure. The web lint refuses
+`withPaymentMode('none', ...)` for this reason.
 
 ## Sellers and shipping
 

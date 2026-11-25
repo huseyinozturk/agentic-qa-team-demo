@@ -10,7 +10,8 @@
       "Edit(docs/qa-team/papercuts.md)", "Write(docs/qa-team/papercuts.md)",
       "Bash(node runner/src/cli.ts lint)", "Bash(node runner/src/cli.ts list)", "Bash(node runner/src/cli.ts testids)",
       "Bash(node runner/src/cli.ts lint --surface web)", "Bash(node runner/src/cli.ts list --surface web)", "Bash(node runner/src/cli.ts run --surface web --flow:*)",
-      "Bash(node runner/src/cli.ts run --flow:*)", "Bash(node runner/src/cli.ts lock status)"
+      "Bash(node runner/src/cli.ts run --flow:*)", "Bash(node runner/src/cli.ts lock status)",
+      "Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(grep:*)"
     ],
     "deny": ["WebFetch", "WebSearch", "mcp__*", "Skill(dataviz)", "Skill(update-config)", "Skill(keybindings-help)", "Skill(code-review)", "Skill(simplify)", "Skill(ship-local)", "Skill(steward)", "Skill(fewer-permission-prompts)", "Skill(loop)", "Skill(schedule)", "Skill(claude-api)", "Skill(run)", "Skill(plugin-authoring)", "Skill(init)", "Skill(security-review)", "Read(./node_modules/**)", "Read(./.env*)", "Read(~/.ssh/**)"]
   }

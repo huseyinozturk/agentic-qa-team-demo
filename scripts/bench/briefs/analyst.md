@@ -22,6 +22,11 @@ Read:
   the simulation clock (descriptions, acceptance criteria, comments).
 - `inputs/flows.md` - the existing automated flows: case id, tickets, name.
 
+There is no Glob or Grep tool: read the inputs above by the exact paths given
+here. The case files under `docs/cases/` are the ones you write (one per area,
+for example `docs/cases/checkout.md`), so there is no list of them to read
+first.
+
 ## Output
 
 Write `docs/cases/<area>.md` (one file per area, for example catalog, cart,

@@ -5,7 +5,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { parseSpecHeader, loadWebFlows } from '../src/webflows.ts';
 import { lintWeb } from '../src/weblint.ts';
@@ -150,6 +152,23 @@ test('lint: a direct setPaymentMode call is refused and points to withPaymentMod
   });
 });
 
+test('lint: withPaymentMode("none") is refused in any quote style and spacing', () => {
+  const dir = tmp();
+  const body = (call: string) =>
+    `import { withPaymentMode } from './support.ts';\n\ntest('x', async () => {\n  await ${call};\n});`;
+  writeSpec(dir, 'fake-001-mode.spec.ts', GOOD_HEADER, body("withPaymentMode('none', async () => {})"));
+  writeSpec(dir, 'fake-002-mode.spec.ts', GOOD_HEADER.replace('fake-001', 'fake-002'), body('withPaymentMode( "none" , async () => {})'));
+  withWebDir(dir, () => {
+    const errors = lintWeb().errors;
+    assert.equal(errors.length, 2, errors.join('\n'));
+    for (const e of errors) {
+      assert.match(e, /withPaymentMode\('none'\) is refused/);
+      assert.match(e, /must not neutralise the payment mode in effect/);
+      assert.match(e, /run under it and report the failure/);
+    }
+  });
+});
+
 test('lint: an unknown payment mode literal is named, a known one is clean', () => {
   const dir = tmp();
   const body = (mode: string) =>
@@ -201,6 +220,120 @@ test('recorded replay of a web recording writes web records and exits 0', () => 
   assert.equal(runs[0].ok, true);
   assert.ok(runs[0].build, 'records need a build field');
   assert.ok(runs[0].logPath.endsWith('playwright.log'));
+});
+
+test('a live batch records the integration modes and copies a failing page snapshot', async () => {
+  const dir = tmp();
+  const specs = path.join(dir, 'specs');
+  const results = path.join(dir, 'results');
+  const output = path.join(dir, 'pw-output');
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  for (const id of ['fake-001', 'fake-002'])
+    writeSpec(specs, `${id}-live.spec.ts`, GOOD_HEADER.replace('fake-001', id), GOOD_BODY);
+
+  const pageText = '- heading "Sign in" [level=1]\n- textbox "Email"\n'.repeat(20);
+  fs.writeFileSync(
+    path.join(bin, 'npx'),
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_NAME, JSON.stringify({ suites: [{ specs: [{ tests: [{ results: [{ status: 'failed', error: { message: 'Expected: Tax USD 0.83 Received: Tax USD 0.82' } }] }] }] }] }));
+if (process.argv.slice(2).join(' ').includes('fake-001')) {
+  const snapshot = path.join(process.env.PW_OUTPUT_DIR, 'fake-001', 'web-chromium');
+  fs.mkdirSync(snapshot, { recursive: true });
+  fs.writeFileSync(path.join(snapshot, 'error-context.md'), ${JSON.stringify(pageText)});
+}
+`,
+    { mode: 0o755 },
+  );
+
+  const stubMode = async (mode: string): Promise<{ server: Server; port: number }> => {
+    const server = createServer((req, res) => {
+      if (req.url === '/admin/state') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ mode }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return { server, port: (server.address() as AddressInfo).port };
+  };
+
+  const payment = await stubMode('timeout');
+  const sellers = await stubMode('none');
+  const silent = await stubMode('none');
+  await new Promise<void>((resolve) => silent.server.close(() => resolve())); // this port now answers nothing
+
+  const env = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    MOCK_RESULTS_DIR: results,
+    MOCK_LOCK_FILE: path.join(dir, 'run.lock'),
+    PW_OUTPUT_DIR: output,
+    E2E_WEB_DIR: specs,
+    PAYMENT_PORT: String(payment.port),
+    SELLERS_PORT: String(sellers.port),
+    SHIPPING_PORT: String(silent.port),
+  };
+  // async, not spawnSync: the stub servers live in this process and must answer
+  const cli = (args: string[]) =>
+    new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn('node', ['runner/src/cli.ts', ...args], { cwd: ROOT, env });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d));
+      child.stderr.on('data', (d) => (stderr += d));
+      child.on('error', reject);
+      child.on('close', (status) => resolve({ status, stdout, stderr }));
+    });
+  try {
+    const r = await cli(['run', '--surface', 'web', '--suite', 'regression', '--mode', 'live']);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const runs = fs
+      .readFileSync(path.join(results, 'runs.jsonl'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    assert.equal(runs.length, 2);
+    for (const rec of runs)
+      assert.deepEqual(rec.integrationModes, { payment: 'timeout', sellers: 'none', shipping: 'unknown' });
+
+    const withContext = runs.find((x: any) => x.caseId === 'fake-001');
+    assert.equal(withContext.ok, false);
+    assert.equal(withContext.contextPath, path.relative(ROOT, path.join(results, 'artifacts', withContext.runId, 'error-context.md')));
+    assert.ok(fs.existsSync(path.join(ROOT, withContext.contextPath)), 'the snapshot is copied next to the log');
+    assert.equal(withContext.pageText, pageText.slice(0, 400));
+
+    const withoutContext = runs.find((x: any) => x.caseId === 'fake-002');
+    assert.equal(withoutContext.ok, false);
+    assert.ok(!('contextPath' in withoutContext), 'no snapshot: no contextPath');
+    assert.ok(!('pageText' in withoutContext), 'no snapshot: no pageText');
+
+    const rep = await cli(['report']);
+    assert.equal(rep.status, 0, rep.stdout + rep.stderr);
+    const lines = rep.stdout.split('\n');
+    assert.ok(
+      lines.some((l) => l.startsWith('FAIL') && l.includes('fake-001') && l.includes(withContext.contextPath)),
+      `the FAIL line names the context path:\n${rep.stdout}`,
+    );
+    assert.ok(
+      lines.some((l) => l.startsWith('FAIL') && l.includes('fake-002') && !l.includes('context:')),
+      `a case without a snapshot has no context path:\n${rep.stdout}`,
+    );
+
+    const out = path.join(dir, 'nightly.md');
+    const nightly = await cli(['report', '--nightly', '--out', out]);
+    assert.equal(nightly.status, 0, nightly.stdout + nightly.stderr);
+    const text = fs.readFileSync(out, 'utf8');
+    assert.equal(text.match(/Integration modes/g)?.length, 1, 'the modes are listed once');
+    assert.match(text, /payment `timeout`, sellers `none`, shipping `unknown`/);
+  } finally {
+    await new Promise<void>((resolve) => payment.server.close(() => resolve()));
+    await new Promise<void>((resolve) => sellers.server.close(() => resolve()));
+  }
 });
 
 test('the run lock covers the browser: a held lock refuses with the owner name', () => {
