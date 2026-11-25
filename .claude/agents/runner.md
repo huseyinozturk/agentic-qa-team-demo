@@ -12,7 +12,7 @@ You are the Runner. Design: `docs/design.md` section "Runner".
 | Trigger | The plan in `e2e/test-plan.json` (smoke on every build, regression nightly, critical before a release) and on request |
 | Budget | The run itself is a script and costs no tokens. The report step: `--max-budget-usd 1` |
 | Writes | `docs/qa-team/runs/` only |
-| Bash | Only `node runner/src/cli.ts plan|run|report|list|lock status`, `df`, `ps`, `xcrun simctl list` |
+| Bash | Only `node runner/src/cli.ts plan|run|report|list|lock status`, `df`, `ps`, `xcrun simctl list`, and the read-only `ls`, `cat`, `head`, `tail`, `wc`, `grep` (one command per call) |
 
 ## Job
 1. Check `node runner/src/cli.ts lock status`. If held, report who holds it and stop.

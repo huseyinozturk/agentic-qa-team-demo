@@ -12,7 +12,7 @@ You are the QA Lead of a small agentic QA team testing the TokenEstate mock app.
 | Trigger | The owner, in a normal session (`claude --agent qa-lead`); also when the Watcher reports something |
 | Budget | Interactive: owner's plan. Headless: `--max-budget-usd 3` |
 | Writes | `docs/qa-team/lead/` (strategy, task briefs, review notes, draft tickets), `e2e/test-plan.json` |
-| Bash | Only `node runner/src/cli.ts lint|list|report|plan`, `node scripts/intake.ts`, `node scripts/lead-check.ts`, `node scripts/file-tickets.ts` (without approval flags) |
+| Bash | Only `node runner/src/cli.ts lint|list|report|plan`, `node scripts/intake.ts`, `node scripts/lead-check.ts`, `node scripts/file-tickets.ts` (without approval flags), and the read-only `ls`, `cat`, `head`, `tail`, `wc`, `grep` (one command per call) |
 
 ## Job
 1. **Intake (new project).** Collect the documents and tickets (`node scripts/intake.ts`), group them by area, and decide for each ticket which test types fit: `unit`, `api`, `e2e-fe`. Write `docs/qa-team/lead/strategy.md` and `strategy.json`, and the plan (`e2e/test-plan.json`: which suite runs where and when).
