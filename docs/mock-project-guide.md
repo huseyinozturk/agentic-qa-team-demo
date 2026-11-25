@@ -409,9 +409,13 @@ one role at a time.
   QA_WORKSPACE=~/qa-workspace/tokenmart node scripts/workspace.ts init --scenario baseline-clean
   ```
 
-  It gets exactly what an arena gets - the effective sources, the tracker and
-  chat, the designs, the flows, the test ids, the defect catalog, the five
-  role briefs - and never the answer key.
+  It gets the effective sources, the tracker and chat, the designs, the
+  flows, the test ids, the defect catalog and the five role briefs - and
+  never the answer key. On top of the arena it gets what only the workspace
+  has: the app facts, the runner source, the web spec rules, and the Lead's
+  review script with the runner source it imports (`scripts/lead-check.ts`,
+  `scripts/redact.ts`, `runner/src/{lib,lint,report}.ts`). The arena stays
+  without a runner by gate 7C-1, so the script is workspace only.
 - **Refresh** brings new inputs in: the inputs, the sources, the settings,
   the scripts and the briefs are replaced; everything the roles produced (the
   cases, the watch report, the nightly report, the reviews, the ticket drafts,

@@ -16,3 +16,8 @@ Owner: Design (a fake role). Fourth in the source hierarchy, after PRD, API spec
 D1 The detail page shows name, price, stock count and who sells the product.
 D2 An invalid quantity (empty, below 1 or not whole) shows "Quantity must be at least 1" without sending a request.
 D3 A successful add goes to the cart.
+
+## Example data
+- Pocket Compass (product id `p-2001`) is imported from the Acme Outdoor feed: its page says "Sold by Acme Outdoor" and shows "USD 12.50".
+- Trail Backpack (product id `p-1001`) is the shop's own product: its page says "Sold by TokenMart".
+- A product page opens directly at `#/product/<product id>`.

@@ -82,8 +82,12 @@ test('build: the layout a team has, the briefs of the five roles, and nothing of
     assert.deepEqual(fs.readdirSync(path.join(arena, p)), [], `${p} must start empty`);
   }
   // nothing the team must not have
-  for (const bad of ['scenarios', 'gates', 'bugs', 'be', 'web', 'mobile', 'control', 'integrations', 'mock-tools', '.mock-state']) {
+  for (const bad of ['scenarios', 'gates', 'bugs', 'be', 'web', 'mobile', 'control', 'integrations', 'mock-tools', '.mock-state', 'runner', 'e2e', 'app-facts', 'node_modules']) {
     assert.ok(!fs.existsSync(path.join(arena, bad)), `the arena must not contain ${bad}/`);
+  }
+  // the Lead's review script is workspace only: the arena has no runner for it to import (gate 7C-1)
+  for (const f of ['lead-check.ts', 'redact.ts']) {
+    assert.ok(!fs.existsSync(path.join(arena, 'scripts', f)), `the arena must not contain scripts/${f}`);
   }
   const rel = walk(arena).map((p) => path.relative(arena, p));
   assert.ok(!rel.some((p) => /expected.*\.yaml$|registry\.yaml$|(^|\/)score\.ts$|record-perfect|observe\.ts|mock-project/.test(p)), 'a forbidden file is in the arena');

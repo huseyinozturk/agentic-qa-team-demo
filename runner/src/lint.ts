@@ -1,7 +1,7 @@
 // Static checks for flows and for the app's testIDs.
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, E2E_DIR, loadConfig, loadFlows, walk, readJson } from './lib.ts';
+import { ROOT, E2E_DIR, loadConfig, loadFlows, walk, readJson, type Config } from './lib.ts';
 
 const KEBAB = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const MODES = ['none', 'otp-delay', 'payment-declined', 'duplicate-webhook'];
@@ -16,7 +16,17 @@ export function appTestIds(): string[] {
     }
     for (const m of src.matchAll(/\bid="([^"]+)"/g)) ids.push(m[1]);
   }
-  return [...new Set(ids)];
+  if (ids.length) return [...new Set(ids)];
+  // No app source here: an arena publishes the ids as inputs/app-testids.txt,
+  // a workspace as app-facts/testids.json (the same facts the web lint uses).
+  const published = path.join(ROOT, 'inputs', 'app-testids.txt');
+  if (fs.existsSync(published)) return fs.readFileSync(published, 'utf8').split('\n').map((s) => s.trim()).filter(Boolean);
+  const facts = path.join(ROOT, 'app-facts', 'testids.json');
+  if (fs.existsSync(facts)) {
+    const doc = readJson<{ static?: string[] }>(facts);
+    return [...new Set(doc.static ?? [])];
+  }
+  return [];
 }
 
 export const idMatches = (selector: string, ids: string[]) =>
@@ -24,8 +34,17 @@ export const idMatches = (selector: string, ids: string[]) =>
 
 export function lint(): { errors: string[]; checked: number; ids: number } {
   const errors: string[] = [];
-  const cfg = loadConfig();
-  const allow = readJson<Record<'smoke' | 'critical', string[]>>(path.join(E2E_DIR, 'smoke-allowlist.json'));
+  // No e2e/ config here (an arena never carries the app's spec rules): the tags
+  // and suites it needs are the bench defaults. A repository or a workspace has
+  // its own e2e/e2e.config.json, which still wins; a malformed one still throws.
+  const configFile = path.join(E2E_DIR, 'e2e.config.json');
+  const cfg: Config = fs.existsSync(configFile)
+    ? loadConfig()
+    : { appId: '', backendUrl: '', allowedTags: ['smoke', 'critical', 'regression'], suites: {} };
+  const allowFile = path.join(E2E_DIR, 'smoke-allowlist.json');
+  const allow: Record<'smoke' | 'critical', string[]> = fs.existsSync(allowFile)
+    ? readJson<Record<'smoke' | 'critical', string[]>>(allowFile)
+    : { smoke: [], critical: [] }; // no allow list here (an arena): no smoke or critical tag can be approved
   const ids = appTestIds();
 
   for (const id of ids) {
@@ -41,7 +60,7 @@ export function lint(): { errors: string[]; checked: number; ids: number } {
     if (!f.name) at('"name" missing');
     if (!f.tags.length) at('"tags" missing');
     for (const t of f.tags) if (!cfg.allowedTags.includes(t)) at(`tag "${t}" is not allowed`);
-    for (const t of ['smoke', 'critical'] as const) if (f.tags.includes(t) && !allow[t].includes(f.caseId)) at(`tag "${t}" needs the owner to list ${f.caseId} in e2e/smoke-allowlist.json`);
+    for (const t of ['smoke', 'critical'] as const) if (f.tags.includes(t) && !(allow[t] ?? []).includes(f.caseId)) at(`tag "${t}" needs the owner to list ${f.caseId} in e2e/smoke-allowlist.json`);
     if (!MODES.includes(f.backendMode)) at(`unknown backend-mode "${f.backendMode}"`);
     if (!path.basename(f.file).startsWith(f.caseId)) at(`file name should start with the case id "${f.caseId}"`);
     if (seen.has(f.caseId)) at(`duplicate case id (also in ${seen.get(f.caseId)})`);

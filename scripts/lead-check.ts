@@ -13,8 +13,17 @@ const TASK_DIR = path.join(ROOT, 'docs/qa-team/lead/tasks');
 const args = process.argv.slice(2);
 const read = (p: string) => fs.readFileSync(path.join(ROOT, p), 'utf8');
 const exists = (p: string) => fs.existsSync(path.join(ROOT, p));
-const tracker = JSON.parse(read('fixtures/tracker.json')).tickets as { key: string; acceptanceCriteria: string[] }[];
-const DOCS: Record<string, string> = { PRD: 'fixtures/docs/prd.md', API: 'fixtures/docs/api-spec.md', Design: 'fixtures/docs/design-notes.md' };
+// The workspace's effective sources and tracker (inputs/) when this is a
+// workspace; the classic demo's fixtures when it is the repository itself.
+const BENCH = exists('inputs/docs/prd.md');
+const tickets = (file: string) => {
+  const doc = JSON.parse(read(file)) as { tickets: { key: string; acceptance_criteria?: string[]; acceptanceCriteria?: string[] }[] };
+  return doc.tickets.map((t) => ({ key: t.key, acceptanceCriteria: t.acceptance_criteria ?? t.acceptanceCriteria ?? [] }));
+};
+const tracker = tickets(BENCH ? 'inputs/tracker/all-tickets.json' : 'fixtures/tracker.json');
+const DOCS: Record<string, string> = BENCH
+  ? { PRD: 'inputs/docs/prd.md', API: 'inputs/docs/api-spec.md', 'DESIGN-NOTES': 'inputs/docs/design-notes.md', Design: 'inputs/docs/design-notes.md' }
+  : { PRD: 'fixtures/docs/prd.md', API: 'fixtures/docs/api-spec.md', Design: 'fixtures/docs/design-notes.md' };
 
 function frontmatter(text: string): Record<string, string> {
   const m = text.match(/^---\n([\s\S]*?)\n---/);
@@ -46,9 +55,12 @@ function checkCaseFile(file: string, reasons: string[], seen: Map<string, string
       if (!src) { reasons.push(`${id}: step without a Source: "${line.slice(0, 60)}"`); continue; }
       for (const tok of src.split(',').map((s) => s.trim())) {
         let m: RegExpMatchArray | null;
-        if ((m = tok.match(/^(PRD|API|Design) §(\d+\.\d+)$/))) {
+        if ((m = tok.match(/^(PRD|API|DESIGN-NOTES|Design) §(\d+\.\d+)$/))) {
           if (!read(DOCS[m[1]]).includes(`§${m[2]} `)) reasons.push(`${id}: source "${tok}" does not exist`);
-        } else if ((m = tok.match(/^(TE-\d+) AC(\d+)$/))) {
+        } else if ((m = tok.match(/^DESIGN ([A-Za-z0-9_-]+) D(\d+)$/))) {
+          const f = `inputs/designs/${m[1]}.md`;
+          if (!exists(f) || !new RegExp(`^D${m[2]}\\b`, 'm').test(read(f))) reasons.push(`${id}: source "${tok}" does not exist`);
+        } else if ((m = tok.match(/^([A-Z]+-\d+) AC(\d+)$/))) {
           const t = tracker.find((x) => x.key === m![1]);
           if (!t) reasons.push(`${id}: source ticket ${m[1]} does not exist`);
           else if (!t.acceptanceCriteria.some((a) => a.startsWith(`AC${m![2]}:`))) reasons.push(`${id}: source "${tok}" does not exist (${m[1]} has ${t.acceptanceCriteria.length} acceptance criteri${t.acceptanceCriteria.length === 1 ? 'on' : 'a'})`);

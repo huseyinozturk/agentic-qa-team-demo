@@ -170,11 +170,19 @@ export function installStepBriefs(dir: string, fromDir = dir): string[] {
   return written;
 }
 
+// The Lead's review script and its redactor. The Lead's brief tells it to run
+// `node scripts/lead-check.ts`, and the script imports the runner's lib, lint
+// and report - which installApp copies below, so the imports resolve here.
+// This is workspace only: an arena has no runner by gate 7C-1.
+const LEAD_SCRIPTS = ['lead-check.ts', 'redact.ts'];
+
 // Install into the workspace what a role needs to drive the app, offline: where
-// the app listens, which test ids it has, the runner's source and the web spec
-// rules - never the app source, the answer key, the scorer or the registry.
-// `app-facts/` and `runner/` are replaced whole; only the five e2e files are
-// overwritten, so the specs and flows a role wrote stay where they are.
+// the app listens, which test ids it has, the runner's source, the Lead's
+// review script and the web spec rules - never the app source, the answer key,
+// the scorer or the registry. `app-facts/` and `runner/` are replaced whole;
+// only the five e2e files are overwritten, so the specs and flows a role wrote
+// stay where they are. `init` and `refresh` both call this, and refresh calls
+// it after it replaces `scripts/`, so the Lead's script survives a refresh.
 export function installApp(dir: string): void {
   fs.rmSync(path.join(dir, 'app-facts'), { recursive: true, force: true });
   writeFacts(path.join(dir, 'app-facts'));
@@ -183,6 +191,10 @@ export function installApp(dir: string): void {
   const dst = path.join(dir, 'runner', 'src');
   fs.mkdirSync(dst, { recursive: true });
   for (const f of fs.readdirSync(src).filter((n) => n.endsWith('.ts'))) fs.copyFileSync(path.join(src, f), path.join(dst, f));
+  for (const f of LEAD_SCRIPTS) {
+    fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'scripts', f), path.join(dir, 'scripts', f));
+  }
   for (const rel of APP_E2E_FILES) {
     fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
     fs.copyFileSync(path.join(ROOT, rel), path.join(dir, rel));
