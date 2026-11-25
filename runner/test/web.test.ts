@@ -137,6 +137,33 @@ test('lint: forbidden words are named (skip, fixme, only, waitForTimeout, pause)
   });
 });
 
+test('lint: a direct setPaymentMode call is refused and points to withPaymentMode', () => {
+  const dir = tmp();
+  writeSpec(
+    dir,
+    'fake-001-mode.spec.ts',
+    GOOD_HEADER,
+    "import { setPaymentMode } from './support.ts';\n\ntest('x', async () => {\n  await setPaymentMode('decline');\n});",
+  );
+  withWebDir(dir, () => {
+    assert.match(lintWeb().errors.join('\n'), /setPaymentMode\(\) changes shared payment state - use withPaymentMode/);
+  });
+});
+
+test('lint: an unknown payment mode literal is named, a known one is clean', () => {
+  const dir = tmp();
+  const body = (mode: string) =>
+    `import { withPaymentMode } from './support.ts';\n\ntest('x', async () => {\n  await withPaymentMode('${mode}', async () => {});\n});`;
+  writeSpec(dir, 'fake-001-mode.spec.ts', GOOD_HEADER, body('approved'));
+  writeSpec(dir, 'fake-002-mode.spec.ts', GOOD_HEADER.replace('fake-001', 'fake-002'), body('decline'));
+  withWebDir(dir, () => {
+    const errors = lintWeb().errors;
+    assert.equal(errors.length, 1, errors.join('\n'));
+    assert.match(errors[0], /payment mode "approved" is not valid/);
+    assert.match(errors[0], /valid modes: none, decline, timeout/);
+  });
+});
+
 test('lint: smoke or critical tags need the owner allowlist', () => {
   const dir = tmp();
   writeSpec(dir, 'fake-001-smoke.spec.ts', GOOD_HEADER.replace('[regression]', '[smoke]'), GOOD_BODY);

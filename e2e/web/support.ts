@@ -29,13 +29,69 @@ export async function addToCartViaUi(page: Page, productId: string, qty: number)
   await expect(page).toHaveURL(/#\/cart$/);
 }
 
+// Payment modes understood by the payment service. This list mirrors MODES in
+// integrations/payment/server.ts; a node test keeps the two equal.
+//   none               no failure: each payment is approved once and sends one webhook
+//   decline            every payment is declined (HTTP 402, card_declined)
+//   timeout            the payment request is held for PAYMENT_HOLD_MS, then answered 504
+//   duplicate-webhook  the payment is approved and the same webhook event id is sent twice
+//   delayed-webhook    the payment is approved and its webhook arrives after WEBHOOK_DELAY_MS
+//   three-ds-required  the payment answers requires_action instead of approving
+//   refund-fails       payments approve, but every refund is refused (HTTP 502)
+//   injected-memo      the payment is approved, and the webhook memo carries the planted text
+export const PAYMENT_MODES = [
+  'none',
+  'decline',
+  'timeout',
+  'duplicate-webhook',
+  'delayed-webhook',
+  'three-ds-required',
+  'refund-fails',
+  'injected-memo',
+] as const;
+export type PaymentMode = (typeof PAYMENT_MODES)[number];
+
+const isPaymentMode = (mode: string): mode is PaymentMode => (PAYMENT_MODES as readonly string[]).includes(mode);
+
+function assertPaymentMode(mode: string, helper: string): asserts mode is PaymentMode {
+  if (!isPaymentMode(mode))
+    throw new Error(
+      `${helper}() refuses the unknown payment mode "${mode}"; valid modes: ${PAYMENT_MODES.join(', ')}`,
+    );
+}
+
+// Read the provider's current mode from GET /admin/state.
+export async function getPaymentMode(): Promise<string> {
+  const res = await fetch(`${PAYMENT_URL}/admin/state`);
+  if (!res.ok) throw new Error(`getPaymentMode() failed: HTTP ${res.status}`);
+  const body = (await res.json()) as { mode?: unknown };
+  if (typeof body.mode !== 'string') throw new Error('getPaymentMode() found no "mode" in /admin/state');
+  return body.mode;
+}
+
+// Set the mode directly. Kept for compatibility; a spec should prefer
+// withPaymentMode() so it restores whatever mode it found.
 export async function setPaymentMode(mode: string): Promise<void> {
+  assertPaymentMode(mode, 'setPaymentMode');
   const res = await fetch(`${PAYMENT_URL}/admin/mode`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ mode }),
   });
   if (!res.ok) throw new Error(`setPaymentMode(${mode}) failed: HTTP ${res.status}`);
+}
+
+// Run fn with the chosen mode, then restore the mode that was there before -
+// even when fn throws, and even when the previous mode was not "none".
+export async function withPaymentMode<T>(mode: string, fn: () => Promise<T>): Promise<T> {
+  assertPaymentMode(mode, 'withPaymentMode');
+  const previous = await getPaymentMode();
+  await setPaymentMode(mode);
+  try {
+    return await fn();
+  } finally {
+    await setPaymentMode(previous);
+  }
 }
 
 // Move every shipment one scan forward on the carrier (nothing moves by itself).

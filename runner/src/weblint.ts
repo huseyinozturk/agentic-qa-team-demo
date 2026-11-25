@@ -5,6 +5,20 @@ import path from 'node:path';
 import { ROOT, E2E_DIR, loadConfig, readJson, walk } from './lib.ts';
 import { loadWebFlows, webDir } from './webflows.ts';
 
+// The payment provider's modes, mirrored from integrations/payment/server.ts and
+// e2e/web/support.ts (which a workspace carries). A node test keeps the three
+// lists equal; this copy exists because a workspace has no integrations source.
+export const PAYMENT_MODES = [
+  'none',
+  'decline',
+  'timeout',
+  'duplicate-webhook',
+  'delayed-webhook',
+  'three-ds-required',
+  'refund-fails',
+  'injected-memo',
+] as const;
+
 // The data-testids the web app really has: static ones and dynamic template prefixes.
 // In a workspace there is no web source: the app facts carry the ids instead.
 export function webTestIds(): { static: string[]; dynamic: string[] } {
@@ -68,6 +82,12 @@ export function lintWeb(): { errors: string[]; specs: number; ids: number } {
     if (/\.only\(/.test(body)) at('.only() runs just one test - not allowed');
     if (/waitForTimeout/.test(body)) at('waitForTimeout hides flakiness - wait with an assertion');
     if (/page\.pause/.test(body)) at('page.pause is not allowed in committed specs');
+    if (/\bsetPaymentMode\s*\(/.test(body))
+      at('setPaymentMode() changes shared payment state - use withPaymentMode(mode, fn) so the mode is restored');
+    for (const m of body.matchAll(/\b(?:withPaymentMode|setPaymentMode)\s*\(\s*(['"])([^'"]*)\1/g)) {
+      if (!(PAYMENT_MODES as readonly string[]).includes(m[2]))
+        at(`payment mode "${m[2]}" is not valid (valid modes: ${PAYMENT_MODES.join(', ')})`);
+    }
 
     for (const m of body.matchAll(/getByTestId\((['"`])([^'"`]+)\1\)/g)) {
       checked += 1;

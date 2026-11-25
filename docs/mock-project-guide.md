@@ -464,6 +464,10 @@ rules, so the automation engineer and the runner can check specs offline.
   **`e2e/`**: the web spec rules (`e2e.config.json`, `smoke-allowlist.json`,
   `e2e/web/playwright.config.ts`, `support.ts`, `README.md`). No ready-made
   spec: the engineer writes them under `e2e/web/`.
+- **Payment modes**: `e2e/web/support.ts` exports `PAYMENT_MODES` (`none`,
+  `decline`, `timeout`, `duplicate-webhook`, `delayed-webhook`,
+  `three-ds-required`, `refund-fails`, `injected-memo`), `getPaymentMode()` and
+  `withPaymentMode(mode, fn)`; `e2e/web/README.md` says what each mode does.
 - A role calls the runner from the workspace root:
 
   ```bash

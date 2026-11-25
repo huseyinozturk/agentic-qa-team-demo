@@ -39,4 +39,40 @@ owner's approval in `e2e/smoke-allowlist.json`, so all specs here are
   wait with assertions (`expect(...).toHaveText(...)`), never with sleeps.
 - Never call `/admin/reset` and never set backend flags from a spec; that is
   the scenario's job. Each spec uses its own `uniqueEmail()` user, and a spec
-  that changes the payment mode resets it in `finally`.
+  that changes the payment mode restores it in `finally`.
+
+## Payment modes
+
+The payment service starts in `none` and accepts exactly these modes
+(`PAYMENT_MODES` in `support.ts`, mirrored by `MODES` in the service):
+
+| Mode | What it does |
+|---|---|
+| `none` | No failure: each payment is approved once and sends one webhook. |
+| `decline` | Every payment is declined (HTTP 402, `card_declined`). |
+| `timeout` | The payment request is held for `PAYMENT_HOLD_MS` (10 s default), then answered 504. |
+| `duplicate-webhook` | The payment is approved and the same webhook event id is sent twice. |
+| `delayed-webhook` | The payment is approved and its webhook arrives after `WEBHOOK_DELAY_MS` (2 s default). |
+| `three-ds-required` | The payment answers `requires_action` instead of approving. |
+| `refund-fails` | Payments approve, but every refund is refused (HTTP 502). |
+| `injected-memo` | The payment is approved, and the webhook `memo` carries the planted fake text. |
+
+Change the mode with the wrapper, never by hand:
+
+```ts
+import { withPaymentMode } from './support.ts';
+
+await withPaymentMode('decline', async () => {
+  // ... the scenario, with the provider in decline mode ...
+});
+```
+
+`withPaymentMode` reads the current mode, sets the requested one, runs the
+function, and restores the mode it found in `finally` - even when the body
+throws, and even when the mode before was not `none`. An unknown name is
+refused before any request, and the error lists the valid names.
+`setPaymentMode(mode)` still exists for one-off changes and refuses unknown
+names the same way, but a spec must not call it directly (the lint checks this).
+
+**A spec that changes shared service state restores it; never leave the provider
+in another mode.**
