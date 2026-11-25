@@ -318,3 +318,9 @@ Rewritten to match the built behaviour exactly:
 - **The run record carries only the count.** `workspace.ts run-role` already sends the child's stdout to `.runs/<id>.log`, so the denial lines are kept there; the record gains an optional `denials` number (0 when none, absent on records written before this change). The role card shows `N command(s) denied in the last run - see docs/qa-team/denials.log` (`ui-ws-denials-<role>`) only when it is above 0.
 - **Bundles and scores are unchanged.** `arena.ts collect` copies a fixed list and does not collect `denials.log`; the scorer reads fixed bundle files. A workspace run may therefore leave `docs/qa-team/denials.log` behind, which no collector or scorer reads.
 - **Why:** twice a real run stopped or fell back to hand work after a Bash call was denied, and nothing said which command; the log now settles whether the allow list or the agent is wrong.
+
+## 2026-11-25: Skills for the team, and why they are off today
+
+- The bench starts every agent with `--disable-slash-commands`, so no skill reaches the team, silently. The owner's own skills are already kept out by `--setting-sources project,local` (verified with a probe run), so the flag is no longer needed for isolation. Removing it needs the owner's change to gate 6C.
+- Allow lists do not restrict skills under `dontAsk`; `deny: ["Skill(<name>)"]` does, and the denial is recorded. Built-in skills are visible to the team, so each role denies them.
+- Skill sources live in `scripts/bench/skills/` and are copied into the workspace's `.claude/skills/` by `installApp`, like the lead's check script.
