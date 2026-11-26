@@ -46,3 +46,7 @@ Bundan sonra süpervizör `run-agent.sh`'tan bayrağı kaldırır, `scripts/test
 
 - Bayrak kalktıktan sonra bir engel daha çıktı: `--agent` ile başlayan ajan yalnızca tanımındaki `tools:` listesindeki araçları kullanabiliyor. Listede `Skill` yoksa skill'leri hiç göremiyor (deneme klasöründe doğrulandı). Sahip beş ajan tanımına `Skill` ekledi.
 - Son doğrulama (Runner ve Lead ayarlarıyla, Haiku): iki takım skill'i yükleniyor ve doğru bilgiyi veriyor (`# Classifying failures`, `p-2001`). Yerleşik `simplify` reddediliyor ("Skill execution blocked by permission rules") ve red kaydı düşüyor. Yerleşik skill'lerin isimleri listede görünmeye devam ediyor.
+
+## Ortam bilgisi skill'e taşındı (2026-11-26)
+
+2026-11-26 karşılaştırma turlarında hiçbir rol skill çağırmadı: aynı bilgi `e2e/web/README.md`'de ve `support.ts` yorumlarında da duruyordu. Sahip 1. yolu seçti. Mod tabloları (ödeme, kargo, satıcı), "Tracking: not available" kuralı, örnek veriler ve spec başına sıfırlama artık yalnızca `test-environment` skill'inde. README başlık biçimini ve lint kurallarını tutuyor; `support.ts` mod listelerini kod olarak tutuyor, açıklamaları kaldırıldı. Workspace'te `integrations/` klasörü olmadığı için skill'deki `integrations/*/server.ts` göndermeleri de çıkarıldı. Skill-kapalı turda bu bilgi gerçekten eksik.

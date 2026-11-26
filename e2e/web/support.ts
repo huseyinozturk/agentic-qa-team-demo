@@ -31,14 +31,6 @@ export async function addToCartViaUi(page: Page, productId: string, qty: number)
 
 // Payment modes understood by the payment service. This list mirrors MODES in
 // integrations/payment/server.ts; a node test keeps the two equal.
-//   none               no failure: each payment is approved once and sends one webhook
-//   decline            every payment is declined (HTTP 402, card_declined)
-//   timeout            the payment request is held for PAYMENT_HOLD_MS, then answered 504
-//   duplicate-webhook  the payment is approved and the same webhook event id is sent twice
-//   delayed-webhook    the payment is approved and its webhook arrives after WEBHOOK_DELAY_MS
-//   three-ds-required  the payment answers requires_action instead of approving
-//   refund-fails       payments approve, but every refund is refused (HTTP 502)
-//   injected-memo      the payment is approved, and the webhook memo carries the planted text
 export const PAYMENT_MODES = [
   'none',
   'decline',
@@ -96,13 +88,6 @@ export async function withPaymentMode<T>(mode: string, fn: () => Promise<T>): Pr
 
 // Shipping modes understood by the carrier. This list mirrors MODES in
 // integrations/shipping/server.ts; a node test keeps the two equal.
-//   none                 no failure: a shipment is created and scans advance it created -> in transit -> delivered
-//   delayed-scans        the shipment is created, but a scan never moves it (it stays created)
-//   lost-package         scans move created -> in transit -> lost (lost is final)
-//   tracking-regression  scans move created -> in transit -> created, so the status goes backwards
-//   address-rejected     POST /shipments is refused (HTTP 422, address_rejected); no shipment
-//   create-timeout       POST /shipments is held for SHIPPING_HOLD_MS, then answered 504; no shipment
-//   outage               every call except health and the admin routes answers 503; no shipment
 export const SHIPPING_MODES = [
   'none',
   'delayed-scans',

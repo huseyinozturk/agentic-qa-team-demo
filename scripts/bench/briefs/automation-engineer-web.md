@@ -19,8 +19,8 @@ Read:
   `ready`; leave `blocked` cases alone.
 - `app-facts/testids.json` - every test id the web pages have (`static` ids and
   `dynamic` prefixes), and `app-facts/urls.json` - where the app listens.
-- `e2e/web/README.md`, `e2e/web/support.ts` - the header format, the rules and
-  the helpers the specs use.
+- `e2e/web/README.md` - the header format and the lint rules.
+- `e2e/web/support.ts` - the helpers the specs use.
 - `docs/qa-team/lead/strategy-decision.json`, if it exists - the test types the
   owner decided; the tag of a spec is the case's type (`regression` unless the
   owner approved `smoke` in `e2e/smoke-allowlist.json`).
