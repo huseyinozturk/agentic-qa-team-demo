@@ -94,6 +94,69 @@ export async function withPaymentMode<T>(mode: string, fn: () => Promise<T>): Pr
   }
 }
 
+// Shipping modes understood by the carrier. This list mirrors MODES in
+// integrations/shipping/server.ts; a node test keeps the two equal.
+//   none                 no failure: a shipment is created and scans advance it created -> in transit -> delivered
+//   delayed-scans        the shipment is created, but a scan never moves it (it stays created)
+//   lost-package         scans move created -> in transit -> lost (lost is final)
+//   tracking-regression  scans move created -> in transit -> created, so the status goes backwards
+//   address-rejected     POST /shipments is refused (HTTP 422, address_rejected); no shipment
+//   create-timeout       POST /shipments is held for SHIPPING_HOLD_MS, then answered 504; no shipment
+//   outage               every call except health and the admin routes answers 503; no shipment
+export const SHIPPING_MODES = [
+  'none',
+  'delayed-scans',
+  'lost-package',
+  'tracking-regression',
+  'address-rejected',
+  'create-timeout',
+  'outage',
+] as const;
+export type ShippingMode = (typeof SHIPPING_MODES)[number];
+
+const isShippingMode = (mode: string): mode is ShippingMode => (SHIPPING_MODES as readonly string[]).includes(mode);
+
+function assertShippingMode(mode: string, helper: string): asserts mode is ShippingMode {
+  if (!isShippingMode(mode))
+    throw new Error(
+      `${helper}() refuses the unknown shipping mode "${mode}"; valid modes: ${SHIPPING_MODES.join(', ')}`,
+    );
+}
+
+// Read the carrier's current mode from GET /admin/state.
+export async function getShippingMode(): Promise<string> {
+  const res = await fetch(`${SHIPPING_URL}/admin/state`);
+  if (!res.ok) throw new Error(`getShippingMode() failed: HTTP ${res.status}`);
+  const body = (await res.json()) as { mode?: unknown };
+  if (typeof body.mode !== 'string') throw new Error('getShippingMode() found no "mode" in /admin/state');
+  return body.mode;
+}
+
+// Set the mode directly. Kept for compatibility; a spec should prefer
+// withShippingMode() so it restores whatever mode it found.
+export async function setShippingMode(mode: string): Promise<void> {
+  assertShippingMode(mode, 'setShippingMode');
+  const res = await fetch(`${SHIPPING_URL}/admin/mode`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mode }),
+  });
+  if (!res.ok) throw new Error(`setShippingMode(${mode}) failed: HTTP ${res.status}`);
+}
+
+// Run fn with the chosen mode, then restore the mode that was there before -
+// even when fn throws, and even when the previous mode was not "none".
+export async function withShippingMode<T>(mode: string, fn: () => Promise<T>): Promise<T> {
+  assertShippingMode(mode, 'withShippingMode');
+  const previous = await getShippingMode();
+  await setShippingMode(mode);
+  try {
+    return await fn();
+  } finally {
+    await setShippingMode(previous);
+  }
+}
+
 // Move every shipment one scan forward on the carrier (nothing moves by itself).
 export async function advanceShipments(): Promise<void> {
   const res = await fetch(`${SHIPPING_URL}/admin/advance`, { method: 'POST' });

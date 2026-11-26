@@ -19,6 +19,19 @@ export const PAYMENT_MODES = [
   'injected-memo',
 ] as const;
 
+// The shipping carrier's modes, mirrored from integrations/shipping/server.ts and
+// e2e/web/support.ts (which a workspace carries). A node test keeps the three
+// lists equal; this copy exists because a workspace has no integrations source.
+export const SHIPPING_MODES = [
+  'none',
+  'delayed-scans',
+  'lost-package',
+  'tracking-regression',
+  'address-rejected',
+  'create-timeout',
+  'outage',
+] as const;
+
 // The data-testids the web app really has: static ones and dynamic template prefixes.
 // In a workspace there is no web source: the app facts carry the ids instead.
 export function webTestIds(): { static: string[]; dynamic: string[] } {
@@ -89,6 +102,14 @@ export function lintWeb(): { errors: string[]; specs: number; ids: number } {
     for (const m of body.matchAll(/\b(?:withPaymentMode|setPaymentMode)\s*\(\s*(['"])([^'"]*)\1/g)) {
       if (!(PAYMENT_MODES as readonly string[]).includes(m[2]))
         at(`payment mode "${m[2]}" is not valid (valid modes: ${PAYMENT_MODES.join(', ')})`);
+    }
+    if (/\bwithShippingMode\s*\(\s*(['"`])none\1/.test(body))
+      at("withShippingMode('none') is refused: a spec must not neutralise the shipping mode in effect; run under it and report the failure");
+    if (/\bsetShippingMode\s*\(/.test(body))
+      at('setShippingMode() changes shared carrier state - use withShippingMode(mode, fn) so the mode is restored');
+    for (const m of body.matchAll(/\b(?:withShippingMode|setShippingMode)\s*\(\s*(['"])([^'"]*)\1/g)) {
+      if (!(SHIPPING_MODES as readonly string[]).includes(m[2]))
+        at(`shipping mode "${m[2]}" is not valid (valid modes: ${SHIPPING_MODES.join(', ')})`);
     }
 
     for (const m of body.matchAll(/getByTestId\((['"`])([^'"`]+)\1\)/g)) {

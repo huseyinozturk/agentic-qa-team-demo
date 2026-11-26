@@ -1,6 +1,6 @@
 ---
 name: test-environment
-description: Use when a Playwright spec must reach the TokenMart app or prepare its shared services (stack, sign-in, payment mode, example data, run lock); not for reading past results.
+description: Use when a Playwright spec must reach the TokenMart app or prepare its shared services (stack, sign-in, payment or shipping mode, example data, run lock); not for reading past results.
 ---
 
 # TokenMart test environment
@@ -65,6 +65,20 @@ outcome (for example a declined payment); otherwise run under the mode that is
 in effect and report the failure. The web lint refuses
 `withPaymentMode('none', ...)` for this reason.
 
+## Shipping modes
+
+The carrier's modes are `MODES` in `integrations/shipping/server.ts`;
+`SHIPPING_MODES` in `e2e/web/support.ts` mirrors the same seven names:
+`none`, `delayed-scans`, `lost-package`, `tracking-regression`,
+`address-rejected`, `create-timeout`, `outage`. A spec changes the mode only
+through `withShippingMode(mode, fn)`, which reads `GET /admin/state` and
+restores the mode it found in `finally`, even when `fn` throws and even when
+the previous mode was not `none`; an unknown name is refused before any
+request. `address-rejected`, `create-timeout` and `outage` leave the paid order
+without a shipment, so the order page shows "Tracking: not available" (PRD
+§7.4). The web lint refuses a direct `setShippingMode(...)` call and
+`withShippingMode('none', ...)`.
+
 ## Sellers and shipping
 
 Both stubs have switchable modes, set with `POST /admin/mode` and reset with
@@ -78,11 +92,11 @@ Both stubs have switchable modes, set with `POST /admin/mode` and reset with
   (`integrations/shipping/server.ts`). Only `POST /admin/advance` moves a
   shipment; nothing moves by itself (`integrations/shipping/server.ts`).
 
-The modes in effect are listed in `inputs/environment.json`. `e2e/web/support.ts` has no
-wrapper for either service, so a spec has **no supported way** to set or
-restore a sellers or shipping mode. Do not switch them from a spec; run under
-the mode that is in effect. `advanceShipments()` in `e2e/web/support.ts` is the
-only shipping helper and it advances scans without touching the mode.
+The modes in effect are listed in `inputs/environment.json`. Shipping uses
+`withShippingMode` above; `e2e/web/support.ts` has no wrapper for sellers, so a
+spec has **no supported way** to set or restore a sellers mode. Do not switch
+it from a spec; run under the mode that is in effect. `advanceShipments()` in
+`e2e/web/support.ts` advances scans without touching the mode.
 
 ## Example data
 

@@ -183,6 +183,50 @@ test('lint: an unknown payment mode literal is named, a known one is clean', () 
   });
 });
 
+test('lint: a direct setShippingMode call is refused and points to withShippingMode', () => {
+  const dir = tmp();
+  writeSpec(
+    dir,
+    'fake-001-mode.spec.ts',
+    GOOD_HEADER,
+    "import { setShippingMode } from './support.ts';\n\ntest('x', async () => {\n  await setShippingMode('outage');\n});",
+  );
+  withWebDir(dir, () => {
+    assert.match(lintWeb().errors.join('\n'), /setShippingMode\(\) changes shared carrier state - use withShippingMode/);
+  });
+});
+
+test('lint: withShippingMode("none") is refused in any quote style and spacing', () => {
+  const dir = tmp();
+  const body = (call: string) =>
+    `import { withShippingMode } from './support.ts';\n\ntest('x', async () => {\n  await ${call};\n});`;
+  writeSpec(dir, 'fake-001-mode.spec.ts', GOOD_HEADER, body("withShippingMode('none', async () => {})"));
+  writeSpec(dir, 'fake-002-mode.spec.ts', GOOD_HEADER.replace('fake-001', 'fake-002'), body('withShippingMode( "none" , async () => {})'));
+  withWebDir(dir, () => {
+    const errors = lintWeb().errors;
+    assert.equal(errors.length, 2, errors.join('\n'));
+    for (const e of errors) {
+      assert.match(e, /withShippingMode\('none'\) is refused/);
+      assert.match(e, /must not neutralise the shipping mode in effect/);
+      assert.match(e, /run under it and report the failure/);
+    }
+  });
+});
+
+test('lint: an unknown shipping mode literal is named, a known one is clean', () => {
+  const dir = tmp();
+  const body = (mode: string) =>
+    `import { withShippingMode } from './support.ts';\n\ntest('x', async () => {\n  await withShippingMode('${mode}', async () => {});\n});`;
+  writeSpec(dir, 'fake-001-mode.spec.ts', GOOD_HEADER, body('delivered'));
+  writeSpec(dir, 'fake-002-mode.spec.ts', GOOD_HEADER.replace('fake-001', 'fake-002'), body('lost-package'));
+  withWebDir(dir, () => {
+    const errors = lintWeb().errors;
+    assert.equal(errors.length, 1, errors.join('\n'));
+    assert.match(errors[0], /shipping mode "delivered" is not valid/);
+    assert.match(errors[0], /valid modes: none, delayed-scans, lost-package/);
+  });
+});
+
 test('lint: smoke or critical tags need the owner allowlist', () => {
   const dir = tmp();
   writeSpec(dir, 'fake-001-smoke.spec.ts', GOOD_HEADER.replace('[regression]', '[smoke]'), GOOD_BODY);

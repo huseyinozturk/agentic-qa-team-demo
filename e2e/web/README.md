@@ -39,7 +39,7 @@ owner's approval in `e2e/smoke-allowlist.json`, so all specs here are
   wait with assertions (`expect(...).toHaveText(...)`), never with sleeps.
 - Never call `/admin/reset` and never set backend flags from a spec; that is
   the scenario's job. Each spec uses its own `uniqueEmail()` user, and a spec
-  that changes the payment mode restores it in `finally`.
+  that changes the payment or shipping mode restores it in `finally`.
 
 ## Payment modes
 
@@ -81,3 +81,48 @@ in another mode.**
 `withPaymentMode('none')` to get back to normal; `withPaymentMode` is only for a
 case whose subject is that payment outcome (for example a declined payment), so
 otherwise run under the mode in effect and report the failure.
+
+## Shipping modes
+
+The shipping carrier starts in `none` and accepts exactly these modes
+(`SHIPPING_MODES` in `support.ts`, mirrored by `MODES` in the service):
+
+| Mode | What it does |
+|---|---|
+| `none` | No failure: a paid order gets a shipment, and `POST /admin/advance` moves it `created` -> `in transit` -> `delivered`. |
+| `delayed-scans` | The shipment is created, but a scan never moves it: it stays `created`. |
+| `lost-package` | Scans move the shipment `created` -> `in transit` -> `lost`; `lost` is final. |
+| `tracking-regression` | Scans move the shipment `created` -> `in transit` -> `created`, so the status goes backwards. |
+| `address-rejected` | `POST /shipments` is refused with HTTP 422 (`address_rejected`); the order is still paid and gets no shipment. |
+| `create-timeout` | `POST /shipments` is held for `SHIPPING_HOLD_MS` (10 s default) and then answered 504; the order is still paid and gets no shipment. |
+| `outage` | Every carrier call except `/health` and the admin routes answers 503; the order is still paid and gets no shipment. |
+
+Change the mode with the wrapper, never by hand:
+
+```ts
+import { withShippingMode } from './support.ts';
+
+await withShippingMode('address-rejected', async () => {
+  // ... the scenario, with the carrier rejecting the address ...
+});
+```
+
+`withShippingMode` reads the current mode, sets the requested one, runs the
+function, and restores the mode it found in `finally` - even when the body
+throws, and even when the mode before was not `none`. An unknown name is
+refused before any request, and the error lists the valid names.
+`setShippingMode(mode)` still exists for one-off changes and refuses unknown
+names the same way, but a spec must not call it directly (the lint checks this).
+
+**`address-rejected`, `create-timeout` and `outage` are how a spec tests PRD
+§7.4:** the order is still `paid`, it has no shipment, and the order page shows
+`Tracking: not available`. The other modes leave a shipment in place, so the
+page shows `Tracking: <code> (<status>)` instead.
+
+**A spec that changes shared service state restores it; never leave the carrier
+in another mode.**
+
+**A spec must not neutralise the shipping mode in effect.** Never wrap a spec in
+`withShippingMode('none')` to get back to normal; `withShippingMode` is only for
+a case whose subject is that carrier outcome (for example an address rejection),
+so otherwise run under the mode in effect and report the failure.
