@@ -380,6 +380,40 @@ test('the lead heading layout is read without a Summary table, and the table win
     runner: 'rejected',
   });
 
+  // the headings a real lead wrote (2026-11-27 rounds): the verdict in bold or
+  // in a code span, and two automation-engineer handoffs
+  write(
+    w,
+    `docs/qa-team/lead/reviews/${DATE}-review.md`,
+    [
+      '# Review, task 2026-03-16-bench-qa-lead',
+      '',
+      '## lead-check output',
+      '',
+      '## Watcher: 2026-03-16-bench-watcher, **rejected**',
+      '',
+      '## Analyst: docs/cases/ and clarifications.md, **accepted**',
+      '',
+      '## Automation engineer (testid table): `status: rejected`',
+      '',
+      '## Automation engineer (web): 2026-03-16-bench-automation-engineer-web, **accepted**',
+      '',
+      '## Runner (`docs/qa-team/runs/2026-03-16-nightly.md`, `classes.json`): accepted',
+      '',
+      '## Defect conclusions (feed the drafts)',
+      '',
+    ].join('\n'),
+  );
+  const real = ws(['report'], env);
+  assert.equal(real.status, 0, out(real));
+  const realJson = JSON.parse(fs.readFileSync(reportPath(real.stdout).replace(/\.md$/, '.json'), 'utf8'));
+  assert.deepEqual(realJson.review.verdicts, {
+    watcher: 'rejected',
+    analyst: 'accepted',
+    'automation-engineer': 'rejected; accepted',
+    runner: 'accepted',
+  });
+
   // both layouts: the Summary table must decide, even where a heading disagrees
   write(
     w,

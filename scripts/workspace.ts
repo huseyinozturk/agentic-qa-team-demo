@@ -1080,7 +1080,8 @@ function readReview(dir: string): { file: string | null; verdicts: Record<string
     const m = /^##\s+(.+?)\s*$/.exec(line.trim());
     if (!m) continue;
     const heading = m[1].trim();
-    const v = /\b(accepted|rejected)\s*$/i.exec(heading);
+    // the lead dresses the verdict in markdown: `**rejected**`, `` `status: rejected` ``
+    const v = /\b(accepted|rejected)\b[`*_\s]*$/i.exec(heading);
     if (!v) continue;
     const role = HEADING_ROLES.find(([, re]) => re.test(heading))?.[0];
     if (!role) continue;
