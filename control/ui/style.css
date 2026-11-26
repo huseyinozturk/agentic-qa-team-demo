@@ -313,6 +313,15 @@ body[data-area="run"] #pane-scenarios { grid-column: 2; grid-row: 1; }
 .panel > .section { border: 0; background: none; }
 .panel > .section > .section-summary { padding: var(--space-1) 0; }
 .panel > .section > .section-summary .section-title { font-size: var(--text-lg); }
+.panel > .section > .section-body { padding: var(--space-2) 0 0; }
+.list-actions { display: flex; justify-content: flex-end; }
+/* a closed scenario list on the Run tab moves under the run card: the run
+   panel takes the full width and the list stays one click away below it */
+@media (min-width: 1001px) {
+  body[data-area="run"] main:has(#scenario-list-section:not([open])) { grid-template-columns: minmax(0, 1fr); }
+  body[data-area="run"] main:has(#scenario-list-section:not([open])) #pane-scenarios { grid-column: 1; grid-row: 2; }
+  body[data-area="run"] main:has(#scenario-list-section:not([open])) .scenarios-side { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-3); align-items: start; }
+}
 
 /* --------------------------------------------------------- scenario rows */
 .scenario-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -515,7 +524,10 @@ details.scenario-card + details.scenario-card { margin-top: var(--space-2); }
 }
 
 /* ---------------------------------------------------------------- the run */
-.run-dock { margin-top: var(--space-4); }
+/* no extra top margin: the run card and the scenario card start on one line */
+.run-dock { margin-top: 0; }
+.run-panel > .section-summary { padding: var(--space-2) var(--space-4); }
+.run-panel > .section-summary .section-title { font-size: var(--text-lg); }
 .run-panel { margin: 0; }
 .run-panel .section-body { padding: var(--space-4); }
 .run-panel .form-grid { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); }

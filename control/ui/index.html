@@ -70,12 +70,18 @@
       <div class="scenarios-layout">
         <div class="scenarios-side">
           <section class="panel panel-list" aria-label="Scenarios">
-            <div class="pane-head">
-              <h2>Scenarios</h2>
-              <span class="muted" id="scenario-count"></span>
-              <button type="button" id="editor-new" class="btn small">New scenario</button>
-            </div>
-            <ul data-testid="ui-scenario-list" id="scenario-list" class="scenario-list"></ul>
+            <details class="section" id="scenario-list-section" data-section="scenario-list" open>
+              <summary class="section-summary">
+                <span class="section-title">Scenarios</span>
+                <span class="muted" id="scenario-count"></span>
+              </summary>
+              <div class="section-body">
+                <div class="list-actions">
+                  <button type="button" id="editor-new" class="btn small">New scenario</button>
+                </div>
+                <ul data-testid="ui-scenario-list" id="scenario-list" class="scenario-list"></ul>
+              </div>
+            </details>
           </section>
           <section class="panel" aria-label="Known defects">
             <details class="section" id="registry-section" data-section="registry">
