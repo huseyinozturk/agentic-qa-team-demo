@@ -224,6 +224,31 @@ test('BE-pagination-off-by-one ON: page 2 skips the first product of the page', 
   db.close();
 });
 
+test('q matches the product name or the category name; a category filter still applies', () => {
+  clearFlags();
+  const db = openDb(path.join(tmp(), 'be.sqlite'));
+  // a category word returns that category's products
+  const garden = listProducts(db, { q: 'garden', page: 1, pageSize: 100 }, isOn);
+  assert.equal(garden.total, 7);
+  assert.ok(garden.items.every((p) => p.category === 'garden'));
+  // the category display name is matched case-insensitively, as a substring
+  const gardenSub = listProducts(db, { q: 'ARDEN', page: 1, pageSize: 100 }, isOn);
+  assert.equal(gardenSub.total, 7);
+  // a name word still works
+  const lamp = listProducts(db, { q: 'lamp', page: 1, pageSize: 100 }, isOn);
+  assert.deepEqual(lamp.items.map((p) => p.id), ['p-1003', 'p-1027']);
+  // with both q and category set, only that category's products are returned
+  assert.equal(listProducts(db, { category: 'outdoor', q: 'garden', page: 1, pageSize: 100 }, isOn).total, 0);
+  const inGarden = listProducts(db, { category: 'garden', q: 'garden', page: 1, pageSize: 100 }, isOn);
+  assert.equal(inGarden.total, 7);
+  assert.ok(inGarden.items.every((p) => p.category === 'garden'));
+  // imported third-party products match through the same category
+  db.prepare('INSERT INTO products (id, name, category, priceCents, stock, description, seller) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run('s-9001', 'Window Herb Box', 'garden', 999, 5, 'A seller product.', 'Acme');
+  assert.equal(listProducts(db, { q: 'garden', page: 1, pageSize: 100 }, isOn).total, 8);
+  db.close();
+});
+
 test('MODE-error-category ON: garden throws 500 category_unavailable; other categories fine', () => {
   clearFlags();
   const db = openDb(path.join(tmp(), 'be.sqlite'));

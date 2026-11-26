@@ -9,7 +9,7 @@ test('searching within a category with no match shows the empty text', async ({ 
   await page.getByTestId('category-select').selectOption('outdoor');
   await expect(page.getByTestId('page-indicator-text')).toHaveText('Page 1 of 1');
 
-  // no outdoor product name contains "lamp"
+  // no outdoor product (nor its category name) contains "lamp"
   await page.getByTestId('search-input').fill('lamp');
   await expect(page.getByTestId('product-card-p-1001')).not.toBeVisible(); // the search replaced the outdoor list
   await expect(page.getByTestId('product-card-p-1003')).not.toBeVisible();

@@ -28,7 +28,7 @@ paths:
     get:
       parameters:
         - { name: category, in: query, schema: { type: string } }
-        - { name: q, in: query, schema: { type: string }, description: case-insensitive substring on the product name }
+        - { name: q, in: query, schema: { type: string }, description: case-insensitive substring on the product name or its category name }
         - { name: inStockOnly, in: query, schema: { type: string, enum: ['true'] } }
         - { name: minPriceCents, in: query, schema: { type: integer } }
         - { name: maxPriceCents, in: query, schema: { type: integer } }

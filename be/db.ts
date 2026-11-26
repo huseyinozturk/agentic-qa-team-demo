@@ -153,7 +153,12 @@ export function listProducts(db: DatabaseSync, f: ProductFilters, isOn: (id: str
   const where: string[] = [];
   const params: unknown[] = [];
   if (f.category) { where.push('category = ?'); params.push(f.category); }
-  if (f.q) { where.push("name LIKE '%' || ? || '%'"); params.push(f.q); } // LIKE is case-insensitive for ASCII
+  if (f.q) {
+    // LIKE is case-insensitive for ASCII. PRD 2.2: q matches the product name
+    // or the display name of the product's category.
+    where.push("(name LIKE '%' || ? || '%' OR EXISTS (SELECT 1 FROM categories c WHERE c.id = products.category AND c.name LIKE '%' || ? || '%'))");
+    params.push(f.q, f.q);
+  }
   if (f.inStockOnly) where.push('stock > 0');
   if (f.minPriceCents !== undefined) { where.push('priceCents >= ?'); params.push(f.minPriceCents); }
   if (f.maxPriceCents !== undefined) { where.push('priceCents <= ?'); params.push(f.maxPriceCents); }

@@ -11,7 +11,7 @@ Owner: Backend team (Sam Rivera, a fake role). Second in the source hierarchy: i
 ### §2 Catalog
 
 §2.1 `GET /categories` lists categories; `GET /products` lists products and takes `category`, `q`, `inStockOnly`, `minPriceCents`, `maxPriceCents`, `page` and `pageSize`.
-§2.2 `q` matches the product name, case-insensitive, substring. Results are ordered by product id ascending; the default page size is 10 and the maximum is 100. The response carries `items`, `total`, `page` and `pageSize`, and `inStockOnly=true` keeps only products with stock above zero.
+§2.2 `q` matches the product name or the name of its category, case-insensitive, substring. Results are ordered by product id ascending; the default page size is 10 and the maximum is 100. The response carries `items`, `total`, `page` and `pageSize`, and `inStockOnly=true` keeps only products with stock above zero.
 §2.3 A product record contains `id`, `name`, `priceCents`, `stock`, `seller` and `category`.
 
 ### §3 Cart
