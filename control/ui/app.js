@@ -19,6 +19,61 @@ const el = (tag, attrs = {}, ...children) => {
 
 const CONTROL_HEADER = { 'content-type': 'application/json', 'X-Control-UI': '1' };
 
+// ---------------------------------------------------------------- remembering the layout
+
+// localStorage is a convenience only: every read and write is guarded, so the
+// page works in a private window (or with storage disabled) exactly as before.
+const STORE_PREFIX = 'qa-bench.';
+const STORE = {
+  get(key) {
+    try { return window.localStorage.getItem(STORE_PREFIX + key); } catch { return null; }
+  },
+  set(key, value) {
+    try { window.localStorage.setItem(STORE_PREFIX + key, String(value)); } catch { /* no storage, no problem */ }
+  },
+};
+function storedOpen(key, fallback) {
+  const value = STORE.get(`section.${key}`);
+  if (value === 'open') return true;
+  if (value === 'closed') return false;
+  return fallback;
+}
+function bindDetails(details, key, fallback) {
+  details.dataset.section = key;
+  details.open = storedOpen(key, fallback);
+  details.addEventListener('toggle', () => STORE.set(`section.${key}`, details.open ? 'open' : 'closed'));
+  return details;
+}
+// the collapsible panels of the Workspace (and the runs list) share one shape:
+// a summary line with the key state, and a body that can be closed.
+function makeSection(key, summary, children, opts = {}) {
+  const details = el('details', { class: 'section' + (opts.className ? ' ' + opts.className : '') });
+  const sum = el('summary', { class: 'section-summary' });
+  for (const node of Array.isArray(summary) ? summary : [summary]) if (node !== null && node !== undefined) sum.append(node);
+  // every section body gets the same padding as the static ones: no text may
+  // touch the card's border, even in the cards built here.
+  const body = el('div', { class: 'section-body' });
+  body.append(...children.filter((c) => c !== null && c !== undefined));
+  details.append(sum, body);
+  return bindDetails(details, key, opts.open !== false);
+}
+// the body of a section built elsewhere (the app/steps card grows after it is made)
+function sectionBody(details) {
+  let body = details.querySelector(':scope > .section-body');
+  if (!body) {
+    body = el('div', { class: 'section-body' });
+    details.append(body);
+  }
+  return body;
+}
+function initStaticSections() {
+  for (const details of document.querySelectorAll('details[data-section]')) {
+    const key = details.dataset.section;
+    details.open = storedOpen(key, details.open);
+    details.addEventListener('toggle', () => STORE.set(`section.${key}`, details.open ? 'open' : 'closed'));
+  }
+}
+
 async function get(url) {
   const res = await fetch(url);
   const body = await res.json().catch(() => ({ error: `unreadable answer from ${url}` }));
@@ -66,20 +121,24 @@ async function refreshScenarios(applied) {
   const list = $('scenario-list');
   list.textContent = '';
   SCENARIOS = (await get('/api/scenarios')) ?? [];
+  $('scenario-count').textContent = `${SCENARIOS.length}`;
   for (const sc of SCENARIOS) {
     const isApplied = applied === sc.name;
-    const card = el('li', { class: 'scenario-card' + (isApplied ? ' applied' : '') });
-    const top = el('div', { class: 'scenario-top' },
+    const row = el('li', { 'data-testid': `ui-scenario-${sc.name}`, class: 'scenario-row' + (isApplied ? ' applied' : '') });
+    const open = STORE.get(`scenario.${sc.name}`) === 'open';
+    // a compact row: the name, the badges and the actions stay visible; the
+    // description and the details open on click (and the choice is remembered)
+    const toggle = el('button', {
+      type: 'button',
+      class: 'scenario-toggle',
+      'aria-expanded': open ? 'true' : 'false',
+      'aria-controls': `scenario-body-${sc.name}`,
+    },
+      el('span', { class: 'disclosure-mark', 'aria-hidden': 'true', text: open ? '\u25be' : '\u25b8' }),
       el('span', { class: 'scenario-name', text: sc.name }),
       el('span', { class: 'badge' + (sc.custom ? ' custom' : ''), text: sc.custom ? 'custom' : 'repository' }),
       el('span', { class: 'badge' + (sc.hasKey ? ' on' : ' nok'), 'data-testid': `ui-key-${sc.name}`, text: sc.hasKey ? 'key' : 'no key' }),
-    );
-    const badges = el('div', { class: 'badges' },
-      el('span', { class: 'badge', text: `clock ${sc.clock ?? '-'}` }),
-      sc.bugs.length ? el('span', { class: 'badge on', text: `bugs ${sc.bugs.length}` }) : null,
-      sc.modes.length ? el('span', { class: 'badge on', text: `modes ${sc.modes.length}` }) : null,
-      sc.tickets ? el('span', { class: 'badge', text: `tickets +${sc.tickets}` }) : null,
-      sc.chat ? el('span', { class: 'badge', text: `chat +${sc.chat}` }) : null,
+      isApplied ? el('span', { class: 'badge on applied-badge', text: 'applied' }) : null,
     );
     const actions = el('div', { class: 'scenario-actions' },
       el('button', { class: 'btn small', 'data-testid': `ui-apply-${sc.name}`, text: isApplied ? 'applied' : 'Apply', onclick: () => applyScenario(sc.name) }),
@@ -90,14 +149,27 @@ async function refreshScenarios(applied) {
         ? el('button', { class: 'btn small danger', 'data-testid': `ui-delete-${sc.name}`, text: 'Delete', onclick: () => deleteScenario(sc.name) })
         : null,
     );
-    card.append(
-      top,
+    const badges = el('div', { class: 'badges' },
+      el('span', { class: 'badge', text: `clock ${sc.clock ?? '-'}` }),
+      sc.bugs.length ? el('span', { class: 'badge on', text: `bugs ${sc.bugs.length}` }) : null,
+      sc.modes.length ? el('span', { class: 'badge on', text: `modes ${sc.modes.length}` }) : null,
+      sc.tickets ? el('span', { class: 'badge', text: `tickets +${sc.tickets}` }) : null,
+      sc.chat ? el('span', { class: 'badge', text: `chat +${sc.chat}` }) : null,
+    );
+    const body = el('div', { class: 'scenario-row-body', id: `scenario-body-${sc.name}` },
       el('p', { class: 'scenario-desc', text: sc.description || '(no description)' }),
       badges,
-      actions,
     );
-    card.setAttribute('data-testid', `ui-scenario-${sc.name}`);
-    list.append(card);
+    body.hidden = !open;
+    toggle.onclick = () => {
+      body.hidden = !body.hidden;
+      toggle.setAttribute('aria-expanded', body.hidden ? 'false' : 'true');
+      const mark = toggle.querySelector('.disclosure-mark');
+      if (mark) mark.textContent = body.hidden ? '\u25b8' : '\u25be';
+      STORE.set(`scenario.${sc.name}`, body.hidden ? 'closed' : 'open');
+    };
+    row.append(el('div', { class: 'scenario-row-head' }, toggle, actions), body);
+    list.append(row);
   }
 }
 
@@ -118,6 +190,8 @@ async function refreshRegistry() {
       el('span', { class: 'rsum', text: `${e.kind} - ${e.summary}` }),
     ));
   }
+  const count = $('registry-count');
+  if (count) count.textContent = `${REGISTRY.entries.length} entries`;
   buildEditorChecks();
 }
 
@@ -192,6 +266,7 @@ function trackerStatuses() {
 
 async function editScenario(name, asDuplicate) {
   clearActionError();
+  activateArea('scenarios', { render: false }); // editing lives in the Scenarios area
   try {
     const d = await get(`/api/scenarios/${name}`);
     EDITOR = emptyEditor();
@@ -218,6 +293,7 @@ async function editScenario(name, asDuplicate) {
 }
 
 function newScenario() {
+  activateArea('scenarios', { render: false });
   EDITOR = emptyEditor();
   EDITOR.clock = $('clock-current').textContent !== '(real time)' ? $('clock-current').textContent : '';
   renderEditor();
@@ -479,13 +555,87 @@ async function clockAdvance() {
 
 // ---------------------------------------------------------------- the read-only views
 
+// The top-level areas group related work: Scenarios (the list, the registry,
+// the editor), Agents' view (tracker, chat, sources), Team (settings, apps),
+// Workspace and Run. The six old tab buttons keep their ids and meanings: the
+// team/apps and workspace ones now also select their top-level area, and the
+// tracker/chat/sources ones are the sub-tabs of Agents' view.
+const TOP_AREAS = ['run', 'scenarios', 'agents', 'team', 'workspace'];
+const AGENT_TABS = ['tracker', 'chat', 'sources'];
+const TEAM_TABS = ['team', 'apps'];
+// Run is the most used action: it is the first tab and the one a first visit
+// opens. The scenario list stays beside it, so applying or editing a scenario is
+// one glance away without leaving the run.
+let AREA = 'run';
 let TAB = 'tracker';
+
+function areaOfTab(tab) {
+  if (AGENT_TABS.includes(tab)) return 'agents';
+  if (TEAM_TABS.includes(tab)) return 'team';
+  if (tab === 'workspace') return 'workspace';
+  return 'scenarios';
+}
+
+function normalizeTab() {
+  if (AREA === 'agents' && !AGENT_TABS.includes(TAB)) TAB = 'tracker';
+  else if (AREA === 'team' && !TEAM_TABS.includes(TAB)) TAB = 'team';
+  else if (AREA === 'workspace') TAB = 'workspace';
+}
+
+function syncLayout() {
+  // Run and Scenarios share the scenario list: Run keeps it as a compact list
+  // next to the run controls (the editor is one click away), Scenarios shows the
+  // list and the editor. Every other area replaces both with its own view.
+  const bench = AREA === 'run' || AREA === 'scenarios';
+  $('pane-scenarios').hidden = !bench;
+  $('pane-view').hidden = !['agents', 'team', 'workspace'].includes(AREA);
+  $('subnav-agents').hidden = AREA !== 'agents';
+  $('subnav-team').hidden = AREA !== 'team';
+  $('run-dock').hidden = !bench;
+  const layout = document.querySelector('#pane-scenarios .scenarios-layout');
+  if (layout) layout.classList.toggle('only-list', AREA === 'run');
+  // the run panel leads on the Run tab, the editor leads on Scenarios
+  document.body.dataset.area = AREA;
+  const areas = { scenarios: 'nav-scenarios', agents: 'nav-agents', team: 'tab-team', workspace: 'tab-workspace', run: 'nav-run' };
+  for (const [area, id] of Object.entries(areas)) {
+    const button = $(id);
+    if (!button) continue;
+    if (area === AREA) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  const tabs = { 'tab-tracker': 'tracker', 'tab-chat': 'chat', 'tab-sources': 'sources', 'tab-team': 'team', 'tab-team-settings': 'team', 'tab-apps': 'apps', 'tab-workspace': 'workspace' };
+  for (const [id, tab] of Object.entries(tabs)) {
+    const button = $(id);
+    if (button) button.setAttribute('aria-selected', tab === TAB ? 'true' : 'false');
+  }
+}
+
+function activateArea(area, opts = {}) {
+  AREA = TOP_AREAS.includes(area) ? area : 'scenarios';
+  normalizeTab();
+  STORE.set('area', AREA);
+  syncLayout();
+  if (opts.render !== false && ['agents', 'team', 'workspace'].includes(AREA)) renderView();
+}
+
+function activateTab(tab) {
+  TAB = tab;
+  STORE.set('tab', tab);
+  activateArea(areaOfTab(tab));
+}
+
+function restoreLayout() {
+  const area = STORE.get('area');
+  const tab = STORE.get('tab');
+  if (TOP_AREAS.includes(area)) AREA = area;
+  if (tab) TAB = tab;
+  normalizeTab();
+  syncLayout();
+}
 
 async function renderView() {
   const view = $('view');
-  for (const id of ['tab-tracker', 'tab-chat', 'tab-sources', 'tab-team', 'tab-apps', 'tab-workspace']) {
-    $(id).setAttribute('aria-selected', id === `tab-${TAB}` ? 'true' : 'false');
-  }
+  syncLayout();
   try {
     if (TAB === 'workspace') {
       // the 6D lesson: a background refresh must never overwrite a brief the
@@ -934,6 +1084,7 @@ async function renderAppsPanel() {
 let WS = null;          // the last /api/workspace view
 let WS_TIMER = null;    // the poll while a role run is going
 let WS_CURRENT = null;  // { id, role } of the running role
+let WS_RENDER = 0;      // guards against two renders racing (a reload + a click)
 
 async function fetchWorkspace() {
   try {
@@ -960,21 +1111,23 @@ function wsSetBusy(busy) {
 }
 
 function wsRoleCard(r) {
-  const card = el('div', { class: 'scenario-card', 'data-testid': `ui-ws-role-${r.role}`, id: `ws-role-${r.role}` });
   const busy = WS_CURRENT !== null;
   const runningThis = WS_CURRENT?.role === r.role && WS_CURRENT?.step !== 'strategy';
-  const head = el('div', { class: 'scenario-top' },
+  const lr = r.lastRun;
+  // the collapsed line carries the state the owner scans for: role, model,
+  // the last run's status and its cost.
+  const summary = [
     el('span', { class: 'scenario-name', text: r.role }),
     el('span', { class: 'badge', text: r.model || '(no model)' }),
+    el('span', { class: 'badge' + (lr?.status === 'done' ? ' on' : ''), text: lr ? `last ${lr.status}` : 'no run yet' }),
+    el('span', { class: 'badge', text: lr ? `usd ${lr.usd ?? '-'}` : 'usd -' }),
     r.brief?.edited ? el('span', { class: 'badge custom', text: 'brief edited' }) : null,
-  );
-  card.append(head);
+    runningThis ? el('span', { class: 'badge on', text: 'running' }) : null,
+  ];
   const brief = r.brief ? el('textarea', { 'data-testid': `ui-ws-brief-${r.role}`, rows: '4', spellcheck: 'false' }) : el('p', { class: 'muted', text: 'no brief yet (refresh the workspace)' });
   if (r.brief) brief.value = r.brief.text;
   const modelInput = el('input', { type: 'text', 'data-testid': `ui-ws-model-${r.role}`, value: r.model ?? '', spellcheck: 'false' });
   modelInput.readOnly = true;
-  card.append(el('div', { class: 'form-grid' }, el('label', { text: 'model' }, modelInput)));
-  card.append(el('label', { text: 'brief' }, brief));
   const save = el('button', { class: 'btn small', 'data-testid': `ui-ws-brief-save-${r.role}`, text: 'Save brief', onclick: () => wsBriefSave(r.role) });
   save.disabled = !r.brief;
   const resetB = el('button', { class: 'btn small', 'data-testid': `ui-ws-brief-reset-${r.role}`, text: 'Restore brief', onclick: () => wsBriefReset(r.role) });
@@ -983,7 +1136,6 @@ function wsRoleCard(r) {
   run.disabled = busy;
   const stop = el('button', { class: 'btn small danger', 'data-testid': `ui-ws-stop-${r.role}`, text: 'Stop', onclick: () => wsStop(r.role) });
   stop.style.display = runningThis ? '' : 'none';
-  card.append(el('div', { class: 'scenario-actions' }, save, resetB, run, stop));
   const outputs = el('div', { 'data-testid': `ui-ws-output-${r.role}`, class: 'muted' });
   if (r.outputs?.length) {
     const line = el('div', {}, el('span', { text: 'outputs: ' }));
@@ -1000,20 +1152,27 @@ function wsRoleCard(r) {
     outputs.append(line);
   } else outputs.append(el('div', { text: 'no outputs yet' }));
   if (runningThis) outputs.append(el('div', { class: 'muted', text: 'running ...' }));
-  card.append(outputs);
   const cost = el('div', { 'data-testid': `ui-ws-cost-${r.role}`, class: 'muted' });
-  const lr = r.lastRun;
   cost.append(el('div', { text: lr
     ? `last run: ${lr.status} - usd ${lr.usd ?? '-'}, turns ${lr.turns ?? '-'}, ${lr.durationMs !== null ? (lr.durationMs / 1000).toFixed(1) + ' s' : '-'} (${lr.auth}${lr.model ? `, ${lr.model}` : ''})`
     : 'no run yet' }));
-  card.append(cost);
+  const body = [
+    el('div', { class: 'form-grid' }, el('label', { text: 'model' }, modelInput)),
+    el('label', { text: 'brief' }, brief),
+    el('div', { class: 'scenario-actions' }, save, resetB, run, stop),
+    outputs,
+    cost,
+  ];
   if (lr && Number(lr.denials) > 0) {
-    card.append(el('div', {
+    body.push(el('div', {
       'data-testid': `ui-ws-denials-${r.role}`,
       class: 'muted',
       text: `${lr.denials} command(s) denied in the last run - see docs/qa-team/denials.log`,
     }));
   }
+  const card = makeSection(`ws.role.${r.role}`, summary, body, { className: 'scenario-card role-card', open: true });
+  card.setAttribute('data-testid', `ui-ws-role-${r.role}`);
+  card.id = `ws-role-${r.role}`;
   return card;
 }
 
@@ -1046,8 +1205,6 @@ function appDownText(app) {
 }
 
 function wsStepsPanel(steps, app) {
-  const wrap = el('div', { class: 'scenario-card', 'data-testid': 'ui-ws-app', id: 'ui-ws-app' });
-  wrap.append(el('h3', {}, 'The app and the steps that use it'));
   const state = el('div', { 'data-testid': 'ui-ws-app-state' });
   if (app) {
     state.append(el('div', { class: app.up ? 'badge on' : 'badge', text: app.up ? 'app: up' : appDownText(app) }));
@@ -1057,25 +1214,27 @@ function wsStepsPanel(steps, app) {
   } else {
     state.append(el('div', { class: 'muted', text: 'the app state could not be read (the app may be down)' }));
   }
-  wrap.append(state);
 
   const canRun = app?.up === true && WS_CURRENT === null;
+  const cards = [];
   for (const s of steps ?? []) {
     if (s.step === 'strategy') continue;
     const ids = STEP_IDS[s.step];
     if (!ids) continue;
-    const card = el('div', { class: 'scenario-card', 'data-testid': ids.card, id: `ws-${ids.card}` });
-    card.append(
-      el('div', { class: 'scenario-top' },
-        el('span', { class: 'scenario-name', text: `${s.role} - the ${s.step} step` }),
-        s.brief?.edited ? el('span', { class: 'badge custom', text: 'brief edited' }) : null,
-        el('span', { class: 'badge', text: s.needsApp ? 'needs the app' : '' }),
-      ),
-    );
+    const lr = s.lastRun;
+    const card = makeSection(`ws.step.${s.step}`, [
+      el('span', { class: 'scenario-name', text: `${s.role} - the ${s.step} step` }),
+      s.brief?.edited ? el('span', { class: 'badge custom', text: 'brief edited' }) : null,
+      el('span', { class: 'badge', text: s.needsApp ? 'needs the app' : '' }),
+      el('span', { class: 'badge' + (lr?.status === 'done' ? ' on' : ''), text: lr ? `last ${lr.status}` : 'no run yet' }),
+    ], [], { className: 'scenario-card', open: true });
+    card.setAttribute('data-testid', ids.card);
+    card.id = `ws-${ids.card}`;
+    const body = sectionBody(card);
     if (s.brief) {
       const box = el('textarea', { 'data-testid': ids.brief, rows: '6', spellcheck: 'false' });
       box.value = s.brief.text;
-      card.append(el('label', { text: 'step brief' }, box));
+      body.append(el('label', { text: 'step brief' }, box));
       const save = el('button', { class: 'btn small', 'data-testid': ids.save, text: 'Save brief', onclick: () => wsBriefSave(s.name) });
       const reset = el('button', { class: 'btn small', 'data-testid': ids.reset, text: 'Restore brief', onclick: () => wsBriefReset(s.name) });
       reset.disabled = !s.brief.edited;
@@ -1083,31 +1242,32 @@ function wsStepsPanel(steps, app) {
       run.disabled = !canRun;
       const stop = el('button', { class: 'btn small danger', 'data-testid': ids.stop, text: 'Stop', onclick: () => wsStop(s.role) });
       stop.style.display = WS_CURRENT?.step === s.step ? '' : 'none';
-      card.append(el('div', { class: 'scenario-actions' }, save, reset, run, stop));
+      body.append(el('div', { class: 'scenario-actions' }, save, reset, run, stop));
     } else {
-      card.append(el('p', { class: 'muted', text: 'no step brief yet (refresh the workspace)' }));
+      body.append(el('p', { class: 'muted', text: 'no step brief yet (refresh the workspace)' }));
     }
-    const lr = s.lastRun;
-    card.append(
+    body.append(
       el('div', { 'data-testid': ids.cost, class: 'muted', text: lr
         ? `last run: ${lr.status} - usd ${lr.usd ?? '-'}, turns ${lr.turns ?? '-'}, ${lr.durationMs !== null ? (lr.durationMs / 1000).toFixed(1) + ' s' : '-'} (${lr.auth})`
         : 'no run yet' }),
     );
-    wrap.append(card);
+    cards.push(card);
   }
+  const wrap = makeSection('ws.app', [
+    el('span', { class: 'section-title', text: 'The app and the steps that use it' }),
+    el('span', { class: 'badge' + (app?.up ? ' on' : ''), text: app ? (app.up ? 'app: up' : 'app: down') : 'app: unknown' }),
+  ], [state, ...cards], { className: 'scenario-card', open: true });
+  wrap.setAttribute('data-testid', 'ui-ws-app');
+  wrap.id = 'ui-ws-app';
   return wrap;
 }
 
 // the strategy panel at the top of the Workspace tab (phase 7B-2)
 function wsChangePanel(data) {
-  const wrap = el('div', { class: 'scenario-card', 'data-testid': 'ui-ws-change', id: 'ui-ws-change' });
-  wrap.append(el('h3', {}, 'The change loop'));
-  wrap.append(el('p', { class: 'muted', text: 'applying a change updates the app and the chat; the cases, specs and run records stay' }));
   const applied = data?.applied ?? null;
-  wrap.append(
-    el('div', { 'data-testid': 'ui-ws-change-state', id: 'ws-change-state', class: 'muted', text: applied ? `applied: ${applied.name} (${applied.at})` : 'no change applied' }),
-  );
+  const state = el('span', { 'data-testid': 'ui-ws-change-state', id: 'ws-change-state', class: 'muted', text: applied ? `applied: ${applied.name} (${applied.at})` : 'no change applied' });
   const busy = WS_CURRENT !== null;
+  const cards = [];
   for (const c of data?.changes ?? []) {
     const card = el('div', { class: 'scenario-card', 'data-testid': `ui-ws-change-card-${c.name}`, id: `ws-change-${c.name}` });
     card.append(el('div', { class: 'scenario-name', text: String(c.name) }));
@@ -1116,11 +1276,20 @@ function wsChangePanel(data) {
     const b = el('button', { class: 'btn small primary', 'data-testid': `ui-ws-change-apply-${c.name}`, text: `Apply ${c.name}`, onclick: () => wsChangeApply(c.name) });
     b.disabled = busy || applied !== null;
     card.append(el('div', { class: 'scenario-actions' }, b));
-    wrap.append(card);
+    cards.push(card);
   }
   const rv = el('button', { class: 'btn small danger', 'data-testid': 'ui-ws-change-revert', text: 'Revert the change', onclick: () => wsChangeRevert() });
   rv.disabled = busy || !applied;
-  wrap.append(el('div', { class: 'scenario-actions' }, rv));
+  const wrap = makeSection('ws.change', [
+    el('span', { class: 'section-title', text: 'The change loop' }),
+    state,
+  ], [
+    el('p', { class: 'muted', text: 'applying a change updates the app and the chat; the cases, specs and run records stay' }),
+    ...cards,
+    el('div', { class: 'scenario-actions' }, rv),
+  ], { className: 'scenario-card', open: true });
+  wrap.setAttribute('data-testid', 'ui-ws-change');
+  wrap.id = 'ui-ws-change';
   return wrap;
 }
 
@@ -1145,13 +1314,10 @@ async function wsChangeRevert() {
 }
 
 function wsScorePanel(scores) {
-  const wrap = el('div', { class: 'scenario-card', 'data-testid': 'ui-ws-score', id: 'ui-ws-score' });
-  wrap.append(el('h3', {}, 'How well did the team do?'));
+  const newest = Array.isArray(scores) && scores.length ? scores[0] : null;
   const run = el('button', { class: 'btn primary', 'data-testid': 'ui-ws-score-run', text: 'Score the workspace', onclick: () => wsScore() });
   run.disabled = WS_CURRENT !== null;
-  wrap.append(el('div', { class: 'scenario-actions' }, run));
 
-  const newest = Array.isArray(scores) && scores.length ? scores[0] : null;
   const result = el('div', { 'data-testid': 'ui-ws-score-result', id: 'ws-score-result' });
   if (newest) {
     result.append(el('div', { class: 'scenario-name', text: `${newest.score} / 100 - ${newest.verdict}` }));
@@ -1172,15 +1338,23 @@ function wsScorePanel(scores) {
   } else {
     result.append(el('div', { class: 'muted', text: 'not scored yet' }));
   }
-  wrap.append(result);
 
   const history = el('div', { 'data-testid': 'ui-ws-score-history', id: 'ws-score-history', class: 'muted' });
   if (Array.isArray(scores)) {
     for (const c of scores) history.append(el('div', { text: `${c.id}  ${c.score}  ${c.verdict}  ${c.scenario ?? c.workspaceScenario ?? ''}` }));
   }
-  wrap.append(history);
   const round = el('button', { class: 'btn', 'data-testid': 'ui-ws-report-open', text: 'Round report', onclick: () => wsOpenReport() });
-  wrap.append(el('div', { class: 'scenario-actions' }, round));
+  const wrap = makeSection('ws.score', [
+    el('span', { class: 'section-title', text: 'How well did the team do?' }),
+    el('span', { class: 'badge' + (newest?.verdict === 'PASS' ? ' on' : ''), text: newest ? `${newest.score} / 100 - ${newest.verdict}` : 'not scored yet' }),
+  ], [
+    el('div', { class: 'scenario-actions' }, run),
+    result,
+    history,
+    el('div', { class: 'scenario-actions' }, round),
+  ], { className: 'scenario-card', open: true });
+  wrap.setAttribute('data-testid', 'ui-ws-score');
+  wrap.id = 'ui-ws-score';
   return wrap;
 }
 
@@ -1197,12 +1371,16 @@ async function wsScore() {
 // ---------------------------------------------------------------- the viewer and a minimal markdown renderer
 
 function wsViewerPanel() {
-  return el('div', { class: 'scenario-card', 'data-testid': 'ui-ws-viewer', id: 'ui-ws-viewer' },
-    el('h3', {}, 'Viewer'),
-    el('div', { 'data-testid': 'ui-ws-viewer-body', id: 'ws-viewer-body', class: 'muted' },
-      el('div', { text: 'open the round report or an output file' }),
-    ),
+  const body = el('div', { 'data-testid': 'ui-ws-viewer-body', id: 'ws-viewer-body', class: 'muted' },
+    el('div', { text: 'open the round report or an output file' }),
   );
+  const viewer = makeSection('ws.viewer', [
+    el('span', { class: 'section-title', text: 'Round report and output files' }),
+    el('span', { class: 'muted', text: 'the report and every role output open here' }),
+  ], [body], { className: 'scenario-card', open: true });
+  viewer.setAttribute('data-testid', 'ui-ws-viewer');
+  viewer.id = 'ui-ws-viewer';
+  return viewer;
 }
 
 function wsShowViewer(content) {
@@ -1321,14 +1499,7 @@ async function wsOpenFile(file) {
 }
 
 function wsStrategyPanel(s) {
-  const wrap = el('div', { class: 'scenario-card', 'data-testid': 'ui-ws-strategy', id: 'ui-ws-strategy' });
-  wrap.append(el('h3', {}, 'The test strategy'));
-  wrap.append(
-    el('div', { class: 'scenario-top' },
-      el('span', { class: 'scenario-name', text: 'The lead proposes, the owner decides' }),
-      el('span', { class: 'badge', 'data-testid': 'ui-ws-strategy-state', text: String(s.state ?? 'none') }),
-    ),
-  );
+  const body = [];
   const sentences = {
     none: 'No proposal yet. Run the lead strategy step first; the analyst cannot start before the owner decides.',
     invalid: 'The proposal has problems (listed below). The owner cannot accept it as it is; the analyst cannot start before the owner decides.',
@@ -1337,11 +1508,11 @@ function wsStrategyPanel(s) {
     edited: 'The owner edited the strategy. The analyst may start.',
     stale: 'The lead proposed a new strategy after the decision. Decide again; the analyst cannot start until then.',
   };
-  wrap.append(el('p', { class: 'muted', text: sentences[s.state] ?? '' }));
+  body.push(el('p', { class: 'muted', text: sentences[s.state] ?? '' }));
   if (s.proposal?.exists && s.proposal.valid === false) {
     const list = el('ul', { 'data-testid': 'ui-ws-strategy-problems' });
     for (const p of s.proposal.problems ?? []) list.append(el('li', { text: String(p) }));
-    wrap.append(list);
+    body.push(list);
   }
   const fresh = s.decision && s.decision.stale !== true;
   const groups = fresh ? s.decision.groups : s.proposal?.valid ? s.proposal.groups : [];
@@ -1357,7 +1528,7 @@ function wsStrategyPanel(s) {
       types.append(el('label', { class: 'muted' }, cb, ' ', t));
     }
     row.append(types);
-    wrap.append(row);
+    body.push(row);
   }
   // the owner's feedback sits next to the buttons: the badge at the top of a
   // long panel is too far away to show that the click did something
@@ -1371,7 +1542,7 @@ function wsStrategyPanel(s) {
     edited: `Edited${at} - the analyst may start.`,
     stale: 'Stale - the lead proposed again; decide again.',
   };
-  wrap.append(el('p', { class: 'muted', 'data-testid': 'ui-ws-strategy-state-line', text: stateLines[s.state] ?? '' }));
+  body.push(el('p', { class: 'muted', 'data-testid': 'ui-ws-strategy-state-line', text: stateLines[s.state] ?? '' }));
 
   const accept = el('button', { class: 'btn small primary', 'data-testid': 'ui-ws-strategy-accept', text: 'Accept as proposed', onclick: () => wsStrategyAccept() });
   accept.disabled = !(s.proposal?.valid === true) || s.state === 'accepted';
@@ -1381,19 +1552,26 @@ function wsStrategyPanel(s) {
   run.disabled = WS_CURRENT !== null;
   const stop = el('button', { class: 'btn small danger', 'data-testid': 'ui-ws-stop-strategy', text: 'Stop', onclick: () => wsStop('qa-lead') });
   stop.style.display = WS_CURRENT?.step === 'strategy' ? '' : 'none';
-  wrap.append(el('div', { class: 'scenario-actions' }, accept, save, run, stop));
+  body.push(el('div', { class: 'scenario-actions' }, accept, save, run, stop));
 
   if (s.brief) {
     const box = el('textarea', { 'data-testid': 'ui-ws-brief-qa-lead-strategy', rows: '6', spellcheck: 'false' });
     box.value = s.brief.text;
-    wrap.append(el('label', { text: 'strategy brief' }, box));
+    body.push(el('label', { text: 'strategy brief' }, box));
     const bs = el('button', { class: 'btn small', 'data-testid': 'ui-ws-brief-save-qa-lead-strategy', text: 'Save brief', onclick: () => wsBriefSave('qa-lead-strategy') });
     const br = el('button', { class: 'btn small', 'data-testid': 'ui-ws-brief-reset-qa-lead-strategy', text: 'Restore brief', onclick: () => wsBriefReset('qa-lead-strategy') });
     br.disabled = !s.brief.edited;
-    wrap.append(el('div', { class: 'scenario-actions' }, bs, br));
+    body.push(el('div', { class: 'scenario-actions' }, bs, br));
   } else {
-    wrap.append(el('p', { class: 'muted', text: 'no strategy brief yet (refresh the workspace)' }));
+    body.push(el('p', { class: 'muted', text: 'no strategy brief yet (refresh the workspace)' }));
   }
+  const wrap = makeSection('ws.strategy', [
+    el('span', { class: 'section-title', text: 'The test strategy' }),
+    el('span', { class: 'badge', 'data-testid': 'ui-ws-strategy-state', text: String(s.state ?? 'none') }),
+    el('span', { class: 'muted', text: 'the lead proposes, the owner decides' }),
+  ], body, { className: 'scenario-card', open: true });
+  wrap.setAttribute('data-testid', 'ui-ws-strategy');
+  wrap.id = 'ui-ws-strategy';
   return wrap;
 }
 
@@ -1422,6 +1600,7 @@ async function wsStrategySave(groups) {
 }
 
 async function renderWorkspacePanel() {
+  const token = ++WS_RENDER;
   const view = $('view');
   view.textContent = 'loading ...';
   const ws = await fetchWorkspace();
@@ -1429,12 +1608,13 @@ async function renderWorkspacePanel() {
   const app = ws?.exists ? await get('/api/workspace/app').catch(() => null) : null;
   const scores = ws?.exists ? await get('/api/workspace/scores').catch(() => []) : [];
   const changes = ws?.exists ? await get('/api/workspace/changes').catch(() => null) : null;
+  if (token !== WS_RENDER) return; // a newer render owns the view now
   const locked = team?.lockApi === true;
   const effAuth = team?.effectiveAuth ?? 'api';
   view.textContent = '';
   const panel = el('div', { 'data-testid': 'ui-workspace', id: 'ui-workspace' });
 
-  // the status line
+  // the status line and the workspace controls
   const status = el('div', { 'data-testid': 'ui-ws-status', id: 'ws-status', class: 'muted' });
   if (ws?.exists) {
     status.append(el('div', { text: `workspace ${ws.path}` }));
@@ -1442,24 +1622,29 @@ async function renderWorkspacePanel() {
   } else {
     status.append(el('div', { text: `no workspace yet at ${ws?.path ?? '(unknown)'} - pick a scenario and press Init` }));
   }
-  panel.append(status);
 
   // create / refresh / reset
   const sel = wsScenarioSelect(ws?.scenario ?? null);
-  panel.append(
+
+  // the honest money note and the auth of the next run
+  const note = el('p', { 'data-testid': 'ui-ws-auth-note', class: 'muted' });
+  note.append(el('div', { text: `the next role run uses: ${effAuth}${locked ? ' (the team is locked to the Claude login)' : ''}` }));
+  note.append(el('div', { text: 'login runs count against your plan limits; paid extra usage beyond the plan may be billed if your Claude account allows it - check that setting in your Claude account.' }));
+  const statusPanel = makeSection('ws.status', [
+    el('span', { class: 'section-title', text: 'Workspace' }),
+    el('span', { class: 'badge' + (ws?.exists ? ' on' : ''), text: ws?.exists ? `scenario ${ws.scenario}` : 'no workspace yet' }),
+    el('span', { class: 'muted', text: ws?.exists ? `refreshed ${ws.refreshedAt}` : 'pick a scenario and press Init' }),
+  ], [
+    status,
     el('div', { class: 'form-grid' }, el('label', { text: 'scenario' }, sel)),
     el('div', { class: 'save-row' },
       el('button', { class: 'btn primary', 'data-testid': 'ui-ws-init', text: 'Init', onclick: () => wsInit() }),
       el('button', { class: 'btn', 'data-testid': 'ui-ws-refresh', text: 'Refresh inputs', onclick: () => wsRefresh() }),
       el('button', { class: 'btn danger', 'data-testid': 'ui-ws-reset', text: 'Reset (delete) the workspace', onclick: () => wsReset() }),
     ),
-  );
-
-  // the honest money note and the auth of the next run
-  const note = el('p', { 'data-testid': 'ui-ws-auth-note', class: 'muted' });
-  note.append(el('div', { text: `the next role run uses: ${effAuth}${locked ? ' (the team is locked to the Claude login)' : ''}` }));
-  note.append(el('div', { text: 'login runs count against your plan limits; paid extra usage beyond the plan may be billed if your Claude account allows it - check that setting in your Claude account.' }));
-  panel.append(note);
+    note,
+  ], { className: 'scenario-card', open: true });
+  panel.append(statusPanel);
 
   // the strategy step, above the role cards (guard: an older server has no field)
   if (ws?.exists && ws.strategy) panel.append(wsStrategyPanel(ws.strategy));
@@ -1808,6 +1993,28 @@ function renderCostTable(cost) {
   box.append(table);
 }
 
+// The one-line status under the header: the current or last run, on every tab.
+// It has no state of its own - the runs list and the poll both feed it.
+let STATUS_RUN = null;
+
+function showRunStatus(run) {
+  if (run !== undefined) STATUS_RUN = run;
+  const state = $('run-status-state');
+  const scenario = $('run-status-scenario');
+  const score = $('run-status-score');
+  if (!state || !scenario || !score) return;
+  const r = STATUS_RUN;
+  const value = r?.score ?? r?.scorecard?.score ?? null;
+  const verdict = r?.verdict ?? r?.scorecard?.verdict ?? null;
+  state.textContent = r ? String(r.status ?? 'unknown') : 'no run yet';
+  state.classList.toggle('FAIL', Boolean(r && (r.status === 'failed' || verdict === 'FAIL')));
+  state.classList.toggle('PASS', Boolean(r && (r.status === 'done' || verdict === 'PASS')));
+  scenario.textContent = r?.scenario ? String(r.scenario) : 'no scenario';
+  score.textContent = value !== null && value !== undefined
+    ? `score ${value}${verdict ? ` ${verdict}` : ''}`
+    : (r?.status === 'running' ? 'score pending' : 'no score');
+}
+
 function refreshRunScenarios() {
   const sel = $('run-scenario');
   const prev = sel.value;
@@ -1838,6 +2045,9 @@ async function refreshRuns() {
       ),
     ));
   }
+  const count = $('runs-count');
+  if (count) count.textContent = `${runs.length} run${runs.length === 1 ? '' : 's'}`;
+  showRunStatus(runs[0] ?? null); // the newest run is the status under the header
 }
 
 function renderScore(card) {
@@ -1886,6 +2096,13 @@ async function showRun(id, tail) {
     showActionError(e);
     return;
   }
+  if (!tail) activateArea('run'); // history opens the run log, not a hidden panel
+  showRunStatus({
+    status: r.status,
+    scenario: r.scenario,
+    score: r.score ?? r.scorecard?.score ?? null,
+    verdict: r.verdict ?? r.scorecard?.verdict ?? null,
+  });
   $('run-log').hidden = false;
   $('run-log').textContent = r.log ?? '(no log yet)';
   renderCostTable(r.cost);
@@ -1913,6 +2130,10 @@ async function startRun() {
   };
   try {
     const r = await send('POST', '/api/run', body);
+    activateArea('run'); // a run start shows the run, its log and its history
+    showRunStatus({ status: 'running', scenario, score: null, verdict: null });
+    const runPanel = $('run-panel');
+    if (runPanel) runPanel.open = true;
     $('run-start').disabled = true;
     $('run-stop').hidden = false;
     $('run-log').hidden = false;
@@ -1960,12 +2181,24 @@ function wire() {
   $('stack-status').onclick = stackAction;
   $('clock-set').onclick = clockSet;
   $('clock-advance').onclick = clockAdvance;
-  $('tab-tracker').onclick = () => { TAB = 'tracker'; renderView(); };
-  $('tab-chat').onclick = () => { TAB = 'chat'; renderView(); };
-  $('tab-sources').onclick = () => { TAB = 'sources'; renderView(); };
-  $('tab-team').onclick = () => { TAB = 'team'; renderView(); };
-  $('tab-apps').onclick = () => { TAB = 'apps'; renderView(); };
-  $('tab-workspace').onclick = () => { TAB = 'workspace'; renderView(); };
+  $('nav-scenarios').onclick = () => activateArea('scenarios');
+  $('nav-agents').onclick = () => activateArea('agents');
+  $('nav-run').onclick = () => activateArea('run');
+  $('run-status-link').onclick = (e) => {
+    e.preventDefault(); // the link goes to the Run tab, never to a stale anchor
+    activateArea('run');
+    const panel = $('run-panel');
+    if (panel) panel.open = true;
+    const dock = $('run-dock');
+    if (dock) dock.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+  $('tab-tracker').onclick = () => activateTab('tracker');
+  $('tab-chat').onclick = () => activateTab('chat');
+  $('tab-sources').onclick = () => activateTab('sources');
+  $('tab-team').onclick = () => activateTab('team');
+  $('tab-team-settings').onclick = () => activateTab('team');
+  $('tab-apps').onclick = () => activateTab('apps');
+  $('tab-workspace').onclick = () => activateTab('workspace');
   $('editor-new').onclick = newScenario;
   $('ticket-add').onclick = () => {
     EDITOR.tickets.push({ key: '', summary: '', status: 'ready for test', description: '' });
@@ -2010,5 +2243,7 @@ function wire() {
   $('run-stop').onclick = stopRun;
 }
 
+initStaticSections();
+restoreLayout();
 wire();
 refreshRegistry().then(refreshAll).catch(showActionError);

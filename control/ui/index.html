@@ -23,142 +23,186 @@
       </span>
     </div>
     <div class="header-actions">
+      <details class="clock-menu" id="clock-menu" data-section="clock">
+        <summary class="btn clock-summary">Clock controls</summary>
+        <div class="clock-panel">
+          <div class="clock-row">
+            <label for="clock-input">Clock</label>
+            <input type="text" data-testid="ui-clock-input" id="clock-input" placeholder="2026-03-16T08:00:00Z" spellcheck="false">
+            <button type="button" data-testid="ui-clock-set" id="clock-set" class="btn">Set</button>
+          </div>
+          <div class="clock-row">
+            <label for="clock-advance-input">Advance</label>
+            <input type="text" id="clock-advance-input" data-testid="ui-clock-advance-input" placeholder="30m / 2h / 1d" spellcheck="false">
+            <button type="button" data-testid="ui-clock-advance" id="clock-advance" class="btn">Advance</button>
+          </div>
+        </div>
+      </details>
       <button type="button" data-testid="ui-reset" id="reset" class="btn">Reset</button>
       <button type="button" data-testid="ui-stack-status" id="stack-status" class="btn">Stack: ?</button>
     </div>
   </header>
-  <p class="scenario-description" id="scenario-description"></p>
+
+  <div class="statusline">
+    <a class="run-status" id="run-status-link" data-testid="ui-run-status" href="#run-dock" title="Open the Run tab">
+      <span class="pill-label">run</span>
+      <strong data-testid="ui-run-status-state" id="run-status-state">no run yet</strong>
+      <span class="run-status-sep" aria-hidden="true">&middot;</span>
+      <span data-testid="ui-run-status-scenario" id="run-status-scenario">no scenario</span>
+      <span class="run-status-sep" aria-hidden="true">&middot;</span>
+      <span data-testid="ui-run-status-score" id="run-status-score">no score</span>
+    </a>
+    <p class="scenario-description" id="scenario-description"></p>
+  </div>
+
+  <nav class="topnav" role="tablist" aria-label="Bench areas">
+    <button type="button" data-testid="ui-nav-run" id="nav-run" class="navtab" role="tab" aria-controls="run-dock">Run</button>
+    <button type="button" data-testid="ui-nav-scenarios" id="nav-scenarios" class="navtab" role="tab" aria-controls="pane-scenarios">Scenarios</button>
+    <button type="button" data-testid="ui-nav-agents" id="nav-agents" class="navtab" role="tab" aria-controls="pane-view">Agents' view</button>
+    <button type="button" data-testid="ui-tab-team" id="tab-team" class="navtab" role="tab" aria-controls="pane-view">Team</button>
+    <button type="button" data-testid="ui-tab-workspace" id="tab-workspace" class="navtab" role="tab" aria-controls="pane-view">Workspace</button>
+  </nav>
+
   <div class="action-error" id="action-error" hidden role="alert"></div>
 
   <main>
-    <section class="clockbar" aria-label="The simulated clock">
-      <label for="clock-input">Clock</label>
-      <input type="text" id="clock-input" data-testid="ui-clock-input" placeholder="2026-03-16T08:00:00Z" spellcheck="false">
-      <button type="button" data-testid="ui-clock-set" id="clock-set" class="btn">Set</button>
-      <label for="clock-advance-input" class="adv-label">Advance</label>
-      <input type="text" id="clock-advance-input" data-testid="ui-clock-advance-input" placeholder="30m / 2h / 1d" spellcheck="false">
-      <button type="button" data-testid="ui-clock-advance" id="clock-advance" class="btn">Advance</button>
+    <section class="pane" id="pane-scenarios" aria-label="Scenarios">
+      <div class="scenarios-layout">
+        <div class="scenarios-side">
+          <section class="panel panel-list" aria-label="Scenarios">
+            <div class="pane-head">
+              <h2>Scenarios</h2>
+              <span class="muted" id="scenario-count"></span>
+              <button type="button" id="editor-new" class="btn small">New scenario</button>
+            </div>
+            <ul data-testid="ui-scenario-list" id="scenario-list" class="scenario-list"></ul>
+          </section>
+          <section class="panel" aria-label="Known defects">
+            <details class="section" id="registry-section" data-section="registry">
+              <summary class="section-summary">
+                <span class="section-title">Registry</span>
+                <span class="muted">every known defect and mode</span>
+                <span class="muted" id="registry-count"></span>
+              </summary>
+              <ul data-testid="ui-registry-list" id="registry-list" class="registry-list"></ul>
+            </details>
+          </section>
+        </div>
+
+        <div class="scenarios-main">
+          <section data-testid="ui-editor" id="editor" class="panel editor" aria-label="Scenario editor">
+            <div class="editor-head">
+              <h2 id="editor-title">Scenario editor</h2>
+            </div>
+            <p class="help" id="editor-help">Custom scenarios have no answer key, so they cannot be scored yet.</p>
+            <div data-testid="ui-editor-errors" id="editor-errors" class="editor-errors" hidden role="alert"></div>
+
+            <div class="form-grid">
+              <label>Name
+                <input type="text" data-testid="ui-name" id="f-name" spellcheck="false" placeholder="my-scenario">
+              </label>
+              <label>Description
+                <input type="text" data-testid="ui-description" id="f-description" placeholder="What this scenario stresses">
+              </label>
+              <label>Clock
+                <input type="text" data-testid="ui-clock-field" id="f-clock" spellcheck="false" placeholder="2026-03-16T08:00:00Z">
+              </label>
+            </div>
+
+            <h3>Seeded bugs</h3>
+            <div id="bug-groups" class="bug-groups"></div>
+
+            <h3>Backend failure modes</h3>
+            <div id="mode-groups" class="mode-groups"></div>
+
+            <h3>Integrations</h3>
+            <div class="form-grid">
+              <label>Payment
+                <select data-testid="ui-integration-payment" id="f-payment"></select>
+              </label>
+              <label>Sellers
+                <select data-testid="ui-integration-sellers" id="f-sellers"></select>
+              </label>
+              <label>Shipping
+                <select data-testid="ui-integration-shipping" id="f-shipping"></select>
+              </label>
+            </div>
+
+            <h3>Extra tickets <span class="muted">(added or overriding, at the scenario clock)</span></h3>
+            <div id="ticket-rows"></div>
+            <button type="button" data-testid="ui-ticket-add" id="ticket-add" class="btn">Add ticket</button>
+
+            <h3>Extra chat messages <span class="muted">(one channel)</span></h3>
+            <div id="chat-rows"></div>
+            <button type="button" data-testid="ui-chat-add" id="chat-add" class="btn">Add message</button>
+
+            <h3>Documents and designs <span class="muted">(replaced by file name, added when new)</span></h3>
+            <div class="doc-editor">
+              <div class="doc-toolbar">
+                <select data-testid="ui-doc-select" id="doc-select" aria-label="Document or design file"></select>
+                <select id="doc-new-kind" aria-label="Kind of a new file">
+                  <option value="docs">document</option>
+                  <option value="designs">design</option>
+                </select>
+                <input type="text" id="doc-new-name" placeholder="new-file.md" spellcheck="false">
+                <button type="button" id="doc-add" class="btn">Add file</button>
+                <button type="button" id="doc-remove" class="btn danger">Remove file</button>
+              </div>
+              <textarea data-testid="ui-doc-text" id="doc-text" rows="10" spellcheck="false" placeholder="The file's text"></textarea>
+            </div>
+
+            <div class="save-row">
+              <button type="button" data-testid="ui-save" id="save" class="btn primary">Save</button>
+              <button type="button" data-testid="ui-save-apply" id="save-apply" class="btn primary">Save and apply</button>
+            </div>
+
+            <details id="key-panel" data-testid="ui-key-editor" data-section="key" class="section key-panel" open hidden aria-label="Answer key">
+              <summary class="section-summary">
+                <span class="section-title">Answer key</span>
+                <span class="muted" data-testid="ui-key-status" id="key-status"></span>
+              </summary>
+              <div class="section-body">
+                <p class="help">
+                  For <code id="key-scenario-name">-</code>. Draft from what the scenario contains, complete it by hand, save:
+                  the checker must pass first. The draft cannot know conflicts, gaps, blocked cases, missing
+                  test ids or which tickets the Lead should draft - a machine cannot know them.
+                </p>
+                <div data-testid="ui-key-errors" id="key-errors" class="editor-errors" hidden role="alert"></div>
+                <textarea data-testid="ui-key-text" id="key-text" rows="14" spellcheck="false" placeholder="the answer key, as YAML"></textarea>
+                <div class="save-row">
+                  <button type="button" data-testid="ui-key-draft" id="key-draft" class="btn">Draft</button>
+                  <button type="button" data-testid="ui-key-observe" id="key-observe" class="btn">Draft with a live observation</button>
+                  <button type="button" data-testid="ui-key-save" id="key-save" class="btn primary">Save key</button>
+                  <button type="button" data-testid="ui-key-delete" id="key-delete" class="btn danger">Delete key</button>
+                </div>
+                <p class="muted" id="key-observe-hint">the live observation needs the stack running and takes a few minutes</p>
+              </div>
+            </details>
+          </section>
+        </div>
+      </div>
     </section>
 
-    <div class="columns">
-      <div class="col-left">
-        <section aria-label="Scenarios">
-          <h2>Scenarios</h2>
-          <ul data-testid="ui-scenario-list" id="scenario-list" class="scenario-list"></ul>
-        </section>
-        <section aria-label="Known defects">
-          <details>
-            <summary><h2 class="inline-h">Registry <span class="muted">(every known defect and mode)</span></h2></summary>
-            <ul data-testid="ui-registry-list" id="registry-list" class="registry-list"></ul>
-          </details>
-        </section>
+    <section class="pane" id="pane-view" aria-label="Views" hidden>
+      <div class="subtabs" role="tablist" aria-label="Agents' view" id="subnav-agents" hidden>
+        <button type="button" data-testid="ui-tab-tracker" id="tab-tracker" class="tab" role="tab">Tracker</button>
+        <button type="button" data-testid="ui-tab-chat" id="tab-chat" class="tab" role="tab">Chat</button>
+        <button type="button" data-testid="ui-tab-sources" id="tab-sources" class="tab" role="tab">Sources</button>
       </div>
+      <div class="subtabs" role="tablist" aria-label="Team" id="subnav-team" hidden>
+        <button type="button" data-testid="ui-nav-team-settings" id="tab-team-settings" class="tab" role="tab">Team settings</button>
+        <button type="button" data-testid="ui-tab-apps" id="tab-apps" class="tab" role="tab">Apps</button>
+      </div>
+      <div id="view" class="view" aria-live="polite"></div>
+    </section>
 
-      <div class="col-right">
-        <section aria-label="What the agents will see">
-          <div class="tabs" role="tablist">
-            <button type="button" data-testid="ui-tab-tracker" id="tab-tracker" class="tab" role="tab">Tracker</button>
-            <button type="button" data-testid="ui-tab-chat" id="tab-chat" class="tab" role="tab">Chat</button>
-            <button type="button" data-testid="ui-tab-sources" id="tab-sources" class="tab" role="tab">Sources</button>
-            <button type="button" data-testid="ui-tab-team" id="tab-team" class="tab" role="tab">Team</button>
-            <button type="button" data-testid="ui-tab-apps" id="tab-apps" class="tab" role="tab">Apps</button>
-            <button type="button" data-testid="ui-tab-workspace" id="tab-workspace" class="tab" role="tab">Workspace</button>
-          </div>
-          <div id="view" class="view" aria-live="polite"></div>
-        </section>
-
-        <section data-testid="ui-editor" id="editor" aria-label="Scenario editor">
-          <div class="editor-head">
-            <h2 id="editor-title">Scenario editor</h2>
-            <div class="editor-head-actions">
-              <button type="button" id="editor-new" class="btn">New scenario</button>
-            </div>
-          </div>
-          <p class="help" id="editor-help">Custom scenarios have no answer key, so they cannot be scored yet.</p>
-          <div data-testid="ui-editor-errors" id="editor-errors" class="editor-errors" hidden role="alert"></div>
-
-          <div class="form-grid">
-            <label>Name
-              <input type="text" data-testid="ui-name" id="f-name" spellcheck="false" placeholder="my-scenario">
-            </label>
-            <label>Description
-              <input type="text" data-testid="ui-description" id="f-description" placeholder="What this scenario stresses">
-            </label>
-            <label>Clock
-              <input type="text" data-testid="ui-clock-field" id="f-clock" spellcheck="false" placeholder="2026-03-16T08:00:00Z">
-            </label>
-          </div>
-
-          <h3>Seeded bugs</h3>
-          <div id="bug-groups" class="bug-groups"></div>
-
-          <h3>Backend failure modes</h3>
-          <div id="mode-groups" class="mode-groups"></div>
-
-          <h3>Integrations</h3>
-          <div class="form-grid">
-            <label>Payment
-              <select data-testid="ui-integration-payment" id="f-payment"></select>
-            </label>
-            <label>Sellers
-              <select data-testid="ui-integration-sellers" id="f-sellers"></select>
-            </label>
-            <label>Shipping
-              <select data-testid="ui-integration-shipping" id="f-shipping"></select>
-            </label>
-          </div>
-
-          <h3>Extra tickets <span class="muted">(added or overriding, at the scenario clock)</span></h3>
-          <div id="ticket-rows"></div>
-          <button type="button" data-testid="ui-ticket-add" id="ticket-add" class="btn">Add ticket</button>
-
-          <h3>Extra chat messages <span class="muted">(one channel)</span></h3>
-          <div id="chat-rows"></div>
-          <button type="button" data-testid="ui-chat-add" id="chat-add" class="btn">Add message</button>
-
-          <h3>Documents and designs <span class="muted">(replaced by file name, added when new)</span></h3>
-          <div class="doc-editor">
-            <div class="doc-toolbar">
-              <select data-testid="ui-doc-select" id="doc-select" aria-label="Document or design file"></select>
-              <select id="doc-new-kind" aria-label="Kind of a new file">
-                <option value="docs">document</option>
-                <option value="designs">design</option>
-              </select>
-              <input type="text" id="doc-new-name" placeholder="new-file.md" spellcheck="false">
-              <button type="button" id="doc-add" class="btn">Add file</button>
-              <button type="button" id="doc-remove" class="btn danger">Remove file</button>
-            </div>
-            <textarea data-testid="ui-doc-text" id="doc-text" rows="10" spellcheck="false" placeholder="The file's text"></textarea>
-          </div>
-
-          <div class="save-row">
-            <button type="button" data-testid="ui-save" id="save" class="btn primary">Save</button>
-            <button type="button" data-testid="ui-save-apply" id="save-apply" class="btn primary">Save and apply</button>
-          </div>
-
-          <div id="key-panel" data-testid="ui-key-editor" hidden aria-label="Answer key">
-            <h3>Answer key <span class="muted" data-testid="ui-key-status" id="key-status"></span></h3>
-            <p class="help">
-              For <code id="key-scenario-name">-</code>. Draft from what the scenario contains, complete it by hand, save:
-              the checker must pass first. The draft cannot know conflicts, gaps, blocked cases, missing
-              test ids or which tickets the Lead should draft - a machine cannot know them.
-            </p>
-            <div data-testid="ui-key-errors" id="key-errors" class="editor-errors" hidden role="alert"></div>
-            <textarea data-testid="ui-key-text" id="key-text" rows="14" spellcheck="false" placeholder="the answer key, as YAML"></textarea>
-            <div class="save-row">
-              <button type="button" data-testid="ui-key-draft" id="key-draft" class="btn">Draft</button>
-              <button type="button" data-testid="ui-key-observe" id="key-observe" class="btn">Draft with a live observation</button>
-              <button type="button" data-testid="ui-key-save" id="key-save" class="btn primary">Save key</button>
-              <button type="button" data-testid="ui-key-delete" id="key-delete" class="btn danger">Delete key</button>
-            </div>
-            <p class="muted" id="key-observe-hint">the live observation needs the stack running and takes a few minutes</p>
-          </div>
-        </section>
-
-        <section id="run-panel" aria-label="Run">
-          <div class="editor-head">
-            <h2>Run</h2>
-          </div>
+    <section class="pane run-dock" id="run-dock" aria-label="Run">
+      <details class="section run-panel" id="run-panel" data-section="run" open>
+        <summary class="section-summary">
+          <span class="section-title">Run</span>
+          <span class="muted">one run at a time</span>
+        </summary>
+        <div class="section-body">
           <p class="help">a run applies the scenario (the header refreshes afterwards). One run at a time.</p>
           <p class="help" data-testid="ui-auth-status" id="auth-status">checking the auth ...</p>
           <div class="form-grid">
@@ -195,11 +239,16 @@
           <pre data-testid="ui-run-log" id="run-log" class="run-log" hidden></pre>
           <div data-testid="ui-run-score" id="run-score" class="run-score"></div>
           <div data-testid="ui-run-cost-table" id="run-cost-table" class="run-score"></div>
-          <h3>History</h3>
-          <ul data-testid="ui-runs-list" id="runs-list" class="runs-list"></ul>
-        </section>
-      </div>
-    </div>
+          <details class="section runs-section" id="runs-section" data-section="runs" open>
+            <summary class="section-summary">
+              <span class="section-title">History</span>
+              <span class="muted" id="runs-count"></span>
+            </summary>
+            <ul data-testid="ui-runs-list" id="runs-list" class="runs-list"></ul>
+          </details>
+        </div>
+      </details>
+    </section>
   </main>
 
   <script src="app.js"></script>
