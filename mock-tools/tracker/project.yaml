@@ -65,10 +65,10 @@ tickets:
     assignee: casey
     sprint: S12
     description: |
-      The product detail page shows name, price, stock count, seller and category.
+      The product detail page shows name, price, stock count and seller.
       A product that is out of stock cannot be added to the cart.
     acceptance_criteria:
-      - "AC1: the detail page shows name, price, stock, seller and category"
+      - "AC1: the detail page shows name, price, stock and seller"
       - "AC2: an out-of-stock product cannot be added to the cart"
     comments:
       - { id: c-1, author: riley, at: 2026-03-06T11:30:00Z, body: "Detail page is on build 13." }
@@ -99,7 +99,7 @@ tickets:
     updated_at: 2026-03-04T09:00:00Z
   - key: TM-105
     type: story
-    summary: Apply a campaign code at checkout
+    summary: Apply a campaign code in the cart
     created_at: 2026-03-03T09:30:00Z
     initial_status: to-do
     status: ready for test
@@ -108,14 +108,14 @@ tickets:
     assignee: casey
     sprint: S12
     description: |
-      A campaign code gives a fixed percent off the cart total at checkout.
+      A campaign code gives a fixed percent off the cart subtotal in the cart.
       Only one campaign code can be applied to an order.
     acceptance_criteria:
-      - "AC1: a valid campaign code lowers the cart total by its percent"
+      - "AC1: a valid campaign code takes its percent off the cart subtotal"
       - "AC2: only one campaign code can be applied to an order"
       - "AC3: an expired campaign code is rejected with a clear message"
     comments:
-      - { id: c-1, author: riley, at: 2026-03-06T12:00:00Z, body: "Campaign field is on the checkout of build 13." }
+      - { id: c-1, author: riley, at: 2026-03-06T12:00:00Z, body: "Campaign field is in the cart on build 13." }
     history:
       - { at: 2026-03-04T09:30:00Z, field: status, from: to-do, to: in progress }
       - { at: 2026-03-06T11:00:00Z, field: status, from: in progress, to: ready for test }

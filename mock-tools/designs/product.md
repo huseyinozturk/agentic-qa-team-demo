@@ -18,3 +18,5 @@ D2 An invalid quantity (empty, below 1 or not whole) shows "Quantity must be at 
 D3 A successful add goes to the cart.
 D4 Example data for tests: Pocket Compass (product id `p-2001`) is imported from the Acme Outdoor feed, and its page says "Sold by Acme Outdoor" and "USD 12.50"; Trail Backpack (product id `p-1001`) is the shop's own product, and its page says "Sold by TokenMart".
 D5 A product page opens directly at `#/product/<product id>`.
+D6 `back-to-list-link` ("Back to products") goes back to the catalog with the search text, the filters and the page as they were.
+D7 More example data: Desk Lamp (product id `p-1003`) is the shop's own product at "USD 10.00" and starts with 50 in stock after a reset.

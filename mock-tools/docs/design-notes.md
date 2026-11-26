@@ -4,21 +4,22 @@ Owner: Design (Riley Chen, a fake role). Third in the source hierarchy: it must 
 
 ### §1 Catalog screen
 
-§1.1 Products are listed as cards with name, price and stock state; category chips sit above the list.
-§1.2 The search field is at the top; the price-range and in-stock filters open in a panel.
+§1.1 Products are listed as cards with name, price and stock state; the category filter sits above the list (a drop-down on the web, chips on mobile).
+§1.2 The search field is at the top; the in-stock filter and the minimum and maximum price fields (USD, both ends included) sit next to the category filter and are always visible, with no separate panel.
+§1.3 Opening a product and coming back with "Back to products" keeps the search text, the filters and the page of the list.
 
 ### §2 Product detail screen
 
-§2.1 The detail page shows name, price, stock, seller and category, with an "Add to cart" button that is disabled when the product is out of stock.
+§2.1 The detail page shows name, price, stock and seller, with an "Add to cart" button that is disabled when the product is out of stock.
 §2.2 The product page shows "Sold by <seller>" under the product name; the shop's own products show "Sold by TokenMart".
 
 ### §3 Cart screen
 
-§3.1 Each line shows name, unit price, quantity stepper and line total; the cart total sits at the bottom and is always visible.
+§3.1 Each line shows name, unit price, quantity stepper and line total; the subtotal, discount, tax and total sit at the bottom and are always visible, with the campaign code field and its "Apply" button under them.
 
 ### §4 Checkout screen
 
-§4.1 The checkout shows the cart total, the campaign field, the payment method and a "Pay now" button. Card is the only payment method and is selected by default, so the button is enabled as soon as the checkout opens.
+§4.1 The checkout shows the cart total (with any campaign discount already applied in the cart), the payment method and a "Pay now" button; it has no campaign field. Card is the only payment method and is selected by default, so the button is enabled as soon as the checkout opens.
 
 ### §5 Order view
 

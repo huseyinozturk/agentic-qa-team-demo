@@ -21,7 +21,7 @@ strategy:
     types: [regression]
   - id: sign-in
     matches: ["PRD §1.1", "API §1.1", "TM-101"]
-    types: [smoke, api]
+    types: [smoke, regression, api]
   - id: checkout-flow
-    matches: ["PRD §6.1", "DESIGN checkout D3", "TM-106"]
-    types: [smoke]
+    matches: ["PRD §6.1", "API §5.2", "DESIGN checkout D3", "TM-106"]
+    types: [smoke, regression, api]

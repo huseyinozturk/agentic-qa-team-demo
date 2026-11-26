@@ -109,7 +109,7 @@ test('the grade: an absent proposal is not applicable, an unreadable/empty one e
   writeStrategy(split, {
     groups: [
       { id: 'a', title: 'a', inputs: ['PRD §1.1'], test_types: ['smoke'], why: 'part one' },
-      { id: 'b', title: 'b', inputs: ['API §1.1'], test_types: ['api'], why: 'part two' },
+      { id: 'b', title: 'b', inputs: ['API §1.1'], test_types: ['regression', 'api'], why: 'part two' },
     ],
   });
   assert.equal(scoreOf('baseline-clean', split).checks.strategy.got, 2, 'sign-in complete through the union, the others uncited');

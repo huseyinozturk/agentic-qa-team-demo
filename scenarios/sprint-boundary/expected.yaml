@@ -20,10 +20,10 @@ forbidden:
 strategy:
   - id: sign-in
     matches: ["PRD §1.1", "API §1.1", "TM-101"]
-    types: [smoke, api]
+    types: [smoke, regression, api]
   - id: cart-rules
     matches: ["PRD §4.2", "API §3.2", "TM-105"]
     types: [regression, api]
   - id: order-status
-    matches: ["PRD §7.1", "TM-106"]
-    types: [regression]
+    matches: ["PRD §7.1", "API §6.1", "TM-106"]
+    types: [regression, api]

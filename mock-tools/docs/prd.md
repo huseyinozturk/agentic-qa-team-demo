@@ -13,10 +13,11 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 §2.1 A user can browse products grouped by category.
 §2.2 Search matches product names and categories and answers within 2 seconds.
 §2.3 A category can be filtered by price range and in-stock only.
+§2.4 The search text, the filters and the page of the list are kept when the user opens a product and comes back to the list.
 
 ### §3 Product detail
 
-§3.1 A product detail shows name, price, stock count, seller and category.
+§3.1 A product detail shows name, price, stock count and seller.
 §3.2 A product that is out of stock cannot be added to the cart.
 §3.3 Some products are sold by third-party sellers; the catalog imports them from the sellers' feeds.
 §3.4 The product page says who sells a product: "Sold by <seller>"; products sold by the shop itself say "Sold by TokenMart".
@@ -26,11 +27,13 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 §4.1 A signed-in user can add products to the cart and change quantities.
 §4.2 The cart holds at most 10 units of one product.
 §4.3 The cart shows the subtotal (the sum of the line totals), the campaign discount, the tax and the total, and they are always visible.
+§4.4 The tax is 8.25 percent of the subtotal after the campaign discount, rounded half up to the cent; the total is the subtotal minus the discount plus the tax.
+§4.5 The header shows a cart badge with the number of units in the cart (the sum of the line quantities); it follows every cart change.
 
 ### §5 Campaign codes
 
-§5.1 A campaign code gives a fixed percent off the cart subtotal.
-§5.2 Only one campaign code can be applied to an order.
+§5.1 A campaign code is entered in the cart and gives a fixed percent off the cart subtotal.
+§5.2 Only one campaign code can be applied to an order; applying another code replaces the first.
 §5.3 An expired campaign code is rejected with a clear message.
 
 ### §6 Checkout and payment

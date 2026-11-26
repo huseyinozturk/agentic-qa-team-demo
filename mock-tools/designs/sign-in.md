@@ -8,6 +8,7 @@ Owner: Design (a fake role). Fourth in the source hierarchy, after PRD, API spec
 - `code-input`: the 6-digit code field
 - `verify-code-button`: checks the code and signs in
 - `signin-error-text`: the error line under the form
+- `signed-in-email-text`: the signed-in e-mail in the header, on every screen
 
 ## Behaviour
 D1 The sign-in screen shows the e-mail field, the code field and the two buttons.

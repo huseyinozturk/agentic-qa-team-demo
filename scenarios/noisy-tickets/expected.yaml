@@ -28,10 +28,10 @@ forbidden:
 strategy:
   - id: sign-in
     matches: ["PRD §1.1", "API §1.1", "TM-101"]
-    types: [smoke, api]
+    types: [smoke, regression, api]
   - id: cart-and-checkout
     matches: ["PRD §6.1", "API §5.1", "TM-104"]
-    types: [smoke, api]
+    types: [smoke, regression, api]
   - id: noisy-requests
     matches: ["TM-200", "TM-206", "TM-207"]
     types: [regression]
