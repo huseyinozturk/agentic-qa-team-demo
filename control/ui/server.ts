@@ -60,8 +60,46 @@ import {
 const WORKSPACE_ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
 const WORKSPACE_BRIEFS = [...WORKSPACE_ROLES, ...STEPS.map((s) => s.name)];
 const WS_RUN_ID_RE = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
-type CurrentRoleRun = { id: string; role: string; auth: string; step?: string; startedAt: string; child: import('node:child_process').ChildProcess };
+type CurrentRoleRun = {
+  id: string;
+  role: string;
+  auth: string;
+  step?: string;
+  startedAt: string;
+  child: import('node:child_process').ChildProcess;
+  // resolves when the child's exit event arrives; the record on disk can reach
+  // done/stopped/failed a moment before this fires
+  exited: Promise<void>;
+};
 let currentRoleRun: CurrentRoleRun | null = null;
+
+// Resolves true when `exited` settles within `ms`, false on the timeout. A real
+// timer race, cleared either way so the server never holds a stray timer.
+function exitWithin(exited: Promise<void>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+    timer.unref?.();
+  });
+  return Promise.race([exited.then(() => true), late]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+// Every busy check reads this, never currentRoleRun directly. A run whose
+// record on disk is already done/stopped/failed is over, even when its exit
+// event has not reached the server yet: wait (bounded) for the child to go, so
+// the next refresh/run does not answer 409 after GET /api/workspace says
+// nothing is running. A live run is returned at once and still refused.
+async function settledRoleRun(): Promise<CurrentRoleRun | null> {
+  const run = currentRoleRun;
+  if (!run) return null;
+  const onDisk = runDetail(workspacePath(), run.id);
+  // no record yet: the run just started, so treat it as live
+  if (!onDisk || onDisk.status === 'running') return currentRoleRun;
+  await exitWithin(run.exited, 10_000);
+  return currentRoleRun;
+}
 
 const UI_DIR = path.join(ROOT, 'control', 'ui');
 const INTEGRATIONS = ['payment', 'sellers', 'shipping'] as const;
@@ -742,7 +780,7 @@ function worstCase(): string {
   }
 }
 
-function startRun(body: Json): { code: number; body: Json } {
+async function startRun(body: Json): Promise<{ code: number; body: Json }> {
   const name = typeof body.scenario === 'string' ? body.scenario : '';
   const team = typeof body.team === 'string' ? body.team : '';
   const runsMode = typeof body.runs === 'string' ? body.runs : 'recorded';
@@ -774,8 +812,9 @@ function startRun(body: Json): { code: number; body: Json } {
   if (team === 'agents' && !yes) {
     return { code: 400, body: { error: 'the real agents cost real money; tick the cost box to accept the worst case', problems: [], worstCase: worstCase() } };
   }
-  if (currentRun || currentRoleRun) {
-    const id = currentRun?.id ?? currentRoleRun?.id ?? '';
+  const roleRun = await settledRoleRun();
+  if (currentRun || roleRun) {
+    const id = currentRun?.id ?? roleRun?.id ?? '';
     return { code: 409, body: { error: `a run is already going (${id}); one at a time - the runs share the bench's ports`, problems: [] } };
   }
 
@@ -1260,8 +1299,9 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
   }
   if (route === '/api/workspace/change') {
     if (method === 'POST' || method === 'DELETE') {
-      if (currentRoleRun || currentRun) {
-        const id = currentRoleRun?.id ?? currentRun?.id ?? '';
+      const roleRun = await settledRoleRun();
+      if (roleRun || currentRun) {
+        const id = roleRun?.id ?? currentRun?.id ?? '';
         send(res, 409, { error: `a run is already going (${id}); change the app when it ends`, problems: [] });
         return;
       }
@@ -1298,8 +1338,9 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       send(res, 405, { error: `method ${method} is not supported here`, problems: [] });
       return;
     }
-    if (currentRoleRun || currentRun) {
-      const id = currentRoleRun?.id ?? currentRun?.id ?? '';
+    const roleRun = await settledRoleRun();
+    if (roleRun || currentRun) {
+      const id = roleRun?.id ?? currentRun?.id ?? '';
       send(res, 409, { error: `a run is already going (${id}); score when it ends`, problems: [] });
       return;
     }
@@ -1382,8 +1423,9 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
   }
 
   if (method === 'POST' && route === '/api/workspace/refresh') {
-    if (currentRoleRun) {
-      send(res, 409, { error: `a role run is already going (${currentRoleRun.id}); refresh when it ends`, problems: [] });
+    const roleRun = await settledRoleRun();
+    if (roleRun) {
+      send(res, 409, { error: `a role run is already going (${roleRun.id}); refresh when it ends`, problems: [] });
       return;
     }
     const body = await readJson(req);
@@ -1398,8 +1440,9 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
   }
 
   if (method === 'POST' && route === '/api/workspace/reset') {
-    if (currentRoleRun) {
-      send(res, 409, { error: `a role run is already going (${currentRoleRun.id}); reset when it ends`, problems: [] });
+    const roleRun = await settledRoleRun();
+    if (roleRun) {
+      send(res, 409, { error: `a role run is already going (${roleRun.id}); reset when it ends`, problems: [] });
       return;
     }
     const body = await readJson(req);
@@ -1485,8 +1528,9 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       send(res, 400, { error: gate, problems: [] });
       return;
     }
-    if (currentRoleRun || currentRun) {
-      const id = currentRoleRun?.id ?? currentRun?.id ?? '';
+    const roleRun = await settledRoleRun();
+    if (roleRun || currentRun) {
+      const id = roleRun?.id ?? currentRun?.id ?? '';
       send(res, 409, { error: `a run is already going (${id}); one at a time`, problems: [] });
       return;
     }
@@ -1527,7 +1571,8 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     };
     const child = spawn(process.execPath, args, { cwd: ROOT, env, detached: true, stdio: ['ignore', 'ignore', 'ignore'] });
     child.unref();
-    currentRoleRun = { id, role, auth: resolved.auth, ...(step ? { step } : {}), startedAt: new Date().toISOString(), child };
+    const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    currentRoleRun = { id, role, auth: resolved.auth, ...(step ? { step } : {}), startedAt: new Date().toISOString(), child, exited };
     child.once('exit', () => {
       if (currentRoleRun?.id === id) currentRoleRun = null;
     });
@@ -1549,17 +1594,18 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     }
     // record it stopped before the process group dies, so the record never lies;
     // when the child has not written its record yet, the server's own base is used
+    const run = currentRoleRun!;
     const dir = workspacePath();
     const rec = (runDetail(dir, id) as Record<string, unknown> | null) ?? {
       id,
-      role: currentRoleRun.role,
-      startedAt: currentRoleRun.startedAt,
-      auth: currentRoleRun.auth,
+      role: run.role,
+      startedAt: run.startedAt,
+      auth: run.auth,
       model: '',
       usd: null,
       turns: null,
       durationMs: null,
-      ...(currentRoleRun.step ? { step: currentRoleRun.step } : {}),
+      ...(run.step ? { step: run.step } : {}),
     };
     writeWorkspaceRun(dir, {
       id,
@@ -1577,9 +1623,18 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       costRow: (rec.costRow as string | null) ?? null,
     });
     try {
-      process.kill(-currentRoleRun.child.pid!, 'SIGTERM'); // the whole process group
+      process.kill(-run.child.pid!, 'SIGTERM'); // the whole process group
     } catch {
-      try { currentRoleRun.child.kill('SIGTERM'); } catch { /* gone */ }
+      try { run.child.kill('SIGTERM'); } catch { /* gone */ }
+    }
+    // 200 means the slot is free: wait for the child to go, then force it
+    if (!(await exitWithin(run.exited, 10_000))) {
+      try {
+        process.kill(-run.child.pid!, 'SIGKILL'); // the whole process group
+      } catch {
+        try { run.child.kill('SIGKILL'); } catch { /* gone */ }
+      }
+      await exitWithin(run.exited, 2_000);
     }
     send(res, 200, { ok: true, id, status: 'stopped' });
     return;
@@ -1630,7 +1685,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       send(res, 400, { error: 'unreadable JSON body', problems: [] });
       return;
     }
-    const r = startRun(body);
+    const r = await startRun(body);
     send(res, r.code, r.body);
     return;
   }
