@@ -325,3 +325,11 @@ Rewritten to match the built behaviour exactly:
 - Allow lists do not restrict skills under `dontAsk`; `deny: ["Skill(<name>)"]` does, and the denial is recorded. Built-in skills are visible to the team, so each role denies them.
 - Skill sources live in `scripts/bench/skills/` and are copied into the workspace's `.claude/skills/` by `installApp`, like the lead's check script.
 - **Skills on (later on 2026-11-25):** the owner changed gate 6C; `run-agent.sh` no longer passes `--disable-slash-commands`, and its test now asserts the flag is absent, so the team's skills cannot be switched off silently again. The owner's own skills stay out through `--setting-sources project,local`; the 2026-11-25 entry above on isolation flags is superseded on this one flag.
+
+## Test types in a strategy, and a clean baseline (owner, 2026-11-26)
+
+- **Smoke is part of regression.** A group typed `smoke` is also `regression`: the smoke cases run in the regression suite too.
+- **An API means API tests.** Every backend change with an API gets API tests, so a group whose sources include an API section is also `api`.
+- **The keys follow the rules, the scorer stays exact.** The six keys with a `strategy` are corrected to these rules; the strategy check keeps its exact type-set match. A lead that adds a type the rules do not give still loses the point.
+- **baseline-clean gets complete documents, not gaps in its key.** The analyst's real gaps (campaign code placement, filters, list state, cart badge, tax and totals, product category, named test data) are closed in the base sources, so a perfect team really raises nothing. Writing them into the key would need a gate 5A change and would keep a "clean" baseline that is not clean.
+- **Why:** the lead's baseline strategy scored 5/8 only for adding regression to smoke groups and api to an API-backed group, which the owner calls correct practice; and the analyst blocked most baseline cases on gaps the key said were not there.

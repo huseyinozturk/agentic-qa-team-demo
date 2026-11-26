@@ -100,3 +100,9 @@ Kapsam 4/4, tür 1/4, toplam 5/8.
 3. **Ölçüm değişir:** Tür puanı "anahtardaki türlerin hepsi var mı" diye sorulur, fazlası ceza almaz. Puanlayıcı değişikliği olduğu için her senaryonun puanı etkilenir. Gate'ler yeniden koşturulmalı.
 
 Anahtar ve puanlayıcı değişiklikleri gate'lere dokunabileceği için karar sahibindir.
+
+## 5. Sahibin kararı (2026-11-26)
+
+- **Strateji:** 2. seçenek. İki kural: smoke olan her grup regresyonun da parçasıdır; API'si olan her backend işinin API testi olur. Lead'in üç "fazlası" doğru, anahtarlar yanlıştı. Strateji içeren altı anahtar bu kurallara göre düzeltilecek; puanlayıcının birebir eşleşmesi kalıyor.
+- **baseline-clean'in boşlukları:** A seçeneği. Boşluklar anahtara yazılmayacak; temel dokümanlar tamamlanacak, böylece temiz senaryo gerçekten temiz olacak.
+- İş sırası ve ayrıntılar: `docs/mock-project-handoff.md` madde 29.
