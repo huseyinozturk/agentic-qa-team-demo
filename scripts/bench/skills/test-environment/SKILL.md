@@ -139,3 +139,5 @@ first spec and releases it after the batch (`runner/src/webrun.ts`,
   (`runner/src/weblint.ts`, `e2e/web/README.md`).
 - A spec never calls `/admin/reset` and never sets backend flags; that is the
   environment's job, not a spec's (`e2e/web/README.md`).
+- In a live run each live spec starts from fresh example data: the runner
+  resets the backend before every spec (`runner/src/webrun.ts`).

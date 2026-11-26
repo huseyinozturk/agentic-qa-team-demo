@@ -38,8 +38,10 @@ owner's approval in `e2e/smoke-allowlist.json`, so all specs here are
 - No `test.skip`, `test.fixme`, `.only(`, `page.waitForTimeout`, `page.pause`:
   wait with assertions (`expect(...).toHaveText(...)`), never with sleeps.
 - Never call `/admin/reset` and never set backend flags from a spec; that is
-  the scenario's job. Each spec uses its own `uniqueEmail()` user, and a spec
-  that changes the payment or shipping mode restores it in `finally`.
+  the scenario's job. In a live run the runner resets the backend before each
+  spec, so each live spec starts from fresh example data. Each spec uses its
+  own `uniqueEmail()` user, and a spec that changes the payment or shipping
+  mode restores it in `finally`.
 
 ## Payment modes
 

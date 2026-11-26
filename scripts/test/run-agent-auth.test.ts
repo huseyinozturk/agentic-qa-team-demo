@@ -160,3 +160,24 @@ test('cost.tsv gets the five new columns from the JSON result, and an old file i
   const row2 = fs.readFileSync(sparse, 'utf8').trim().split('\n')[1].split('\t');
   assert.deepEqual(row2.slice(8, 12), ['0', '0', '0', '0'], 'missing fields are 0');
 });
+
+test('a failed claude keeps its own error in the run log, with secrets redacted', () => {
+  const dir = tmp();
+  const calls = path.join(dir, 'calls.log');
+  // no apostrophes or shell metacharacters: this text goes into a bash script
+  const script = `#!/usr/bin/env bash
+printf 'argv: %s\\n' "$*" >> '${calls}'
+printf '%s\\n' '{"result":"Usage limit reached; api_key=sk-abcdefghijklmnop","usage":{"input_tokens":0}}'
+exit 1
+`;
+  fs.writeFileSync(path.join(dir, 'claude'), script, { mode: 0o755 });
+  const COST_TSV = path.join(tmp(), 'cost.tsv');
+
+  const r = run(['watcher', 't-fail', 'p'], { PATH: `${dir}:${process.env.PATH}`, COST_TSV, ANTHROPIC_API_KEY: 'FAKE-DEMO-KEY' });
+  assert.equal(r.status, 1, 'the run still exits 1');
+  assert.match(r.stdout, /^run-agent: claude exited non-zero \(exit 1\)$/m, 'the exit code is named');
+  assert.match(r.stdout, /Usage limit reached/, "claude's result field reaches the log");
+  assert.match(r.stdout, /\[REDACTED:key-value\]/, 'a secret-looking value is redacted');
+  assert.ok(!r.stdout.includes('sk-abcdefghijklmnop'), 'the secret itself is never printed');
+  assert.ok(!fs.existsSync(COST_TSV), 'a failed run writes no cost row');
+});

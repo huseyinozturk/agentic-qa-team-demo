@@ -1,8 +1,8 @@
 // The service stack: backend + payment + sellers + web preview, started as
 // detached children so `stack start` can exit while they keep running.
 // After all services are healthy it applies the active scenario's integration
-// modes (payment, sellers) and then runs the catalog sync, in that order:
-// the modes shape the feed the sync imports.
+// modes (payment, sellers, shipping) and then runs the catalog sync, in that
+// order: the modes shape the feed the sync imports.
 // State lives in $MOCK_STATE_DIR/stack.json, logs in $MOCK_STATE_DIR/logs/.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,6 +16,12 @@ export type StackJson = {
   ports: { be: number; payment: number; sellers: number; shipping: number; web: number };
   pids: { be: number; payment: number; sellers: number; shipping: number; web: number };
 };
+
+export type IntegrationModesBlock =
+  | { payment?: { mode?: string }; sellers?: { mode?: string }; shipping?: { mode?: string }; [key: string]: unknown }
+  | undefined;
+
+type IntegrationPorts = Pick<StackJson['ports'], 'payment' | 'sellers' | 'shipping'>;
 
 const bePort = () => Number(process.env.BE_PORT ?? 4010);
 const paymentPort = () => Number(process.env.PAYMENT_PORT ?? 4021);
@@ -51,6 +57,56 @@ async function stackAlive(s: StackJson): Promise<boolean> {
     up(`http://127.0.0.1:${s.ports.web}/`),
   ]);
   return ok.every(Boolean);
+}
+
+// Set one integration's mode on the running service. A service that cannot be
+// reached keeps its current mode: this is not fatal.
+async function setIntegrationMode(name: 'payment' | 'sellers' | 'shipping', url: string, mode: string): Promise<void> {
+  try {
+    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode }) });
+    if (res.ok) console.log(`${name} mode: ${mode}`);
+  } catch {
+    // a mode that cannot be set is not fatal: the service keeps its current mode
+  }
+}
+
+// The scenario's integration modes on the three services, one printed line per
+// mode set. `stack start` and `scenario apply` on a running stack share this.
+export async function applyIntegrationModes(ports: IntegrationPorts, integrations: IntegrationModesBlock): Promise<void> {
+  await setIntegrationMode('payment', `http://127.0.0.1:${ports.payment}/admin/mode`, integrations?.payment?.mode ?? 'none');
+  await setIntegrationMode('sellers', `http://127.0.0.1:${ports.sellers}/admin/mode`, integrations?.sellers?.mode ?? 'none');
+  await setIntegrationMode('shipping', `http://127.0.0.1:${ports.shipping}/admin/mode`, integrations?.shipping?.mode ?? 'none');
+}
+
+// The catalog sync waits for its answer; a refused or failed sync is not fatal.
+export async function syncCatalog(be: number): Promise<void> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${be}/admin/sync`, { method: 'POST' });
+    const body = (await res.json()) as { error?: string; imported?: number; updated?: number; skipped?: number };
+    if (res.status === 200) console.log(`catalog sync: imported ${body.imported ?? 0}, updated ${body.updated ?? 0}, skipped ${body.skipped ?? 0}`);
+    else console.log(`catalog sync: ${body.error ?? res.status}`);
+  } catch {
+    console.log('catalog sync: sellers_unavailable');
+  }
+}
+
+// Apply the active scenario's integration modes and sync the catalog on a
+// running stack, exactly as `stack start` does after its services are healthy.
+// Returns false when no stack is running (the caller only resets a bare backend).
+export async function applyScenarioToRunningStack(): Promise<boolean> {
+  const s = readStack();
+  if (!s || !(await stackAlive(s))) return false;
+  try {
+    const r = await fetch(`http://127.0.0.1:${s.ports.be}/admin/reset`, { method: 'POST', signal: AbortSignal.timeout(1500) });
+    if (r.ok) console.log('running backend reloaded the scenario');
+  } catch {
+    /* no backend running (or it did not answer): nothing to reload */
+  }
+  const state = readState();
+  const integrations = state.scenario ? loadScenario(state.scenario).sc.integrations : undefined;
+  await applyIntegrationModes(s.ports, integrations);
+  await syncCatalog(s.ports.be);
+  return true;
 }
 
 // Start one detached child whose stdout/stderr append to a log file.
@@ -167,28 +223,9 @@ export async function stackStart(): Promise<number> {
 
     // (4) apply the active scenario's integration modes, then run the catalog sync
     const state = readState();
-    let integrations: { payment?: { mode?: string }; sellers?: { mode?: string }; shipping?: { mode?: string } } | undefined;
-    if (state.scenario) integrations = loadScenario(state.scenario).sc.integrations;
-    const setMode = async (url: string, mode: string) => {
-      try {
-        await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode }) });
-      } catch {
-        // a mode that cannot be set is not fatal: the service keeps its current mode
-      }
-    };
-    await setMode(`http://127.0.0.1:${payment}/admin/mode`, integrations?.payment?.mode ?? 'none');
-    await setMode(`http://127.0.0.1:${sellers}/admin/mode`, integrations?.sellers?.mode ?? 'none');
-    await setMode(`http://127.0.0.1:${shipping}/admin/mode`, integrations?.shipping?.mode ?? 'none');
-
-    // the catalog sync waits for its answer; a refused or failed sync is not fatal
-    try {
-      const res = await fetch(`http://127.0.0.1:${be}/admin/sync`, { method: 'POST' });
-      const body = (await res.json()) as { error?: string; imported?: number; updated?: number; skipped?: number };
-      if (res.status === 200) console.log(`catalog sync: imported ${body.imported ?? 0}, updated ${body.updated ?? 0}, skipped ${body.skipped ?? 0}`);
-      else console.log(`catalog sync: ${body.error ?? res.status}`);
-    } catch {
-      console.log('catalog sync: sellers_unavailable');
-    }
+    const integrations = state.scenario ? loadScenario(state.scenario).sc.integrations : undefined;
+    await applyIntegrationModes({ payment, sellers, shipping }, integrations);
+    await syncCatalog(be);
 
     // (5) record the stack
     const stack: StackJson = {

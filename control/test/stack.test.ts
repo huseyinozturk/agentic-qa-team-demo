@@ -205,3 +205,46 @@ test('a scenario sets integration modes and the stack start reports a refused sy
     assert.equal(cli(['stack', 'stop'], env).status, 0);
   }
 });
+
+test('scenario apply on a running stack sets the integration modes and syncs the catalog', { timeout: 240_000 }, async () => {
+  const state = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stack-test-')); tmpDirs.push(d); return d; })();
+  const be = await freePort();
+  const payment = await freePort();
+  const sellers = await freePort();
+  const shipping = await freePort();
+  const web = await freePort();
+  // the repository scenarios: a clean stack first, then an outage applied while it runs
+  const env = {
+    MOCK_STATE_DIR: state,
+    BE_PORT: String(be), PAYMENT_PORT: String(payment), SELLERS_PORT: String(sellers), SHIPPING_PORT: String(shipping), WEB_PORT: String(web),
+  };
+  const start = cli(['stack', 'start'], env);
+  assert.equal(start.status, 0, `${start.stdout}\n${start.stderr}`);
+  try {
+    const mode = async (port: number) => (await (await fetch(`http://127.0.0.1:${port}/admin/state`)).json()).mode;
+    assert.equal(await mode(payment), 'none', 'a clean stack starts with payment none');
+    assert.equal(await mode(sellers), 'none', 'a clean stack starts with sellers none');
+
+    const outage = cli(['scenario', 'apply', 'payment-outage'], env);
+    assert.equal(outage.status, 0, `${outage.stdout}\n${outage.stderr}`);
+    assert.match(outage.stdout, /^payment mode: timeout$/m, 'one line per service mode set');
+    assert.match(outage.stdout, /^sellers mode: outage$/m);
+    assert.match(outage.stdout, /^shipping mode: none$/m);
+    assert.match(outage.stdout, /catalog sync: sellers_unavailable/, 'the refused sync is printed, not fatal');
+    assert.equal(await mode(payment), 'timeout', 'scenario apply sets the payment mode on the running stack');
+    assert.equal(await mode(sellers), 'outage', 'scenario apply sets the sellers mode on the running stack');
+    assert.equal(await mode(shipping), 'none');
+
+    const clean = cli(['scenario', 'apply', 'baseline-clean'], env);
+    assert.equal(clean.status, 0, `${clean.stdout}\n${clean.stderr}`);
+    assert.match(clean.stdout, /^payment mode: none$/m);
+    assert.match(clean.stdout, /^sellers mode: none$/m);
+    assert.match(clean.stdout, /^shipping mode: none$/m);
+    assert.match(clean.stdout, /catalog sync: imported 6/, 'the catalog sync runs once after the modes');
+    assert.equal(await mode(payment), 'none', 'baseline-clean puts payment back to none');
+    assert.equal(await mode(sellers), 'none', 'baseline-clean puts sellers back to none');
+    assert.equal(await mode(shipping), 'none', 'baseline-clean puts shipping back to none');
+  } finally {
+    assert.equal(cli(['stack', 'stop'], env).status, 0);
+  }
+});

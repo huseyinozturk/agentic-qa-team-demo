@@ -99,6 +99,51 @@ export async function readIntegrationModes(
   return { payment, sellers, shipping };
 }
 
+// Each live spec starts from the scenario's fresh example data, never from an
+// earlier run's purchases: /admin/reset reloads the data and the flags, and the
+// catalog sync puts back the third-party seller products the reset drops. The
+// integration modes are not touched, so the scenario's outage stays in effect.
+// A backend that cannot be reached is reported like the mobile path does.
+async function resetBackendForSpec(base: string): Promise<string | null> {
+  // the reset also puts the flags back to the scenario defaults; a flag switched
+  // on at runtime (POST /admin/flags) is part of the test setup, so it is read
+  // first and restored after the reset: only the data is fresh
+  let flags: Record<string, boolean> | null = null;
+  try {
+    const r = await fetch(`${base}/flags`, { signal: AbortSignal.timeout(1500) });
+    if (r.ok) flags = ((await r.json()) as { flags?: Record<string, boolean> }).flags ?? null;
+  } catch {
+    /* unreachable: the reset below reports it */
+  }
+  try {
+    await fetch(`${base}/admin/reset`, { method: 'POST', signal: AbortSignal.timeout(1500) });
+  } catch {
+    return `backend unreachable at ${base} (ECONNREFUSED)`;
+  }
+  if (flags && Object.keys(flags).length) {
+    const on = Object.keys(flags).filter((k) => flags![k] === true);
+    const off = Object.keys(flags).filter((k) => flags![k] !== true);
+    try {
+      await fetch(`${base}/admin/flags`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ on, off }),
+        signal: AbortSignal.timeout(1500),
+      });
+    } catch {
+      return `backend unreachable at ${base} (ECONNREFUSED)`;
+    }
+  }
+  // A refused sync (sellers outage or a stale feed) is not fatal: the seeded
+  // catalog is what a fresh stack has in that scenario too.
+  try {
+    await fetch(`${base}/admin/sync`, { method: 'POST', signal: AbortSignal.timeout(10_000) });
+  } catch {
+    /* the catalog sync is best effort, like stack start */
+  }
+  return null;
+}
+
 export async function runWeb(args: string[]): Promise<number> {
   const suite = arg(args, 'suite');
   const flowName = arg(args, 'flow');
@@ -202,8 +247,10 @@ async function runSpecLive(
   const sellers = process.env.SELLERS_PORT ?? '4022';
   const shipping = process.env.SHIPPING_PORT ?? '4023';
   const web = process.env.WEB_PORT ?? '5173';
-  const outFile = path.join(os.tmpdir(), `pw-${f.caseId}-${Date.now()}.json`);
   const t0 = Date.now();
+  const unavailable = await resetBackendForSpec(`http://127.0.0.1:${be}`);
+  if (unavailable) return { ok: false, error: unavailable, durationMs: Date.now() - t0, errorContext: null };
+  const outFile = path.join(os.tmpdir(), `pw-${f.caseId}-${Date.now()}.json`);
   const res = spawnSync(
     'npx',
     ['playwright', 'test', path.join(ROOT, f.file), '--config', path.join(webDir(), 'playwright.config.ts'), '--reporter=json'],

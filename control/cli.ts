@@ -9,7 +9,7 @@ import { readState, writeState, now, parseDuration, isDate, loadYaml } from './l
 import { loadRegistry, validateRegistry } from './registry.ts';
 import { loadTracker, validateTracker, mergeOverlay, viewAt } from './tracker.ts';
 import { listScenarios, loadScenario, applyScenario, scenarioDir } from './scenario.ts';
-import { stackStart, stackStatus, stackStop } from './stack.ts';
+import { stackStart, stackStatus, stackStop, applyScenarioToRunningStack } from './stack.ts';
 import { sourcesCheck, sourcesEffective } from './sources.ts';
 import { expectedCheck, expectedCheckAll } from './expected.ts';
 
@@ -76,7 +76,9 @@ if (cmd === 'clock') {
       const clock = applyScenario(name); // validates against the registry; throws with all problems
       writeState({ scenario: name, clock });
       console.log(`applied ${name}`);
-      await refreshBackend();
+      // a running stack reloads its data, then gets the scenario's integration
+      // modes and a fresh catalog sync; without a stack only a bare backend resets
+      if (!(await applyScenarioToRunningStack())) await refreshBackend();
     } catch (e) {
       fail((e as Error).message);
     }
@@ -85,7 +87,7 @@ if (cmd === 'clock') {
   } else if (sub === 'reset') {
     writeState({ scenario: null, clock: null });
     console.log('reset');
-    await refreshBackend();
+    if (!(await applyScenarioToRunningStack())) await refreshBackend();
   } else {
     fail('usage: control/cli.ts scenario list | path <name> | apply <name> | status | reset');
   }

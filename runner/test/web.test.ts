@@ -306,6 +306,18 @@ if (process.argv.slice(2).join(' ').includes('fake-001')) {
     return { server, port: (server.address() as AddressInfo).port };
   };
 
+  // the backend the runner resets before each spec
+  const backend = createServer((req, res) => {
+    if (req.method === 'POST' && (req.url === '/admin/reset' || req.url === '/admin/sync')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(req.url === '/admin/reset' ? { reset: true } : { imported: 0, updated: 0, skipped: 0 }));
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  await new Promise<void>((resolve) => backend.listen(0, '127.0.0.1', resolve));
+
   const payment = await stubMode('timeout');
   const sellers = await stubMode('none');
   const silent = await stubMode('none');
@@ -318,6 +330,7 @@ if (process.argv.slice(2).join(' ').includes('fake-001')) {
     MOCK_LOCK_FILE: path.join(dir, 'run.lock'),
     PW_OUTPUT_DIR: output,
     E2E_WEB_DIR: specs,
+    BE_PORT: String((backend.address() as AddressInfo).port),
     PAYMENT_PORT: String(payment.port),
     SELLERS_PORT: String(sellers.port),
     SHIPPING_PORT: String(silent.port),
@@ -375,8 +388,110 @@ if (process.argv.slice(2).join(' ').includes('fake-001')) {
     assert.equal(text.match(/Integration modes/g)?.length, 1, 'the modes are listed once');
     assert.match(text, /payment `timeout`, sellers `none`, shipping `unknown`/);
   } finally {
+    await new Promise<void>((resolve) => backend.close(() => resolve()));
     await new Promise<void>((resolve) => payment.server.close(() => resolve()));
     await new Promise<void>((resolve) => sellers.server.close(() => resolve()));
+  }
+});
+
+test('a live batch resets the backend before every spec', async () => {
+  const dir = tmp();
+  const specs = path.join(dir, 'specs');
+  const results = path.join(dir, 'results');
+  const bin = path.join(dir, 'bin');
+  const order = path.join(dir, 'order.log');
+  fs.mkdirSync(bin, { recursive: true });
+  for (const id of ['fake-001', 'fake-002', 'fake-003'])
+    writeSpec(specs, `${id}-live.spec.ts`, GOOD_HEADER.replace('fake-001', id), GOOD_BODY);
+
+  // the fake driver records which spec it ran and answers a passing result
+  fs.writeFileSync(
+    path.join(bin, 'npx'),
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const file = process.argv.slice(2).find((a) => a.includes('fake-'));
+fs.appendFileSync(${JSON.stringify(order)}, 'spec ' + path.basename(file) + '\\n');
+fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_NAME, JSON.stringify({ suites: [{ specs: [{ tests: [{ results: [{ status: 'passed' }] }] }] }] }));
+`,
+    { mode: 0o755 },
+  );
+
+  // the fake backend counts resets and records their order against the specs
+  // like the real backend, a reset puts the flags back to the scenario defaults;
+  // a flag switched on at runtime must be back on when each spec starts
+  let resets = 0;
+  let flags: Record<string, boolean> = { 'WEB-cart-badge-stale': true, 'BE-rounding-error': false };
+  const json = (res: import('node:http').ServerResponse, body: unknown) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+  const backend = createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/admin/reset') {
+      resets += 1;
+      flags = { 'WEB-cart-badge-stale': false, 'BE-rounding-error': false };
+      json(res, { reset: true });
+    } else if (req.method === 'GET' && req.url === '/flags') {
+      json(res, { flags });
+    } else if (req.method === 'POST' && req.url === '/admin/flags') {
+      let raw = '';
+      req.on('data', (d) => (raw += d)).on('end', () => {
+        const b = JSON.parse(raw) as { on?: string[]; off?: string[] };
+        for (const k of b.on ?? []) flags[k] = true;
+        for (const k of b.off ?? []) flags[k] = false;
+        fs.appendFileSync(order, `reset flags-on:${Object.keys(flags).filter((k) => flags[k]).join(',')}\n`);
+        json(res, { flags });
+      });
+    } else if (req.method === 'POST' && req.url === '/admin/sync') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ imported: 0, updated: 0, skipped: 0 }));
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  await new Promise<void>((resolve) => backend.listen(0, '127.0.0.1', resolve));
+
+  const env = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    MOCK_RESULTS_DIR: results,
+    MOCK_LOCK_FILE: path.join(dir, 'run.lock'),
+    E2E_WEB_DIR: specs,
+    BE_PORT: String((backend.address() as AddressInfo).port),
+    PAYMENT_PORT: '1',
+    SELLERS_PORT: '1',
+    SHIPPING_PORT: '1',
+  };
+  const cli = (args: string[]) =>
+    new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn('node', ['runner/src/cli.ts', ...args], { cwd: ROOT, env });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d));
+      child.stderr.on('data', (d) => (stderr += d));
+      child.on('error', reject);
+      child.on('close', (status) => resolve({ status, stdout, stderr }));
+    });
+  try {
+    const r = await cli(['run', '--surface', 'web', '--suite', 'regression', '--mode', 'live']);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(resets, 3, 'one reset per spec');
+    const entries = fs.readFileSync(order, 'utf8').trim().split('\n');
+    assert.deepEqual(
+      entries,
+      [
+        'reset flags-on:WEB-cart-badge-stale', 'spec fake-001-live.spec.ts',
+        'reset flags-on:WEB-cart-badge-stale', 'spec fake-002-live.spec.ts',
+        'reset flags-on:WEB-cart-badge-stale', 'spec fake-003-live.spec.ts',
+      ],
+      'the reset happens before each spec, not once per batch, and keeps the runtime flags',
+    );
+    const runs = fs.readFileSync(path.join(results, 'runs.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    assert.equal(runs.length, 3);
+    assert.ok(runs.every((x) => x.ok === true), 'all three specs pass');
+  } finally {
+    await new Promise<void>((resolve) => backend.close(() => resolve()));
   }
 });
 

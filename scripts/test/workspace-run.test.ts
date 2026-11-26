@@ -152,7 +152,11 @@ test('an api run needs --yes, carries the key and is billed; a failed role is ex
 
   // a failing claude: exit 1, the record says failed (api mode: no login check to fail first)
   const failing = tmp();
-  fs.writeFileSync(path.join(failing, 'claude'), '#!/usr/bin/env bash\nexit 1\n', { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(failing, 'claude'),
+    '#!/usr/bin/env bash\nprintf \'%s\\n\' \'{"result":"Usage limit reached; try again later"}\'\nexit 1\n',
+    { mode: 0o755 },
+  );
   const bad = run(['run-role', 'runner', '--auth', 'api', '--yes'], dir, { PATH: `${failing}:${process.env.PATH}`, ANTHROPIC_API_KEY: 'FAKE-DEMO-KEY' });
   assert.equal(bad.status, 1);
   const recs = fs.readdirSync(path.join(dir, '.runs')).filter((n) => n.endsWith('.json')).map((n) => JSON.parse(fs.readFileSync(path.join(dir, '.runs', n), 'utf8')));
@@ -160,6 +164,10 @@ test('an api run needs --yes, carries the key and is billed; a failed role is ex
   assert.equal(failed.status, 'failed');
   assert.equal(failed.exitCode, 1);
   assert.equal(failed.usd, null, 'a failed run with no cost row has no numbers');
+  // claude's own error reaches the run log, not just the bare "exited non-zero"
+  const failedLog = fs.readFileSync(path.join(dir, '.runs', `${failed.id}.log`), 'utf8');
+  assert.match(failedLog, /^run-agent: claude exited non-zero \(exit 1\)$/m);
+  assert.match(failedLog, /Usage limit reached; try again later/);
 });
 
 test('the lock refuses api before anything; with TEAM_CONFIG the current model is written into both copies before the call', () => {

@@ -27,6 +27,50 @@ else
   OUTPUT_FLAGS=(--output-format json)
 fi
 
+# On a failed call, keep claude's own words: the json result/error field on one
+# line, otherwise the last 20 lines. The environment is never printed, and the
+# secret patterns of the cost step are redacted here too.
+claude_failure() {
+  local code=$1 text=$2
+  echo "run-agent: claude exited non-zero (exit $code)"
+  printf '%s' "$text" | node -e '
+    const SECRETS = [
+      ["jwt", /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g],
+      ["auth-header", /(Authorization:\s*(?:Bearer|Basic)\s+)[^\s\x27"]+/gi],
+      ["key-value", /\b((?:api[_-]?key|token|secret|password|passwd)\s*[=:]\s*)[^\s\x27",;]+/gi],
+      ["vendor-prefix", /\b(?:sk|pk|xox[abpr]|ghp|AKIA)[-_A-Za-z0-9]{12,}/g],
+    ];
+    const redact = (input) => {
+      let out = String(input);
+      for (const [name, re] of SECRETS) {
+        out = out.replace(re, (...m) => {
+          const prefix = typeof m[1] === "string" && !/^\d+$/.test(m[1]) ? m[1] : "";
+          return `${prefix}[REDACTED:${name}]`;
+        });
+      }
+      return out;
+    };
+    let raw = "";
+    process.stdin.on("data", (d) => (raw += d)).on("end", () => {
+      let text = raw;
+      let fromField = false;
+      try {
+        const j = JSON.parse(raw);
+        const field = j && typeof j === "object" ? (j.result ?? j.error ?? j.message) : undefined;
+        if (field !== undefined && field !== null && field !== "") {
+          text = typeof field === "string" ? field : JSON.stringify(field);
+          fromField = true;
+        }
+      } catch { /* not json: keep the raw text */ }
+      if (fromField) {
+        console.log(redact(text).replace(/\s+/g, " ").trim());
+      } else {
+        console.log(redact(text.split("\n").slice(-20).join("\n")));
+      }
+    });
+  '
+}
+
 # ---------------------------------------------------------------- the auth mode (opt-in, never automatic)
 
 AUTH="${QA_AUTH:-api}"
@@ -84,7 +128,7 @@ if [ "$AUTH" = "api" ]; then
     --model "$model" \
     --max-budget-usd "$budget" \
     "${OUTPUT_FLAGS[@]}" \
-    "$prompt") || { echo "run-agent: claude exited non-zero"; exit 1; }
+    "$prompt") || { claude_failure "$?" "$out"; exit 1; }
 else
   # USER and LOGNAME are not secrets; on macOS the login lives in the keychain and
   # claude cannot find it without them ("Not logged in" in a bare environment)
@@ -97,7 +141,7 @@ else
     --model "$model" \
     --max-budget-usd "$budget" \
     "${OUTPUT_FLAGS[@]}" \
-    "$prompt") || { echo "run-agent: claude exited non-zero"; exit 1; }
+    "$prompt") || { claude_failure "$?" "$out"; exit 1; }
 fi
 
 printf '%s' "$out" | ROLE="$role" MODEL="$model" TASK="$task" AUTH="$AUTH" TRACE="$TRACE" COST_TSV="${COST_TSV:-docs/qa-team/cost.tsv}" node -e '

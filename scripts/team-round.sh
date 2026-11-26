@@ -16,6 +16,9 @@ WS=${QA_WORKSPACE:-$HOME/qa-workspace/tokenmart}
 pay() { node -e "fetch('http://127.0.0.1:4021/admin/state').then(r=>r.text()).then(t=>console.log('payment:',t)).catch(()=>console.log('payment: unreachable'))"; }
 echo "ROUND scenario=$SCEN skills=$SKILLS start=$(date -u +%FT%TZ)"
 node scripts/workspace.ts refresh --scenario "$SCEN" | tail -1
+# the workspace refresh does not touch the app: apply the scenario to the stack
+# (flags, data, integration modes, catalog sync); the stack must be running
+node control/cli.ts scenario apply "$SCEN" | tail -5
 node -e "import('./scripts/workspace.ts').then(m=>{m.ensurePapercuts(process.argv[1]);console.log('papercuts ready')})" "$WS"
 if [ "$SKILLS" = "off" ]; then
   PARK=$(mktemp -d)
