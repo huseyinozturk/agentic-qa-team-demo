@@ -945,9 +945,11 @@ export function listScores(): Record<string, any>[] {
   const d = scoresDir();
   if (insideRepo(d) || !fs.existsSync(d)) return [];
   const out: Record<string, any>[] = [];
-  for (const f of fs.readdirSync(d).filter((x) => x.endsWith('.json'))) {
+  // only scorecards: the round reports and the change baseline share the folder
+  for (const f of fs.readdirSync(d).filter((x) => x.endsWith('.json') && !x.startsWith('report-') && x !== 'change-baseline.json')) {
     try {
-      out.push(JSON.parse(fs.readFileSync(path.join(d, f), 'utf8')) as Record<string, any>);
+      const card = JSON.parse(fs.readFileSync(path.join(d, f), 'utf8')) as Record<string, any>;
+      if (typeof card.score === 'number') out.push(card);
     } catch {
       /* a broken card is skipped */
     }

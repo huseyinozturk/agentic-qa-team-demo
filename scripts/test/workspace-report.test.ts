@@ -455,3 +455,17 @@ test('the round: runs before the last refresh are left out, step runs count, a r
   assert.equal(Math.round(json.totals.usd * 100), 100);
   assert.equal(json.totals.wallMs, 31 * 60_000);
 });
+
+test('the round reports are not scorecards: listScores and the scores command leave them out', () => {
+  const { w, env, scores } = freshWorkspace();
+  fs.mkdirSync(scores, { recursive: true });
+  fs.writeFileSync(path.join(scores, '20261125-120000-abcd.json'), JSON.stringify({ id: '20261125-120000-abcd', at: '2026-11-25T12:00:00.000Z', score: 81, verdict: 'PASS', checks: {} }) + '\n');
+  const r = ws(['report'], env);
+  assert.equal(r.status, 0, out(r));
+  const list = ws(['scores', '--json'], env);
+  assert.equal(list.status, 0, out(list));
+  const cards = JSON.parse(list.stdout);
+  assert.deepEqual(cards.map((c: any) => c.id), ['20261125-120000-abcd']);
+  assert.ok(fs.readdirSync(scores).some((n) => n.startsWith('report-')), 'the report file is there');
+  void w;
+});
