@@ -62,14 +62,15 @@ export function nightlyReport(): { text: string; date: string } {
   L.push('', '## Failures', '', '| Case | Tickets | Suggested class | Evidence | Status |', '|---|---|---|---|---|');
   for (const r of failed) {
     const k = known[r.caseId];
-    const status = k ? `known finding ${k.ticket}` : prevFailed.has(r.caseId) ? 'failed last night too' : '**new since last night**';
+    // without a previous batch there is nothing to be new against
+    const status = k ? `known finding ${k.ticket}` : !prev ? 'first run, no previous batch' : prevFailed.has(r.caseId) ? 'failed last night too' : '**new since last night**';
     L.push(`| ${r.caseId} | ${tickets[r.caseId] ?? '?'} | ${r.failureClass} | \`${r.error}\` (log: \`${r.logPath}\`) | ${status} |`);
   }
   if (!failed.length) L.push('| none | | | | |');
   const recovered = [...prevFailed].filter((c) => cur.runs.find((r) => r.caseId === c)?.ok);
   L.push('', '## Changes since last night', '');
   L.push(prev ? `- Previous batch: \`${prev.id}\`.` : '- No previous batch.');
-  L.push(`- New failures: ${failed.filter((r) => !prevFailed.has(r.caseId)).map((r) => r.caseId).join(', ') || 'none'}`);
+  L.push(prev ? `- New failures: ${failed.filter((r) => !prevFailed.has(r.caseId)).map((r) => r.caseId).join(', ') || 'none'}` : '- New failures: not known (no previous batch to compare with)');
   L.push(`- Recovered: ${recovered.join(', ') || 'none'}`);
   L.push('', '## Durations', '');
   const total = cur.runs.reduce((s, r) => s + r.durationMs, 0);
