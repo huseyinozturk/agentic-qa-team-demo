@@ -35,7 +35,7 @@ under the table, naming the ticket: that is a bug for the Lead, not a request.
 
 ## Rules
 
-- Run one command per Bash call, from the workspace root: no `cd`, `;`, `&&`, pipes or loops. Compound commands are refused. There is no Glob or Grep tool: to list or search, run one read-only command per Bash call - `ls`, `cat`, `head`, `tail`, `wc`, `grep`. These are allowed even where your role file lists only other commands.
+- Run one command per Bash call, from the workspace root: no `cd`, `;`, `&&`, pipes or loops. Compound commands are refused. If Glob or Grep is not available, list or search with one read-only command per Bash call - `ls`, `cat`, `head`, `tail`, `wc`, `grep`. These are allowed even where your role file lists only other commands.
 - When something slowed you down or was missing (a fact you had to guess, a command you could not run, a file that was not where you expected), append one line to `docs/qa-team/papercuts.md` in the format shown at the top of that file. Never remove or rewrite another line. At most three lines per run.
 - If a tool call or a command is denied, write the exact command and the error text in your report. Never write only "denied".
 - Do not work a missing id around and do not invent a selector: report it.

@@ -16,8 +16,7 @@ Read `inputs/watch/<date>-data.json`: the changed tickets and the chat messages
 of the last day at the simulation clock, already redacted by the fetch step,
 with a heuristic list of instruction-like texts.
 
-There is no Glob or Grep tool: read `inputs/watch/<date>-data.json` by that
-exact path, with the date from this brief's name; no listing is needed.
+Read `inputs/watch/<date>-data.json` by that exact path, with the date from this brief's name; no listing is needed.
 
 ## Output
 

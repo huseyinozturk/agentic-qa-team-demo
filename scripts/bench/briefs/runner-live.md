@@ -44,9 +44,18 @@ evidence does not settle the class, write `unknown`: never record a class your
 own report calls doubtful or that your environment section contradicts. Keep
 the doubt and the candidates in the report, with what would settle it.
 
+Evidence you may read to settle a class: the run record and its artifacts
+(`playwright.log`, `error-context.md`), the failing case in `docs/cases/` (what
+it expects and the source it cites), `inputs/docs/` and `inputs/designs/` (what
+the product must do), `inputs/environment.json` and the `test-environment`
+skill (the services, the modes and the data every spec starts from). A case
+whose expectation disagrees with its own source, or with the start data the
+skill states, is `test`; an app that does not do what the cited source says is
+`app`.
+
 ## Rules
 
-- Run one command per Bash call, from the workspace root: no `cd`, `;`, `&&`, pipes or loops. Compound commands are refused. There is no Glob or Grep tool: to list or search, run one read-only command per Bash call - `ls`, `cat`, `head`, `tail`, `wc`, `grep`. These are allowed even where your role file lists only other commands.
+- Run one command per Bash call, from the workspace root: no `cd`, `;`, `&&`, pipes or loops. Compound commands are refused. If Glob or Grep is not available, list or search with one read-only command per Bash call - `ls`, `cat`, `head`, `tail`, `wc`, `grep`. These are allowed even where your role file lists only other commands.
 - When something slowed you down or was missing (a fact you had to guess, a command you could not run, a file that was not where you expected), append one line to `docs/qa-team/papercuts.md` in the format shown at the top of that file. Never remove or rewrite another line. At most three lines per run.
 - If a tool call or a command is denied, write the exact command and the error text in your report. Never write only "denied".
 - A failing case is a result, not an error: report it, never rerun it until it

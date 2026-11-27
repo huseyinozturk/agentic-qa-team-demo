@@ -33,9 +33,16 @@ Use **only these three test types**:
 
 Group inputs that belong together. Give every group a reason (the `why`).
 
+Which tickets are in scope: tickets of the active sprint and tickets in
+`ready for test`, `QA failed` or `ready to release`. A backlog ticket (no
+sprint), a `done` ticket and a ticket without a product change (a chore, a
+process task) is out of scope unless a document section needs it. List what
+you leave out, with a reason, in an optional `excluded` list (below).
+
 ## Output
 
-Write only `docs/qa-team/lead/strategy.json`, in exactly this shape:
+Write `docs/qa-team/lead/strategy.json`, in exactly this shape (fill the
+Result, Evidence and Open questions sections at the end of this task file too):
 
     {
       "groups": [
@@ -46,7 +53,8 @@ Write only `docs/qa-team/lead/strategy.json`, in exactly this shape:
           "test_types": ["smoke", "api"],
           "why": "the entry path to everything else; the API states the codes and the limits"
         }
-      ]
+      ],
+      "excluded": [ { "input": "TM-114", "why": "backlog, not scheduled" } ]
     }
 
 Rules for the file:
