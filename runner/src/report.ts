@@ -23,6 +23,16 @@ export function batches(suite = 'regression'): { id: string; runs: RunRecord[] }
 
 const sec = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
 
+// The report is for the morning that reads it: a batch started in the evening
+// (18:00 UTC or later) belongs to the next day, any other batch to its own day.
+// Before, every batch was dated start + 12 h, so a daytime run was named with
+// tomorrow's date.
+export function reportDate(startedAt: string): string {
+  const t = new Date(startedAt);
+  if (t.getUTCHours() >= 18) t.setUTCDate(t.getUTCDate() + 1);
+  return t.toISOString().slice(0, 10);
+}
+
 export function nightlyReport(): { text: string; date: string } {
   const bs = batches();
   if (!bs.length) throw new Error('no regression batches in results/runs.jsonl - run a suite first');
@@ -31,7 +41,7 @@ export function nightlyReport(): { text: string; date: string } {
   const known = loadKnown();
   const tickets = Object.fromEntries(loadFlows().map((f) => [f.caseId, f.tickets.join(', ')]));
   const platforms = [...new Set(cur.runs.map((r) => r.platform))];
-  const date = new Date(Date.parse(cur.runs[0].startedAt) + 12 * 3600e3).toISOString().slice(0, 10);
+  const date = reportDate(cur.runs[0].startedAt);
   const failed = cur.runs.filter((r) => !r.ok);
   const prevFailed = new Set((prev?.runs ?? []).filter((r) => !r.ok).map((r) => r.caseId));
   const prevDur = new Map((prev?.runs ?? []).map((r) => [r.caseId, r.durationMs]));
