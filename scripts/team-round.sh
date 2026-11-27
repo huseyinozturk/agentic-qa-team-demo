@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One real team round in the workspace, for the with/without-skills comparison
 # (docs/skills-plan.md): refresh to a scenario, optionally park the team's skills,
-# then strategy, watcher, analyst, engineer (web), runner (live), lead; score;
-# round report.
+# then strategy, watcher, analyst, engineer (test-id table, then web), runner
+# (live), lead; score; round report.
 #   scripts/team-round.sh <scenario> <on|off>
 # Real models: each round costs about $2 and 6-7 minutes (subscription limit).
 # Ask the owner before running it. Skills parked with "off" are moved to a temp
@@ -28,7 +28,8 @@ if [ "$SKILLS" = "off" ]; then
 fi
 ls "$WS/.claude/skills" 2>/dev/null | tr '\n' ' '; echo "<- skills in the workspace"
 node scripts/workspace.ts strategy | tail -1
-for step in "watcher" "analyst" "automation-engineer --step web" "runner --step live" "qa-lead"; do
+# the engineer first writes the test-id table (its role brief), then the web specs
+for step in "watcher" "analyst" "automation-engineer" "automation-engineer --step web" "runner --step live" "qa-lead"; do
   s=$(date +%s)
   # shellcheck disable=SC2086
   line=$(node scripts/workspace.ts run-role $step 2>&1 | tail -1)
