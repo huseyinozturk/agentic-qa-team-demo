@@ -32,7 +32,9 @@ function frontmatter(text: string): Record<string, string> {
 const section = (text: string, name: string) => text.match(new RegExp(`^## ${name}[^\\n]*\\n([\\s\\S]*?)(?=^## |$(?![\\s\\S]))`, 'm'))?.[1].trim() ?? '';
 const paths = (s: string) => [...s.matchAll(/`((?:docs|e2e|results)\/[^`\s]+)`/g)].map((m) => m[1]);
 
-type Verdict = { id: string; to: string; ok: boolean; reasons: string[]; file: string };
+// open: the task was never handed off (status is not done), so there is nothing
+// to re-derive; it is neither accepted nor rejected
+type Verdict = { id: string; to: string; ok: boolean; open: boolean; reasons: string[]; file: string };
 
 function clarificationStatus(id: string): string | null {
   const f = 'docs/cases/clarifications.md';
@@ -138,13 +140,33 @@ function check(file: string): Verdict {
       }
     }
   }
-  return { id: fm.id, to: fm.to, ok: reasons.length === 0, reasons, file: rel };
+  if (fm.status !== 'done') {
+    // the outputs the task names: say which exist, so a missing one is visible
+    const named = [...new Set(paths(section(text, 'Output')))];
+    const found = named.filter(outputExists), missing = named.filter((p) => !outputExists(p));
+    const notes = [fm.status === 'rejected' ? 'status is rejected (an earlier review): waiting for a new handoff' : `status is ${fm.status || 'missing'}: not handed off, nothing re-derived`];
+    if (found.length) notes.push(`named output found: ${found.join(', ')}`);
+    if (missing.length) notes.push(`named output not found: ${missing.join(', ')}`);
+    return { id: fm.id, to: fm.to, ok: false, open: true, reasons: notes, file: rel };
+  }
+  return { id: fm.id, to: fm.to, ok: reasons.length === 0, open: false, reasons, file: rel };
+}
+
+// a named output may carry a placeholder (`docs/cases/<area>.md`): any file in
+// that folder matching the pattern counts
+function outputExists(p: string): boolean {
+  if (!p.includes('<')) return exists(p);
+  const dir = path.dirname(p);
+  if (dir.includes('<') || !exists(dir)) return false;
+  const esc = path.basename(p).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/<[^>]*>/g, '.+');
+  const re = new RegExp(`^${esc}$`);
+  return fs.readdirSync(path.join(ROOT, dir)).some((n) => re.test(n));
 }
 
 const files = fs.readdirSync(TASK_DIR).filter((f) => f.endsWith('.md') && f !== 'README.md').sort().map((f) => path.join(TASK_DIR, f));
 const verdicts = files.map(check);
 for (const v of verdicts) {
-  console.log(`${v.ok ? 'ACCEPT' : 'REJECT'}  ${v.id}  (${v.to})`);
+  console.log(`${v.open ? 'OPEN  ' : v.ok ? 'ACCEPT' : 'REJECT'}  ${v.id}  (${v.to})`);
   v.reasons.forEach((r) => console.log(`          - ${r}`));
 }
 
@@ -154,12 +176,12 @@ if (reviewFile) {
   const rv = frontmatter(fs.readFileSync(path.resolve(reviewFile), 'utf8'));
   const list = (s: string) => s.replace(/^\[|\]$/g, '').split(',').map((x) => x.trim()).filter(Boolean);
   const accepted = list(rv.accepted ?? ''), rejected = list(rv.rejected ?? '');
-  const mismatches = verdicts.filter((v) => (v.ok && !accepted.includes(v.id)) || (!v.ok && !rejected.includes(v.id)));
+  const mismatches = verdicts.filter((v) => !v.open && ((v.ok && !accepted.includes(v.id)) || (!v.ok && !rejected.includes(v.id))));
   if (mismatches.length) { console.log(`\nreview note disagrees with the mechanical check on: ${mismatches.map((m) => m.id).join(', ')}`); exit = 1; }
   else console.log(`\nreview note agrees with the mechanical check: ${accepted.length} accepted, ${rejected.length} rejected`);
 }
 if (args.includes('--apply')) {
-  for (const v of verdicts.filter((x) => !x.ok)) {
+  for (const v of verdicts.filter((x) => !x.ok && !x.open)) {
     const p = path.join(ROOT, v.file);
     const t = fs.readFileSync(p, 'utf8').replace(/^status: done$/m, 'status: rejected');
     fs.writeFileSync(p, `${t.trimEnd()}\n\n## Review\nRejected by the Lead:\n${v.reasons.map((r) => `- ${r}`).join('\n')}\n`);

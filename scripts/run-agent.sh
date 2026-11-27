@@ -61,7 +61,23 @@ claude_failure() {
           text = typeof field === "string" ? field : JSON.stringify(field);
           fromField = true;
         }
-      } catch { /* not json: keep the raw text */ }
+      } catch {
+        // stream-json (the workspace trace): one JSON object a line; the reason
+        // is in the last "result" line
+        for (const line of raw.split("\n").reverse()) {
+          try {
+            const j = JSON.parse(line);
+            if (j && j.type === "result") {
+              const field = j.result ?? j.error;
+              if (field !== undefined && field !== null && field !== "") {
+                text = typeof field === "string" ? field : JSON.stringify(field);
+                fromField = true;
+              }
+              break;
+            }
+          } catch { /* not a json line */ }
+        }
+      }
       if (fromField) {
         console.log(redact(text).replace(/\s+/g, " ").trim());
       } else {

@@ -71,7 +71,9 @@ test('init creates the arena layout plus the marker; a second init says already 
   const check = spawnSync('node', ['scripts/lead-check.ts'], { cwd: dir, env: { ...process.env, TEAM_CONFIG: '' }, encoding: 'utf8', timeout: 120_000 });
   assert.equal(check.status, 0, check.stdout + check.stderr);
   assert.doesNotMatch(check.stdout + check.stderr, /MODULE_NOT_FOUND|Cannot find module/);
-  assert.match(check.stdout, /ACCEPT/);
+  // a fresh workspace: no brief was handed off, so nothing is accepted
+  assert.match(check.stdout, /OPEN/);
+  assert.doesNotMatch(check.stdout, /ACCEPT/);
   const marker = readJson(path.join(dir, '.workspace.json'));
   assert.equal(marker.project, 'tokenmart');
   assert.equal(marker.scenario, 'baseline-clean');
@@ -112,10 +114,22 @@ test('the Lead\'s check reads the workspace\'s own inputs: a source only they ha
   const check = () =>
     spawnSync('node', ['scripts/lead-check.ts'], { cwd: dir, env: { ...process.env, TEAM_CONFIG: '' }, encoding: 'utf8', timeout: 120_000 });
 
-  // a fresh workspace: every brief is still to-do, so the check accepts them all and exits 0
+  // a fresh workspace: every brief is still to-do, so each is OPEN (never
+  // ACCEPT), names the outputs it found and the ones it did not, and exits 0
   const fresh = check();
   assert.equal(fresh.status, 0, fresh.stdout + fresh.stderr);
   assert.doesNotMatch(fresh.stdout + fresh.stderr, /MODULE_NOT_FOUND|Cannot find module/);
+  assert.doesNotMatch(fresh.stdout, /ACCEPT/, fresh.stdout);
+  assert.match(fresh.stdout, /OPEN\s+2026-03-16-bench-watcher\s+\(watcher\)\n\s+- status is to-do: not handed off, nothing re-derived\n\s+- named output not found: docs\/qa-team\/watch\/2026-03-16\.md/, fresh.stdout);
+  // a placeholder output counts when a matching file exists
+  fs.mkdirSync(path.join(dir, 'docs/qa-team/watch'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'docs/qa-team/watch/2026-03-16.md'), '# watch\n');
+  fs.mkdirSync(path.join(dir, 'docs/cases'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'docs/cases/cart.md'), '# Cases: cart\n');
+  const found = check();
+  assert.match(found.stdout, /OPEN\s+2026-03-16-bench-watcher[^\n]*\n[^\n]*\n\s+- named output found: docs\/qa-team\/watch\/2026-03-16\.md/, found.stdout);
+  assert.match(found.stdout, /OPEN\s+2026-03-16-bench-analyst[\s\S]*?named output found: docs\/cases\/<area>\.md/, found.stdout);
+  fs.rmSync(path.join(dir, 'docs/cases/cart.md'));
 
   // a section only this workspace's inputs have (the repository's fixtures do not)
   fs.appendFileSync(path.join(dir, 'inputs/docs/prd.md'), '\n### §88 A workspace-only statement\n\n§88.88 This statement exists only in this workspace.\n');

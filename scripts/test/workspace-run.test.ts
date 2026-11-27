@@ -168,6 +168,19 @@ test('an api run needs --yes, carries the key and is billed; a failed role is ex
   const failedLog = fs.readFileSync(path.join(dir, '.runs', `${failed.id}.log`), 'utf8');
   assert.match(failedLog, /^run-agent: claude exited non-zero \(exit 1\)$/m);
   assert.match(failedLog, /Usage limit reached; try again later/);
+  // and run-role says why on its own line, not only "failed"
+  assert.match(bad.stdout, /role runner failed \(run [^)]+\): Usage limit reached; try again later/);
+
+  // the workspace trace is stream-json: one object a line, the reason in the "result" line
+  const streaming = tmp();
+  fs.writeFileSync(
+    path.join(streaming, 'claude'),
+    '#!/usr/bin/env bash\nprintf \'%s\\n\' \'{"type":"system","subtype":"init"}\' \'{"type":"result","is_error":true,"result":"You have hit your 5-hour limit"}\'\nexit 1\n',
+    { mode: 0o755 },
+  );
+  const limit = run(['run-role', 'analyst', '--auth', 'api', '--yes'], dir, { PATH: `${streaming}:${process.env.PATH}`, ANTHROPIC_API_KEY: 'FAKE-DEMO-KEY' });
+  assert.equal(limit.status, 1);
+  assert.match(limit.stdout, /role analyst failed \(run [^)]+\): You have hit your 5-hour limit/, limit.stdout);
 });
 
 test('the lock refuses api before anything; with TEAM_CONFIG the current model is written into both copies before the call', () => {

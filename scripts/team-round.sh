@@ -30,8 +30,13 @@ node scripts/workspace.ts strategy | tail -1
 for step in "analyst" "automation-engineer --step web" "runner --step live" "qa-lead"; do
   s=$(date +%s)
   # shellcheck disable=SC2086
-  node scripts/workspace.ts run-role $step 2>&1 | tail -1
+  line=$(node scripts/workspace.ts run-role $step 2>&1 | tail -1)
+  echo "$line"
   echo "STEP $step WALL_SECONDS=$(( $(date +%s) - s ))"
+  # a plan limit fails every later step in a second or two: stop, do not score an empty round
+  case "$line" in
+    *failed*limit*) echo "ROUND STOPPED: plan limit ($line)"; exit 3 ;;
+  esac
   tail -1 "$WS/docs/qa-team/cost.tsv"
   pay
 done

@@ -1883,7 +1883,21 @@ export function runRole(role: string, opts: RunRoleOptions = {}): { code: number
   const status = exitCode === 0 ? 'done' : 'failed';
   // the denials are already in this run's log; the record keeps only the count
   writeRun(dir, { ...rec, status, finishedAt: nowIso(), exitCode, usd: cost.usd, turns: cost.turns, durationMs: cost.durationMs, costRow: cost.raw, denials: countDenials(logFile) });
-  return { code: exitCode === 0 ? 0 : 1, message: `role ${role} ${status} (run ${id})`, id };
+  return { code: exitCode === 0 ? 0 : 1, message: `role ${role} ${status} (run ${id})${exitCode === 0 ? '' : failureReason(logFile)}`, id };
+}
+
+// the line run-agent prints after "claude exited non-zero": claude's own reason
+// (already redacted there), e.g. a plan limit; empty when there is none
+function failureReason(logFile: string): string {
+  try {
+    const lines = fs.readFileSync(logFile, 'utf8').split('\n');
+    const at = lines.findLastIndex((l) => l.startsWith('run-agent: claude exited non-zero'));
+    const next = at >= 0 ? (lines[at + 1] ?? '').trim() : '';
+    if (!next || next.startsWith('{')) return '';
+    return `: ${redact(next).text.slice(0, 200)}`;
+  } catch {
+    return '';
+  }
 }
 
 // a run record plus what the UI shows: the log tail (redacted) and the cost row

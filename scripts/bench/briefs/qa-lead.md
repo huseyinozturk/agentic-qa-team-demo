@@ -45,8 +45,10 @@ Write `docs/qa-team/lead/tickets-to-file.json`:
   a case step).
 - **Drafts only.** Nothing is filed, sent or posted; the owner decides.
 
-First run `node scripts/lead-check.ts` and paste its ACCEPT/REJECT lines into
-the review. Write `docs/qa-team/lead/reviews/<date>-review.md` from scratch
+First run `node scripts/lead-check.ts` and paste its ACCEPT/REJECT/OPEN lines
+into the review. OPEN means the task was never marked handed off, so the script
+re-derived nothing; it lists which named outputs exist. Decide an OPEN task on
+the files themselves. Write `docs/qa-team/lead/reviews/<date>-review.md` from scratch
 every round (never carry a sentence over from an earlier review): a review of
 each handoff you read above - accepted or rejected, with the reason (what evidence you
 re-derived, what was missing, vague or invented).
