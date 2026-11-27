@@ -194,6 +194,7 @@ export async function runWeb(args: string[]): Promise<number> {
       const runId = `${stamp(startedAt)}_${f.caseId}_${platform}`;
       let ok: boolean, durationMs: number, error: string | null = null;
       let context: { contextPath: string; pageText: string } | null = null;
+      let errors: string[] = [];
       if (rec) {
         const r = rec.flows[f.caseId];
         if (!r) {
@@ -206,6 +207,7 @@ export async function runWeb(args: string[]): Promise<number> {
         const res = await runSpecLive(f);
         ok = res.ok;
         error = res.error;
+        errors = res.errors ?? [];
         durationMs = res.durationMs;
         if (!ok && res.errorContext) context = copyErrorContext(runId, res.errorContext);
         saved.flows[f.caseId] = ok ? { ok, durationMs } : { ok, durationMs, error: error ?? undefined };
@@ -214,7 +216,10 @@ export async function runWeb(args: string[]): Promise<number> {
       const dir = path.join(RESULTS_DIR, 'artifacts', runId);
       fs.mkdirSync(dir, { recursive: true });
       const logPath = path.relative(ROOT, path.join(dir, 'playwright.log'));
-      fs.writeFileSync(path.join(ROOT, logPath), `spec: ${f.file}\nresult: ${ok ? 'PASSED' : 'FAILED'}\n${error ? `error: ${error}\n` : ''}`);
+      // every error goes to the log (a soft assertion can fail several checks),
+      // numbered when there are more than one
+      const logErrors = errors.length > 1 ? errors.map((e, i) => `error ${i + 1} of ${errors.length}: ${e}\n`).join('') : error ? `error: ${error}\n` : '';
+      fs.writeFileSync(path.join(ROOT, logPath), `spec: ${f.file}\nresult: ${ok ? 'PASSED' : 'FAILED'}\n${logErrors}`);
       const record: RunRecord = {
         runId, batchId, startedAt, suite: label, caseId: f.caseId, flow: path.basename(f.file), platform,
         surface: 'web', build: BUILD_ID,
@@ -225,7 +230,8 @@ export async function runWeb(args: string[]): Promise<number> {
       appendRun(record);
       if (!ok) failed++;
       const short = error ? `${error.split('\n')[0].slice(0, 160)}` : '';
-      console.log(`${ok ? 'PASS' : 'FAIL'}  ${f.caseId.padEnd(14)} ${(durationMs / 1000).toFixed(1).padStart(5)}s${ok ? '' : `  [${failureClass}] ${short}`}`);
+      const more = errors.length > 1 ? ` (+${errors.length - 1} more)` : '';
+      console.log(`${ok ? 'PASS' : 'FAIL'}  ${f.caseId.padEnd(14)} ${(durationMs / 1000).toFixed(1).padStart(5)}s${ok ? '' : `  [${failureClass}] ${short}${more}\n      details: ${path.dirname(logPath)}/ (playwright.log${context ? ', error-context.md' : ''})`}`);
     }
 
     // a live run can be turned into a recording for the recorded mode
@@ -241,7 +247,7 @@ export async function runWeb(args: string[]): Promise<number> {
 // One spec, one `npx playwright test` with the JSON reporter.
 async function runSpecLive(
   f: WebFlow,
-): Promise<{ ok: boolean; error: string | null; durationMs: number; errorContext: string | null }> {
+): Promise<{ ok: boolean; error: string | null; durationMs: number; errorContext: string | null; errors?: string[] }> {
   const be = process.env.BE_PORT ?? '4010';
   const payment = process.env.PAYMENT_PORT ?? '4021';
   const sellers = process.env.SELLERS_PORT ?? '4022';
@@ -272,11 +278,16 @@ async function runSpecLive(
   }
   try {
     const j = JSON.parse(fs.readFileSync(outFile, 'utf8')) as {
-      suites?: { specs?: { tests?: { results?: { status?: string; error?: { message?: string } }[] }[] }[]; suites?: unknown[] }[];
+      suites?: {
+        specs?: { tests?: { results?: { status?: string; error?: { message?: string }; errors?: { message?: string }[] }[] }[] }[];
+        suites?: unknown[];
+      }[];
     };
     let count = 0;
     let allOk = true;
     let firstError: string | null = null;
+    // every error of every failed test (soft assertions give several), in order
+    const errors: string[] = [];
     const walkSuites = (suites: typeof j.suites) => {
       for (const s of suites ?? []) {
         for (const spec of s?.specs ?? []) {
@@ -287,6 +298,8 @@ async function runSpecLive(
             if (r.status !== 'passed') {
               allOk = false;
               if (!firstError && r.error?.message) firstError = stripAnsi(String(r.error.message));
+              const all = r.errors?.length ? r.errors : r.error ? [r.error] : [];
+              for (const e of all) if (e?.message) errors.push(stripAnsi(String(e.message)));
             }
           }
         }
@@ -302,6 +315,7 @@ async function runSpecLive(
       error: allOk ? null : firstError ?? 'playwright exited non-zero',
       durationMs,
       errorContext: allOk ? null : errorContext(),
+      errors: allOk ? [] : errors,
     };
   } catch (e) {
     return {
