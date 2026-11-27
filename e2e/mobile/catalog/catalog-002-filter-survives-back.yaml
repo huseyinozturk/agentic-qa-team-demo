@@ -1,7 +1,7 @@
 # case: catalog-002
 # tickets: [TM-102]
 appId: com.example.tokenmart
-name: The category survives back-to-products
+name: The category and the page survive back-to-products
 tags:
   - regression
 ---
@@ -29,3 +29,35 @@ tags:
     id: "product-card-p-1001"
 - assertNotVisible:
     id: "product-card-p-1003"
+# the page survives too: the list remounts on back, and its 300 ms search
+# debounce used to send it to page 1. Waiting for the list takes longer than that.
+- tapOn:
+    id: "category-chip-all"
+- extendedWaitUntil:
+    visible:
+      id: "page-indicator-text"
+      text: "Page 1 of .*"
+    timeout: 5000
+- tapOn:
+    id: "page-next-button"
+- assertVisible:
+    id: "page-indicator-text"
+    text: "Page 2 of .*"
+- tapOn:
+    id: "product-card-p-.*"
+    index: 0
+- extendedWaitUntil:
+    visible:
+      id: "product-name-text"
+    timeout: 5000
+- tapOn:
+    id: "back-to-list-link"
+- extendedWaitUntil:
+    visible:
+      id: "product-card-p-.*"
+    timeout: 5000
+- assertVisible:
+    id: "search-input"
+- assertVisible:
+    id: "page-indicator-text"
+    text: "Page 2 of .*"

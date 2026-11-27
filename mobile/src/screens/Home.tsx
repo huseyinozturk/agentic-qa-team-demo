@@ -1,6 +1,6 @@
 // Home: search (debounced 300 ms), category chips, price filters, paged product list.
 // The filter state lives in App and survives navigation.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { StyleSheet, Text, TextInput, TouchableOpacity, View, Switch } from 'react-native';
 import type { Api, Product, ProductPage } from '../api.ts';
 import { isFlagOn } from '../flags.ts';
@@ -41,13 +41,27 @@ export default function Home({
     api.categories().then(setCategories).catch(() => setCategories([]));
   }, [api]);
 
-  // search runs after 300 ms of no typing
+  // search runs after 300 ms of no typing; the page goes back to 1 only when
+  // the search really changed, so a remount (back from a product) keeps the page
   useEffect(() => {
     const t = setTimeout(() => {
-      setFilters((f) => (f.search === typed && f.page === 1 ? f : { ...f, search: typed, page: 1 }));
+      setFilters((f) => (f.search === typed ? f : { ...f, search: typed, page: 1 }));
     }, 300);
     return () => clearTimeout(t);
   }, [typed, setFilters]);
+
+  // leaving the list inside the 300 ms (opening a product right after typing)
+  // still keeps what was typed: the pending search is committed on unmount, so
+  // the search text survives the product visit (PRD §2.4)
+  const typedRef = useRef(typed);
+  typedRef.current = typed;
+  useEffect(
+    () => () => {
+      const pending = typedRef.current;
+      setFilters((f) => (f.search === pending ? f : { ...f, search: pending, page: 1 }));
+    },
+    [setFilters],
+  );
 
   // the input follows the filter state when it changes elsewhere (e.g. a reset)
   useEffect(() => {
