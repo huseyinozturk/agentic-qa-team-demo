@@ -35,6 +35,9 @@ export function decide(call, env = process.env, lockOwner = readLockOwner()) {
 
   if (tool === 'Write' || tool === 'Edit') {
     const p = String(input.file_path ?? '');
+    // the supervisor's own memory (~/.claude/projects/<project>/memory/<name>.md) is not a project setting;
+    // team agents (QA_ROLE set) never get this exception
+    if (!env.QA_ROLE && /\/\.claude\/projects\/[^/]+\/memory\/[^/]+\.md$/.test(path.resolve(p))) return OK;
     if (PROTECTED_WRITES.some((re) => re.test(p))) return no(`${path.basename(p)} is an owner-only file (settings, hooks, tags, config, known findings).`);
     return OK;
   }
