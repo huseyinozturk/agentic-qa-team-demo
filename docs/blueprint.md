@@ -282,7 +282,7 @@ The builder and the supervisor talk through a handoff file with fixed lines: `RE
 ## 14. Open questions
 
 - **Does the skills effect hold on other scenarios and with more pairs?** Next: `baseline-clean` and `flaky-environment`, now that the skills hold unique knowledge.
-- **How should the analyst's blocking be steadied?** It is the largest source of variance. The options are a skill for citing sources, a clearer rule on what blocks a case, or measuring it as its own check.
+- **Does the narrower blocking rule steady the analyst?** The analyst's blocking is the largest source of variance. In the round that scored 23, its questions C1, C4 and C5 asked how the test environment signs in, steers the payment provider and steers the carrier. These are setup questions, not product questions, and the `test-environment` skill answers them. The brief blocked a case on "an answer no source gives", which these questions also fit. Since 2026-11-27 a case is blocked only when a step cannot cite a valid source. Next: run the analyst alone a few times with skills off and count the blocked cases.
 - **What are the next skills?** Planned: flaky triage (reruns done by a script), citing sources, reproducing a bug, drafting a ticket (`docs/skills-plan.md`).
 - **Ideas not yet built** (`docs/roadmap.md`): a verification gate before filing, security scenarios, a cross-model audit of the lead's review.
 - **A template.** Once the shape settles, this document may become a template folder for setting up a team on a new project.
@@ -292,3 +292,4 @@ The builder and the supervisor talk through a handoff file with fixed lines: `RE
 | Date | Change |
 |---|---|
 | 2026-11-27 | First version, written after the three payment-outage skills pairs |
+| 2026-11-27 | §14: why the analyst blocked 12 of 13 cases, and the narrower blocking rule |

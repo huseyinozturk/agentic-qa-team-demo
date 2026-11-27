@@ -48,7 +48,7 @@ Why this split: writing a case is judgement over sources, so it gets the stronge
 ### Analyst
 - **Input:** a task from the Lead naming tickets.
 - **Output:** draft cases where **every step names its source** (ticket key and acceptance criterion), a gap list for what the sources do not answer, and a status per case (ready or blocked by a named gap).
-- **Rule:** never guess. A missing answer becomes a gap, and a blocked case.
+- **Rule:** never guess. A step whose expectation no source gives becomes a gap, and its case is blocked. How the test environment sets up a step is not a source question and blocks nothing.
 
 ### Automation engineer
 - **Output:** a flow with a header (case id, tickets, tags), using only testIDs that exist in the app, with the lint output and one run id as evidence.

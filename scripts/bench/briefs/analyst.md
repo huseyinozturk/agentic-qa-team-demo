@@ -45,8 +45,10 @@ shape:
   `Source: <citation>`; a step may cite more than one source, separated by
   commas. Cite only what you read in the inputs, and check every citation
   against the file it names before you write it.
-- A case that cannot be completed (an answer no source gives, an element the
-  design needs that is not there) is `status: blocked` and names why.
+- A case is `status: blocked` only when one of its steps cannot end with a
+  valid `Source:` (no source says it, the sources disagree, or an element the
+  design needs is not there), and it names why. How the test environment sets
+  up a step is not a source question and blocks nothing.
 
 Write `docs/cases/clarifications.md`: one block per open point, in this exact
 shape:
