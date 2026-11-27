@@ -537,10 +537,11 @@ for byte (and says `live records`).
 The team's project knowledge lives in skills: `.claude/skills/<name>/SKILL.md`
 in a workspace. The sources are in `scripts/bench/skills/<name>/`; `init` and
 `refresh` copy every source folder into the workspace, replacing an older copy
-whole, the same way they install the Lead's check script. The first two are
+whole, the same way they install the Lead's check script. There are three:
 `test-environment` (services and ports, sign-in helpers, integration modes,
-example data, the run lock) and `classify-failures` (how to decide a failing
-case's class from the records). Every role's permission file under
+example data and the seller sync, the run lock), `classify-failures` (how to
+decide a failing case's class from the records) and `draft-ticket` (the
+Lead's drafts: which kind a finding is, its `about`, the evidence it needs). Every role's permission file under
 `docs/qa-team/settings/` denies the fifteen built-in Claude Code skills, so
 only the team's own skills can be used. The rollout, the verified facts and
 the order of the next skills are in

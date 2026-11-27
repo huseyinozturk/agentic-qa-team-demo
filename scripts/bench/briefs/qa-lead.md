@@ -47,6 +47,8 @@ Write `docs/qa-team/lead/tickets-to-file.json`:
   it answers.
 - `evidence` names where every claim comes from (a run record, a report line,
   a case step).
+- The `draft-ticket` skill says which kind a finding is, what its `about` is
+  and what evidence a draft needs. Use it before you write the file.
 - **Drafts only.** Nothing is filed, sent or posted; the owner decides.
 
 First run `node scripts/lead-check.ts` and paste its ACCEPT/REJECT/OPEN lines

@@ -50,3 +50,7 @@ Bundan sonra süpervizör `run-agent.sh`'tan bayrağı kaldırır, `scripts/test
 ## Ortam bilgisi skill'e taşındı (2026-11-26)
 
 2026-11-26 karşılaştırma turlarında hiçbir rol skill çağırmadı: aynı bilgi `e2e/web/README.md`'de ve `support.ts` yorumlarında da duruyordu. Sahip 1. yolu seçti. Mod tabloları (ödeme, kargo, satıcı), "Tracking: not available" kuralı, örnek veriler ve spec başına sıfırlama artık yalnızca `test-environment` skill'inde. README başlık biçimini ve lint kurallarını tutuyor; `support.ts` mod listelerini kod olarak tutuyor, açıklamaları kaldırıldı. Workspace'te `integrations/` klasörü olmadığı için skill'deki `integrations/*/server.ts` göndermeleri de çıkarıldı. Skill-kapalı turda bu bilgi gerçekten eksik.
+
+## draft-ticket (2026-11-27)
+
+Üçüncü skill, lead'in taslakları için. İçinde şunlar var: sahibin sınıflandırma tablosu (bug, gap, conflict, testability, env); `about` alanının kuralı (defect catalog kimliği, yoksa test case kimliği, hiç yapılmamış bir özellik için ticket anahtarı); hangi durumda taslak yazılmayacağı (test case'in kendisi yanlışsa, sınıf `unknown` ise, tahminse); her iddia için açılabilir kanıt. Lead'in brief'i, taslak yazmadan önce bu skill'i kullanmasını söylüyor. Etkisi bir sonraki gerçek turda `drafts` ve `precision` kontrolleriyle ölçülecek (Leantime #25 ve #26).

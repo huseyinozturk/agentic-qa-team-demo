@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILLS_SRC = path.join(ROOT, 'scripts', 'bench', 'skills');
 const ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
-const SKILL_NAMES = ['test-environment', 'classify-failures'];
+const SKILL_NAMES = ['test-environment', 'classify-failures', 'draft-ticket'];
 const BUILT_INS = [
   'dataviz',
   'update-config',
