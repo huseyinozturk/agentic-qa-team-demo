@@ -1,0 +1,22 @@
+tickets:
+  - key: TM-243
+    type: story
+    summary: Show the product description on the product page
+    created_at: 2026-03-12T09:00:00Z
+    initial_status: to-do
+    status: ready for test
+    priority: medium
+    labels: [e2e]
+    assignee: riley
+    sprint: S13
+    description: |
+      The product page shows the product's description under the price, so a
+      customer can read what the product is before adding it to the cart.
+    acceptance_criteria:
+      - "AC1: the product page shows the description under the price"
+      - "AC2: the description is shown as plain text, as stored"
+    comments: []
+    history:
+      - { at: 2026-03-14T10:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-15T09:00:00Z, field: status, from: in progress, to: ready for test }
+    updated_at: 2026-03-15T09:00:00Z

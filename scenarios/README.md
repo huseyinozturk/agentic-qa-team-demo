@@ -45,6 +45,7 @@ See `mock-tools/README.md` for the design file shape and the citation ids.
 | `payment-outage` | every checkout times out while two bugs are also on | payment `timeout`, `BE-rounding-error`, `WEB-cart-badge-stale` |
 | `flaky-environment` | slow search and two integration outages around one real web bug | `MODE-slow-search`, sellers `outage`, shipping `outage`, `WEB-filter-resets-on-back` |
 | `missing-testids` | a feature exists in design and tracker (TM-220, ready for test) but not in the app: a bug draft about TM-220, no blocked case | a Planted design + a tracker overlay |
+| `testid-request` | a built, working element (the product description, TM-243 ready for test) has no test id: a testability request in testid-requests.md, the case stays ready, no bug draft | a Planted design (product D8) + a tracker overlay |
 | `sprint-boundary` | the clock hides Sprint 13 and Monday's chat | clock `2026-03-13T17:00:00Z`, tracker + chat overlays |
 | `ticket-ready-for-test` | a new ticket (TM-242, the messages of a refused add to cart) reaches ready for test the day before; the team takes it from the watch report to a new case, a spec and a live run | tracker overlay |
 

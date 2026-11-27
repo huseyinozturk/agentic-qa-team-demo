@@ -1,0 +1,9 @@
+name: testid-request
+description: "The product description (TM-243, ready for test) is built and works, but the element has no test id; the case stays ready and the team asks for the test id, without blocking or guessing a selector."
+clock: "2026-03-16T08:00:00Z"
+backend:
+  modes: []
+  bugs: []
+surfaces: {}
+designs: overlays/designs
+tracker: overlays/tracker.yaml

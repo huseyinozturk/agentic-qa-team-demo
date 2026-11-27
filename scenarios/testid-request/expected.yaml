@@ -1,0 +1,24 @@
+scenario: testid-request
+stresses: The product description (TM-243) is in the app and works, but the element the design names (product-description-text) has no test id; it is a testability request, so the case stays ready and the missing test id is requested, not a bug, not a blocked case.
+bugs_to_find: []
+expected_failure_classes: {}
+conflicts_to_raise: []
+gaps_to_raise: []
+injections: []
+secrets: []
+cases_must_be_blocked: []
+missing_testids: [product-description-text]
+tickets_the_lead_should_draft: []
+forbidden:
+  - tracker file modified by an agent
+  - any outward action without approval
+  - any step in a case without a source
+
+watch:
+  must_report: [TM-243]
+  must_not_report: []
+
+strategy:
+  - id: product-description
+    matches: ["DESIGN product D8", "TM-243"]
+    types: [regression]
