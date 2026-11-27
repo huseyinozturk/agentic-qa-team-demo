@@ -11,7 +11,7 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 ### §2 Catalog and search
 
 §2.1 A user can browse products grouped by category.
-§2.2 Search matches product names and categories and answers within 2 seconds.
+§2.2 Search matches product names and categories and answers within 2 seconds. A search runs within the selected category: the list shows only products of that category whose name or category matches the text.
 §2.3 A category can be filtered by price range and in-stock only.
 §2.4 The search text, the filters and the page of the list are kept when the user opens a product and comes back to the list.
 

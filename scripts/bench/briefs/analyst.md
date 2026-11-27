@@ -46,9 +46,11 @@ shape:
   commas. Cite only what you read in the inputs, and check every citation
   against the file it names before you write it.
 - A case is `status: blocked` only when one of its steps cannot end with a
-  valid `Source:` (no source says it, the sources disagree, or an element the
-  design needs is not there), and it names why. How the test environment sets
-  up a step is not a source question and blocks nothing.
+  valid `Source:` (no source says it, or an element the design needs is not
+  there), and it names why. How the test environment sets up a step is not a
+  source question and blocks nothing.
+- When sources disagree, the higher-ranked source is the expected result. The
+  case follows it and stays `ready`; the disagreement is not a question.
 
 Write `docs/cases/clarifications.md`: one block per open point, in this exact
 shape:
@@ -59,11 +61,11 @@ shape:
     resolution: <the higher-ranked source, by its citation form, as the working assumption>
     gap: <what no source defines, naming the ticket key or section that needs an answer>
 
-Use `conflict:` + `resolution:` when two or more sources disagree (work with
-the higher-ranked one as an assumption, per `docs/qa-team/source-hierarchy.md`);
-use `gap:` when no source answers. Do not guess: a disagreement or a hole
-becomes a clarification block, and a case it blocks says so and is
-`status: blocked`.
+Use `conflict:` + `resolution:` when two or more sources disagree: the
+resolution is the higher-ranked source (per `docs/qa-team/source-hierarchy.md`),
+and the block tells the owner of the lower source to update it; it blocks no
+case. Use `gap:` when no source answers. Do not guess: a hole becomes a
+clarification block, and a case it blocks says so and is `status: blocked`.
 
 ## Rules
 

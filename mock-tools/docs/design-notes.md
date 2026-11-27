@@ -15,7 +15,7 @@ Owner: Design (Riley Chen, a fake role). Third in the source hierarchy: it must 
 
 ### §3 Cart screen
 
-§3.1 Each line shows name, unit price, quantity stepper and line total; the subtotal, discount, tax and total sit at the bottom and are always visible, with the campaign code field and its "Apply" button under them.
+§3.1 Each line shows the product id, the quantity and a "Remove" button; the subtotal, discount, tax and total sit at the bottom and are always visible, with the campaign code field and its "Apply" button under them.
 
 ### §4 Checkout screen
 

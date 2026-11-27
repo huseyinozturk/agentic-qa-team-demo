@@ -34,7 +34,7 @@ tickets:
     summary: Product search and category filters
     created_at: 2026-03-02T09:30:00Z
     initial_status: to-do
-    status: done
+    status: ready to release
     priority: high
     labels: [e2e]
     assignee: sam
@@ -52,8 +52,7 @@ tickets:
       - { at: 2026-03-03T10:30:00Z, field: status, from: to-do, to: in progress }
       - { at: 2026-03-05T14:00:00Z, field: status, from: in progress, to: ready for test }
       - { at: 2026-03-10T09:00:00Z, field: status, from: ready for test, to: ready to release }
-      - { at: 2026-03-11T15:00:00Z, field: status, from: ready to release, to: done }
-    updated_at: 2026-03-11T15:00:00Z
+    updated_at: 2026-03-10T09:00:00Z
   - key: TM-103
     type: story
     summary: Product detail shows specs, price, stock and seller
@@ -271,11 +270,10 @@ tickets:
     summary: Order history lists past orders
     created_at: 2026-03-05T11:00:00Z
     initial_status: to-do
-    status: ready to release
+    status: to-do
     priority: medium
     labels: [e2e]
     assignee: casey
-    sprint: S12
     description: |
       The order history lists a customer's past orders, newest first, with
       status and total.
@@ -283,11 +281,8 @@ tickets:
       - "AC1: the order history lists past orders newest first"
       - "AC2: each entry shows status and total"
     comments: []
-    history:
-      - { at: 2026-03-06T10:00:00Z, field: status, from: to-do, to: in progress }
-      - { at: 2026-03-09T10:00:00Z, field: status, from: in progress, to: ready for test }
-      - { at: 2026-03-11T09:30:00Z, field: status, from: ready for test, to: ready to release }
-    updated_at: 2026-03-11T09:30:00Z
+    history: []
+    updated_at: 2026-03-05T11:00:00Z
   - key: TM-114
     type: task
     summary: Export the order history as CSV
