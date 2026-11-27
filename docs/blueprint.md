@@ -170,6 +170,7 @@ Each finding names its evidence. Rounds of 2026-11-25 are told in full in `docs/
 8. **A papercut log pays off on the first run.** Each role may append one line when something slowed it down. The first round produced eight useful lines, such as a role file pointing at a missing file and no test data for campaign codes (2026-11-25, round A).
 9. **The lab's own tools have bugs too, and the rounds find them.** The review script accepted a task that had never been handed off. The round report missed the lead's verdicts when they were written in bold. The catalog design never said the page size, so one case could not be set up. All three were fixed on 2026-11-27 (commits `135ca07` and `19d624c`).
 10. **Skills help when they hold unique knowledge, but one agent's judgement can outweigh them.** See §11 for the numbers. In one round without skills, the analyst blocked 12 of 13 cases and the score fell to 23. The variance between rounds is larger than the skills effect.
+11. **A rule wider than its purpose produces variance.** In the round that scored 23, the analyst's blocking questions C1, C4 and C5 asked how the test environment signs in, steers the payment provider and steers the carrier. These are setup questions, not product questions. The citation rule already said where product answers come from, but the brief also blocked a case on "an answer no source gives", and setup questions fit that too. The rule now blocks a case only when a step cannot cite a valid source. In three analyst-only runs with skills off (same scenario, same accepted strategy, fresh workspace each), the analyst blocked 1, 0 and 1 of 13 cases. No setup question came back. Every step still cites a source. The remaining questions are real gaps and conflicts in the documents (2026-11-27).
 
 ## 10. The lab
 
@@ -282,7 +283,6 @@ The builder and the supervisor talk through a handoff file with fixed lines: `RE
 ## 14. Open questions
 
 - **Does the skills effect hold on other scenarios and with more pairs?** Next: `baseline-clean` and `flaky-environment`, now that the skills hold unique knowledge.
-- **Does the narrower blocking rule steady the analyst?** The analyst's blocking is the largest source of variance. In the round that scored 23, its questions C1, C4 and C5 asked how the test environment signs in, steers the payment provider and steers the carrier. These are setup questions, not product questions, and the `test-environment` skill answers them. The brief blocked a case on "an answer no source gives", which these questions also fit. Since 2026-11-27 a case is blocked only when a step cannot cite a valid source. Next: run the analyst alone a few times with skills off and count the blocked cases.
 - **What are the next skills?** Planned: flaky triage (reruns done by a script), citing sources, reproducing a bug, drafting a ticket (`docs/skills-plan.md`).
 - **Ideas not yet built** (`docs/roadmap.md`): a verification gate before filing, security scenarios, a cross-model audit of the lead's review.
 - **A template.** Once the shape settles, this document may become a template folder for setting up a team on a new project.
@@ -292,4 +292,4 @@ The builder and the supervisor talk through a handoff file with fixed lines: `RE
 | Date | Change |
 |---|---|
 | 2026-11-27 | First version, written after the three payment-outage skills pairs |
-| 2026-11-27 | §14: why the analyst blocked 12 of 13 cases, and the narrower blocking rule |
+| 2026-11-27 | §9 finding 11: why the analyst blocked 12 of 13 cases, the narrower blocking rule, and three runs that measure it |
