@@ -123,6 +123,10 @@ if [ -n "$STRAT_FROM" ]; then
   echo "reusing the accepted strategy from $STRAT_FROM"
   restore "$STRAT_FROM" docs/qa-team/lead/strategy.json
   restore "$STRAT_FROM" docs/qa-team/lead/strategy-decision.json
+  # the strategy task's status (done), which the refresh reset to to-do
+  for f in "$STRAT_FROM"/docs/qa-team/lead/tasks/*-bench-qa-lead-strategy.md; do
+    [ -f "$f" ] && restore "$STRAT_FROM" "docs/qa-team/lead/tasks/$(basename "$f")"
+  done
 elif [ "$FRESH" = 1 ] && [ "$DRY" = 1 ]; then
   echo "DRY would run: qa-lead --step strategy, then accept it"
 elif [ "$FRESH" = 1 ]; then
