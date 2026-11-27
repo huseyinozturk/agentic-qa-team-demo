@@ -3,45 +3,163 @@
 # (docs/skills-plan.md): refresh to a scenario, optionally park the team's skills,
 # then strategy, watcher, analyst, engineer (test-id table, then web), runner
 # (live), lead; score; round report.
-#   scripts/team-round.sh <scenario> <on|off>
-# Real models: each round costs about $2 and 6-7 minutes (subscription limit).
-# Ask the owner before running it. Skills parked with "off" are moved to a temp
-# folder; `node scripts/workspace.ts refresh` reinstalls them on the next round.
+#
+#   scripts/team-round.sh <scenario> <on|off> [options]
+#     --fresh              reset and init the workspace first, then run the lead's
+#                          strategy step and accept it as proposed
+#     --strategy-from DIR  with --fresh: reuse the accepted strategy saved in DIR
+#                          (a --save folder) instead of running the strategy step
+#     --from STEP --base DIR
+#                          partial round: a fresh workspace gets the outputs of the
+#                          steps before STEP from DIR (a --save folder), then only
+#                          STEP and the later steps run. The strategy comes from
+#                          DIR too. STEP: watcher analyst testids web live lead
+#     --save DIR           after the round, save docs/, e2e/, results/, .runs/,
+#                          the score, the round report and round.txt (scenario,
+#                          skills) into DIR; --base/--strategy-from refuse a DIR
+#                          saved from another scenario
+#     --dry                prepare the workspace (reset, restore, refresh, the
+#                          saved strategy) and list the steps; no model, no stack
+#
+# Real models: a full round costs about $3.5 API-equivalent and 8-10 minutes on
+# the plan; a partial round from "lead" about a quarter of that. Ask the owner
+# before running it. Skills parked with "off" are moved to a temp folder;
+# `node scripts/workspace.ts refresh` reinstalls them on the next round.
 set -u
-SCEN=${1:?usage: team-round.sh <scenario> <on|off>}
-SKILLS=${2:?usage: team-round.sh <scenario> <on|off>}
+usage() { sed -n 2,27p "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+SCEN=${1:-}; SKILLS=${2:-}
+[ -n "$SCEN" ] && [ -n "$SKILLS" ] || usage
+case "$SKILLS" in on|off) ;; *) usage ;; esac
+shift 2
+DRY=0; FRESH=0; STRAT_FROM=""; FROM=""; BASE=""; SAVE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --fresh) FRESH=1; shift ;;
+    --strategy-from) STRAT_FROM=${2:?}; shift 2 ;;
+    --from) FROM=${2:?}; shift 2 ;;
+    --base) BASE=${2:?}; shift 2 ;;
+    --save) SAVE=${2:?}; shift 2 ;;
+    --dry) DRY=1; shift ;;
+    *) usage ;;
+  esac
+done
+STEPS=(watcher analyst testids web live lead)
+step_cmd() {
+  case "$1" in
+    watcher) echo "watcher" ;;
+    analyst) echo "analyst" ;;
+    testids) echo "automation-engineer" ;;
+    web) echo "automation-engineer --step web" ;;
+    live) echo "runner --step live" ;;
+    lead) echo "qa-lead" ;;
+  esac
+}
+# what each step leaves behind, relative to the workspace (restored by --from)
+step_outputs() {
+  case "$1" in
+    watcher) echo "docs/qa-team/watch" ;;
+    analyst) echo "docs/cases" ;;
+    testids) echo "docs/qa-team/testid-requests.md" ;;
+    web) echo "e2e docs/qa-team/automation" ;;
+    live) echo "docs/qa-team/runs results" ;;
+  esac
+}
+if [ -n "$FROM" ]; then
+  [ -n "$BASE" ] || { echo "--from needs --base DIR" >&2; exit 2; }
+  step_cmd "$FROM" | grep -q . || { echo "unknown step: $FROM (watcher analyst testids web live lead)" >&2; exit 2; }
+  FRESH=1; STRAT_FROM=$BASE
+fi
+for d in "$STRAT_FROM" "$BASE"; do
+  [ -z "$d" ] || [ -f "$d/docs/qa-team/lead/strategy-decision.json" ] || { echo "no saved strategy in $d (docs/qa-team/lead/strategy-decision.json)" >&2; exit 2; }
+done
+[ -z "$STRAT_FROM" ] || [ "$FRESH" = 1 ] || { echo "--strategy-from needs --fresh" >&2; exit 2; }
+for d in "$STRAT_FROM" "$BASE"; do # a saved round names its scenario: never mix two
+  [ -n "$d" ] && [ -f "$d/round.txt" ] || continue
+  saved=$(sed -n 's/^scenario=//p' "$d/round.txt")
+  [ "$saved" = "$SCEN" ] || { echo "$d was saved from scenario $saved, not $SCEN" >&2; exit 2; }
+done
+
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 export TEAM_CONFIG=${TEAM_CONFIG:-$ROOT/.mock-state/team.json}
 WS=${QA_WORKSPACE:-$HOME/qa-workspace/tokenmart}
 pay() { node -e "fetch('http://127.0.0.1:4021/admin/state').then(r=>r.text()).then(t=>console.log('payment:',t)).catch(()=>console.log('payment: unreachable'))"; }
-echo "ROUND scenario=$SCEN skills=$SKILLS start=$(date -u +%FT%TZ)"
+restore() { # restore <relative path> from BASE/STRAT_FROM into the workspace
+  local src=$1 p=$2
+  [ -e "$src/$p" ] || { echo "  (not in the base: $p)"; return; }
+  rm -rf "${WS:?}/$p"
+  mkdir -p "$(dirname "$WS/$p")"
+  cp -R "$src/$p" "$WS/$p"
+  echo "  restored $p"
+}
+limit_stop() { case "$1" in *failed*limit*) echo "ROUND STOPPED: plan limit ($1)"; exit 3 ;; esac; }
+
+echo "ROUND scenario=$SCEN skills=$SKILLS fresh=$FRESH from=${FROM:-start} start=$(date -u +%FT%TZ)"
+if [ "$FRESH" = 1 ]; then
+  node scripts/workspace.ts reset --yes 2>&1 | tail -1
+  node scripts/workspace.ts init --scenario "$SCEN" 2>&1 | tail -1
+fi
+if [ -n "$FROM" ]; then
+  echo "restoring the outputs before $FROM from $BASE"
+  for s in "${STEPS[@]}"; do
+    [ "$s" = "$FROM" ] && break
+    for p in $(step_outputs "$s"); do restore "$BASE" "$p"; done
+  done
+fi
 node scripts/workspace.ts refresh --scenario "$SCEN" | tail -1
 # the workspace refresh does not touch the app: apply the scenario to the stack
 # (flags, data, integration modes, catalog sync); the stack must be running
-node control/cli.ts scenario apply "$SCEN" | tail -5
+[ "$DRY" = 1 ] || node control/cli.ts scenario apply "$SCEN" | tail -5
 node -e "import('./scripts/workspace.ts').then(m=>{m.ensurePapercuts(process.argv[1]);console.log('papercuts ready')})" "$WS"
-if [ "$SKILLS" = "off" ]; then
+if [ "$SKILLS" = "off" ] && [ "$DRY" = 1 ]; then
+  echo "DRY would park the skills"
+elif [ "$SKILLS" = "off" ]; then
   PARK=$(mktemp -d)
   mv "$WS/.claude/skills" "$PARK/skills"
   echo "skills parked in $PARK"
 fi
 ls "$WS/.claude/skills" 2>/dev/null | tr '\n' ' '; echo "<- skills in the workspace"
-node scripts/workspace.ts strategy | tail -1
-# the engineer first writes the test-id table (its role brief), then the web specs
-for step in "watcher" "analyst" "automation-engineer" "automation-engineer --step web" "runner --step live" "qa-lead"; do
+if [ -n "$STRAT_FROM" ]; then
+  echo "reusing the accepted strategy from $STRAT_FROM"
+  restore "$STRAT_FROM" docs/qa-team/lead/strategy.json
+  restore "$STRAT_FROM" docs/qa-team/lead/strategy-decision.json
+elif [ "$FRESH" = 1 ] && [ "$DRY" = 1 ]; then
+  echo "DRY would run: qa-lead --step strategy, then accept it"
+elif [ "$FRESH" = 1 ]; then
   s=$(date +%s)
+  line=$(node scripts/workspace.ts run-role qa-lead --step strategy 2>&1 | tail -1)
+  echo "$line"
+  echo "STEP strategy WALL_SECONDS=$(( $(date +%s) - s ))"
+  limit_stop "$line"
+  node scripts/workspace.ts strategy-decide --accept 2>&1 | tail -1
+fi
+node scripts/workspace.ts strategy | tail -1
+
+started=0; [ -z "$FROM" ] && started=1
+for s in "${STEPS[@]}"; do
+  [ "$s" = "$FROM" ] && started=1
+  [ "$started" = 1 ] || continue
+  step=$(step_cmd "$s")
+  if [ "$DRY" = 1 ]; then echo "DRY would run: $step"; continue; fi
+  t=$(date +%s)
   # shellcheck disable=SC2086
   line=$(node scripts/workspace.ts run-role $step 2>&1 | tail -1)
   echo "$line"
-  echo "STEP $step WALL_SECONDS=$(( $(date +%s) - s ))"
+  echo "STEP $step WALL_SECONDS=$(( $(date +%s) - t ))"
   # a plan limit fails every later step in a second or two: stop, do not score an empty round
-  case "$line" in
-    *failed*limit*) echo "ROUND STOPPED: plan limit ($line)"; exit 3 ;;
-  esac
+  limit_stop "$line"
   tail -1 "$WS/docs/qa-team/cost.tsv"
   pay
 done
+[ "$DRY" = 1 ] && { echo "DRY END (nothing ran)"; exit 0; }
 node scripts/workspace.ts score | tail -1
 node scripts/workspace.ts report | tail -1
+if [ -n "$SAVE" ]; then
+  mkdir -p "$SAVE"
+  for p in docs e2e results .runs; do rm -rf "${SAVE:?}/$p"; [ -e "$WS/$p" ] && cp -R "$WS/$p" "$SAVE/$p"; done
+  node scripts/workspace.ts score --json > "$SAVE/score.json" 2>&1
+  node scripts/workspace.ts report --json > "$SAVE/report.json" 2>&1
+  printf 'scenario=%s\nskills=%s\nfrom=%s\nbase=%s\nsaved=%s\n' "$SCEN" "$SKILLS" "${FROM:-start}" "$BASE" "$(date -u +%FT%TZ)" > "$SAVE/round.txt"
+  echo "saved the round in $SAVE"
+fi
 echo "ROUND END $(date -u +%FT%TZ)"
