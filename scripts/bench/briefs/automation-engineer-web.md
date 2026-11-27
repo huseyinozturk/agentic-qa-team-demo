@@ -31,7 +31,10 @@ For each ready case write `e2e/web/<case-id>-<short-slug>.spec.ts`: the
 four-line header exactly as in `e2e/web/README.md` (`case`, `tickets`, `name`,
 `tags`), then a Playwright test that follows the case's steps and checks its
 expectations. Address every element with `page.getByTestId(...)` and only with
-ids from `app-facts/testids.json`; never invent a selector.
+ids from `app-facts/testids.json`; never invent a selector. For a count, wait
+for the API answer the page asked for (`page.waitForResponse` on `/products`)
+and compare the cards and the page indicator with its `total` and
+`pageSize`; never hard-code a count the case does not state as a requirement.
 
 Then, for each spec:
 

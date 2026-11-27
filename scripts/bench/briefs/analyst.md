@@ -53,6 +53,12 @@ shape:
   feature or element a source requires that the app lacks blocks nothing: the
   case stays `ready`, it will fail, and that is a bug. How the test
   environment sets up a step is not a source question and blocks nothing.
+- A count in an expectation (how many products, how many pages) comes from
+  the API answer of the same request: "as many cards as the API's `total`
+  for this filter", "Page 1 of the pages that `total` and `pageSize` give"
+  (API §2.2). Write a fixed number only when a source states it as a
+  requirement (for example 10 products a page); never copy a count from
+  example data.
 - When sources disagree, the higher-ranked source is the expected result. The
   case follows it and stays `ready`; the disagreement is not a question.
 
