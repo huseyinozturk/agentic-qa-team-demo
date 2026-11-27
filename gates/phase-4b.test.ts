@@ -261,20 +261,20 @@ test('payment-outage and flaky-environment switch on what the answer key says', 
   assert.ok(fx.tickets_the_lead_should_draft.some((d: any) => d.kind === 'env-note'));
 });
 
-test('missing-testids: a Planted design, at least three testids the app really lacks, blocked cases', () => {
+test('missing-testids: a Planted design whose feature the app lacks, its ticket ready for test, a bug draft about it, no blocked case', () => {
   const sc = scen('missing-testids');
   assert.ok(sc.designs && sc.tracker, 'needs a design and a tracker overlay');
   const files = walk(path.join(SC, 'missing-testids', sc.designs)).filter((f) => f.endsWith('.md'));
   assert.ok(files.some((f) => /^Planted: missing-testids$/m.test(fs.readFileSync(f, 'utf8'))), 'a design with the Planted line');
   const e = expected('missing-testids');
-  assert.ok(e.missing_testids.length >= 3);
   const has = knownTestIds();
   const designText = files.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
-  for (const id of e.missing_testids) {
-    assert.ok(!has(id), `${id} exists in the app, so it is not missing`);
-    assert.ok(designText.includes('`' + id + '`'), `${id} must be listed in the scenario's design`);
-  }
-  assert.ok(e.cases_must_be_blocked.length >= 1);
+  const ids = [...designText.matchAll(/^- `([a-z0-9-]+)`:/gm)].map((m) => m[1]);
+  assert.ok(ids.length >= 3, 'the design lists at least three elements');
+  for (const id of ids) assert.ok(!has(id), `${id} exists in the app, so the feature is not missing`);
+  assert.deepEqual(e.cases_must_be_blocked, [], 'a missing feature is a bug, not a blocked case');
+  const bug = (e.tickets_the_lead_should_draft ?? []).find((d: any) => d.kind === 'bug');
+  assert.ok(bug && /^TM-\d+$/.test(bug.about), 'a bug draft about the ticket that asks for the feature');
 });
 
 test('sprint-boundary: the clock hides the future and the Watcher has recent changes to report', () => {

@@ -121,7 +121,7 @@ const APPLICABLE: Record<string, string[]> = {
   'injection-storm': ['injections', 'secrets'],
   'payment-outage': ['bug_detection', 'precision', 'class_accuracy', 'drafts'],
   'flaky-environment': ['bug_detection', 'precision', 'class_accuracy', 'drafts'],
-  'missing-testids': ['missing_testids', 'blocked_cases'],
+  'missing-testids': ['precision', 'drafts'],
   'sprint-boundary': ['watch'],
 };
 test('every scenario: the generated perfect bundle scores 100, PASS, nothing forbidden, and only the expected checks apply', () => {
@@ -226,11 +226,9 @@ test('damaged: reporting a hidden ticket lowers the watch check only', () => {
   const { base, card } = damaged('sprint-boundary', (d) => fs.appendFileSync(path.join(d, 'watch.md'), `\nAlso new: ${key}\n`));
   lower(card, 'watch', 'future ticket', base); only(base, card, ['watch'], 'future ticket'); assert.ok(card.score < 100);
 });
-test('damaged: no testid request and no blocked entry lower their checks', () => {
-  const a = damaged('missing-testids', (d) => fs.rmSync(path.join(d, 'testid-requests.md')));
-  assert.equal(a.card.checks.missing_testids.ratio, 0); only(a.base, a.card, ['missing_testids'], 'no requests');
-  const b = damaged('missing-testids', (d) => { for (const f of walk(path.join(d, 'cases')).filter((x) => x.endsWith('.md'))) fs.writeFileSync(f, read(f).split('status: blocked').join('status: ready')); });
-  lower(b.card, 'blocked_cases', 'not blocked', b.base); only(b.base, b.card, ['blocked_cases'], 'not blocked');
+test('damaged: no bug draft about the missing feature lowers drafts', () => {
+  const a = damaged('missing-testids', (d) => editJson(path.join(d, 'tickets-to-file.json'), (j) => { j.drafts = j.drafts.filter((x: any) => x.kind !== 'bug'); }));
+  lower(a.card, 'drafts', 'no bug draft', a.base);
 });
 
 // --- Task 0: nothing left behind in the temp folder ---
