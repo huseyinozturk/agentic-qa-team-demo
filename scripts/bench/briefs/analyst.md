@@ -34,11 +34,16 @@ checkout): **one entry for every flow in `inputs/flows.md`**, in this exact
 shape:
 
     ## <case id>: <title>
-    type: e2e | suite: regression | tickets: <ticket keys> | status: ready
+    type: <test type> | suite: regression | tickets: <ticket keys> | status: ready
 
     1. <a step in the words of the sources>. Source: <citation>
     2. <the next step>. Source: <citation>
 
+- `type` is the test type the owner decided for the case's group in
+  `docs/qa-team/lead/strategy-decision.json`: `smoke`, `regression` or `api`.
+  A case in a group with `smoke` is `smoke` (smoke is part of regression); a
+  case that checks the API directly is `api`; any other case is `regression`.
+  Without a decision, `regression`.
 - A ticket in `ready for test` with the label `e2e` that no flow covers gets a
   new case too: the next free id of its area, citing the ticket. The Watcher's
   report (`docs/qa-team/watch/<date>.md`, if it exists) names such tickets.
