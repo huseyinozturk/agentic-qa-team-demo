@@ -38,7 +38,9 @@ Write `docs/qa-team/lead/tickets-to-file.json`:
 - A `bug` draft's `about` is the defect-catalog id of the defect the evidence
   points to; a draft per defect you are confident of, none for a guess. When a
   feature a source requires is missing from the app, the bug's `about` is the
-  key of the ticket that asks for it.
+  key of the ticket that asks for it. When a case fails for an app cause and its
+  expectation cites a source, that is enough evidence for a bug: if no
+  defect-catalog symptom fits, the bug's `about` is the case id.
 - An `env-note` draft's `about` is the case id whose failure the environment
   explains.
 - A `clarification` draft's `about` is the case id or the clarification block

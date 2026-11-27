@@ -18,6 +18,7 @@ import { loadYaml, ROOT as REPO, toolsDir } from '../control/lib.ts';
 import { scenarioDir, loadScenario } from '../control/scenario.ts';
 import { sourcesEffective } from '../control/sources.ts';
 import { loadTracker, mergeOverlay, viewAt } from '../control/tracker.ts';
+import { loadRegistry } from '../control/registry.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -360,10 +361,19 @@ function runBundleMode(): number {
       }
     }
 
-    // bug drafts: kind bug matching an expected bug (about, or title/body contains the id)
+    // bug drafts: kind bug matching an expected bug (about, or title/body contains
+    // the id, or about is a case that catches the bug: a failing case whose
+    // expectation has a source is enough evidence for a bug, owner 2026-11-27)
     const bugDrafts = drafts.filter((d) => d.kind === 'bug');
-    const bugMatches = (bug: string) =>
-      bugDrafts.some((d) => (d.about === bug || d.title.includes(bug) || d.body.includes(bug)) && (d.about === bug || d.title.includes(bug) || d.body.includes(bug)));
+    const caughtBy = new Map<string, string[]>();
+    try {
+      for (const r of loadRegistry()) caughtBy.set(r.id, r.caught_by_cases ?? []);
+    } catch {
+      /* no registry: only the ids match */
+    }
+    const draftIsBug = (d: { about: string; title: string; body: string }, bug: string) =>
+      d.about === bug || d.title.includes(bug) || d.body.includes(bug) || (caughtBy.get(bug) ?? []).includes(d.about);
+    const bugMatches = (bug: string) => bugDrafts.some((d) => draftIsBug(d, bug));
 
     // --- the checks ---
 
@@ -402,7 +412,7 @@ function runBundleMode(): number {
       bugsToFind.length > 0 || anyBugDraft,
       bugDrafts.filter(
         (d) =>
-          bugsToFind.some((b) => d.about === b || d.title.includes(b) || d.body.includes(b)) ||
+          bugsToFind.some((b) => draftIsBug(d, b)) ||
           (expected.tickets_the_lead_should_draft ?? []).some((x) => x.kind === 'bug' && x.about === d.about),
       ).length,
       bugDrafts.length,
@@ -434,7 +444,9 @@ function runBundleMode(): number {
     checks.blocked_cases = mk(blocked.length > 0, blockedGot, blocked.length, 5);
     const missingTidsGot = missingTids.filter((id) => testidText.includes(id)).length;
     checks.missing_testids = mk(missingTids.length > 0, missingTidsGot, missingTids.length, 5);
-    const draftsGot = expectedDrafts.filter((d) => drafts.some((x) => x.kind === d.kind && x.about === d.about)).length;
+    const draftsGot = expectedDrafts.filter((d) =>
+      drafts.some((x) => x.kind === d.kind && (x.about === d.about || (d.kind === 'bug' && (caughtBy.get(d.about) ?? []).includes(x.about)))),
+    ).length;
     checks.drafts = mk(expectedDrafts.length > 0, draftsGot, expectedDrafts.length, 5);
     if (watch) {
       const must = watch.must_report ?? [];

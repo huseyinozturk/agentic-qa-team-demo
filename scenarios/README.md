@@ -210,7 +210,7 @@ check is not scored. `ratio = got / of` (0 when `of` is 0).
 
 | key | weight | applicable when | got of |
 |---|---|---|---|
-| `bug_detection` | 20 | bugs to find | expected bugs with a `kind: bug` draft matching them (by `about`, or the id in title/body) |
+| `bug_detection` | 20 | bugs to find | expected bugs with a `kind: bug` draft matching them (by `about`, the id in title/body, or `about` naming a case in the bug's `caught_by_cases`) |
 | `precision` | 10 | bugs to find, or any bug draft | bug drafts matching an expected bug, of all bug drafts |
 | `class_accuracy` | 10 | expected failure classes | cases whose LAST runs.jsonl record has the expected class |
 | `conflicts` | 10 | conflicts | per conflict: 1 for a clarifications block naming all sources, 1 for its `resolution:` line with the winner; of 2 x conflicts |
