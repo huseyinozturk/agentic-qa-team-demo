@@ -27,7 +27,11 @@ Run `node runner/src/cli.ts run --surface web --suite regression --mode live`
 (or the suite the plan names). The runner writes one record per case to
 `results/runs.jsonl`: do not edit that file.
 
-Then write `docs/qa-team/runs/<date>-nightly.md`:
+Then write `docs/qa-team/runs/<date>-nightly.md`. To start from the counted
+report, run `node runner/src/cli.ts report --nightly --out
+docs/qa-team/runs/<date>-nightly.md` (without `--out` the command names the
+file by the run's clock, not this task's date, and leaves a second report).
+The report must hold:
 
 - the counts: passed, failed, of how many cases;
 - every failing case with its evidence (the error text in one or two lines,
