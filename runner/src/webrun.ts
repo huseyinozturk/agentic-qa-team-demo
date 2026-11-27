@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { ROOT, RESULTS_DIR, appendRun, readJson, walk, arg, BUILD_ID, type RunRecord, type HostMetrics, type IntegrationModes } from './lib.ts';
 import { classify } from './classify.ts';
+import { cpuTimes, sampleHost } from './host.ts';
 import { acquire, release } from './lock.ts';
 import { loadWebFlows, suiteWebFlows, webDir, type WebFlow } from './webflows.ts';
 
@@ -195,6 +196,7 @@ export async function runWeb(args: string[]): Promise<number> {
       let ok: boolean, durationMs: number, error: string | null = null;
       let context: { contextPath: string; pageText: string } | null = null;
       let errors: string[] = [];
+      let host: HostMetrics | undefined = rec?.host;
       if (rec) {
         const r = rec.flows[f.caseId];
         if (!r) {
@@ -204,7 +206,9 @@ export async function runWeb(args: string[]): Promise<number> {
         ({ ok, durationMs } = r);
         error = r.error ?? null;
       } else {
+        const cpuBefore = cpuTimes();
         const res = await runSpecLive(f);
+        host = sampleHost(cpuBefore, ROOT);
         ok = res.ok;
         error = res.error;
         errors = res.errors ?? [];
@@ -223,7 +227,7 @@ export async function runWeb(args: string[]): Promise<number> {
       const record: RunRecord = {
         runId, batchId, startedAt, suite: label, caseId: f.caseId, flow: path.basename(f.file), platform,
         surface: 'web', build: BUILD_ID,
-        ok, durationMs, failureClass, error, logPath, backendMode: 'none', mode, env, host: rec?.host,
+        ok, durationMs, failureClass, error, logPath, backendMode: 'none', mode, env, host,
         ...(integrationModes ? { integrationModes } : {}),
         ...(context ?? {}),
       };

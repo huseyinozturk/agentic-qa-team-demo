@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, loadRuns, loadFlows, FAILURE_CLASSES, type RunRecord } from './lib.ts';
+import { batchHost } from './host.ts';
 
 const KNOWN_FILE = path.join(ROOT, 'docs/qa-team/runs/known-findings.md');
 
@@ -77,7 +78,8 @@ export function nightlyReport(): { text: string; date: string } {
   L.push(`- Total: ${sec(total)}${prev ? ` (last night ${sec(prev.runs.reduce((s, r) => s + r.durationMs, 0))})` : ''}`);
   const slow = cur.runs.filter((r) => prevDur.has(r.caseId) && r.durationMs > prevDur.get(r.caseId)! * 1.3);
   L.push(`- Runs more than 30% slower than last night: ${slow.map((r) => `${r.caseId} (${sec(prevDur.get(r.caseId)!)} -> ${sec(r.durationMs)})`).join(', ') || 'none'}`);
-  const h = cur.runs[0].host, ph = prev?.runs[0].host;
+  // the batch's host: peak CPU, lowest free memory, highest swap, lowest free disk over its runs
+  const h = batchHost(cur.runs.map((r) => r.host)), ph = batchHost((prev?.runs ?? []).map((r) => r.host));
   L.push('', '## System (host the devices run on)', '');
   if (h) {
     const d = (old?: number, unit = '') => (old === undefined ? '' : ` (last night ${old}${unit})`);
