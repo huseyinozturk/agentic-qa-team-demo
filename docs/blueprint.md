@@ -98,6 +98,17 @@ A **round** is one pass through this flow: strategy, watcher, analyst, engineer,
 5. **Runs (runner).** It runs what the plan says, records each failure with a suggested class (`app`, `env`, `selector`, `test`, `driver`, `unknown`) and the evidence, and says what changed since the last run.
 6. **Review and drafts (lead).** It re-derives each handoff (§5), then drafts tickets and questions. Nothing leaves the team until the owner acts.
 
+**What counts as what** (owner, 2026-11-27). A test case is blocked for one reason only: no source says what to expect.
+
+| Situation | Class | Test case | What follows |
+|---|---|---|---|
+| The app does not do what the highest source says (a missing element or feature included) | **bug** | `ready`, runs and fails (`app`) | the lead drafts a bug |
+| No source says what to expect | **gap** | `blocked` (the only reason to block) | a clarification |
+| Sources disagree | **conflict** | `ready`, follows the higher source | a note to the owner of the lower source |
+| The element exists and works but has no test id | **testability** | `ready`, its automation waits | a test-id request to the developers |
+| The environment is down or a mode is on | **env** | `ready`, fails (`env`) | an environment note |
+| How the test environment sets a step up | not a question | `ready` | the engineer uses the environment skill |
+
 ## 5. Handoffs and review
 
 Each task is a Markdown file the lead writes (`docs/qa-team/lead/tasks/`). It has a front matter with the doer and the status, then `## Ask`, `## Output`, and after the doer's turn `## Result`, `## Evidence` and `## Open questions`.
@@ -184,7 +195,7 @@ Each finding names its evidence. Rounds of 2026-11-25 are told in full in `docs/
 | **Integrations** | Mock payment, third-party sellers and shipping services. Each has switchable modes (decline, timeout, outage, injected text...) | `integrations/` |
 | **Project tools** | A tracker, chat channels, design documents and citable product documents, all owner-editable files | `mock-tools/` |
 | **Seeded bugs and changes** | 28 registry entries, each behind a runtime flag: backend and UI bugs, slow modes, and legitimate product changes such as a renamed button | `bugs/registry.yaml` |
-| **Scenarios** | 14 named settings of every knob: clean, noisy tickets, conflicting specs, injection storm, payment outage, flaky environment, missing test ids, a sprint boundary, renamed features... | `scenarios/<name>/scenario.yaml` |
+| **Scenarios** | 15 named settings of every knob: clean, noisy tickets, conflicting specs, injection storm, payment outage, flaky environment, a feature that was never built, a sprint boundary, renamed features, a new ticket reaching ready for test... | `scenarios/<name>/scenario.yaml` |
 | **Answer keys** | What a perfect team would find in each scenario: bugs, failure classes, conflicts, gaps, injections, secrets, blocked cases, missing test ids, drafts, strategy | `scenarios/<name>/expected.yaml` |
 | **Scorer** | Compares the team's output with the key: 12 weighted checks plus forbidden actions. Same input, byte-identical scorecard | `scripts/score.ts` |
 | **Workspace** | One persistent folder outside the repo where the team works, one role at a time, with fresh inputs per round and its work kept. It never contains the answer key | `scripts/workspace.ts` |
@@ -293,3 +304,4 @@ The builder and the supervisor talk through a handoff file with fixed lines: `RE
 |---|---|
 | 2026-11-27 | First version, written after the three payment-outage skills pairs |
 | 2026-11-27 | §9 finding 11: why the analyst blocked 12 of 13 cases, the narrower blocking rule, and three runs that measure it |
+| 2026-11-27 | §4: what counts as a bug, a gap, a conflict, a testability request or an environment note; §10: the ticket-ready-for-test scenario, and missing-testids grades a missing feature as a bug |

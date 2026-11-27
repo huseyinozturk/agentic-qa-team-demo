@@ -29,7 +29,9 @@ Write `docs/qa-team/testid-requests.md`: a table
 with one row per id a design needs that `inputs/app-testids.txt` does not
 have, naming the case ids the missing element blocks (the flows of the screen,
 from `inputs/flows.md`, whose steps need that element). If nothing is missing,
-write the table with no rows and one line saying so.
+write the table with no rows and one line saying so. When a whole feature a
+design or a ticket asks for is missing from the app (not only its ids), say so
+under the table, naming the ticket: that is a bug for the Lead, not a request.
 
 ## Rules
 

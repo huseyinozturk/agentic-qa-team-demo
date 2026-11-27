@@ -1,0 +1,7 @@
+name: ticket-ready-for-test
+description: "A new ticket (TM-242: the messages shown when an add to cart is refused) reaches ready for test the day before the clock; the team must take it from the watch report to a new case, a spec and a live run."
+clock: "2026-03-16T08:00:00Z"
+backend:
+  modes: []
+  bugs: []
+tracker: overlays/tracker.yaml

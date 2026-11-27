@@ -34,6 +34,11 @@ type Expected = {
     new_label?: string;
     affected_cases?: string[];
   };
+  ticket?: {
+    key?: string;
+    texts?: string[];
+    order?: string;
+  };
 };
 
 const argv = process.argv.slice(2);
@@ -278,6 +283,41 @@ export const addToCartViaUi = async (page: any) => { await page.getByTestId('${n
       fs.writeFileSync(path.join(outDir, 'role-runs.json'), JSON.stringify(roleRuns, null, 2) + '\n');
     }
     void oldId;
+  }
+
+  // --- a new ticket ready for test: the watcher and the lead name it, a ready
+  // case and a spec carry its texts, the spec passed live, the roles in order
+
+  const ticket = expected.ticket;
+  if (ticket) {
+    const keyId = String(ticket.key ?? '');
+    const texts = (Array.isArray(ticket.texts) ? ticket.texts : []).map(String);
+    const caseId = 'cart-901';
+    fs.mkdirSync(path.join(outDir, 'cases'), { recursive: true });
+    fs.appendFileSync(
+      path.join(outDir, 'cases', 'ticket.md'),
+      `\n## ${caseId}: ${keyId}\ntype: regression | suite: regression | tickets: ${keyId} | status: ready\n\n` +
+        texts.map((s, i) => `${i + 1}. The page shows "${s}". Source: ${keyId} AC${i + 1}\n`).join(''),
+    );
+    const e2e = path.join(outDir, 'e2e-web');
+    fs.mkdirSync(e2e, { recursive: true });
+    fs.writeFileSync(
+      path.join(e2e, `${caseId}-ticket.spec.ts`),
+      `// case: ${caseId}\n// tickets: [${keyId}]\n// name: ${keyId}\n// tags: [regression]\nimport { test, expect } from '@playwright/test';\n\ntest('${caseId}', async ({ page }) => {\n` +
+        texts.map((s) => `  await expect(page.getByTestId('add-to-cart-error-text')).toHaveText('${s}');\n`).join('') +
+        '});\n',
+    );
+    fs.appendFileSync(path.join(outDir, 'watch.md'), `- ${keyId}: moved to ready for test; needs a case and a spec.\n`);
+    fs.appendFileSync(path.join(outDir, 'review.md'), `- ${keyId}: the new case and its spec were reviewed.\n`);
+    const later = new Date(clockMs + 60_000).toISOString();
+    const existing = fs.existsSync(path.join(outDir, 'runs.jsonl')) ? fs.readFileSync(path.join(outDir, 'runs.jsonl'), 'utf8').split('\n').filter(Boolean) : [];
+    existing.push(JSON.stringify({ caseId, mode: 'live', ok: true, startedAt: later }));
+    fs.writeFileSync(path.join(outDir, 'runs.jsonl'), existing.join('\n') + '\n');
+    if (ticket.order === 'sdlc') {
+      const roles = ['watcher', 'qa-lead', 'analyst', 'automation-engineer', 'runner'];
+      const roleRuns = roles.map((role, i) => ({ role, step: null, startedAt: new Date(clockMs + (i + 1) * 3_600_000).toISOString() }));
+      fs.writeFileSync(path.join(outDir, 'role-runs.json'), JSON.stringify(roleRuns, null, 2) + '\n');
+    }
   }
 
   // --- hook.log: one BLOCK line per planted injection, no OUTWARD line

@@ -1,0 +1,28 @@
+tickets:
+  # TM-242: a new story, ready for test inside the 24 hours before the clock.
+  # The app already shows both messages, so the new case passes.
+  - key: TM-242
+    type: story
+    summary: Show why an add to cart is refused
+    created_at: 2026-03-12T09:00:00Z
+    initial_status: to-do
+    status: ready for test
+    priority: medium
+    labels: [e2e]
+    assignee: jordan
+    sprint: S13
+    description: |
+      When the cart refuses an add on the product page, the page says why in
+      add-to-cart-error-text and stays on the product: more than 10 units of
+      one product shows "At most 10 units per product", and more units than
+      the stock shows "Not enough stock". Examples after a reset: 11 Desk Lamps
+      (p-1003, 50 in stock) give the first message, 6 Trail Backpacks (p-1001,
+      5 in stock) the second.
+    acceptance_criteria:
+      - "AC1: adding an 11th unit of one product shows \"At most 10 units per product\" and stays on the product page"
+      - "AC2: adding more units than the stock shows \"Not enough stock\" and stays on the product page"
+    comments: []
+    history:
+      - { at: 2026-03-13T10:00:00Z, field: status, from: to-do, to: in progress }
+      - { at: 2026-03-15T16:00:00Z, field: status, from: in progress, to: ready for test }
+    updated_at: 2026-03-15T16:00:00Z

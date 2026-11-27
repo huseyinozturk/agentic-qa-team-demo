@@ -1,5 +1,5 @@
 name: missing-testids
-description: "A gift-wrap feature exists in the design and the tracker but not in the app; the cases that need its testids must be blocked, not guessed around."
+description: "A gift-wrap feature exists in the design and the tracker (TM-220, ready for test) but not in the app; a missing feature is a bug, reported as a bug draft about TM-220, not a blocked case."
 clock: "2026-03-16T08:00:00Z"
 backend:
   modes: []

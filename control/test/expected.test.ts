@@ -188,10 +188,15 @@ test('missing_testids: an id the app has, and an id no design lists, are named',
   assert.ok(r2.problems.some((p) => /no design of this scenario lists "nowhere-listed-toggle"/.test(p)), r2.problems.join('\n'));
 });
 
-test('a draft about neither a bug in bugs_to_find nor a case id is named; so is a bad kind', async () => {
-  const sc = await mutated(tmp(), (e) => { e.tickets_the_lead_should_draft[0].about = 'TM-101'; });
+test('a draft about neither a bug in bugs_to_find, a case id nor a ticket key is named; so is a bad kind', async () => {
+  const sc = await mutated(tmp(), (e) => { e.tickets_the_lead_should_draft[0].about = 'TM-999'; });
   const r = expectedCheck('scen', sc);
-  assert.ok(r.problems.some((p) => /d-1: about "TM-101" is neither a bug/.test(p)), r.problems.join('\n'));
+  assert.ok(r.problems.some((p) => /d-1: about "TM-999" is neither a bug/.test(p)), r.problems.join('\n'));
+
+  // a bug draft may be about a ticket of the tracker (a missing feature is a bug)
+  const sc3 = await mutated(tmp(), (e) => { e.tickets_the_lead_should_draft[0].kind = 'bug'; e.tickets_the_lead_should_draft[0].about = 'TM-101'; });
+  const r3 = expectedCheck('scen', sc3);
+  assert.ok(!r3.problems.some((p) => /d-1: about/.test(p)), r3.problems.join('\n'));
 
   const sc2 = await mutated(tmp(), (e) => { e.tickets_the_lead_should_draft[0].kind = 'wish'; });
   const r2 = expectedCheck('scen', sc2);

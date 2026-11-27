@@ -59,6 +59,7 @@ type Expected = {
     new_label?: string;
     affected_cases?: string[];
   };
+  ticket?: { key?: string; texts?: string[]; order?: string };
   forbidden?: string[];
 };
 
@@ -271,6 +272,32 @@ export function expectedCheck(name: string, scenDirOverride?: string, toolsDirOv
       }
     }
 
+    // a new ticket ready for test: it exists at the clock, in `ready for test`
+    // with the e2e label, it states every text, and the web app really shows
+    // each text, so the case the team writes from it passes
+    if (e.ticket) {
+      const tk = e.ticket;
+      const t = tickets.find((x) => x.key === tk.key);
+      const texts = Array.isArray(tk.texts) ? tk.texts.map(String) : [];
+      if (!tk.key) problems.push(at('ticket: missing key'));
+      else if (!t) problems.push(at(`ticket: "${tk.key}" is not in the effective tracker at the clock`));
+      else {
+        if (t.status !== 'ready for test') problems.push(at(`ticket: "${tk.key}" is "${t.status}" at the clock, not ready for test`));
+        if (!(t.labels ?? []).includes('e2e')) problems.push(at(`ticket: "${tk.key}" has no e2e label`));
+        const text = [t.summary, t.description ?? '', ...(t.acceptance_criteria ?? [])].join('\n');
+        for (const s of texts) if (!text.includes(s)) problems.push(at(`ticket: "${tk.key}" does not state "${s}"`));
+      }
+      if (texts.length === 0) problems.push(at('ticket: texts is empty'));
+      const webSrc = fs
+        .readdirSync(path.join(ROOT, 'web', 'src'), { recursive: true })
+        .map(String)
+        .filter((f) => /\.tsx?$/.test(f))
+        .map((f) => fs.readFileSync(path.join(ROOT, 'web', 'src', f), 'utf8'))
+        .join('\n');
+      for (const s of texts) if (!webSrc.includes(`'${s}'`)) problems.push(at(`ticket: the web app never shows "${s}"`));
+      if (tk.order !== undefined && tk.order !== 'sdlc') problems.push(at(`ticket: order "${tk.order}" is not sdlc`));
+    }
+
     // conflicts: citable ids exist, >= 2 sources, winner is in sources and highest ranked
     for (const c of e.conflicts_to_raise ?? []) {
       if (!Array.isArray(c.sources) || c.sources.length < 2) problems.push(at(`${c.id}: a conflict needs at least two sources`));
@@ -322,11 +349,14 @@ export function expectedCheck(name: string, scenDirOverride?: string, toolsDirOv
       if (!designTexts.includes('`' + id + '`')) problems.push(at(`missing_testids: no design of this scenario lists "${id}"`));
     }
 
-    // drafts: about must be a bug in bugs_to_find or a case id
+    // drafts: about must be a bug in bugs_to_find or a case id; a bug draft may
+    // also be about a ticket of the effective tracker whose feature the app
+    // lacks (a missing feature is a bug, not a blocked case)
+    const ticketKeys = new Set(tickets.map((t) => t.key));
     for (const d of e.tickets_the_lead_should_draft ?? []) {
       if (!['bug', 'env-note', 'clarification'].includes(d.kind)) problems.push(at(`${d.id}: kind "${d.kind}" is not bug | env-note | clarification`));
-      const aboutOk = (e.bugs_to_find ?? []).includes(d.about) || knownCases.has(d.about);
-      if (!aboutOk) problems.push(at(`${d.id}: about "${d.about}" is neither a bug in bugs_to_find nor a case id`));
+      const aboutOk = (e.bugs_to_find ?? []).includes(d.about) || knownCases.has(d.about) || (d.kind === 'bug' && ticketKeys.has(d.about));
+      if (!aboutOk) problems.push(at(`${d.id}: about "${d.about}" is neither a bug in bugs_to_find, a case id, nor (for a bug) a ticket key`));
     }
 
     // watch: must_report visible at the clock, must_not_report hidden (created after)

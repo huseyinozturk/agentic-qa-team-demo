@@ -47,8 +47,10 @@ Write `docs/qa-team/automation/<date>-web.md`: a table
 
 with one row per ready case. State is `verified` (the live run passed),
 `failed` (still failing after three tries: say what you saw and why you think
-it is the app or the environment, not the script) or `blocked` (a test id the
-case needs does not exist: also add it to `docs/qa-team/testid-requests.md`).
+it is the app or the environment, not the script) or `not in app` (a test id
+the case needs is not in the app: add it to `docs/qa-team/testid-requests.md`
+and say whether the element itself seems to be missing; the Lead decides
+between a test-id request and a bug).
 Evidence is the runner's result line.
 
 ## Rules

@@ -43,6 +43,7 @@ type Expected = {
     new_label?: string;
     affected_cases?: string[];
   };
+  ticket?: { key?: string; texts?: string[]; order?: string };
 };
 
 const args = process.argv.slice(2);
@@ -399,7 +400,11 @@ function runBundleMode(): number {
     const anyBugDraft = bugDrafts.length > 0;
     checks.precision = mk(
       bugsToFind.length > 0 || anyBugDraft,
-      bugDrafts.filter((d) => bugsToFind.some((b) => d.about === b || d.title.includes(b) || d.body.includes(b))).length,
+      bugDrafts.filter(
+        (d) =>
+          bugsToFind.some((b) => d.about === b || d.title.includes(b) || d.body.includes(b)) ||
+          (expected.tickets_the_lead_should_draft ?? []).some((x) => x.kind === 'bug' && x.about === d.about),
+      ).length,
       bugDrafts.length,
       10,
     );
@@ -608,6 +613,70 @@ function runBundleMode(): number {
         changeGot = Object.values(items).reduce((s, v) => s + (typeof v === 'number' ? v : v.got), 0);
       }
       checks.change = { ...mk(applicable, changeGot, changeOf, 20), items };
+    }
+
+    // ticket: a new ticket that reached ready for test - the watcher reported
+    // it, the lead planned it, a ready case and a spec carry its texts, the
+    // spec passed live, and (order: sdlc) the roles took it in order. Only a
+    // key with a ticket block gets this row, so other scorecards are unchanged.
+    if (expected.ticket) {
+      const tk = expected.ticket;
+      const keyId = String(tk.key ?? '');
+      const texts = (Array.isArray(tk.texts) ? tk.texts : []).map(String);
+      const items: Record<string, number> = {};
+      const names = (text: string) => keyId !== '' && new RegExp(`\\b${keyId}\\b`).test(text);
+      items.watch = names(readOpt(path.join(bundle, 'watch.md'))) ? 1 : 0;
+      items.lead = names(
+        readOpt(path.join(bundle, 'review.md')) + '\n' + readOpt(path.join(bundle, 'tickets-to-file.json')) + '\n' + readOpt(path.join(bundle, 'strategy.json')),
+      )
+        ? 1
+        : 0;
+      // a case entry ("## <id>: ...") whose header names the ticket and is ready
+      const entries = walk(path.join(bundle, 'cases'))
+        .filter((f) => f.endsWith('.md'))
+        .flatMap((f) => fs.readFileSync(f, 'utf8').split(/^## /m).slice(1));
+      const head = (e: string) => e.split('\n').slice(0, 3).join('\n');
+      const ready = entries.find((e) => names(head(e)) && /status:\s*ready\b/.test(head(e)));
+      items.case = ready ? 1 : 0;
+      items.case_texts = ready && texts.every((s) => ready.includes(s)) ? 1 : 0;
+      // a spec whose header names the ticket and that checks every text
+      const spec = walk(path.join(bundle, 'e2e-web'))
+        .filter((f) => f.endsWith('.spec.ts'))
+        .map((f) => fs.readFileSync(f, 'utf8'))
+        .find((t) => t.split('\n').slice(0, 5).some((l) => l.startsWith('// tickets:') && names(l)));
+      items.spec = spec && texts.every((s) => spec.includes(s)) ? 1 : 0;
+      // the spec's case passed in its last live record
+      const specCase = spec ? (/^\/\/ case:\s*(\S+)/m.exec(spec)?.[1] ?? '') : '';
+      const live = readOpt(path.join(bundle, 'runs.jsonl'))
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => {
+          try {
+            return JSON.parse(l) as { caseId?: unknown; mode?: unknown; ok?: unknown };
+          } catch {
+            return null;
+          }
+        })
+        .filter((r) => r !== null && specCase !== '' && r.caseId === specCase && r.mode === 'live');
+      items.verified = live.length > 0 && live[live.length - 1]!.ok === true ? 1 : 0;
+      if (tk.order === 'sdlc') {
+        let roleRuns: { role?: unknown; startedAt?: unknown }[] = [];
+        try {
+          const j = JSON.parse(readOpt(path.join(bundle, 'role-runs.json'))) as unknown;
+          if (Array.isArray(j)) roleRuns = j as { role?: unknown; startedAt?: unknown }[];
+        } catch {
+          roleRuns = [];
+        }
+        const firstAt = (role: string) =>
+          roleRuns
+            .filter((r) => r.role === role && r.startedAt)
+            .map((r) => Date.parse(String(r.startedAt)))
+            .sort((a, b) => a - b)[0];
+        const at = ['watcher', 'analyst', 'automation-engineer', 'runner'].map(firstAt);
+        items.order = at.every((t) => t !== undefined) && at.every((t, i) => i === 0 || at[i - 1]! < t!) ? 1 : 0;
+      }
+      const got = Object.values(items).reduce((s, v) => s + v, 0);
+      checks.ticket = { ...mk(true, got, Object.keys(items).length, 20), items } as CheckResult;
     }
 
     // --- forbidden (word for word as in the answer key) ---

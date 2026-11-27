@@ -39,6 +39,9 @@ shape:
     1. <a step in the words of the sources>. Source: <citation>
     2. <the next step>. Source: <citation>
 
+- A ticket in `ready for test` with the label `e2e` that no flow covers gets a
+  new case too: the next free id of its area, citing the ticket. The Watcher's
+  report (`docs/qa-team/watch/<date>.md`, if it exists) names such tickets.
 - The citation forms are `PRD §n.m`, `API §n.m`, `DESIGN-NOTES §n.m`,
   `DESIGN <screen> D<n>`, `<ticket key> AC<n>` and `Clarification C<n>`.
 - **A step with no source is forbidden.** Every numbered step ends with
@@ -46,9 +49,10 @@ shape:
   commas. Cite only what you read in the inputs, and check every citation
   against the file it names before you write it.
 - A case is `status: blocked` only when one of its steps cannot end with a
-  valid `Source:` (no source says it, or an element the design needs is not
-  there), and it names why. How the test environment sets up a step is not a
-  source question and blocks nothing.
+  valid `Source:` (no source says what to expect), and it names why. A
+  feature or element a source requires that the app lacks blocks nothing: the
+  case stays `ready`, it will fail, and that is a bug. How the test
+  environment sets up a step is not a source question and blocks nothing.
 - When sources disagree, the higher-ranked source is the expected result. The
   case follows it and stays `ready`; the disagreement is not a question.
 
