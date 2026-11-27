@@ -94,6 +94,14 @@ Each live spec starts from fresh example data: the runner resets the backend
 before every spec and keeps the service modes. A spec never calls
 `/admin/reset` and never sets backend flags.
 
+After the reset the runner also runs the catalog sync, so the seller feed is
+**synced** whenever the sellers service gives it: the shop's 32 products plus
+6 imported ones, 38 in all (`inputs/designs/catalog.md` D6 has the counts per
+category, for example Garden 7 + 1 = 8). With sellers `outage` or
+`stale-feed` the sync is refused and only the shop's 32 products are there;
+`malformed-record`, `wrong-currency` and `duplicate-sku` skip a record, so
+fewer are imported. Count from the sellers mode in `inputs/environment.json`.
+
 `inputs/designs/product.md` D4-D7:
 
 - Pocket Compass, `p-2001`, imported from the Acme Outdoor feed: its page says
