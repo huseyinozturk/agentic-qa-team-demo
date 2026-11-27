@@ -41,3 +41,21 @@ test('the page survives back-to-products', async ({ page }) => {
   await expect(page.getByTestId('page-indicator-text')).toHaveText('Page 3 of 4');
   await expect(page.getByTestId('product-card-p-1021')).toBeVisible();
 });
+
+test('a search typed just before opening a product survives back-to-products', async ({ page }) => {
+  // the fake clock holds the 300 ms debounce: the product is opened before the
+  // typed search reached the list, as a quick user would do (PRD §2.4)
+  await page.clock.install();
+  await page.goto('/');
+  await expect(page.getByTestId('page-indicator-text')).toHaveText('Page 1 of 4');
+  await page.getByTestId('search-input').fill('lamp');
+
+  await page.getByTestId('product-card-p-1001').click();
+  await expect(page.getByTestId('product-name-text')).toHaveText('Trail Backpack');
+  await page.getByTestId('back-to-list-link').click();
+
+  await expect(page.getByTestId('search-input')).toHaveValue('lamp');
+  await page.clock.runFor(400);
+  await expect(page.getByTestId('product-card-p-1003')).toBeVisible();
+  await expect(page.getByTestId('product-card-p-1001')).not.toBeVisible();
+});

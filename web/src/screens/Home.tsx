@@ -1,6 +1,6 @@
 // Home: search (debounced 300 ms), category and price filters, paged product list.
 // The filter state lives in App.tsx and survives navigating to a product and back.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Api, Product, ProductPage } from '../api.ts';
 import { isFlagOn } from '../flags.ts';
 import { formatCents, pageCount } from '../format.ts';
@@ -46,6 +46,19 @@ export default function Home({
     }, 300);
     return () => clearTimeout(t);
   }, [typed, setFilters]);
+
+  // leaving the list inside the 300 ms (opening a product right after typing)
+  // still keeps what was typed: the pending search is committed on unmount, so
+  // the search text survives the product visit (PRD §2.4)
+  const typedRef = useRef(typed);
+  typedRef.current = typed;
+  useEffect(
+    () => () => {
+      const pending = typedRef.current;
+      setFilters((f) => (f.search === pending ? f : { ...f, search: pending, page: 1 }));
+    },
+    [setFilters],
+  );
 
   // the input follows the filter state when it changes elsewhere (e.g. a reset)
   useEffect(() => {
