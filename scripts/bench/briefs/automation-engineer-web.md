@@ -51,9 +51,13 @@ Write `docs/qa-team/automation/<date>-web.md`: a table
 with one row per ready case. State is `verified` (the live run passed),
 `failed` (still failing after three tries: say what you saw and why you think
 it is the app or the environment, not the script) or `not in app` (a test id
-the case needs is not in the app: add it to `docs/qa-team/testid-requests.md`
-and say whether the element itself seems to be missing; the Lead decides
-between a test-id request and a bug).
+the case needs is not in the app: record it in `docs/qa-team/testid-requests.md`.
+One row per id: when the id already has a row, add the case id to that row's
+"Blocks case(s)" cell instead of a new row; when it has no row, add one. Under
+the table, one `page-text` line per id (`node runner/src/cli.ts page-text
+<route>`): `<id>: on the page (...)` or `<id>: not on the page (<route>)`; keep
+a line that is already there. The Lead decides between a test-id request and
+a bug).
 Evidence is the runner's result line.
 
 ## Rules
