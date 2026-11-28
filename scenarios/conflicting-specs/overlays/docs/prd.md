@@ -51,4 +51,4 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 §7.1 An order shows its payment status: pending, paid, payment_declined, payment_timeout, requires_action.
 §7.2 The paid amount on an order counts only money confirmed by a payment webhook; a repeated confirmation is ignored.
 §7.3 A paid order gets a shipment with a tracking code from the carrier; the order page shows the tracking code and its current status: created, in transit, delivered, lost.
-§7.4 A problem with the carrier never stops an order from being paid; the order page says the tracking is not available then.
+§7.4 A problem with the carrier never stops an order from being paid. When no shipment could be created, the order page says the tracking is not available; when the carrier cannot be reached later, the page keeps showing the last known tracking status.
