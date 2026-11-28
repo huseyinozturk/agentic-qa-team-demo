@@ -76,7 +76,10 @@ function appTestIds(): string[] {
     for (const f of walk(base).filter((p) => /\.tsx?$/.test(p))) {
       for (const m of fs.readFileSync(f, 'utf8').matchAll(/(?:data-testid|testID)=(?:"([^"]+)"|\{`([^`]+)`\})/g)) {
         const lit = m[1] ?? m[2];
-        if (lit && !lit.includes('${')) ids.add(lit);
+        // a dynamic id is listed as its template, any expression as ${id}
+        // (`product-card-${p.id}` -> `product-card-${id}`), so the team does not
+        // report an id the app builds per item as missing
+        if (lit) ids.add(lit.replace(/\$\{[^}]+\}/g, '${id}'));
       }
     }
   }
@@ -209,9 +212,26 @@ function build(name: string, outDir: string): number {
     }
   }
 
-  // the effective sources, byte for byte what `control sources effective` writes
+  // the effective sources: what `control sources effective` writes, minus the
+  // checker's "Planted:" markers. A marker tells the source checks that one
+  // scenario's design lists a test id the app lacks on purpose; the team must
+  // not read it as a hint (or as a rule for every scenario), so the team's copy
+  // drops the line and the manifest drops `planted` (with the new sha256)
   const eff = sourcesEffective(name, path.join(dir, 'inputs'), undefined, undefined);
   if (eff.problems.length) fail(eff.problems.join('\n'), 2);
+  {
+    const manifestFile = path.join(dir, 'inputs', 'sources.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8')) as { files: { path: string; sha256: string; planted?: string[] }[] };
+    for (const f of manifest.files) {
+      if (!f.planted) continue;
+      const p = path.join(dir, 'inputs', f.path);
+      const text = fs.readFileSync(p, 'utf8').replace(/^Planted:.*\n/m, '');
+      fs.writeFileSync(p, text);
+      f.sha256 = crypto.createHash('sha256').update(text).digest('hex');
+      delete f.planted;
+    }
+    fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + '\n');
+  }
 
   // the effective tracker at the clock, redacted: every ticket, whole
   let tracker = loadTracker();

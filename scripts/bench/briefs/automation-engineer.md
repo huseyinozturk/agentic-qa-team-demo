@@ -17,7 +17,9 @@ Read:
 - `inputs/designs/` - the effective design documents: every element a screen
   needs, with its test id.
 - `inputs/app-testids.txt` - every test id that exists in the web app and the
-  mobile app, sorted, one per line.
+  mobile app, sorted, one per line. A line with `${id}` is a dynamic id the app
+  builds per item: `product-card-${id}` covers a design's
+  `product-card-${id}` or `product-card-${productId}`, so it is not missing.
 
 ## Output
 

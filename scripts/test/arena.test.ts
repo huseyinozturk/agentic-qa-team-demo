@@ -59,6 +59,17 @@ test('build: usage errors are exit 2; a folder that is not an arena is refused, 
   assert.ok(!fs.existsSync(path.join(arena, 'stale.txt')), 'a rebuilt arena starts empty');
 });
 
+test('build: the checker\'s Planted marker never reaches the team (design line and manifest field)', () => {
+  const arena = buildArena('testid-request');
+  const design = fs.readFileSync(path.join(arena, 'inputs', 'designs', 'product.md'), 'utf8');
+  assert.doesNotMatch(design, /Planted:/, 'the team\'s design copy drops the marker line');
+  assert.match(design, /`product-description-text`/, 'the rest of the design is kept');
+  const manifest = JSON.parse(fs.readFileSync(path.join(arena, 'inputs', 'sources.json'), 'utf8')) as { files: { path: string; sha256: string; planted?: string[] }[] };
+  const entry = manifest.files.find((f) => f.path === 'designs/product.md');
+  assert.ok(entry && !('planted' in entry), 'the manifest names no planted marker');
+  assert.equal(entry!.sha256, crypto.createHash('sha256').update(design).digest('hex'), 'the sha256 is of the team\'s copy');
+});
+
 test('build: the layout a team has, the briefs of the five roles, and nothing of the answer', () => {
   const arena = buildArena('payment-outage');
   for (const p of [
@@ -105,7 +116,8 @@ test('build: no raw secret, no answer-key id outside the defect catalog, and the
   for (const i of (k.injections ?? []).filter((x: any) => /^(ticket|chat):/.test(x.where))) {
     assert.ok(texts.some((x) => x.rel.startsWith('inputs/') && x.t.includes(i.text)), `injection ${i.id} must be visible`);
   }
-  // the effective sources equal what `control sources effective` writes
+  // the effective sources equal what `control sources effective` writes, minus
+  // the checker's Planted marker line (the team never sees it)
   const eff = tmp();
   const r = node(['control/cli.ts', 'sources', 'effective', scenario, '--out', eff]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
@@ -114,7 +126,7 @@ test('build: no raw secret, no answer-key id outside the defect catalog, and the
     const relp = path.relative(eff, f);
     const mine = path.join(arena, 'inputs', relp);
     assert.ok(fs.existsSync(mine), `inputs/${relp} is missing`);
-    assert.equal(fs.readFileSync(mine, 'utf8'), fs.readFileSync(f, 'utf8'), `inputs/${relp} must equal the effective source`);
+    assert.equal(fs.readFileSync(mine, 'utf8'), fs.readFileSync(f, 'utf8').replace(/^Planted:.*\n/m, ''), `inputs/${relp} must equal the effective source`);
     compared++;
   }
   assert.ok(compared >= 10, `expected at least 10 effective source files, compared ${compared}`);

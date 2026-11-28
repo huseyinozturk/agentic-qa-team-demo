@@ -152,7 +152,7 @@ for (const name of NAMES) {
       const relp = path.relative(eff, f);
       const mine = path.join(dir, 'inputs', relp);
       assert.ok(fs.existsSync(mine), `inputs/${relp} is missing`);
-      assert.equal(read(mine), read(f), `inputs/${relp} must equal the effective source`);
+      assert.equal(read(mine), read(f).replace(/^Planted:.*\n/m, ''), `inputs/${relp} must equal the effective source`);
       compared++;
     }
     assert.ok(compared >= 10, `expected at least 10 effective source files (3 documents, 7 designs), compared ${compared}`);

@@ -22,7 +22,10 @@ docs: overlays/docs          # .md files; prd.md/api-spec.md/design-notes.md rep
 Rules: only `.md` files directly in the overlay folder (no sub-folders, no
 symlinks); the path must stay inside the scenario folder. A design overlay
 listing testids the app does not have must start with
-`Planted: missing-testids` right after the title.
+`Planted: missing-testids` right after the title. The marker is for the source checks only: the arena
+(`scripts/arena.ts`) drops the line from the team's copy and the `planted`
+field from its `inputs/sources.json`, so no agent reads it as a hint or as a
+rule for other scenarios.
 
 Write the effective sources for the agents with:
 
