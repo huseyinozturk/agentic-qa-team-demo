@@ -114,21 +114,21 @@ test('the Lead\'s check reads the workspace\'s own inputs: a source only they ha
   const check = () =>
     spawnSync('node', ['scripts/lead-check.ts'], { cwd: dir, env: { ...process.env, TEAM_CONFIG: '' }, encoding: 'utf8', timeout: 120_000 });
 
-  // a fresh workspace: every brief is still to-do, so each is OPEN (never
+  // a fresh workspace: nothing was written yet, so each is OPEN (never
   // ACCEPT), names the outputs it found and the ones it did not, and exits 0
   const fresh = check();
   assert.equal(fresh.status, 0, fresh.stdout + fresh.stderr);
   assert.doesNotMatch(fresh.stdout + fresh.stderr, /MODULE_NOT_FOUND|Cannot find module/);
   assert.doesNotMatch(fresh.stdout, /ACCEPT/, fresh.stdout);
-  assert.match(fresh.stdout, /OPEN\s+2026-03-16-bench-watcher\s+\(watcher\)\n\s+- status is to-do: not handed off, nothing re-derived\n\s+- named output not found: docs\/qa-team\/watch\/2026-03-16\.md/, fresh.stdout);
-  // a placeholder output counts when a matching file exists
+  assert.match(fresh.stdout, /OPEN\s+2026-03-16-bench-watcher\s+\(watcher\)\n\s+- nothing to check yet: an output is missing\n\s+- named output not found: docs\/qa-team\/watch\/2026-03-16\.md/, fresh.stdout);
+  // a written output is checked although the task is still to-do
   fs.mkdirSync(path.join(dir, 'docs/qa-team/watch'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'docs/qa-team/watch/2026-03-16.md'), '# watch\n');
   fs.mkdirSync(path.join(dir, 'docs/cases'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'docs/cases/cart.md'), '# Cases: cart\n');
   const found = check();
-  assert.match(found.stdout, /OPEN\s+2026-03-16-bench-watcher[^\n]*\n[^\n]*\n\s+- named output found: docs\/qa-team\/watch\/2026-03-16\.md/, found.stdout);
-  assert.match(found.stdout, /OPEN\s+2026-03-16-bench-analyst[\s\S]*?named output found: docs\/cases\/<area>\.md/, found.stdout);
+  assert.match(found.stdout, /ACCEPT\s+2026-03-16-bench-watcher/, found.stdout);
+  assert.match(found.stdout, /REJECT\s+2026-03-16-bench-analyst[^\n]*\n\s+- no case found in docs\/cases\//, found.stdout);
   fs.rmSync(path.join(dir, 'docs/cases/cart.md'));
 
   // a section only this workspace's inputs have (the repository's fixtures do not)

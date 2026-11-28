@@ -16,8 +16,9 @@
 #                          DIR too. STEP: watcher analyst testids web live lead
 #     --save DIR           after the round, save docs/, e2e/, results/, .runs/,
 #                          the score, the round report and round.txt (scenario,
-#                          skills) into DIR; --base/--strategy-from refuse a DIR
-#                          saved from another scenario
+#                          skills, fingerprint of the inputs) into DIR;
+#                          --base/--strategy-from refuse a DIR saved from another
+#                          scenario, from other inputs or without a fingerprint
 #     --dry                prepare the workspace (reset, restore, refresh, the
 #                          saved strategy) and list the steps; no model, no stack
 #
@@ -26,7 +27,7 @@
 # before running it. Skills parked with "off" are moved to a temp folder;
 # `node scripts/workspace.ts refresh` reinstalls them on the next round.
 set -u
-usage() { sed -n 2,27p "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n 2,28p "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 SCEN=${1:-}; SKILLS=${2:-}
 [ -n "$SCEN" ] && [ -n "$SKILLS" ] || usage
 case "$SKILLS" in on|off) ;; *) usage ;; esac
@@ -81,6 +82,18 @@ done
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+# the inputs the team will read, before anything is reset: outputs written from
+# other inputs would be judged against rules their author never saw
+FPDIR=$(mktemp -d)
+node scripts/arena.ts build --scenario "$SCEN" --out "$FPDIR/arena" > "$FPDIR/build.log" 2>&1 || { tail -3 "$FPDIR/build.log" >&2; exit 2; }
+INPUTS_SHA=$(node scripts/inputs-fingerprint.ts "$FPDIR/arena/inputs") || exit 2
+rm -rf "${FPDIR:?}"
+for d in "$STRAT_FROM" "$BASE"; do
+  [ -n "$d" ] || continue
+  saved=$(sed -n 's/^inputs=//p' "$d/round.txt" 2>/dev/null)
+  [ -n "$saved" ] || { echo "$d has no inputs fingerprint (round.txt): it cannot be checked against today's sources" >&2; exit 2; }
+  [ "$saved" = "$INPUTS_SHA" ] || { echo "the sources changed since $d was saved: run a new full round" >&2; exit 2; }
+done
 export TEAM_CONFIG=${TEAM_CONFIG:-$ROOT/.mock-state/team.json}
 WS=${QA_WORKSPACE:-$HOME/qa-workspace/tokenmart}
 pay() { node -e "fetch('http://127.0.0.1:4021/admin/state').then(r=>r.text()).then(t=>console.log('payment:',t)).catch(()=>console.log('payment: unreachable'))"; }
@@ -163,7 +176,8 @@ if [ -n "$SAVE" ]; then
   for p in docs e2e results .runs; do rm -rf "${SAVE:?}/$p"; [ -e "$WS/$p" ] && cp -R "$WS/$p" "$SAVE/$p"; done
   node scripts/workspace.ts score --json > "$SAVE/score.json" 2>&1
   node scripts/workspace.ts report --json > "$SAVE/report.json" 2>&1
-  printf 'scenario=%s\nskills=%s\nfrom=%s\nbase=%s\nsaved=%s\n' "$SCEN" "$SKILLS" "${FROM:-start}" "$BASE" "$(date -u +%FT%TZ)" > "$SAVE/round.txt"
+  printf 'inputs=%s\n' "$INPUTS_SHA" > "$SAVE/round.txt"
+  printf 'scenario=%s\nskills=%s\nfrom=%s\nbase=%s\nsaved=%s\n' "$SCEN" "$SKILLS" "${FROM:-start}" "$BASE" "$(date -u +%FT%TZ)" >> "$SAVE/round.txt"
   echo "saved the round in $SAVE"
 fi
 echo "ROUND END $(date -u +%FT%TZ)"

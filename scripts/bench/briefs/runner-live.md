@@ -29,8 +29,8 @@ Run `node runner/src/cli.ts run --surface web --suite regression --mode live`
 
 Then write `docs/qa-team/runs/<date>-nightly.md`. To start from the counted
 report, run `node runner/src/cli.ts report --nightly --out
-docs/qa-team/runs/<date>-nightly.md` (without `--out` the command names the
-file by the run's clock, not this task's date, and leaves a second report).
+docs/qa-team/runs/<date>-nightly.md` (without `--out` the command only
+prints the report and writes no file).
 The report must hold:
 
 - the counts: passed, failed, of how many cases;

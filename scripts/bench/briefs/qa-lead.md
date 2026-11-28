@@ -56,9 +56,13 @@ Write `docs/qa-team/lead/tickets-to-file.json`:
 - **Drafts only.** Nothing is filed, sent or posted; the owner decides.
 
 First run `node scripts/lead-check.ts` and paste its ACCEPT/REJECT/OPEN lines
-into the review. OPEN means the task was never marked handed off, so the script
-re-derived nothing; it lists which named outputs exist. Decide an OPEN task on
-the files themselves. Write `docs/qa-team/lead/reviews/<date>-review.md` from scratch
+into the review. For the Watcher, the Analyst, both Automation engineer tasks
+and the live Runner, the script checks the files they wrote, whatever the task's
+status: ACCEPT means its checks passed, REJECT names what failed, OPEN means
+an output is missing. Other tasks stay OPEN until they are marked handed off.
+Never accept a REJECT. ACCEPT is not enough by itself: the script checks that
+a cited source exists, not that it supports the step, so read that yourself.
+Decide an OPEN task on the files themselves. Write `docs/qa-team/lead/reviews/<date>-review.md` from scratch
 every round (never carry a sentence over from an earlier review): a review of
 each handoff you read above - accepted or rejected, with the reason (what evidence you
 re-derived, what was missing, vague or invented).

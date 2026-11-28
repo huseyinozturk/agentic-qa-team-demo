@@ -61,6 +61,13 @@ switch (cmd) {
   case 'report': {
     if (args.includes('--nightly')) {
       const { text, date } = nightlyReport();
+      // a workspace report is named by the task's date, not the run's clock:
+      // without --out only print it, so no second report is left behind
+      if (!arg(args, 'out') && fs.existsSync(path.join(ROOT, '.workspace.json'))) {
+        console.log(text);
+        console.log('not written (a workspace needs --out <file>)');
+        break;
+      }
       const out = arg(args, 'out') ?? path.join(ROOT, `docs/qa-team/runs/${date}-nightly.md`);
       fs.mkdirSync(path.dirname(out), { recursive: true });
       fs.writeFileSync(out, text);

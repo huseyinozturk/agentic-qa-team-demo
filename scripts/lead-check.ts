@@ -1,4 +1,7 @@
 // The Lead's evidence checks, as code. A handoff is accepted only if what it claims can be re-derived.
+// In a workspace the bench steps are checked on the files they wrote, whatever
+// status their task has: no bench role marks its task done. A missing output is
+// OPEN. The check proves that a cited source exists, not that it supports the step.
 //   node scripts/lead-check.ts [--review file] [--apply]
 //   --review  compare the Lead's review note (accepted/rejected lists) with the mechanical result
 //   --apply   write status: rejected (and the reason) into rejected task files
@@ -76,6 +79,101 @@ function checkCaseFile(file: string, reasons: string[], seen: Map<string, string
   }
 }
 
+// ---- the bench steps of a workspace: what each one wrote, re-derived ----
+
+const casesFiles = () =>
+  exists('docs/cases')
+    ? walk(path.join(ROOT, 'docs/cases')).filter((x) => x.endsWith('.md') && !/clarifications|README/.test(x)).map((x) => path.relative(ROOT, x))
+    : [];
+const rows = (text: string) =>
+  text.split('\n').filter((l) => /^\s*\|/.test(l)).map((l) => l.split('|').slice(1, -1).map((c) => c.trim()));
+const bare = (s: string) => s.replace(/[`*]/g, '').trim();
+// `product-card-${id}` and `product-card-${productId}` are the same dynamic id
+const template = (id: string) => id.replace(/\$\{[^}]*\}/g, '${}');
+
+type Step = { output: (date: string) => string[]; check: (date: string, reasons: string[]) => void };
+
+const STEPS: Record<string, Step> = {
+  watcher: {
+    output: (d) => [`docs/qa-team/watch/${d}.md`],
+    check(d, reasons) {
+      const body = read(`docs/qa-team/watch/${d}.md`);
+      if (Object.keys(redact(body).hits).length) reasons.push('report contains a secret-like value');
+      const dataFile = `inputs/watch/${d}-data.json`;
+      if (!exists(dataFile)) { reasons.push(`cannot check the changed tickets: ${dataFile} is missing`); return; }
+      const data = JSON.parse(read(dataFile)) as { tickets?: { key: string }[] };
+      for (const t of data.tickets ?? [])
+        if (!new RegExp(`\\b${t.key}\\b`).test(body)) reasons.push(`changed ticket ${t.key} is missing from the report`);
+    },
+  },
+  analyst: {
+    output: () => (casesFiles().length ? casesFiles() : ['docs/cases/<area>.md']),
+    check(_d, reasons) {
+      const seen = new Map<string, string>();
+      for (const p of casesFiles()) checkCaseFile(p, reasons, seen);
+      if (!seen.size) reasons.push('no case found in docs/cases/');
+    },
+  },
+  'automation-engineer': {
+    output: () => ['docs/qa-team/testid-requests.md'],
+    check(_d, reasons) {
+      const text = read('docs/qa-team/testid-requests.md');
+      const table = rows(text);
+      if (!table.some((r) => /^missing test ?id$/i.test(bare(r[0] ?? '')))) { reasons.push('docs/qa-team/testid-requests.md has no "Missing testID" table'); return; }
+      const app = new Set(read('inputs/app-testids.txt').split('\n').map((l) => template(l.trim())).filter(Boolean));
+      const ids = new Set(table.map((r) => bare(r[0] ?? '')).filter((id) => id && !/^missing test ?id$/i.test(id) && !/^[-: ]+$/.test(id)));
+      const lines = text.split('\n').map((l) => bare(l.replace(/^\s*[-*]\s+/, '')));
+      for (const id of ids) {
+        if (app.has(template(id))) reasons.push(`${id}: listed as missing, but inputs/app-testids.txt has it`);
+        if (!lines.some((l) => l.startsWith(`${id}: on the page`) || l.startsWith(`${id}: not on the page`))) reasons.push(`${id}: no page-text line ("on the page" or "not on the page")`);
+      }
+    },
+  },
+  'automation-engineer-web': {
+    output: (d) => [`docs/qa-team/automation/${d}-web.md`],
+    check(d, reasons) {
+      const cases = rows(read(`docs/qa-team/automation/${d}-web.md`)).filter((r) => /^[a-z]+-\d{3}$/.test(bare(r[0] ?? '')) && r.length >= 4);
+      if (!cases.length) { reasons.push('the automation report has no case rows'); return; }
+      const runs = loadRuns();
+      for (const r of cases) {
+        const id = bare(r[0]);
+        if (bare(r[2]).toLowerCase() !== 'verified') continue;
+        const spec = bare(r[1]);
+        if (!spec || !exists(spec)) reasons.push(`${id}: verified, but its spec does not exist: ${spec || '(none)'}`);
+        const passed = runs.filter((x) => x.caseId === id && x.ok && x.mode === 'live');
+        // a row may also name earlier failed tries: one cited run or batch must be a live pass
+        const cited = [...r.slice(3).join('|').matchAll(/\d{8}T\d{6}Z_[A-Za-z0-9_-]+/g)].map((m) => m[0]);
+        if (!passed.length) reasons.push(`${id}: verified, but results/runs.jsonl has no passing live run`);
+        else if (cited.length && !cited.some((c) => passed.some((x) => x.runId === c || x.batchId === c))) reasons.push(`${id}: verified, but no run it cites is a passing live run of this case`);
+      }
+    },
+  },
+  'runner-live': {
+    output: (d) => [`docs/qa-team/runs/${d}-nightly.md`, 'docs/qa-team/runs/classes.json'],
+    check(d, reasons) {
+      const all = batches();
+      const cur = all[all.length - 1];
+      if (!cur) { reasons.push('no regression batch in results/runs.jsonl to recount'); return; }
+      const pass = cur.runs.filter((r) => r.ok).length;
+      const fail = cur.runs.length - pass;
+      const body = bare(read(`docs/qa-team/runs/${d}-nightly.md`));
+      // the CLI writes "Pass: 12 / Fail: 1"; the Runner also writes "12 passed, 1 failed"
+      const m = body.match(/Pass:\s*(\d+)\s*\/\s*Fail:\s*(\d+)/i) ?? body.match(/(\d+) passed,\s*(\d+) failed/i);
+      if (!m) reasons.push(`no counts found in the report ("Pass: ${pass} / Fail: ${fail}" or "${pass} passed, ${fail} failed")`);
+      else if (Number(m[1]) !== pass || Number(m[2]) !== fail) reasons.push(`report says ${m[1]} passed, ${m[2]} failed; results/runs.jsonl says ${pass} passed, ${fail} failed`);
+      let classes: Record<string, string> = {};
+      try { classes = JSON.parse(read('docs/qa-team/runs/classes.json')) as Record<string, string>; } catch { reasons.push('docs/qa-team/runs/classes.json is not valid JSON'); return; }
+      for (const r of cur.runs.filter((x) => !x.ok)) if (!classes[r.caseId]) reasons.push(`${r.caseId} failed but has no class in classes.json`);
+    },
+  },
+};
+
+// the step a workspace task belongs to: "<date>-bench-<step>"
+function benchStep(id = ''): { date: string; step: Step } | null {
+  const m = BENCH ? id.match(/^(\d{4}-\d\d-\d\d)-bench-(.+)$/) : null;
+  return m && Object.hasOwn(STEPS, m[2]) ? { date: m[1], step: STEPS[m[2]] } : null;
+}
+
 function check(file: string): Verdict {
   const text = fs.readFileSync(file, 'utf8');
   const fm = frontmatter(text);
@@ -83,6 +181,20 @@ function check(file: string): Verdict {
   const ev = section(text, 'Evidence');
   const result = section(text, 'Result');
   const rel = path.relative(ROOT, file);
+
+  const bench = benchStep(fm.id);
+  if (bench && bench.step.output(bench.date).every(exists)) {
+    try { bench.step.check(bench.date, reasons); } catch (e) { reasons.push(`the output cannot be checked: ${(e as Error).message.split('\n')[0]}`); }
+    return { id: fm.id, to: fm.to, ok: reasons.length === 0, open: false, reasons, file: rel };
+  }
+  if (bench) {
+    const missing = bench.step.output(bench.date).filter((p) => !exists(p));
+    const found = bench.step.output(bench.date).filter(exists);
+    const notes = ['nothing to check yet: an output is missing'];
+    if (found.length) notes.push(`named output found: ${found.join(', ')}`);
+    notes.push(`named output not found: ${missing.join(', ')}`);
+    return { id: fm.id, to: fm.to, ok: false, open: true, reasons: notes, file: rel };
+  }
 
   if (fm.status === 'done') {
     if (!ev || !/^- /m.test(ev)) reasons.push('status is done but the Evidence section is empty');
@@ -181,7 +293,7 @@ if (reviewFile) {
   else console.log(`\nreview note agrees with the mechanical check: ${accepted.length} accepted, ${rejected.length} rejected`);
 }
 if (args.includes('--apply')) {
-  for (const v of verdicts.filter((x) => !x.ok && !x.open)) {
+  for (const v of verdicts.filter((x) => !x.ok && !x.open && !benchStep(x.id))) {
     const p = path.join(ROOT, v.file);
     const t = fs.readFileSync(p, 'utf8').replace(/^status: done$/m, 'status: rejected');
     fs.writeFileSync(p, `${t.trimEnd()}\n\n## Review\nRejected by the Lead:\n${v.reasons.map((r) => `- ${r}`).join('\n')}\n`);
