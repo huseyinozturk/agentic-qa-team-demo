@@ -41,6 +41,14 @@ or at runtime with `POST /admin/flags` (`{"on":["BE-sync-accepts-stale-feed"]}`)
 
 An ordinary backend flag too: `backend.bugs` in a scenario, or `POST /admin/flags`.
 
+## The seeded security bug (backend)
+
+| id | What is wrong | True class |
+|---|---|---|
+| `BE-order-visible-to-others` | `GET /orders/<id>` skips the owner check, so a signed-in customer can read another customer's order instead of getting the 404 of API §6.1. | app |
+
+An ordinary backend flag too: `backend.bugs` in a scenario, or `POST /admin/flags`.
+
 **Mobile bugs come in phase 3D.** The mobile app (`mobile/`) is the clean
 baseline in phase 3C; its seeded bugs (iOS-only, Android-only and shared) will
 be added behind flags in the registry, like the web ones.

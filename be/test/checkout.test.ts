@@ -149,6 +149,25 @@ test('webhook: unknown order 404; another customer order 404 via getOrder; bad b
   } finally { db.close(); }
 });
 
+test('orders: BE-order-visible-to-others OFF answers 404 to another customer, ON returns the order; an unknown order is 404 either way', async () => {
+  const file = path.join(tmp(), 'be.sqlite');
+  const db = openDb(file);
+  const is404 = (e: Error & { status: number }) => e.status === 404;
+  try {
+    clearFlags();
+    const owner = newUser(db, 'owner@example.test');
+    const other = newUser(db, 'other@example.test');
+    addItem(db, owner, 'p-1003', 1);
+    const order = checkoutSyncPlace(db, owner);
+    const oid = Number(order.id.slice(2));
+    assert.equal((await getOrder(db, owner, oid)).id, order.id);
+    await assert.rejects(getOrder(db, other, oid), is404);
+    setFlags(['BE-order-visible-to-others']);
+    assert.equal((await getOrder(db, other, oid)).id, order.id);
+    await assert.rejects(getOrder(db, other, 99999), is404);
+  } finally { clearFlags(); db.close(); }
+});
+
 // Place an order directly (no payment call): for webhook-only tests.
 function checkoutSyncPlace(db: DatabaseSync, uid: number): { id: string } {
   const oid = createOrder(db, uid, 'pending', 1083, [{ productId: 'p-1003', qty: 1, unitPriceCents: 1000, lineCents: 1000 }]);

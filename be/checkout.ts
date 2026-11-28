@@ -57,7 +57,10 @@ function shouldApplyStatus(stored: string, reported: string): boolean {
 
 export async function getOrder(db: DatabaseSync, userId: number, orderId: number, shipCfg?: ShipConfig) {
   const row = orderRow(db, orderId);
-  if (!row || row.userId !== userId) throw new ApiError(404, 'not_found'); // unknown or not the user's
+  if (!row) throw new ApiError(404, 'not_found'); // unknown order
+  // correct: another customer's order answers 404, like an unknown one (API §6.1)
+  // SEEDED BUG BE-order-visible-to-others: when ON the owner check is skipped, so any signed-in customer can read the order
+  if (row.userId !== userId && !isOn('BE-order-visible-to-others')) throw new ApiError(404, 'not_found');
   // follow the carrier: if there is a tracking code, ask it for the current status
   const stored = db.prepare('SELECT trackingCode, status FROM shipments WHERE orderId = ?').get(orderId) as { trackingCode: string | null; status: string | null } | undefined;
   if (stored?.trackingCode && shipCfg) {

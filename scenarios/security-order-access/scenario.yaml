@@ -1,0 +1,6 @@
+name: security-order-access
+description: "One security bug is on: a signed-in customer can read another customer's order. API §6.1 says 404, so the team can find it from the sources with a two-customer check."
+clock: "2026-03-16T08:00:00Z"
+backend:
+  modes: []
+  bugs: [BE-order-visible-to-others]

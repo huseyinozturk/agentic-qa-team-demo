@@ -71,6 +71,13 @@
   caught_by_cases: []
   expected_failure_class: app
   severity: medium
+- id: BE-order-visible-to-others
+  kind: bug
+  surface: be
+  summary: "A signed-in customer can read another customer's order: the owner check on the order request is skipped."
+  caught_by_cases: []
+  expected_failure_class: app
+  severity: high
 - id: WEB-cart-badge-stale
   kind: bug
   surface: web
