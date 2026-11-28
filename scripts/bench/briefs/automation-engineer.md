@@ -29,9 +29,17 @@ Write `docs/qa-team/testid-requests.md`: a table
 with one row per id a design needs that `inputs/app-testids.txt` does not
 have, naming the case ids the missing element blocks (the flows of the screen,
 from `inputs/flows.md`, whose steps need that element). If nothing is missing,
-write the table with no rows and one line saying so. When a whole feature a
-design or a ticket asks for is missing from the app (not only its ids), say so
-under the table, naming the ticket: that is a bug for the Lead, not a request.
+write the table with no rows and one line saying so.
+
+The id list cannot tell a missing id from a missing feature: look at the page.
+For each missing id run `node runner/src/cli.ts page-text <route>` (read-only;
+the route of the screen after the `#`, for example `/product/p-1003`) and
+write one line per id under the table: `<id>: on the page (<route>: "<the
+visible text that shows the element>")` or `<id>: not on the page (<route>)`.
+An element the page shows without its id is a test-id request. Only when the
+page-text output shows the content is absent is the feature missing: say so
+under the table, naming the ticket and the route: that is a bug for the Lead,
+not a request. Without a page-text output, never call a feature missing.
 
 ## Rules
 

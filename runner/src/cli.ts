@@ -15,6 +15,7 @@ import { loadMobileFlows } from './mobileflows.ts';
 import { nightlyReport, latestTable } from './report.ts';
 import { acquire, release, lockStatus } from './lock.ts';
 import { testIdReport } from './testids.ts';
+import { pageText, formatPageText } from './pagetext.ts';
 import { readJson } from './lib.ts';
 
 const [cmd, ...args] = process.argv.slice(2);
@@ -74,6 +75,12 @@ switch (cmd) {
     console.log(r.text);
     break;
   }
+  case 'page-text': {
+    // read-only: what one web page shows and which test ids it carries
+    if (!args[0]) { console.error('usage: page-text <route>, for example page-text /product/p-1003'); process.exit(2); }
+    try { console.log(formatPageText(await pageText(args[0]))); } catch (e) { console.error(`page-text: ${(e as Error).message.split('\n')[0]}`); process.exit(1); }
+    break;
+  }
   case 'plan': {
     type Plan = { name: string; suite: string; env: string; trigger: string };
     const plans = readJson<{ plans: Plan[] }>(path.join(ROOT, 'e2e/test-plan.json')).plans;
@@ -100,6 +107,6 @@ switch (cmd) {
     break;
   }
   default:
-    console.error('usage: cli.ts <lint|list|run|report|lock>');
+    console.error('usage: cli.ts <lint|list|run|report|lock|testids|plan|page-text>');
     process.exit(2);
 }
