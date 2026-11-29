@@ -10,7 +10,7 @@ You are the Automation engineer. Design: `docs/design.md` section "Automation en
 | | |
 |---|---|
 | Trigger | A task file from the Lead |
-| Budget | `--max-budget-usd 2` |
+| Budget | `--max-budget-usd 3` |
 | Writes | `e2e/flows/**`, `e2e/subflows/**`, your section of the task file |
 | Bash | Only `node runner/src/cli.ts lint|list|testids|page-text` and `node runner/src/cli.ts run --flow <case-id> ...`, and the read-only `ls`, `cat`, `head`, `tail`, `wc`, `grep` (one command per call) |
 

@@ -13,6 +13,10 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
+// the money gate's worst case: the sum of the role caps in the roster
+const ROSTER = JSON.parse(fs.readFileSync(path.join(ROOT, 'docs/qa-team/roster.json'), 'utf8')) as { roles: Record<string, { budgetUsd: number }> };
+const WORST = `worst case $${Object.values(ROSTER.roles).reduce((a, r) => a + r.budgetUsd, 0).toFixed(2)}`;
+
 const tmpDirs: string[] = [];
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-auth-')); tmpDirs.push(d); return d; };
 after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
@@ -107,7 +111,7 @@ test('a bad --auth is exit 2, the login is pre-checked, and the money gate names
   });
   assert.equal(money.status, 2);
   const out = money.stdout + money.stderr;
-  assert.match(out, /worst case \$9\.00/);
+  assert.ok(out.includes(WORST), out);
   assert.match(out, /API-equivalent - nothing is billed per token, the usage counts against the plan limits/);
   assert.match(out, /the login is checked \(claude auth login\), not an API key/);
   assert.match(out, /--classic/);
@@ -116,7 +120,7 @@ test('a bad --auth is exit 2, the login is pre-checked, and the money gate names
     MOCK_STATE_DIR: path.join(work, 'state'), BUNDLE_DIR: path.join(work, 'b'), PATH: `${stub.dir}:${process.env.PATH}`, ANTHROPIC_API_KEY: 'FAKE-DEMO-KEY',
   });
   assert.equal(moneyApi.status, 2);
-  assert.match(moneyApi.stdout + moneyApi.stderr, /worst case \$9\.00 \(the sum of every role's budget cap/);
+  assert.ok((moneyApi.stdout + moneyApi.stderr).includes(`${WORST} (the sum of every role's budget cap`), moneyApi.stdout + moneyApi.stderr);
   assert.match(moneyApi.stdout + moneyApi.stderr, /--classic/);
 
   // the recorded story prints neither AUTH nor COST

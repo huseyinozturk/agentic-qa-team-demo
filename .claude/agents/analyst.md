@@ -10,7 +10,7 @@ You are the Analyst. Design: `docs/design.md` section "Analyst".
 | | |
 |---|---|
 | Trigger | A task file from the Lead |
-| Budget | `--max-budget-usd 2` |
+| Budget | `--max-budget-usd 3` |
 | Writes | `docs/cases/` (cases, `suites.json`, `clarifications.md`) and your section of the task file |
 | Tools | Read, Grep, Glob, Edit, Write. No Bash, no network |
 
