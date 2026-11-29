@@ -60,8 +60,21 @@ exact shape:
   such setup in a case of its own, with only the steps that need it, so the
   other checks can run when that setup is not possible. A flow's entry keeps
   its own subject (for example a declined payment); any other special setup
-  goes in a new case with the next free id. Never leave a check out because
-  its setup is hard.
+  goes in a new case with the next free id. Seeing something only another
+  service knows (for example that it got no request) counts as a special setup
+  too. Never leave a check out because its setup is hard.
+- **What the test environment can set up:** a payment that is declined, times
+  out or needs extra confirmation, or whose webhook comes about 2 seconds late
+  or twice; a carrier that rejects the address, times out, fails, loses the
+  package, reports a status backwards or never moves it, and one scan forward
+  at a time; a payment provider, a carrier or a sellers service that cannot be
+  reached; a sellers feed that is 72 hours old, fails, or holds a record with a
+  negative price, no name, EUR as its currency or a repeated SKU, and the
+  catalog sync; a new catalog price for a product. Every test starts after a
+  sync, so check a refused feed record in the sync's answer (API §7.1). When
+  one of these setups can check a rule, write a case that uses it. A variant
+  that needs more (an exact age, its own feed records) is an extra case, never
+  a replacement.
 - `type` is the test type the owner decided for the case's group in
   `docs/qa-team/lead/strategy-decision.json`: `smoke`, `regression` or `api`.
   A case that checks the API directly is `api`, also in a group with `smoke`;
