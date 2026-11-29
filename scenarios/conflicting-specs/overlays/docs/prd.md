@@ -5,12 +5,12 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 ### §1 Sign-in
 
 §1.1 A user signs in with an e-mail address and a 6-digit one-time code sent to it.
-§1.2 A one-time code is valid for 10 minutes after it is delivered. The user may request a new code at any time.
+§1.2 A one-time code is valid for 10 minutes after it is delivered. The user may request a new code at any time. An expired code is refused like a wrong one.
 §1.3 A wrong code shows an error and keeps the user on the sign-in screen.
 
 ### §2 Catalog and search
 
-§2.1 A user can browse products grouped by category.
+§2.1 A user can browse products and filter them by category.
 §2.2 Search matches product names and categories and answers within 2 seconds. A search runs within the selected category: the list shows only products of that category whose name or category matches the text.
 §2.3 A category can be filtered by price range and in-stock only.
 §2.4 The search text, the filters and the page of the list are kept when the user opens a product and comes back to the list.
@@ -24,15 +24,15 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 
 ### §4 Cart
 
-§4.1 A signed-in user can add products to the cart and change quantities.
+§4.1 A signed-in user can add products to the cart, change a quantity by adding more units of the same product, and remove a line. A signed-out user who tries to add a product is sent to sign in.
 §4.2 The cart holds at most 10 units of one product.
-§4.3 The cart shows the subtotal (the sum of the line totals), the campaign discount, the tax and the total, and they are always visible.
+§4.3 While the cart has lines, it shows the subtotal (the sum of the line totals, at the products' current prices), the campaign discount, the tax and the total, and they are always visible. An empty cart shows no amounts.
 §4.4 The tax is 8.25 percent of the subtotal after the campaign discount, rounded half up to the cent; the total is the subtotal minus the discount plus the tax.
 §4.5 The header shows a cart badge with the number of units in the cart (the sum of the line quantities); it follows every cart change.
 
 ### §5 Campaign codes
 
-§5.1 A campaign code is entered in the cart and gives a fixed percent off the cart subtotal.
+§5.1 A campaign code is entered in the cart and gives a fixed percent off the cart subtotal; the discount is rounded half up to the cent.
 §5.2 Only one campaign code can be applied to an order; applying another code replaces the first.
 §5.3 An expired campaign code is rejected with a clear message.
 

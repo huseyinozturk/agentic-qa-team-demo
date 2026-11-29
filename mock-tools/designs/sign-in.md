@@ -12,5 +12,6 @@ Owner: Design (a fake role). Fourth in the source hierarchy, after PRD, API spec
 
 ## Behaviour
 D1 The sign-in screen shows the e-mail field, the code field and the two buttons.
-D2 A wrong code shows "Invalid code" in `signin-error-text` and keeps the user on the sign-in screen.
+D2 A wrong or expired code shows "Invalid code" in `signin-error-text` and keeps the user on the sign-in screen.
 D3 A correct code signs the user in and the header shows the e-mail in `signed-in-email-text`.
+D4 Example data for tests: the test environment sends no e-mail. A code counts as delivered when it is requested, and it is always 123456.

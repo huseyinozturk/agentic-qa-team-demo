@@ -15,7 +15,7 @@ Owner: Design (Riley Chen, a fake role). Third in the source hierarchy: it must 
 
 ### §3 Cart screen
 
-§3.1 Each line shows name, unit price, quantity stepper and line total; the subtotal, discount, tax and total sit at the bottom and are always visible, with the campaign code field and its "Apply" button under them.
+§3.1 Each line shows name, unit price, quantity stepper and line total; while the cart has lines, the subtotal, discount, tax and total sit at the bottom and are always visible, with the campaign code field and its "Apply" button under them.
 §3.2 A customer can put up to 99 units of one product in the cart; the stepper stops there.
 
 ### §4 Checkout screen
@@ -24,6 +24,6 @@ Owner: Design (Riley Chen, a fake role). Third in the source hierarchy: it must 
 
 ### §5 Order view
 
-§5.1 The order view shows the payment status (pending, paid, payment_declined, payment_timeout, requires_action), the lines and the total.
+§5.1 The order view shows the payment status (pending, paid, payment_declined, payment_timeout, requires_action), the lines (product id, quantity and line amount), the total and the paid amount.
 §5.2 The order view shows "Tracking: <code> (<status>)" with the status in words (created, in transit, delivered, lost); without a shipment it shows "Tracking: not available".
 §5.3 A delivered order can be returned within 14 days of delivery; the order view links to the return flow.

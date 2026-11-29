@@ -55,7 +55,7 @@ tickets:
     updated_at: 2026-03-10T09:00:00Z
   - key: TM-103
     type: story
-    summary: Product detail shows specs, price, stock and seller
+    summary: Product detail shows name, price, stock and seller
     created_at: 2026-03-02T10:00:00Z
     initial_status: to-do
     status: ready for test
@@ -87,11 +87,11 @@ tickets:
     sprint: S12
     description: |
       A signed-in user can add products to the cart and change quantities.
-      The cart total is always visible.
+      The cart total is always visible while the cart has lines.
     acceptance_criteria:
       - "AC1: a user can add products and change quantities"
       - "AC2: the cart holds at most 10 units of one product"
-      - "AC3: the cart total is always visible"
+      - "AC3: the cart total is always visible while the cart has lines"
     comments: []
     history:
       - { at: 2026-03-04T09:00:00Z, field: status, from: to-do, to: in progress }
@@ -213,19 +213,17 @@ tickets:
     summary: "Profile: show and edit the delivery address"
     created_at: 2026-03-04T14:00:00Z
     initial_status: to-do
-    status: in progress
+    status: to-do
     priority: low
     labels: []
     assignee: jordan
-    sprint: S12
     description: |
       A signed-in user can show and edit the delivery address in the profile.
     acceptance_criteria:
       - "AC1: a signed-in user can show and edit the delivery address"
     comments: []
-    history:
-      - { at: 2026-03-05T10:00:00Z, field: status, from: to-do, to: in progress }
-    updated_at: 2026-03-05T10:00:00Z
+    history: []
+    updated_at: 2026-03-04T14:00:00Z
   - key: TM-111
     type: bug
     summary: One-time code still accepted after expiry
