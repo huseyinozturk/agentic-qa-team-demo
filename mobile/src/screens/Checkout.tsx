@@ -56,6 +56,7 @@ export default function Checkout({
           return onUnauthorized();
         }
         if (e.code === 'cart_empty') setError('Your cart is empty');
+        else if (e.code === 'insufficient_stock') setError('Not enough stock');
         else setError('Could not check out');
       } else {
         setError('Could not check out');

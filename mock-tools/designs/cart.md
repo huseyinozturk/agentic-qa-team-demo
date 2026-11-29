@@ -25,4 +25,4 @@ D4 The tax is 8.25 percent of the subtotal minus the discount, rounded half up t
 D5 An expired code shows "This campaign has expired" and an unknown code shows "Unknown campaign code" in `campaign-error-text`; the amounts stay as they were.
 D6 Applying a second code replaces the first; only the last applied code gives a discount.
 D7 The badge in `cart-badge` shows the number of units in the cart (the sum of the line quantities), e.g. "2" after adding two Desk Lamps, and follows every cart change.
-D8 Example data for tests: SAVE10 is a valid campaign code worth 10 percent off the subtotal (one Desk Lamp then gives "Discount USD 1.00", "Tax USD 0.74", "Total USD 9.74"); OLD20 (20 percent) expired on 2020-01-01.
+D8 Example data for tests: SAVE10 is a valid campaign code worth 10 percent off the subtotal (one Desk Lamp then gives "Discount USD 1.00", "Tax USD 0.74", "Total USD 9.74"); SAVE25 is another valid code, worth 25 percent (one Desk Lamp then gives "Discount USD 2.50", "Tax USD 0.62", "Total USD 8.12"); OLD20 (20 percent) expired on 2020-01-01.

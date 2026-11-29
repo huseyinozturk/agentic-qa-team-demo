@@ -78,8 +78,10 @@ The specs share the payment, sellers and shipping services with every other
 run. A spec changes a payment or shipping mode only through `withPaymentMode`
 or `withShippingMode` from `support.ts`, which restore the mode they found; the
 lint refuses a direct `setPaymentMode(...)` / `setShippingMode(...)` call and a
-wrapper around `'none'`. `withPaymentUnreachable(fn)` and
-`withShippingUnreachable(fn)` run `fn` while the backend cannot reach that
-service and then restore its address; there is no such helper for the sellers
-service. What each mode does, the example data and the other
+wrapper around `'none'`. `withSellersMode(mode, fn)` follows
+the same rules. `withPaymentUnreachable(fn)`, `withShippingUnreachable(fn)` and
+`withSellersUnreachable(fn)` run `fn` while the backend cannot reach that
+service and then restore its address. `syncCatalog()` runs the catalog sync and
+returns `{ status, body }`; `setProductPrice(id, cents)` changes one catalog
+price until the reset before the next spec. What each mode does, the example data and the other
 environment facts are in the team's `test-environment` skill.

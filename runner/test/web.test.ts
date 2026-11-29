@@ -167,6 +167,21 @@ test('lint: an /admin/ call in a spec is refused; a comment is not a call', () =
   });
 });
 
+test('lint: withSellersMode takes a valid mode, never none', () => {
+  const dir = tmp();
+  const body = (mode: string) => `import { withSellersMode } from './support.ts';\n\ntest('x', async () => {\n  await withSellersMode('${mode}', async () => {});\n});`;
+  writeSpec(dir, 'fake-001-ok.spec.ts', GOOD_HEADER, body('stale-feed'));
+  withWebDir(dir, () => assert.deepEqual(lintWeb().errors, []));
+  writeSpec(dir, 'fake-002-none.spec.ts', GOOD_HEADER.replace('fake-001', 'fake-002'), body('none'));
+  writeSpec(dir, 'fake-003-bad.spec.ts', GOOD_HEADER.replace('fake-001', 'fake-003'), body('old-feed'));
+  withWebDir(dir, () => {
+    const errors = lintWeb().errors;
+    assert.equal(errors.length, 2, errors.join('\n'));
+    assert.match(errors.join('\n'), /withSellersMode\('none'\) is refused/);
+    assert.match(errors.join('\n'), /sellers mode "old-feed" is not valid/);
+  });
+});
+
 test('lint: a direct setPaymentMode call is refused and points to withPaymentMode', () => {
   const dir = tmp();
   writeSpec(

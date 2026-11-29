@@ -2,7 +2,7 @@
 // payment webhook handler, and shipments through the shipping carrier.
 // paidCents counts ONLY webhook-confirmed money.
 import type { DatabaseSync } from 'node:sqlite';
-import { ApiError, ensureCart } from './db.ts';
+import { ApiError, ensureCart, requireProduct } from './db.ts';
 import { isOn } from './flags.ts';
 import { buildCart, type CartLine } from './cart.ts';
 
@@ -92,9 +92,13 @@ export async function getOrder(db: DatabaseSync, userId: number, orderId: number
 // The order row is created BEFORE the payment call, so a webhook that arrives
 // early (while the provider is answering) is handled correctly.
 export async function checkout(db: DatabaseSync, userId: number, paymentMethod: unknown, cfg: PaymentConfig & ShipConfig) {
-  if (typeof paymentMethod !== 'string' || !paymentMethod) throw new ApiError(400, 'bad_request');
+  if (paymentMethod !== 'card') throw new ApiError(400, 'bad_request'); // card is the only method
   const cart = buildCart(db, userId);
   if (cart.lines.length === 0) throw new ApiError(400, 'cart_empty');
+  // the stock can have dropped since the product was added: refuse before any
+  // payment. BE-oversell-race skips this check too (see be/cart.ts).
+  if (!isOn('BE-oversell-race') && cart.lines.some((l) => l.qty > requireProduct(db, l.productId).stock))
+    throw new ApiError(409, 'insufficient_stock');
   const orderId = createOrder(db, userId, 'pending', cart.totalCents, cart.lines);
 
   let status: string;

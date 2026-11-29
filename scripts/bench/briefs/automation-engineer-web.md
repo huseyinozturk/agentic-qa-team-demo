@@ -67,10 +67,12 @@ the table, one `page-text` line per id (`node runner/src/cli.ts page-text
 screen, run it again with the right option): `<id>: on the page (...)` or `<id>: not on the page (<route>)`; keep
 a line that is already there. The Lead decides between a test-id request and
 a bug) or `not automated` (a step needs something a spec may not do or has no
-helper for, for example an `/admin/` call, a sellers mode or a long wait: write
+helper for, for example an `/admin/` call with no helper, its own feed records
+or a long wait: write
 no spec, name the step and what it needs; never drop the step to make the rest
 pass).
-Evidence is the runner's result line.
+Evidence is the runner's result line with the full batch id. Write each spec as
+a path: `e2e/web/<file>`.
 
 ## Rules
 

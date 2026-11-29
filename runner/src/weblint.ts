@@ -32,6 +32,18 @@ export const SHIPPING_MODES = [
   'outage',
 ] as const;
 
+// The sellers service's modes, mirrored from integrations/sellers/server.ts and
+// e2e/web/support.ts, like the two lists above.
+export const SELLERS_MODES = [
+  'none',
+  'stale-feed',
+  'malformed-record',
+  'wrong-currency',
+  'duplicate-sku',
+  'injected-description',
+  'outage',
+] as const;
+
 // The data-testids the web app really has: static ones and dynamic template prefixes.
 // In a workspace there is no web source: the app facts carry the ids instead.
 export function webTestIds(): { static: string[]; dynamic: string[] } {
@@ -112,6 +124,13 @@ export function lintWeb(): { errors: string[]; specs: number; ids: number } {
     for (const m of body.matchAll(/\b(?:withShippingMode|setShippingMode)\s*\(\s*(['"])([^'"]*)\1/g)) {
       if (!(SHIPPING_MODES as readonly string[]).includes(m[2]))
         at(`shipping mode "${m[2]}" is not valid (valid modes: ${SHIPPING_MODES.join(', ')})`);
+    }
+
+    if (/\bwithSellersMode\s*\(\s*(['"`])none\1/.test(body))
+      at("withSellersMode('none') is refused: a spec must not neutralise the sellers mode in effect; run under it and report the failure");
+    for (const m of body.matchAll(/\bwithSellersMode\s*\(\s*(['"])([^'"]*)\1/g)) {
+      if (!(SELLERS_MODES as readonly string[]).includes(m[2]))
+        at(`sellers mode "${m[2]}" is not valid (valid modes: ${SELLERS_MODES.join(', ')})`);
     }
 
     for (const m of body.matchAll(/getByTestId\((['"`])([^'"`]+)\1\)/g)) {

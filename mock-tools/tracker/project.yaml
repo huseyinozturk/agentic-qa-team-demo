@@ -177,14 +177,14 @@ tickets:
     sprint: S13
     description: |
       An order shows its payment status (pending, paid, payment_declined,
-      payment_timeout, requires_action). A paid order shows its tracking code and
+      payment_timeout, requires_action). An order paid at the checkout shows its tracking code and
       its current tracking status (created, in transit, delivered, lost). When
       no shipment could be created the order page says the tracking is not
       available; when the carrier cannot be reached later it keeps the last
       known tracking status.
     acceptance_criteria:
       - "AC1: an order shows its payment status: pending, paid, payment_declined, payment_timeout, requires_action"
-      - "AC2: a paid order shows its tracking code and its current tracking status: created, in transit, delivered, lost"
+      - "AC2: an order paid at the checkout shows its tracking code and its current tracking status: created, in transit, delivered, lost"
       - "AC3: when no shipment could be created the order page says the tracking is not available; when the carrier cannot be reached later it keeps the last known tracking status"
     comments: []
     history: []

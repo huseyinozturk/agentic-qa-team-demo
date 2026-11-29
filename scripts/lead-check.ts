@@ -171,7 +171,9 @@ const STEPS: Record<string, Step> = {
         if (bare(r[2]).toLowerCase() === 'not automated' && !bare(r[3])) reasons.push(`${id}: not automated, but the row does not say what it needs`);
         if (bare(r[2]).toLowerCase() !== 'verified') continue;
         const spec = bare(r[1]);
-        if (!spec || !exists(spec)) reasons.push(`${id}: verified, but its spec does not exist: ${spec || '(none)'}`);
+        // a bare file name means the spec folder
+        const found = spec && (exists(spec) || (!spec.includes('/') && exists(`e2e/web/${spec}`)));
+        if (!found) reasons.push(`${id}: verified, but its spec does not exist: ${spec || '(none)'}`);
         const passed = runs.filter((x) => x.caseId === id && x.ok && x.mode === 'live');
         // a row may also name earlier failed tries: one cited run or batch must be a live pass
         const cited = [...r.slice(3).join('|').matchAll(/\d{8}T\d{6}Z_[A-Za-z0-9_-]+/g)].map((m) => m[0]);

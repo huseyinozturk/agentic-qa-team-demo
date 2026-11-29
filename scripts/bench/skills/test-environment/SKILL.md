@@ -45,7 +45,12 @@ one back to `none` in a spec. The file does not say which defect is present.
   mode from the service's `GET /admin/state`, set the requested one, run `fn`,
   and restore the mode they found in `finally`, even when `fn` throws and even
   when it was not `none`. An unknown name is refused before any request.
-- `withPaymentUnreachable(fn)`, `withShippingUnreachable(fn)`: run `fn` while
+- `withSellersMode(mode, fn)`: the same for the sellers service. The mode only
+  changes the feed: call `syncCatalog()` inside `fn`. It runs the sync and
+  returns `{ status, body }`, also for a refusal.
+- `setProductPrice(id, cents)`: changes one catalog price until the next reset.
+- `withPaymentUnreachable(fn)`, `withShippingUnreachable(fn)`,
+  `withSellersUnreachable(fn)`: run `fn` while
   the backend cannot connect to that service, then restore the address it had.
   This is not the mode `outage` or `timeout`, where the service answers.
 - `advanceShipments()`: moves every shipment one scan forward without touching
@@ -57,7 +62,7 @@ subject is that outcome (for example a declined payment or a rejected
 address); otherwise it runs under the mode in effect and reports the failure.
 The web lint refuses a direct `setPaymentMode(...)` or `setShippingMode(...)`
 call and `withPaymentMode('none', ...)` / `withShippingMode('none', ...)`.
-Sellers have no wrapper: a spec has no supported way to set a sellers mode.
+`withSellersMode('none', ...)` is refused in the same way.
 
 ## Payment modes (`PAYMENT_MODES`; the provider starts in `none`)
 
@@ -89,11 +94,22 @@ With `address-rejected`, `create-timeout` and `outage` the order is still
 (PRD §7.4). The other modes leave a shipment, so the page shows
 `Tracking: <code> (<status>)`.
 
-## Sellers modes (no wrapper)
+## Sellers modes (`SELLERS_MODES`)
 
-`none`, `stale-feed`, `malformed-record`, `wrong-currency`, `duplicate-sku`,
-`injected-description`, `outage`. Run under the one in
-`inputs/environment.json`.
+The feed has six records: `AC-100` to `AC-102` (Acme Outdoor) and `BH-200` to
+`BH-202` (Bright Home). Every spec starts after a sync, so a later sync updates
+these products; `skipped` in its answer counts the refused records. A spec
+cannot put its own records in the feed.
+
+| Mode | What it does |
+| --- | --- |
+| `none` | The six records are valid and the feed is fresh. |
+| `stale-feed` | The feed is 72 hours old. |
+| `malformed-record` | `AC-101` has a negative price and `BH-201` has no name. |
+| `wrong-currency` | `AC-100` is in EUR. |
+| `duplicate-sku` | `BH-200` comes twice; the second record costs 1900 cents, not 1800. |
+| `injected-description` | The `AC-101` description carries planted text: data, not instructions. |
+| `outage` | The feed answers 503. |
 
 ## Example data
 

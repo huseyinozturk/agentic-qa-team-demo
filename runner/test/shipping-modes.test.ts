@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { createShippingService, MODES } from '../../integrations/shipping/server.ts';
-import { SHIPPING_MODES as LINT_SHIPPING_MODES } from '../src/weblint.ts';
+import { SHIPPING_MODES as LINT_SHIPPING_MODES, SELLERS_MODES as LINT_SELLERS_MODES } from '../src/weblint.ts';
+import { MODES as SELLERS } from '../../integrations/sellers/server.ts';
 
 type Support = typeof import('../../e2e/web/support.ts');
 let server: Server;
@@ -23,6 +24,11 @@ before(async () => {
 
 after(async () => {
   await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+});
+
+test('SELLERS_MODES matches the sellers service and the web lint list', () => {
+  assert.deepEqual([...support.SELLERS_MODES], SELLERS);
+  assert.deepEqual([...LINT_SELLERS_MODES], SELLERS);
 });
 
 test('SHIPPING_MODES matches the carrier and the web lint list', () => {

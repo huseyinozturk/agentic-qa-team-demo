@@ -26,16 +26,16 @@ Owner: Backend team (Sam Rivera, a fake role). Second in the source hierarchy: i
 
 ### §5 Checkout
 
-§5.1 `POST /checkout` takes `{ paymentMethod }` and answers 200 `{ order }`; an empty cart returns HTTP 400 with `cart_empty`, and a missing `paymentMethod` returns HTTP 400 with `bad_request`.
-§5.2 An approved payment sets the order to `paid`, lowers the stock by each line quantity, empties the cart and removes its campaign code. Declined, unreachable and extra-confirmation cases leave the stock and the cart alone (order statuses `payment_declined`, `payment_timeout`, `requires_action`). The backend waits 3 seconds for the payment provider by default; no answer in that time, or no connection, gives `payment_timeout`.
+§5.1 `POST /checkout` takes `{ paymentMethod }` (the only value is `card`) and answers 200 `{ order }`; an empty cart returns HTTP 400 with `cart_empty`, and a missing or other `paymentMethod` returns HTTP 400 with `bad_request`. When the stock no longer covers a line, it returns HTTP 409 with `insufficient_stock` before any payment: no order is created and the cart is kept.
+§5.2 An order is `pending` only while its payment request is running. An approved payment sets the order to `paid`, lowers the stock by each line quantity, empties the cart and removes its campaign code. Declined, unreachable and extra-confirmation cases leave the stock and the cart alone (order statuses `payment_declined`, `payment_timeout`, `requires_action`). The backend waits 3 seconds for the payment provider by default; no answer in that time, or no connection, gives `payment_timeout`.
 §5.3 The order object is `{ id, status, totalCents, paidCents, lines }` and `id` has the form `o-<number>`; a line has the same fields as a cart line (§3.1). §8.1 adds the shipment fields.
 §5.4 Only for setting up a test environment, not a product feature: `POST /admin/config` sets the URLs of the payment provider, the sellers feed and the shipping carrier, and the payment and shipping client timeouts, at runtime; `GET /admin/config` returns them.
 
 ### §6 Orders and payment webhooks
 
 §6.1 `GET /orders/<id>` returns the order; an unknown id or another customer's order returns HTTP 404 with `not_found`.
-§6.2 `POST /webhooks/payment` takes `{ eventId, orderId, amountCents }`: the first time an event id is seen it adds `amountCents` to the order's `paidCents` and sets the order `paid`; a repeated event id is ignored (still 200). An unknown order returns HTTP 404 with `not_found`, and a missing or invalid field returns HTTP 400 with `bad_request`.
-§6.3 `paidCents` counts only money confirmed by payment webhooks; the checkout answer itself never adds to it.
+§6.2 `POST /webhooks/payment` takes `{ eventId, orderId, amountCents }`: the first time an event id is seen it adds `amountCents` to the order's `paidCents` and sets the order `paid`; a repeated event id is ignored (still 200). It changes only `paidCents` and the status, never the stock, the cart or the shipment. An unknown order returns HTTP 404 with `not_found`, and a missing or invalid field returns HTTP 400 with `bad_request`.
+§6.3 `paidCents` counts only money confirmed by payment webhooks; the checkout answer itself never adds to it. A webhook that arrives before the checkout answers is already counted in that answer, so its `paidCents` is 0 only when the webhook comes later.
 
 ### §7 Seller feeds and the catalog sync
 

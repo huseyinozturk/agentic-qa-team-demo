@@ -115,6 +115,9 @@ test('API §3 and §4: the cart and the campaign codes', async () => {
   const code = (c: string) => call('POST', '/cart/campaign', { code: c }, t);
   const saved = (await code('SAVE10')).body.cart;
   assert.deepEqual([saved.campaign, saved.discountCents, saved.taxCents, saved.totalCents], ['SAVE10', 100, 74, 974], '§4.1, DESIGN cart D8');
+  const better = (await code('SAVE25')).body.cart;
+  assert.deepEqual([better.campaign, better.discountCents, better.taxCents, better.totalCents], ['SAVE25', 250, 62, 812], '§4.1 replaced, DESIGN cart D8');
+  assert.deepEqual((await code('SAVE10')).body.cart, saved);
   assert.equal(refused(await code('NOPE')), '404 campaign_unknown', '§4.2');
   assert.equal(refused(await code('OLD20')), '400 campaign_expired', '§4.2');
   assert.deepEqual((await call('GET', '/cart', undefined, t)).body.cart, saved, '§4.2 a refused code changes nothing');
@@ -131,7 +134,7 @@ test('API §5, §6 and §8: checkout, the order, the webhook and the shipment', 
   const add = () => call('POST', '/cart/items', { productId: 'p-1003', qty: 1 }, t);
   assert.equal(refused(await pay()), '400 cart_empty', '§5.1');
   await add();
-  assert.equal(refused(await pay({})), '400 bad_request', '§5.1');
+  for (const b of [{}, { paymentMethod: 'cash' }]) assert.equal(refused(await pay(b)), '400 bad_request', '§5.1');
   await call('POST', '/cart/campaign', { code: 'SAVE10' }, t);
   const paid = (await pay()).body.order;
   assert.deepEqual(Object.keys(paid).sort(), ['id', 'lines', 'paidCents', 'shipment', 'shipmentError', 'status', 'totalCents'], '§5.3, §8.1');
@@ -144,6 +147,15 @@ test('API §5, §6 and §8: checkout, the order, the webhook and the shipment', 
   assert.equal((await order(paid.id)).shipment.status, 'in_transit', '§8.1, §8.2');
   assert.equal(refused(await call('GET', '/orders/o-999999', undefined, t)), '404 not_found', '§6.1');
   assert.equal(refused(await call('GET', `/orders/${paid.id}`, undefined, await customer())), '404 not_found', '§6.1');
+
+  // the stock runs out between the cart and the checkout (Trail Backpack: 5)
+  const other = await customer();
+  for (const who of [t, other]) assert.equal((await call('POST', '/cart/items', { productId: 'p-1001', qty: 5 }, who)).status, 200);
+  assert.equal((await call('POST', '/checkout', { paymentMethod: 'card' }, other)).body.order.status, 'paid');
+  assert.equal(refused(await pay()), '409 insufficient_stock', '§5.1');
+  assert.equal((await call('GET', '/cart', undefined, t)).body.cart.lines[0].qty, 5, '§5.1 the cart is kept');
+  assert.equal((await call('GET', '/products/p-1001')).body.stock, 0, '§5.1 the stock never goes below 0');
+  await call('DELETE', '/cart/items/p-1001', undefined, t);
 
   // a declined order that a webhook pays later gets no shipment
   await call('POST', `${payment}/admin/mode`, { mode: 'decline' });

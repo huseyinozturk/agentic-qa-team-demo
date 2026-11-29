@@ -9,7 +9,7 @@ Owner: Design (a fake role). Fourth in the source hierarchy, after PRD, API spec
 - `product-seller-text`: "Sold by <seller>"
 - `quantity-input`: the quantity to add
 - `add-to-cart-button`: adds the quantity to the cart
-- `add-to-cart-error-text`: the error line under the form
+- `add-to-cart-error-text`: the error line under the form, empty while there is no error
 - `back-to-list-link`: back to the catalog
 
 ## Behaviour

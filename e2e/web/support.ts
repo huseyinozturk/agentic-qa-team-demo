@@ -176,12 +176,54 @@ export async function withShippingMode<T>(mode: string, fn: () => Promise<T>): P
   }
 }
 
+// Sellers modes understood by the sellers service. This list mirrors MODES in
+// integrations/sellers/server.ts; a node test keeps the two equal.
+export const SELLERS_MODES = [
+  'none',
+  'stale-feed',
+  'malformed-record',
+  'wrong-currency',
+  'duplicate-sku',
+  'injected-description',
+  'outage',
+] as const;
+
+// Run fn with the chosen sellers mode, then restore the mode that was there
+// before, even when fn throws. The mode changes the feed; syncCatalog() reads it.
+export async function withSellersMode<T>(mode: string, fn: () => Promise<T>): Promise<T> {
+  if (!(SELLERS_MODES as readonly string[]).includes(mode))
+    throw new Error(`withSellersMode() refuses the unknown sellers mode "${mode}"; valid modes: ${SELLERS_MODES.join(', ')}`);
+  const set = async (value: string) => {
+    const res = await fetch(`${SELLERS_URL}/admin/mode`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: value }) });
+    if (!res.ok) throw new Error(`setting the sellers mode ${value} failed: HTTP ${res.status}`);
+  };
+  const state = await fetch(`${SELLERS_URL}/admin/state`);
+  const previous = ((await state.json()) as { mode?: unknown }).mode;
+  if (typeof previous !== 'string') throw new Error('withSellersMode() found no "mode" in /admin/state');
+  await set(mode);
+  try {
+    return await fn();
+  } finally {
+    await set(previous);
+  }
+}
+
+// Run the catalog sync (API section 7) and return its answer, a refusal too.
+export const syncCatalog = (): Promise<{ status: number; body: any }> => apiCall('POST', '/admin/sync');
+
+// Change the catalog price of one product, as the shop would. The reset before
+// the next spec puts the example price back.
+export async function setProductPrice(productId: string, priceCents: number): Promise<void> {
+  const res = await apiCall('POST', '/admin/price', { body: { productId, priceCents } });
+  if (res.status !== 200) throw new Error(`setProductPrice(${productId}) failed: HTTP ${res.status}`);
+}
+
 // Run fn while the backend cannot reach one service, then restore the address
 // it had before, even when fn throws. The service itself keeps running, and its
 // mode is not touched. This is not the mode "outage", where the service answers
 // with an error. The runner also restores the address after every spec, for a
 // spec that is stopped halfway.
-async function withUnreachable<T>(setting: 'paymentUrl' | 'shippingUrl', fn: () => Promise<T>): Promise<T> {
+async function withUnreachable<T>(setting: 'paymentUrl' | 'shippingUrl' | 'sellersUrl', fn: () => Promise<T>): Promise<T> {
   const url = `${API_URL}/admin/config`;
   const set = async (value: string) => {
     const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ [setting]: value }) });
@@ -200,6 +242,7 @@ async function withUnreachable<T>(setting: 'paymentUrl' | 'shippingUrl', fn: () 
 }
 export const withPaymentUnreachable = <T>(fn: () => Promise<T>): Promise<T> => withUnreachable('paymentUrl', fn);
 export const withShippingUnreachable = <T>(fn: () => Promise<T>): Promise<T> => withUnreachable('shippingUrl', fn);
+export const withSellersUnreachable = <T>(fn: () => Promise<T>): Promise<T> => withUnreachable('sellersUrl', fn);
 
 // Move every shipment one scan forward on the carrier (nothing moves by itself).
 export async function advanceShipments(): Promise<void> {

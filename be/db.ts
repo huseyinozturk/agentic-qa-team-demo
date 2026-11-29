@@ -93,6 +93,7 @@ const PRODUCTS: [string, string, string, number, number, string][] = [
 
 const CAMPAIGNS: [string, number, string][] = [
   ['SAVE10', 10, '2099-12-31'], // valid
+  ['SAVE25', 25, '2099-12-31'], // valid
   ['OLD20', 20, '2020-01-01'], // expired by design
 ];
 

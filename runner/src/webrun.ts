@@ -148,17 +148,48 @@ async function resetBackendForSpec(base: string): Promise<string | null> {
 // The backend's service addresses. A spec may make one unreachable
 // (withPaymentUnreachable); a spec stopped halfway never restores it, so the
 // runner puts back what it read before the spec.
-type ServiceUrls = { paymentUrl: string; shippingUrl: string };
+type ServiceUrls = { paymentUrl: string; shippingUrl: string; sellersUrl: string };
 async function readServiceUrls(base: string): Promise<ServiceUrls | null> {
   try {
     const res = await fetch(`${base}/admin/config`, { signal: AbortSignal.timeout(1500) });
     if (!res.ok) return null;
-    const { paymentUrl, shippingUrl } = (await res.json()) as { paymentUrl?: unknown; shippingUrl?: unknown };
-    return typeof paymentUrl === 'string' && typeof shippingUrl === 'string' ? { paymentUrl, shippingUrl } : null;
+    const { paymentUrl, shippingUrl, sellersUrl } = (await res.json()) as Record<string, unknown>;
+    return typeof paymentUrl === 'string' && typeof shippingUrl === 'string' && typeof sellersUrl === 'string' ? { paymentUrl, shippingUrl, sellersUrl } : null;
   } catch {
     return null;
   }
 }
+// Order ids start again after every backend reset, so the carrier must forget its
+// shipments too: it answers for a known order id with the old shipment, which an
+// earlier spec may have delivered. Its mode is kept.
+async function clearShipments(base: string): Promise<void> {
+  try {
+    await fetch(`${base}/admin/clear`, { method: 'POST', signal: AbortSignal.timeout(1500) });
+  } catch {
+    /* a silent carrier is an environment fact: the spec reports it */
+  }
+}
+
+// A spec stopped halfway leaves its mode behind: put back what was there before.
+async function restoreModes(before: IntegrationModes): Promise<void> {
+  const urls = integrationUrls();
+  const now = await readIntegrationModes(urls);
+  for (const name of ['payment', 'sellers', 'shipping'] as const) {
+    if (before[name] === 'unknown' || now[name] === 'unknown' || now[name] === before[name]) continue;
+    try {
+      const res = await fetch(`${urls[name]}/admin/mode`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: before[name] }),
+        signal: AbortSignal.timeout(1500),
+      });
+      if (!res.ok) console.error(`warning: the ${name} mode was not restored (HTTP ${res.status})`);
+    } catch (e) {
+      console.error(`warning: the ${name} mode was not restored (${(e as Error).message})`);
+    }
+  }
+}
+
 async function restoreServiceUrls(base: string, urls: ServiceUrls): Promise<void> {
   try {
     const res = await fetch(`${base}/admin/config`, {
@@ -288,7 +319,9 @@ async function runSpecLive(
   const t0 = Date.now();
   const unavailable = await resetBackendForSpec(`http://127.0.0.1:${be}`);
   if (unavailable) return { ok: false, error: unavailable, durationMs: Date.now() - t0, errorContext: null };
+  await clearShipments(integrationUrls().shipping);
   const serviceUrls = await readServiceUrls(`http://127.0.0.1:${be}`);
+  const modes = await readIntegrationModes();
   const outFile = path.join(os.tmpdir(), `pw-${f.caseId}-${Date.now()}.json`);
   const res = spawnSync(
     'npx',
@@ -297,6 +330,7 @@ async function runSpecLive(
   );
   const durationMs = Date.now() - t0;
   if (serviceUrls) await restoreServiceUrls(`http://127.0.0.1:${be}`, serviceUrls);
+  await restoreModes(modes);
 
   // A fresh page snapshot from this spec; older ones belong to earlier cases.
   const errorContext = () => findErrorContext(playwrightOutputDir(), t0);

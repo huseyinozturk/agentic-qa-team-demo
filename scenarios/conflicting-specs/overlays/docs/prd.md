@@ -26,7 +26,7 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 
 §4.1 A signed-in user can add products to the cart, change a quantity by adding more units of the same product, and remove a line. A signed-out user who tries to add a product is sent to sign in.
 §4.2 The cart holds at most 10 units of one product.
-§4.3 While the cart has lines, it shows the subtotal (the sum of the line totals, at the products' current prices), the campaign discount, the tax and the total, and they are always visible. An empty cart shows no amounts.
+§4.3 While the cart has lines, it shows the subtotal (the sum of the line totals, at the products' current prices), the campaign discount, the tax and the total, and they are always visible: no panel hides them, and they scroll with the page. An empty cart shows no amounts.
 §4.4 The tax is 8.25 percent of the subtotal after the campaign discount, rounded half up to the cent; the total is the subtotal minus the discount plus the tax.
 §4.5 The header shows a cart badge with the number of units in the cart (the sum of the line quantities); it follows every cart change.
 
@@ -38,7 +38,7 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 
 ### §6 Checkout and payment
 
-§6.1 Checkout takes a card payment method and creates the order from the cart's lines and total.
+§6.1 Checkout takes a card payment method and creates the order from the cart's lines and total. The stock is checked again before the payment: when it no longer covers a line, nothing is charged, no order is created and the cart is kept.
 §6.2 An approved payment pays the order, lowers the stock by the bought quantities and empties the cart.
 §6.3 A declined payment leaves the order unpaid (status payment_declined) and the cart is kept.
 §6.4 When the payment provider cannot be reached in time, the order stays unpaid (status payment_timeout) and the cart is kept.
@@ -48,7 +48,7 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 
 ### §7 Orders
 
-§7.1 An order shows its payment status: pending, paid, payment_declined, payment_timeout, requires_action.
-§7.2 The paid amount on an order counts only money confirmed by a payment webhook; a repeated confirmation is ignored.
-§7.3 A paid order gets a shipment with a tracking code from the carrier; the order page shows the tracking code and its current status: created, in transit, delivered, lost.
+§7.1 An order shows its payment status: pending, paid, payment_declined, payment_timeout, requires_action. It is pending only while its payment request is running, so a finished checkout never leaves it pending.
+§7.2 The paid amount on an order counts only money confirmed by a payment webhook; a repeated confirmation is ignored. A confirmation can arrive before or after the checkout answers.
+§7.3 An order paid at the checkout gets a shipment with a tracking code from the carrier; the order page shows the tracking code and its current status: created, in transit, delivered, lost. An order that only a later payment confirmation sets to paid gets no shipment.
 §7.4 A problem with the carrier never stops an order from being paid. When no shipment could be created, the order page says the tracking is not available; when the carrier cannot be reached later, the page keeps showing the last known tracking status.

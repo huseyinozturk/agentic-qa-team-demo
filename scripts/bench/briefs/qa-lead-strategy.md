@@ -31,6 +31,10 @@ Use **only these three test types**:
 - `api` - a rule the backend enforces and the API specification states
   (status codes, limits, webhooks, amounts).
 
+Two rules of the owner: smoke is part of regression, so a group with `smoke`
+also lists `regression`; and a group whose inputs include an API section also
+lists `api`.
+
 Group inputs that belong together. Give every group a reason (the `why`).
 
 Which tickets are in scope: tickets of the active sprint and tickets in
@@ -50,7 +54,7 @@ Result, Evidence and Open questions sections at the end of this task file too):
           "id": "sign-in",
           "title": "Sign in with the one-time code",
           "inputs": ["PRD §1.1", "API §1.1"],
-          "test_types": ["smoke", "api"],
+          "test_types": ["smoke", "regression", "api"],
           "why": "the entry path to everything else; the API states the codes and the limits"
         }
       ],

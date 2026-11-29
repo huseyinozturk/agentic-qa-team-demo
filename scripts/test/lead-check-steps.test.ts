@@ -135,6 +135,9 @@ test('lead-check: a verified spec exists and has a passing live run; the row may
   assert.match(verdict(w, 'automation-engineer-web').text, /no passing live run/, 'a failed or a recorded run does not count');
   put(w, 'results/runs.jsonl', run('cart-001', true, 'adhoc', batch));
   assert.equal(verdict(w, 'automation-engineer-web').word, 'ACCEPT', 'a batch id');
+  const reportFile = `docs/qa-team/automation/${DATE}-web.md`;
+  put(w, reportFile, fs.readFileSync(path.join(w, reportFile), 'utf8').replace('`e2e/web/cart-001', '`cart-001'));
+  assert.equal(verdict(w, 'automation-engineer-web').word, 'ACCEPT', 'a bare file name is looked up in e2e/web');
   row(`PASS (runId ${batch.slice(0, 16)}_cart-001_web-chromium ok)`);
   assert.equal(verdict(w, 'automation-engineer-web').word, 'ACCEPT', 'a run id');
   row('PASS (batch 20250101T000000Z_adhoc_web-chromium)');

@@ -80,6 +80,13 @@ export function createShippingService(cfg: ShipConfig): http.Server {
         mode = b.mode;
         return send(res, 200, { mode });
       }
+      // forget the shipments, keep the mode: after a backend reset the order ids
+      // start again, and an old shipment must not answer for a new order
+      if (method === 'POST' && p === '/admin/clear') {
+        byOrder.clear();
+        byCode.clear();
+        return send(res, 200, { mode });
+      }
       if (method === 'POST' && p === '/admin/reset') {
         mode = 'none';
         byOrder.clear();
