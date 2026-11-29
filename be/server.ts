@@ -134,6 +134,7 @@ const server = http.createServer(async (req, res) => {
       const off = Array.isArray(b.off) ? (b.off as string[]) : [];
       return send(res, 200, { flags: setFlags(on, off) });
     }
+    if (method === 'GET' && p === '/admin/config') return send(res, 200, { ...cfg });
     if (method === 'POST' && p === '/admin/config') {
       const b = await readBody(req);
       if (b.paymentUrl !== undefined) {

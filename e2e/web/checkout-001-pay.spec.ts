@@ -17,6 +17,7 @@ test('pay for one Desk Lamp', async ({ page }) => {
   await page.getByTestId('pay-button').click();
   await expect(page).toHaveURL(/#\/order\//);
   await expect(page.getByTestId('order-status-text')).toHaveText('Status: paid');
+  await expect(page.getByTestId('order-line-p-1003')).toHaveText('p-1003 x 1: USD 10.00');
   await expect(page.getByTestId('order-total-text')).toHaveText('Total USD 10.83');
   // paidCents is filled by the payment webhook; the Order page polls for it
   await expect(page.getByTestId('order-paid-text')).toHaveText('Paid USD 10.83');

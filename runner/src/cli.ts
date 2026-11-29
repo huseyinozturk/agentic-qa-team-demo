@@ -15,7 +15,7 @@ import { loadMobileFlows } from './mobileflows.ts';
 import { nightlyReport, latestTable } from './report.ts';
 import { acquire, release, lockStatus } from './lock.ts';
 import { testIdReport } from './testids.ts';
-import { pageText, formatPageText } from './pagetext.ts';
+import { pageText, formatPageText, parseArgs } from './pagetext.ts';
 import { readJson } from './lib.ts';
 
 const [cmd, ...args] = process.argv.slice(2);
@@ -83,9 +83,10 @@ switch (cmd) {
     break;
   }
   case 'page-text': {
-    // read-only: what one web page shows and which test ids it carries
-    if (!args[0]) { console.error('usage: page-text <route>, for example page-text /product/p-1003'); process.exit(2); }
-    try { console.log(formatPageText(await pageText(args[0]))); } catch (e) { console.error(`page-text: ${(e as Error).message.split('\n')[0]}`); process.exit(1); }
+    // what one web page shows and which test ids it carries
+    const req = parseArgs(args);
+    if (!req) { console.error('usage: page-text <route> [--signed-in] | page-text --order, for example page-text /product/p-1003'); process.exit(2); }
+    try { console.log(formatPageText(await pageText(req))); } catch (e) { console.error(`page-text: ${(e as Error).message.split('\n')[0]}`); process.exit(1); }
     break;
   }
   case 'plan': {

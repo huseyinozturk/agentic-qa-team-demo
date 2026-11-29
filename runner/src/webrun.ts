@@ -145,6 +145,34 @@ async function resetBackendForSpec(base: string): Promise<string | null> {
   return null;
 }
 
+// The backend's service addresses. A spec may make one unreachable
+// (withPaymentUnreachable); a spec stopped halfway never restores it, so the
+// runner puts back what it read before the spec.
+type ServiceUrls = { paymentUrl: string; shippingUrl: string };
+async function readServiceUrls(base: string): Promise<ServiceUrls | null> {
+  try {
+    const res = await fetch(`${base}/admin/config`, { signal: AbortSignal.timeout(1500) });
+    if (!res.ok) return null;
+    const { paymentUrl, shippingUrl } = (await res.json()) as { paymentUrl?: unknown; shippingUrl?: unknown };
+    return typeof paymentUrl === 'string' && typeof shippingUrl === 'string' ? { paymentUrl, shippingUrl } : null;
+  } catch {
+    return null;
+  }
+}
+async function restoreServiceUrls(base: string, urls: ServiceUrls): Promise<void> {
+  try {
+    const res = await fetch(`${base}/admin/config`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(urls),
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) console.error(`warning: the service addresses were not restored (HTTP ${res.status})`);
+  } catch (e) {
+    console.error(`warning: the service addresses were not restored (${(e as Error).message})`);
+  }
+}
+
 export async function runWeb(args: string[]): Promise<number> {
   const suite = arg(args, 'suite');
   const flowName = arg(args, 'flow');
@@ -260,6 +288,7 @@ async function runSpecLive(
   const t0 = Date.now();
   const unavailable = await resetBackendForSpec(`http://127.0.0.1:${be}`);
   if (unavailable) return { ok: false, error: unavailable, durationMs: Date.now() - t0, errorContext: null };
+  const serviceUrls = await readServiceUrls(`http://127.0.0.1:${be}`);
   const outFile = path.join(os.tmpdir(), `pw-${f.caseId}-${Date.now()}.json`);
   const res = spawnSync(
     'npx',
@@ -267,6 +296,7 @@ async function runSpecLive(
     { cwd: ROOT, encoding: 'utf8', timeout: 180_000, env: { ...process.env, WEB_URL: `http://127.0.0.1:${web}`, API_URL: `http://127.0.0.1:${be}`, PAYMENT_URL: `http://127.0.0.1:${payment}`, SELLERS_URL: `http://127.0.0.1:${sellers}`, SHIPPING_URL: `http://127.0.0.1:${shipping}`, PLAYWRIGHT_JSON_OUTPUT_NAME: outFile } },
   );
   const durationMs = Date.now() - t0;
+  if (serviceUrls) await restoreServiceUrls(`http://127.0.0.1:${be}`, serviceUrls);
 
   // A fresh page snapshot from this spec; older ones belong to earlier cases.
   const errorContext = () => findErrorContext(playwrightOutputDir(), t0);

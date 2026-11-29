@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { inputsFingerprint } from '../inputs-fingerprint.ts';
+import { caseCoverage, coverageLine } from '../../runner/src/coverage.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DATE = '2026-03-16';
@@ -157,6 +158,25 @@ test('lead-check: the runner counts are recounted in both wordings, and every fa
   assert.match(verdict(w, 'runner-live').text, /report says 2 passed, 0 failed; results\/runs\.jsonl says 1 passed, 1 failed/);
   report('all good');
   assert.match(verdict(w, 'runner-live').text, /no counts found/);
+});
+
+test('the ready cases the last live regression batch did not run are counted and named', () => {
+  const w = workspace();
+  const leadCheck = () => spawnSync('node', ['scripts/lead-check.ts'], { cwd: w, encoding: 'utf8', timeout: 120_000, env: { ...process.env, TEAM_CONFIG: '' } }).stdout;
+  assert.equal(caseCoverage(w), null, 'no cases yet');
+  assert.doesNotMatch(leadCheck(), /ready cases run/);
+  put(w, 'docs/cases/cart.md', [['cart-001', 'ready'], ['cart-002', 'ready'], ['cart-003', 'blocked'], ['cart-004', 'ready']]
+    .map(([id, st]) => `## ${id}: A case\ntype: api | suite: regression | tickets: none | status: ${st}\n\n1. Add. Source: PRD §4.1\n`).join('\n'));
+  put(w, 'docs/cases/clarifications.md', '## C1: Open\nstatus: open\n');
+  assert.deepEqual(caseCoverage(w), { ready: 3, run: 0, notRun: ['cart-001', 'cart-002', 'cart-004'] });
+  const batch = (n: number, suite = 'regression') => `20260316T0${n}0000Z_${suite}_web-chromium`;
+  put(w, 'results/runs.jsonl',
+    run('cart-004', true, 'regression', batch(7)) // an earlier batch
+    + run('cart-001', true, 'regression', batch(8)) + run('cart-002', false, 'regression', batch(8)) // a failed case was run
+    + run('cart-004', true, 'adhoc', batch(9, 'adhoc')) + run('cart-004', true, 'regression', batch(9), 'recorded'));
+  assert.deepEqual(caseCoverage(w), { ready: 3, run: 2, notRun: ['cart-004'] });
+  assert.match(leadCheck(), /^ready cases run: 2 of 3; not run: cart-004$/m);
+  assert.equal(coverageLine({ ready: 2, run: 2, notRun: [] }), 'ready cases run: 2 of 2');
 });
 
 test('report --nightly in a workspace only prints without --out, and writes with it', () => {

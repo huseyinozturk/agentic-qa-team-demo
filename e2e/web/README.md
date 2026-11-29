@@ -68,6 +68,7 @@ specification. The request bodies:
 | `POST /webhooks/payment` | `{ eventId, orderId, amountCents }` | no |
 
 `GET /categories`, `GET /products` and `GET /products/<id>` need no token. A
+category has an `id` and a `name` (`garden`, `Garden`); the app sends the id. A
 cart answer is `{ cart }`, a checkout answer is `{ order }`, `GET /orders/<id>`
 is the order itself, and an error is `{ error: '<code>' }`.
 
@@ -77,5 +78,8 @@ The specs share the payment, sellers and shipping services with every other
 run. A spec changes a payment or shipping mode only through `withPaymentMode`
 or `withShippingMode` from `support.ts`, which restore the mode they found; the
 lint refuses a direct `setPaymentMode(...)` / `setShippingMode(...)` call and a
-wrapper around `'none'`. What each mode does, the example data and the other
+wrapper around `'none'`. `withPaymentUnreachable(fn)` and
+`withShippingUnreachable(fn)` run `fn` while the backend cannot reach that
+service and then restore its address; there is no such helper for the sellers
+service. What each mode does, the example data and the other
 environment facts are in the team's `test-environment` skill.

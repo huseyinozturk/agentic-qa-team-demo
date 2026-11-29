@@ -176,6 +176,31 @@ export async function withShippingMode<T>(mode: string, fn: () => Promise<T>): P
   }
 }
 
+// Run fn while the backend cannot reach one service, then restore the address
+// it had before, even when fn throws. The service itself keeps running, and its
+// mode is not touched. This is not the mode "outage", where the service answers
+// with an error. The runner also restores the address after every spec, for a
+// spec that is stopped halfway.
+async function withUnreachable<T>(setting: 'paymentUrl' | 'shippingUrl', fn: () => Promise<T>): Promise<T> {
+  const url = `${API_URL}/admin/config`;
+  const set = async (value: string) => {
+    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ [setting]: value }) });
+    if (!res.ok) throw new Error(`setting ${setting} failed: HTTP ${res.status}`);
+  };
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`reading the backend settings failed: HTTP ${res.status}`);
+  const previous = ((await res.json()) as Record<string, unknown>)[setting];
+  if (typeof previous !== 'string') throw new Error(`the backend settings have no ${setting}`);
+  await set('http://127.0.0.1:1'); // nothing listens on port 1
+  try {
+    return await fn();
+  } finally {
+    await set(previous);
+  }
+}
+export const withPaymentUnreachable = <T>(fn: () => Promise<T>): Promise<T> => withUnreachable('paymentUrl', fn);
+export const withShippingUnreachable = <T>(fn: () => Promise<T>): Promise<T> => withUnreachable('shippingUrl', fn);
+
 // Move every shipment one scan forward on the carrier (nothing moves by itself).
 export async function advanceShipments(): Promise<void> {
   const res = await fetch(`${SHIPPING_URL}/admin/advance`, { method: 'POST' });

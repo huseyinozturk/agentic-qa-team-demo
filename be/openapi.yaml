@@ -135,6 +135,9 @@ paths:
         '200': { description: The first event id pays, a repeated one is ignored, content: { application/json: { schema: { type: object, required: [ok], properties: { ok: { type: boolean } } } } } }
         '404': { description: Unknown order, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
   /admin/config:
+    get:
+      responses:
+        '200': { description: The settings in effect, content: { application/json: { schema: { type: object, required: [paymentUrl, paymentClientTimeoutMs, sellersUrl, shippingUrl, shippingClientTimeoutMs], properties: { paymentUrl: { type: string }, paymentClientTimeoutMs: { type: integer }, sellersUrl: { type: string }, shippingUrl: { type: string }, shippingClientTimeoutMs: { type: integer } } } } } }
     post:
       requestBody:
         content: { application/json: { schema: { type: object, properties: { paymentUrl: { type: string }, paymentClientTimeoutMs: { type: integer } } } } }

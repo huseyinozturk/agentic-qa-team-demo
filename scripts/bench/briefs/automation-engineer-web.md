@@ -62,7 +62,9 @@ the case needs is not in the app: record it in `docs/qa-team/testid-requests.md`
 One row per id: when the id already has a row, add the case id to that row's
 "Blocks case(s)" cell instead of a new row; when it has no row, add one. Under
 the table, one `page-text` line per id (`node runner/src/cli.ts page-text
-<route>`): `<id>: on the page (...)` or `<id>: not on the page (<route>)`; keep
+<route>`, with `--signed-in` for a screen that needs a customer, or
+`page-text --order` for an order page; when the output says it is the sign-in
+screen, run it again with the right option): `<id>: on the page (...)` or `<id>: not on the page (<route>)`; keep
 a line that is already there. The Lead decides between a test-id request and
 a bug) or `not automated` (a step needs something a spec may not do or has no
 helper for, for example an `/admin/` call, a sellers mode or a long wait: write

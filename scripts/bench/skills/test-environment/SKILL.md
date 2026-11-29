@@ -45,10 +45,14 @@ one back to `none` in a spec. The file does not say which defect is present.
   mode from the service's `GET /admin/state`, set the requested one, run `fn`,
   and restore the mode they found in `finally`, even when `fn` throws and even
   when it was not `none`. An unknown name is refused before any request.
+- `withPaymentUnreachable(fn)`, `withShippingUnreachable(fn)`: run `fn` while
+  the backend cannot connect to that service, then restore the address it had.
+  This is not the mode `outage` or `timeout`, where the service answers.
 - `advanceShipments()`: moves every shipment one scan forward without touching
   the mode. Nothing moves by itself.
 
-A spec changes a mode only through the two wrappers, and only when the case's
+A spec changes a mode or makes a service unreachable only through these
+wrappers, and only when the case's
 subject is that outcome (for example a declined payment or a rejected
 address); otherwise it runs under the mode in effect and reports the failure.
 The web lint refuses a direct `setPaymentMode(...)` or `setShippingMode(...)`

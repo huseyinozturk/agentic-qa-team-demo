@@ -11,6 +11,7 @@ import { ROOT, loadRuns, arg, walk } from '../runner/src/lib.ts';
 import { lint } from '../runner/src/lint.ts';
 import { redact } from './redact.ts';
 import { batches } from '../runner/src/report.ts';
+import { caseCoverage, coverageLine } from '../runner/src/coverage.ts';
 
 const TASK_DIR = path.join(ROOT, 'docs/qa-team/lead/tasks');
 const args = process.argv.slice(2);
@@ -312,6 +313,10 @@ for (const v of verdicts) {
   console.log(`${v.open ? 'OPEN  ' : v.ok ? 'ACCEPT' : 'REJECT'}  ${v.id}  (${v.to})`);
   v.reasons.forEach((r) => console.log(`          - ${r}`));
 }
+
+// a fact for the review, not a verdict: an accepted report can leave cases unrun
+const coverage = BENCH ? caseCoverage(ROOT) : null;
+if (coverage) console.log(`\n${coverageLine(coverage)}`);
 
 let exit = 0;
 const reviewFile = arg(args, 'review');

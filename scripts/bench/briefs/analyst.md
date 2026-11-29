@@ -51,9 +51,17 @@ exact shape:
   every `API §n.m` in the group's `inputs` and check every outcome each one
   names: the answers it gives and every refusal, one step per outcome. A
   statement that names two situations needs both checked. The group's `why`
-  says what matters; it is not a source. Keep one case per group unless its
-  outcomes need different starting points. `tickets:` lists the tickets in the
+  says what matters; it is not a source. Keep one case per group, apart from
+  the cases for special setups (below). `tickets:` lists the tickets in the
   group's `inputs`, or `none`.
+- **One special setup per case.** Some steps need more than a customer's or API
+  caller's own actions: a service that fails, is slow or cannot be reached, a
+  wait of minutes, an admin call, a prepared feed, held-back messages. Put each
+  such setup in a case of its own, with only the steps that need it, so the
+  other checks can run when that setup is not possible. A flow's entry keeps
+  its own subject (for example a declined payment); any other special setup
+  goes in a new case with the next free id. Never leave a check out because
+  its setup is hard.
 - `type` is the test type the owner decided for the case's group in
   `docs/qa-team/lead/strategy-decision.json`: `smoke`, `regression` or `api`.
   A case that checks the API directly is `api`, also in a group with `smoke`;

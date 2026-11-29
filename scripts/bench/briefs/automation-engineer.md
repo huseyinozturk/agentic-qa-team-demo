@@ -34,8 +34,12 @@ from `inputs/flows.md`, whose steps need that element). If nothing is missing,
 write the table with no rows and one line saying so.
 
 The id list cannot tell a missing id from a missing feature: look at the page.
-For each missing id run `node runner/src/cli.ts page-text <route>` (read-only;
-the route of the screen after the `#`, for example `/product/p-1003`) and
+For each missing id run `node runner/src/cli.ts page-text <route>` (it never
+clicks or types; the route of the screen after the `#`, for example
+`/product/p-1003`). Add `--signed-in` for a screen that needs a customer. For
+an order page run `page-text --order`, with no route: it makes a new order and
+opens it. When the output says it is the sign-in screen, it is no evidence: run
+it again with the right option. Then
 write one line per id under the table: `<id>: on the page (<route>: "<the
 visible text that shows the element>")` or `<id>: not on the page (<route>)`.
 An element the page shows without its id is a test-id request. Only when the

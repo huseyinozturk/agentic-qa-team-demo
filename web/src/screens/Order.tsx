@@ -1,4 +1,4 @@
-// Order: status, total and the webhook-confirmed paid amount.
+// Order: status, lines, total and the webhook-confirmed paid amount.
 // paidCents is filled by the payment webhook, which can arrive a moment after
 // this page loaded: re-fetch until paidCents >= totalCents (every 500 ms, at
 // most 20 times), so a browser test never sees a half-updated order.
@@ -64,6 +64,9 @@ export default function Order({
       {order !== null ? (
         <>
           <p data-testid="order-status-text">Status: {order.status}</p>
+          {order.lines.map((line) => (
+            <p key={line.productId} data-testid={`order-line-${line.productId}`}>{line.productId} x {line.qty}: {formatCents(line.lineCents)}</p>
+          ))}
           <p data-testid="order-total-text">Total {formatCents(order.totalCents)}</p>
           <p data-testid="order-paid-text">Paid {formatCents(order.paidCents)}</p>
           <p data-testid="order-tracking-text">{trackingText(order)}</p>

@@ -62,7 +62,9 @@ status: ACCEPT means its checks passed, REJECT names what failed, OPEN means
 an output is missing. Other tasks stay OPEN until they are marked handed off.
 Never accept a REJECT. ACCEPT is not enough by itself: the script checks that
 a cited source exists, not that it supports the step, so read that yourself.
-Decide an OPEN task on the files themselves. A case the Automation engineer
+The `ready cases run` line counts the ready cases the last regression batch
+ran and names the others: start the review with it. Decide an OPEN task on the
+files themselves. A case the Automation engineer
 marks `not automated` was not tested: name it in the review with what it
 needs, never count its group as covered, and draft no bug for it. Write `docs/qa-team/lead/reviews/<date>-review.md` from scratch
 every round (never carry a sentence over from an earlier review): a review of

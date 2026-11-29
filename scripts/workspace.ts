@@ -39,6 +39,7 @@ import { redact } from './redact.ts';
 import { readTeam, effectiveAuth, effectiveModel } from './team-config.ts';
 import { validate } from './strategy.ts';
 import { urls, writeFacts } from './app-facts.ts';
+import { caseCoverage, coverageLine, type CaseCoverage } from '../runner/src/coverage.ts';
 
 const SELF = fileURLToPath(import.meta.url);
 const ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
@@ -924,7 +925,8 @@ export function scoreWorkspace(): { code: number; message?: string; card?: Recor
       card.note = 'nothing the answer key asks for has been earned yet';
     }
     const id = newScoreId();
-    const stored = { ...card, id, at: nowIso(), workspaceScenario: marker.scenario };
+    // beside the score, never part of it
+    const stored = { ...card, id, at: nowIso(), workspaceScenario: marker.scenario, coverage: caseCoverage(dir) };
     fs.mkdirSync(scores, { recursive: true });
     fs.writeFileSync(path.join(scores, `${id}.json`), JSON.stringify(stored, null, 2) + '\n');
     let md = fs.readFileSync(path.join(tmp, 'scorecard.md'), 'utf8');
@@ -1485,6 +1487,8 @@ export function buildRoundReport(dir = workspacePath()): {
   L.push('## Score', '');
   if (score) {
     L.push(`Score: ${score.score} / 100 - ${score.verdict} (${score.id})`, '');
+    const coverage = caseCoverage(dir);
+    if (coverage) L.push(`The score does not count cases that were not run; ${coverageLine(coverage)}.`, '');
     if (score.checks.length) {
       L.push('| Check | Got | Of |', '| --- | --- | --- |');
       for (const c of score.checks) L.push(`| ${c.name} | ${c.got} | ${c.of} |`);
@@ -2034,7 +2038,10 @@ export function cli(args: string[]): number {
     const r = scoreWorkspace();
     if (r.code !== 0) fail(r.message ?? 'scoring failed');
     if (rest.includes('--json')) console.log(JSON.stringify(r.card, null, 2));
-    else console.log(`scored: ${r.card!.score} ${r.card!.verdict} (${r.card!.id})`);
+    else {
+      if (r.card!.coverage) console.log(coverageLine(r.card!.coverage as CaseCoverage));
+      console.log(`scored: ${r.card!.score} ${r.card!.verdict} (${r.card!.id})`);
+    }
     return 0;
   }
   if (cmd === 'scores') {

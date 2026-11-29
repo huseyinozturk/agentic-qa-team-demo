@@ -169,7 +169,7 @@ for s in "${STEPS[@]}"; do
   pay
 done
 [ "$DRY" = 1 ] && { echo "DRY END (nothing ran)"; exit 0; }
-node scripts/workspace.ts score | tail -1
+node scripts/workspace.ts score | tail -2
 node scripts/workspace.ts report | tail -1
 if [ -n "$SAVE" ]; then
   mkdir -p "$SAVE"
