@@ -67,6 +67,44 @@ test('lead-check: the analyst needs cases, and every step a source that exists',
   assert.equal(verdict(w, 'analyst').word, 'ACCEPT');
 });
 
+test('lead-check: every group decided with api has an api case that cites each of its API statements', () => {
+  const w = workspace();
+  const group = (id: string, inputs: string[], test_types: string[]) => ({ id, title: id, inputs, test_types, why: 'x' });
+  put(w, 'docs/qa-team/lead/strategy-decision.json', JSON.stringify({ status: 'accepted', groups: [
+    group('campaigns', ['PRD §5.1', 'API §4.1', 'API §4.2'], ['regression', 'api']),
+    group('cart-badge', ['PRD §4.5', 'API §3.1'], ['regression']),
+  ] }));
+  const flow = '## cart-001: Add\ntype: regression | suite: regression | tickets: TM-104 | status: ready\n\n1. Add. Source: API §4.1, API §4.2\n\n';
+  const api = (groupLine: string, src: string) => `## cart-005: Codes\ntype: api | suite: regression | tickets: none | status: ready\n${groupLine}\n1. Send an unknown code. Source: ${src}\n`;
+  const cases = (text: string) => { put(w, 'docs/cases/cart.md', `# Cases\n\n${text}`); return verdict(w, 'analyst'); };
+  const none = cases(flow);
+  assert.equal(none.word, 'REJECT');
+  assert.match(none.text, /group campaigns: the strategy asks for api, but no api case names this group/, 'a flow case does not count');
+  assert.doesNotMatch(none.text, /cart-badge/, 'a group without api needs none');
+  assert.match(cases(flow + api('', 'API §4.1, API §4.2')).text, /cart-005: an api case needs "group: <id>"[^\n]*no group line/);
+  assert.match(cases(flow + api('group: cart-badge\n', 'API §3.1')).text, /cart-005: an api case needs[^\n]*cart-badge/);
+  assert.match(cases(flow + api('group: campaigns\n', 'API §4.1')).text, /group campaigns: no step of its api cases cites API §4\.2/);
+  assert.equal(cases(flow + api('group: campaigns\n', 'API §4.1, API §4.2')).word, 'ACCEPT');
+});
+
+test('lead-check: every ready case has a row, and a case that is not automated says why', () => {
+  const w = workspace();
+  put(w, 'docs/cases/cart.md', ['cart-001 ready', 'cart-002 ready', 'cart-003 blocked'].map((x) => {
+    const [id, status] = x.split(' ');
+    return `## ${id}: A case\ntype: regression | suite: regression | tickets: TM-104 | status: ${status}\n\n1. Add. Source: PRD §4.1\n`;
+  }).join('\n'));
+  const report = (...rowLines: string[]) => {
+    put(w, `docs/qa-team/automation/${DATE}-web.md`, `| Case | Spec | State | Evidence |\n|---|---|---|---|\n${rowLines.join('\n')}\n`);
+    return verdict(w, 'automation-engineer-web');
+  };
+  const one = report('| cart-001 | none | not automated | |');
+  assert.equal(one.word, 'REJECT');
+  assert.match(one.text, /cart-001: not automated, but the row does not say what it needs/);
+  assert.match(one.text, /cart-002: a ready case without a row/);
+  assert.doesNotMatch(one.text, /cart-003/, 'a blocked case needs no row');
+  assert.equal(report('| cart-001 | none | not automated | step 1 needs a sellers mode |', '| cart-002 | none | not in app | x |').word, 'ACCEPT');
+});
+
 test('lead-check: a missing test id must really be missing and have a page-text line', () => {
   const w = workspace();
   const table = (id: string, line = '') => put(w, 'docs/qa-team/testid-requests.md', `| Missing testID | Blocks case(s) |\n|---|---|\n${id ? `| \`${id}\` | none |\n` : ''}\n${line}\n`);

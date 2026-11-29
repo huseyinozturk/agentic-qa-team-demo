@@ -77,7 +77,8 @@ export function lintWeb(): { errors: string[]; specs: number; ids: number } {
   for (const f of flows) {
     const at = (msg: string) => errors.push(`${f.file}: ${msg}`);
     if (!/^[a-z]+-\d{3}$/.test(f.caseId)) at('header "case" missing or not like signin-001');
-    if (!f.tickets.length || f.tickets.some((t) => !/^TM-\d+$/.test(t))) at('header "tickets" missing or malformed (TM-<n>)');
+    // [none]: a case of a rule no ticket covers (an API case of the strategy)
+    if (!f.tickets.length || (f.tickets.join() !== 'none' && f.tickets.some((t) => !/^TM-\d+$/.test(t)))) at('header "tickets" missing or malformed (TM-<n>, or none alone)');
     if (!f.name) at('header "name" missing');
     if (!f.tags.length) at('header "tags" missing');
     for (const t of f.tags) {
@@ -94,6 +95,7 @@ export function lintWeb(): { errors: string[]; specs: number; ids: number } {
     if (/test\.fixme/.test(body)) at('test.fixme hides a failure - not allowed');
     if (/\.only\(/.test(body)) at('.only() runs just one test - not allowed');
     if (/waitForTimeout/.test(body)) at('waitForTimeout hides flakiness - wait with an assertion');
+    if (/(['"`])[^'"`\n]*\/admin\//.test(body)) at('an /admin/ call changes the shared environment - not allowed in a spec');
     if (/page\.pause/.test(body)) at('page.pause is not allowed in committed specs');
     if (/\bwithPaymentMode\s*\(\s*(['"`])none\1/.test(body))
       at("withPaymentMode('none') is refused: a spec must not neutralise the payment mode in effect; run under it and report the failure");

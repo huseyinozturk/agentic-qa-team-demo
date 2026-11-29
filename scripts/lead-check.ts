@@ -91,6 +91,33 @@ const bare = (s: string) => s.replace(/[`*]/g, '').trim();
 // `product-card-${id}` and `product-card-${productId}` are the same dynamic id
 const template = (id: string) => id.replace(/\$\{[^}]*\}/g, '${}');
 
+// the header fields of every case in docs/cases/, with the sources its steps cite
+function caseHeads() {
+  return casesFiles().flatMap((f) => read(f).split(/^## /m).slice(1)).flatMap((b) => {
+    const id = b.match(/^([a-z]+-\d{3}):/)?.[1];
+    if (!id) return [];
+    const cites = b.split('\n').filter((l) => /^\d+\.\s/.test(l)).flatMap((l) => (l.match(/Source:\s*(.*)$/)?.[1] ?? '').split(',').map((s) => s.trim()));
+    return [{ id, type: b.match(/^type:\s*([a-z0-9-]+)/m)?.[1] ?? '', group: b.match(/^group:\s*(\S+)/m)?.[1] ?? '', ready: /^type:.*\bstatus: ready\b/m.test(b), cites }];
+  });
+}
+
+// Every group the owner decided to test with `api` has an API case, and its API
+// cases cite every API statement among the group's inputs. It cannot tell
+// whether a step checks every outcome of the statement it cites.
+function checkApiCases(reasons: string[]) {
+  const file = 'docs/qa-team/lead/strategy-decision.json';
+  if (!exists(file)) return; // no strategy: the flow cases are the whole task
+  const groups = (JSON.parse(read(file)) as { groups: { id: string; inputs: string[]; test_types: string[] }[] }).groups.filter((g) => g.test_types.includes('api'));
+  const cases = caseHeads().filter((c) => c.type === 'api');
+  for (const c of cases) if (!groups.some((g) => g.id === c.group)) reasons.push(`${c.id}: an api case needs "group: <id>" of a group the strategy tests with api (${c.group || 'no group line'})`);
+  for (const g of groups) {
+    const own = cases.filter((c) => c.group === g.id);
+    if (!own.length) { reasons.push(`group ${g.id}: the strategy asks for api, but no api case names this group`); continue; }
+    const missing = g.inputs.filter((i) => /^API §/.test(i) && !own.some((c) => c.cites.includes(i)));
+    if (missing.length) reasons.push(`group ${g.id}: no step of its api cases cites ${missing.join(', ')}`);
+  }
+}
+
 type Step = { output: (date: string) => string[]; check: (date: string, reasons: string[]) => void };
 
 const STEPS: Record<string, Step> = {
@@ -111,7 +138,8 @@ const STEPS: Record<string, Step> = {
     check(_d, reasons) {
       const seen = new Map<string, string>();
       for (const p of casesFiles()) checkCaseFile(p, reasons, seen);
-      if (!seen.size) reasons.push('no case found in docs/cases/');
+      if (!seen.size) { reasons.push('no case found in docs/cases/'); return; }
+      checkApiCases(reasons);
     },
   },
   'automation-engineer': {
@@ -134,9 +162,12 @@ const STEPS: Record<string, Step> = {
     check(d, reasons) {
       const cases = rows(read(`docs/qa-team/automation/${d}-web.md`)).filter((r) => /^[a-z]+-\d{3}$/.test(bare(r[0] ?? '')) && r.length >= 4);
       if (!cases.length) { reasons.push('the automation report has no case rows'); return; }
+      const listed = new Set(cases.map((r) => bare(r[0])));
+      for (const c of caseHeads()) if (c.ready && !listed.has(c.id)) reasons.push(`${c.id}: a ready case without a row in the report`);
       const runs = loadRuns();
       for (const r of cases) {
         const id = bare(r[0]);
+        if (bare(r[2]).toLowerCase() === 'not automated' && !bare(r[3])) reasons.push(`${id}: not automated, but the row does not say what it needs`);
         if (bare(r[2]).toLowerCase() !== 'verified') continue;
         const spec = bare(r[1]);
         if (!spec || !exists(spec)) reasons.push(`${id}: verified, but its spec does not exist: ${spec || '(none)'}`);

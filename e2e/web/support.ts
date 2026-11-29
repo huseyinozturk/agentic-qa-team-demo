@@ -29,6 +29,40 @@ export async function addToCartViaUi(page: Page, productId: string, qty: number)
   await expect(page).toHaveURL(/#\/cart$/);
 }
 
+// Call the backend API directly. Every status is returned, never thrown, so a
+// spec checks a refusal like any other answer. token: the customer who calls.
+export async function apiCall(
+  method: 'GET' | 'POST' | 'DELETE',
+  route: string,
+  opts: { token?: string; body?: unknown } = {},
+): Promise<{ status: number; body: any }> {
+  const headers: Record<string, string> = {};
+  if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+  if (opts.body !== undefined) headers['content-type'] = 'application/json';
+  const res = await fetch(`${API_URL}${route}`, {
+    method,
+    headers,
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+  });
+  const text = await res.text();
+  let body: unknown = text;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    /* not JSON: the text itself */
+  }
+  return { status: res.status, body };
+}
+
+// Sign a customer in through the API; returns the token for apiCall().
+export async function apiSignIn(email: string): Promise<string> {
+  const sent = await apiCall('POST', '/otp/request', { body: { email } });
+  if (sent.status !== 200) throw new Error(`apiSignIn() failed: POST /otp/request answered HTTP ${sent.status}`);
+  const res = await apiCall('POST', '/otp/verify', { body: { email, code: '123456' } });
+  if (res.status !== 200 || typeof res.body?.token !== 'string') throw new Error(`apiSignIn() failed: POST /otp/verify answered HTTP ${res.status}`);
+  return res.body.token;
+}
+
 // Payment modes understood by the payment service. This list mirrors MODES in
 // integrations/payment/server.ts; a node test keeps the two equal.
 export const PAYMENT_MODES = [

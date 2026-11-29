@@ -19,11 +19,12 @@ Read:
   `ready`; leave `blocked` cases alone.
 - `app-facts/testids.json` - every test id the web pages have (`static` ids and
   `dynamic` prefixes), and `app-facts/urls.json` - where the app listens.
-- `e2e/web/README.md` - the header format and the lint rules.
+- `e2e/web/README.md` - the header format, the lint rules and how a spec calls
+  the API.
 - `e2e/web/support.ts` - the helpers the specs use.
 - `docs/qa-team/lead/strategy-decision.json`, if it exists - the test types the
-  owner decided; the tag of a spec is the case's type (`regression` unless the
-  owner approved `smoke` in `e2e/smoke-allowlist.json`).
+  owner decided. A spec's tag is `regression`, for API cases too (`smoke` only
+  when the owner approved it in `e2e/smoke-allowlist.json`).
 
 ## Output
 
@@ -35,6 +36,11 @@ ids from `app-facts/testids.json`; never invent a selector. For a count, wait
 for the API answer the page asked for (`page.waitForResponse` on `/products`)
 and compare the cards and the page indicator with its `total` and
 `pageSize`; never hard-code a count the case does not state as a requirement.
+
+A case of type `api` becomes a spec that opens no page: it calls the API with
+`apiSignIn` and `apiCall` from `support.ts` and checks the status and the
+body of every answer the case names. When the case says `tickets: none`, the
+header says `// tickets: [none]`.
 
 Then, for each spec:
 
@@ -48,7 +54,8 @@ Write `docs/qa-team/automation/<date>-web.md`: a table
 | Case | Spec | State | Evidence |
 |---|---|---|---|
 
-with one row per ready case. State is `verified` (the live run passed),
+with one row per ready case, API cases included. State is `verified` (the live
+run passed, and the spec checks every step),
 `failed` (still failing after three tries: say what you saw and why you think
 it is the app or the environment, not the script) or `not in app` (a test id
 the case needs is not in the app: record it in `docs/qa-team/testid-requests.md`.
@@ -57,7 +64,10 @@ One row per id: when the id already has a row, add the case id to that row's
 the table, one `page-text` line per id (`node runner/src/cli.ts page-text
 <route>`): `<id>: on the page (...)` or `<id>: not on the page (<route>)`; keep
 a line that is already there. The Lead decides between a test-id request and
-a bug).
+a bug) or `not automated` (a step needs something a spec may not do or has no
+helper for, for example an `/admin/` call, a sellers mode or a long wait: write
+no spec, name the step and what it needs; never drop the step to make the rest
+pass).
 Evidence is the runner's result line.
 
 ## Rules

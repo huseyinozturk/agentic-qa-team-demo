@@ -8,7 +8,8 @@ tickets: []
 ---
 ## Ask
 
-Write the regression cases for the flows of this bench. The project is
+Write the cases for the flows of this bench, and the API cases the decided
+test strategy asks for. The project is
 TokenMart; where your role file mentions another project, its tickets or its
 citation forms, follow this task.
 
@@ -21,6 +22,8 @@ Read:
 - `inputs/tracker/all-tickets.json` - every ticket of the effective tracker at
   the simulation clock (descriptions, acceptance criteria, comments).
 - `inputs/flows.md` - the existing automated flows: case id, tickets, name.
+- `docs/qa-team/lead/strategy-decision.json`, if it exists - the groups the
+  owner accepted, each with its inputs and test types.
 
 `inputs/sources.json` lists every file under `inputs/docs/` and `inputs/designs/`
 (its `files[].path`, relative to `inputs/`): read it first, then each file by
@@ -31,8 +34,9 @@ that path. Glob works too where you have it. The case files under
 ## Output
 
 Write `docs/cases/<area>.md` (one file per area, for example catalog, cart,
-checkout): **one entry for every flow in `inputs/flows.md`**, in this exact
-shape:
+checkout): **one entry for every flow in `inputs/flows.md`**, and **at least
+one API case for every group whose `test_types` has `api`** (below), in this
+exact shape:
 
     ## <case id>: <title>
     type: <test type> | suite: regression | tickets: <ticket keys> | status: ready
@@ -40,10 +44,21 @@ shape:
     1. <a step in the words of the sources>. Source: <citation>
     2. <the next step>. Source: <citation>
 
+- **API cases.** A flow case never replaces the API case of its group. An API
+  case has `type: api`, the next free id of its area, and a line
+  `group: <group id>` right under the `type:` line. Its steps call the API
+  directly: no screen, no `[ui: ...]`. Together, the group's API cases cite
+  every `API §n.m` in the group's `inputs` and check every outcome each one
+  names: the answers it gives and every refusal, one step per outcome. A
+  statement that names two situations needs both checked. The group's `why`
+  says what matters; it is not a source. Keep one case per group unless its
+  outcomes need different starting points. `tickets:` lists the tickets in the
+  group's `inputs`, or `none`.
 - `type` is the test type the owner decided for the case's group in
   `docs/qa-team/lead/strategy-decision.json`: `smoke`, `regression` or `api`.
-  A case in a group with `smoke` is `smoke` (smoke is part of regression); a
-  case that checks the API directly is `api`; any other case is `regression`.
+  A case that checks the API directly is `api`, also in a group with `smoke`;
+  a flow case in a group with `smoke` is `smoke` (smoke is part of regression);
+  any other case is `regression`.
   Without a decision, `regression`.
 - A ticket in `ready for test` with the label `e2e` that no flow covers gets a
   new case too: the next free id of its area, citing the ticket. The Watcher's

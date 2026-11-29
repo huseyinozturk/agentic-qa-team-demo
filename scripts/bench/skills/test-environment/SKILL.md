@@ -38,6 +38,9 @@ one back to `none` in a spec. The file does not say which defect is present.
   every spec has its own user.
 - `addToCartViaUi(page, productId, qty)`: opens `/#/product/<id>`, fills
   `quantity-input`, clicks `add-to-cart-button`, expects `/#/cart`.
+- `apiSignIn(email)` signs a customer in through the API and returns the
+  token; `apiCall(method, route, { token, body })` returns `{ status, body }`
+  for every status (the request bodies are in `e2e/web/README.md`).
 - `withPaymentMode(mode, fn)`, `withShippingMode(mode, fn)`: read the current
   mode from the service's `GET /admin/state`, set the requested one, run `fn`,
   and restore the mode they found in `finally`, even when `fn` throws and even
@@ -91,8 +94,8 @@ With `address-rejected`, `create-timeout` and `outage` the order is still
 ## Example data
 
 Each live spec starts from fresh example data: the runner resets the backend
-before every spec and keeps the service modes. A spec never calls
-`/admin/reset` and never sets backend flags.
+before every spec and keeps the service modes. A spec never calls an
+`/admin/` address; the lint refuses it.
 
 After the reset the runner also runs the catalog sync, so the seller feed is
 **synced** whenever the sellers service gives it: the shop's 32 products plus

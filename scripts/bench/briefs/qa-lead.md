@@ -62,7 +62,9 @@ status: ACCEPT means its checks passed, REJECT names what failed, OPEN means
 an output is missing. Other tasks stay OPEN until they are marked handed off.
 Never accept a REJECT. ACCEPT is not enough by itself: the script checks that
 a cited source exists, not that it supports the step, so read that yourself.
-Decide an OPEN task on the files themselves. Write `docs/qa-team/lead/reviews/<date>-review.md` from scratch
+Decide an OPEN task on the files themselves. A case the Automation engineer
+marks `not automated` was not tested: name it in the review with what it
+needs, never count its group as covered, and draft no bug for it. Write `docs/qa-team/lead/reviews/<date>-review.md` from scratch
 every round (never carry a sentence over from an earlier review): a review of
 each handoff you read above - accepted or rejected, with the reason (what evidence you
 re-derived, what was missing, vague or invented).

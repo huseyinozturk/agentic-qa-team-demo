@@ -27,6 +27,8 @@ node runner/src/cli.ts run --surface web --mode recorded --suite regression --re
 // tags: [regression]
 ```
 
+A spec for a case without a ticket says `// tickets: [none]`.
+
 The file name must start with the case id. `smoke` and `critical` tags need the
 owner's approval in `e2e/smoke-allowlist.json`, so all specs here are
 `regression` only.
@@ -37,8 +39,37 @@ owner's approval in `e2e/smoke-allowlist.json`, so all specs here are
   exist in `web/src` (dynamic ids match their template prefix).
 - No `test.skip`, `test.fixme`, `.only(`, `page.waitForTimeout`, `page.pause`:
   wait with assertions (`expect(...).toHaveText(...)`), never with sleeps.
-- Never call `/admin/reset` and never set backend flags from a spec; that is
-  the environment's job. Each spec uses its own `uniqueEmail()` user.
+- Never call an `/admin/` address from a spec (the reset, the flags, the
+  config, the sync); that is the environment's job. The lint refuses it. Each spec uses its own `uniqueEmail()` user.
+
+## API calls
+
+An API spec opens no page. `support.ts` has the two helpers it needs:
+
+```ts
+const token = await apiSignIn(uniqueEmail());                       // one customer
+const added = await apiCall('POST', '/cart/items', { token, body: { productId: 'p-1003', qty: 1 } });
+expect(added.status).toBe(200);
+```
+
+`apiCall` returns `{ status, body }` for every status, so a refusal is checked
+like any other answer. What each address must answer is in the API
+specification. The request bodies:
+
+| Request | Body | Token |
+| --- | --- | --- |
+| `POST /otp/request` | `{ email }` | no |
+| `POST /otp/verify` | `{ email, code }` (the code is `123456`) | no |
+| `GET /cart`, `DELETE /cart/items/<productId>` | none | yes |
+| `POST /cart/items` | `{ productId, qty }` | yes |
+| `POST /cart/campaign` | `{ code }` | yes |
+| `POST /checkout` | `{ paymentMethod }`, for example `"card"` | yes |
+| `GET /orders/<id>` | none | yes |
+| `POST /webhooks/payment` | `{ eventId, orderId, amountCents }` | no |
+
+`GET /categories`, `GET /products` and `GET /products/<id>` need no token. A
+cart answer is `{ cart }`, a checkout answer is `{ order }`, `GET /orders/<id>`
+is the order itself, and an error is `{ error: '<code>' }`.
 
 ## Shared services
 

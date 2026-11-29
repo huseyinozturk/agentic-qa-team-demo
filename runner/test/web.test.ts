@@ -139,6 +139,34 @@ test('lint: forbidden words are named (skip, fixme, only, waitForTimeout, pause)
   });
 });
 
+test('lint: [none] is a valid ticket list, alone only', () => {
+  const dir = tmp();
+  const header = (n: number, tickets: string) => GOOD_HEADER.replace('fake-001', `fake-00${n}`).replace(/^\/\/ tickets:.*$/m, `// tickets: ${tickets}`);
+  writeSpec(dir, 'fake-001-none.spec.ts', header(1, '[none]'), GOOD_BODY);
+  withWebDir(dir, () => assert.deepEqual(lintWeb().errors, []));
+  writeSpec(dir, 'fake-002-mixed.spec.ts', header(2, '[none, TM-104]'), GOOD_BODY);
+  writeSpec(dir, 'fake-003-empty.spec.ts', header(3, '[]'), GOOD_BODY);
+  withWebDir(dir, () => {
+    const errors = lintWeb().errors;
+    assert.equal(errors.length, 2, errors.join('\n'));
+    for (const e of errors) assert.match(e, /header "tickets"/);
+  });
+});
+
+test('lint: an /admin/ call in a spec is refused; a comment is not a call', () => {
+  const dir = tmp();
+  const body = (line: string) => `import { test } from '@playwright/test';\nimport { API_URL, apiCall } from './support.ts';\ntest('x', async () => {\n  ${line}\n});`;
+  writeSpec(dir, 'fake-001-ok.spec.ts', GOOD_HEADER, body("// the runner calls /admin/reset\n  await apiCall('GET', '/products');"));
+  withWebDir(dir, () => assert.deepEqual(lintWeb().errors, []));
+  writeSpec(dir, 'fake-002-a.spec.ts', GOOD_HEADER.replace('fake-001', 'fake-002'), body("await apiCall('POST', '/admin/config', { body: {} });"));
+  writeSpec(dir, 'fake-003-b.spec.ts', GOOD_HEADER.replace('fake-001', 'fake-003'), body('await fetch(`${API_URL}/admin/reset`);'));
+  withWebDir(dir, () => {
+    const errors = lintWeb().errors;
+    assert.equal(errors.length, 2, errors.join('\n'));
+    for (const e of errors) assert.match(e, /an \/admin\/ call changes the shared environment/);
+  });
+});
+
 test('lint: a direct setPaymentMode call is refused and points to withPaymentMode', () => {
   const dir = tmp();
   writeSpec(
