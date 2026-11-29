@@ -75,6 +75,11 @@ local `Host`, else 403 and nothing changes):
 | `GET /api/workspace/run/<id>` | the run record with its redacted log tail and its cost row |
 | `POST /api/workspace/run/<id>/stop` | stops a running role (its whole process group; the record says stopped) |
 | `GET /api/workspace/runs` | the workspace run history, newest first |
+| `GET /api/show` | the Watch page: the recordings (newest first), the demo run's state and the number of web specs per source |
+| `GET /api/show/<id>/events?from=<n>` | a recording's events from position n, the next position and `running`, `done` or `interrupted` |
+| `GET /api/show/<id>/frame/<name>.jpg` | one picture of the screen |
+| `POST /api/show/run` | `{ "source": "workspace" \| "repository", "slow"? }` runs the web regression suite on a temporary copy and records it (202; 409 while another run goes, the run lock is held or the app is down). No model; the workspace's results and score do not change |
+| `POST /api/show/stop` | ends the demo run after the current test, so its clean-up still happens |
 | `GET /api/stack` | `{ "running", "services": [{ "name", "up" }] }` |
 | `POST /api/stack` | `{ "action": "start" \| "stop" }`, run as the CLI runs it |
 

@@ -1,6 +1,6 @@
 // Shared helpers for the web specs. The runner sets WEB_URL/API_URL/PAYMENT_URL
 // to the stack's ports; the defaults match `control/cli.ts stack start`.
-import { expect, type Page } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
 export const WEB_URL = process.env.WEB_URL ?? 'http://127.0.0.1:5173';
 export const API_URL = process.env.API_URL ?? 'http://127.0.0.1:4010';
@@ -29,6 +29,10 @@ export async function addToCartViaUi(page: Page, productId: string, qty: number)
   await expect(page).toHaveURL(/#\/cart$/);
 }
 
+// An API call has no screen: while the runner records, name the call and its
+// answer as steps, so the recording shows them. Otherwise it does nothing.
+const shown = <T>(title: string, run: () => Promise<T>): Promise<T> => (process.env.QA_SHOW_RUN ? test.step(title, run) : run());
+
 // Call the backend API directly. Every status is returned, never thrown, so a
 // spec checks a refusal like any other answer. token: the customer who calls.
 export async function apiCall(
@@ -39,11 +43,8 @@ export async function apiCall(
   const headers: Record<string, string> = {};
   if (opts.token) headers.authorization = `Bearer ${opts.token}`;
   if (opts.body !== undefined) headers['content-type'] = 'application/json';
-  const res = await fetch(`${API_URL}${route}`, {
-    method,
-    headers,
-    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
-  });
+  const sent = opts.body === undefined ? undefined : JSON.stringify(opts.body);
+  const res = await shown(`API ${method} ${route}${sent ? ` ${sent}` : ''}`, () => fetch(`${API_URL}${route}`, { method, headers, body: sent }));
   const text = await res.text();
   let body: unknown = text;
   try {
@@ -51,6 +52,7 @@ export async function apiCall(
   } catch {
     /* not JSON: the text itself */
   }
+  await shown(`Answer ${res.status} ${text.slice(0, 200)}`, async () => {});
   return { status: res.status, body };
 }
 

@@ -103,6 +103,26 @@ refused with 403). The API behind it (`/api/state`, `/api/scenarios`,
 `/api/stack`, ...) goes through the same control code as the CLI - nothing the
 page does bypasses the validators.
 
+### Watch tests (demos)
+
+The **Watch tests** tab shows the web tests while they run: the app's screen,
+the test case, each step and the results. API tests have no screen; the page
+lists their calls and answers instead. Every run shown there is recorded and
+can be replayed at 0.25x to 8x, test by test, in full screen (keys: space,
+left, right, F).
+
+- **Run tests now** runs the team's specs or the repository's on the running
+  app. It uses no model and costs nothing. It works on a copy, so the
+  workspace's results and score do not change, but the app's data is reset
+  before each test. Slow motion changes the timing: use it for demos, never as
+  test evidence. Stop waits for the current test, so its clean-up still runs.
+- **Team runs:** role runs started from the panel are recorded. For a round
+  from the terminal, add `--watch` to `scripts/team-round.sh`.
+- Recordings are in `~/qa-workspace/recordings` (`QA_SHOW_DIR` changes it), so
+  a fresh workspace does not delete them. Delete a recording's folder to remove
+  it. The recorder only looks at the test's browser; if it fails, the test
+  result stays the same. Mobile tests are not recorded yet.
+
 What each part does:
 
 - **Header and clock**: the applied scenario and the simulated clock are always

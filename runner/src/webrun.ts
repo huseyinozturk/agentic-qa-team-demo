@@ -11,6 +11,7 @@ import { ROOT, RESULTS_DIR, appendRun, readJson, walk, arg, BUILD_ID, type RunRe
 import { classify } from './classify.ts';
 import { cpuTimes, sampleHost } from './host.ts';
 import { acquire, release } from './lock.ts';
+import { startShow, freePort, type Show } from './show.ts';
 import { loadWebFlows, suiteWebFlows, webDir, type WebFlow } from './webflows.ts';
 
 type Recording = {
@@ -250,7 +251,18 @@ export async function runWeb(args: string[]): Promise<number> {
     if (integrationModes)
       console.log(`integration modes: payment ${integrationModes.payment}, sellers ${integrationModes.sellers}, shipping ${integrationModes.shipping}`);
 
+    // null unless QA_SHOW_DIR is set: the watchable recording of a live batch
+    const show = rec ? null : startShow(label, platform, flows.map(({ caseId, name, tags }) => ({ caseId, name, tags })));
+    if (show) console.log(`recording: ${show.dir}`);
+    // A demo run from the panel is stopped between two specs, never inside one:
+    // the spec's own clean-up, the restores below and the lock release all happen.
+    let stopping = false;
+    let ran = 0;
+    if (show && process.env.QA_SHOW_SOURCE) process.on('SIGTERM', () => (stopping = true));
+
     for (const f of flows) {
+      if (stopping) break;
+      ran++;
       const runId = `${stamp(startedAt)}_${f.caseId}_${platform}`;
       let ok: boolean, durationMs: number, error: string | null = null;
       let context: { contextPath: string; pageText: string } | null = null;
@@ -266,12 +278,14 @@ export async function runWeb(args: string[]): Promise<number> {
         error = r.error ?? null;
       } else {
         const cpuBefore = cpuTimes();
-        const res = await runSpecLive(f);
+        show?.write('case-begin', { caseId: f.caseId });
+        const res = await runSpecLive(f, show);
         host = sampleHost(cpuBefore, ROOT);
         ok = res.ok;
         error = res.error;
         errors = res.errors ?? [];
         durationMs = res.durationMs;
+        show?.write('case-end', { caseId: f.caseId, ok, durationMs, error: error ? error.slice(0, 600) : null });
         if (!ok && res.errorContext) context = copyErrorContext(runId, res.errorContext);
         saved.flows[f.caseId] = ok ? { ok, durationMs } : { ok, durationMs, error: error ?? undefined };
       }
@@ -297,10 +311,12 @@ export async function runWeb(args: string[]): Promise<number> {
       console.log(`${ok ? 'PASS' : 'FAIL'}  ${f.caseId.padEnd(14)} ${(durationMs / 1000).toFixed(1).padStart(5)}s${ok ? '' : `  [${failureClass}] ${short}${more}\n      details: ${path.dirname(logPath)}/ (playwright.log${context ? ', error-context.md' : ''})`}`);
     }
 
+    show?.write('batch-end', { passed: ran - failed, failed, stopped: stopping });
+
     // a live run can be turned into a recording for the recorded mode
     if (!rec && saveRecording) fs.writeFileSync(path.resolve(saveRecording), JSON.stringify(saved, null, 2) + '\n');
 
-    console.log(`\nbatch ${batchId}: ${flows.length - failed} passed, ${failed} failed (${mode})`);
+    console.log(`\nbatch ${batchId}: ${ran - failed} passed, ${failed} failed (${mode})`);
     return 0; // a failing spec is a result, not a runner error
   } finally {
     release(role);
@@ -310,6 +326,7 @@ export async function runWeb(args: string[]): Promise<number> {
 // One spec, one `npx playwright test` with the JSON reporter.
 async function runSpecLive(
   f: WebFlow,
+  show: Show | null,
 ): Promise<{ ok: boolean; error: string | null; durationMs: number; errorContext: string | null; errors?: string[] }> {
   const be = process.env.BE_PORT ?? '4010';
   const payment = process.env.PAYMENT_PORT ?? '4021';
@@ -323,10 +340,13 @@ async function runSpecLive(
   const serviceUrls = await readServiceUrls(`http://127.0.0.1:${be}`);
   const modes = await readIntegrationModes();
   const outFile = path.join(os.tmpdir(), `pw-${f.caseId}-${Date.now()}.json`);
+  const screenPort = show ? await freePort() : null;
+  const showEnv = show ? { QA_SHOW_RUN: show.dir, QA_SHOW_CASE: f.caseId, ...(screenPort ? { QA_SHOW_PORT: String(screenPort) } : {}) } : {};
+  const reporter = show ? `json,${path.join(ROOT, 'runner', 'src', 'showreporter.ts')}` : 'json';
   const res = spawnSync(
     'npx',
-    ['playwright', 'test', path.join(ROOT, f.file), '--config', path.join(webDir(), 'playwright.config.ts'), '--reporter=json'],
-    { cwd: ROOT, encoding: 'utf8', timeout: 180_000, env: { ...process.env, WEB_URL: `http://127.0.0.1:${web}`, API_URL: `http://127.0.0.1:${be}`, PAYMENT_URL: `http://127.0.0.1:${payment}`, SELLERS_URL: `http://127.0.0.1:${sellers}`, SHIPPING_URL: `http://127.0.0.1:${shipping}`, PLAYWRIGHT_JSON_OUTPUT_NAME: outFile } },
+    ['playwright', 'test', path.join(ROOT, f.file), '--config', path.join(webDir(), 'playwright.config.ts'), `--reporter=${reporter}`],
+    { cwd: ROOT, encoding: 'utf8', timeout: 180_000, env: { ...process.env, ...showEnv, WEB_URL: `http://127.0.0.1:${web}`, API_URL: `http://127.0.0.1:${be}`, PAYMENT_URL: `http://127.0.0.1:${payment}`, SELLERS_URL: `http://127.0.0.1:${sellers}`, SHIPPING_URL: `http://127.0.0.1:${shipping}`, PLAYWRIGHT_JSON_OUTPUT_NAME: outFile } },
   );
   const durationMs = Date.now() - t0;
   if (serviceUrls) await restoreServiceUrls(`http://127.0.0.1:${be}`, serviceUrls);

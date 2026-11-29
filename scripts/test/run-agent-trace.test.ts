@@ -59,6 +59,25 @@ test('without QA_TRACE the arguments are the json ones, with no stream-json or v
   assert.ok(!fs.existsSync(path.join(work, 'tools.log')), 'no tools.log without trace');
 });
 
+test('the recording folder reaches the agent in both auth modes, and nothing is added without it', () => {
+  for (const auth of ['api', 'subscription']) {
+    const fake = makeFake([{ ...RESULT, type: undefined, permission_denials: [] }]);
+    const seen = path.join(fake.dir, 'seen.log');
+    const script = `#!/usr/bin/env bash
+if [ "$1" = auth ]; then printf '{"loggedIn":true,"authMethod":"claude.ai"}\\n'; exit 0; fi
+printf '[%s]\\n' "\${QA_SHOW_DIR-unset}" >> '${seen}'
+cat '${path.join(fake.dir, 'payload.txt')}'
+`;
+    fs.writeFileSync(path.join(fake.dir, 'claude'), script, { mode: 0o755 });
+    const cost = path.join(tmp(), 'cost.tsv');
+    for (const dir of ['', '/tmp/my recordings']) {
+      const r = run(fake.dir, cost, { QA_AUTH: auth, QA_SHOW_DIR: dir });
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+    }
+    assert.equal(fs.readFileSync(seen, 'utf8'), '[unset]\n[/tmp/my recordings]\n', auth);
+  }
+});
+
 test('QA_TRACE=1 asks for stream-json and writes one ordered, redacted row per tool call', () => {
   const secret = 'sk' + '-ant-' + 'abcdefghijklmnopqrstuvwxyz';
   const fake = makeFake([

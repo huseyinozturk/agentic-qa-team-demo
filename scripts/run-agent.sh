@@ -130,12 +130,14 @@ echo "run-agent: $role (model $model, budget cap \$$budget) task $task"
 
 # Clean environment on purpose: the agent inherits nothing but PATH, HOME, its role
 # name and - in api mode only - the key. A subscription run gets NO key.
+# QA_SHOW_DIR (only when set) is the folder for the watchable test recordings.
 # The isolation flags: project+local settings only (not the owner's user-level ones),
 # MCP only from the project config, the project's skills only, no session files.
 # The model comes from the roster of THIS folder (the arena carries the effective
 # one) and is passed explicitly, so what cost.tsv records is what was really used.
 if [ "$AUTH" = "api" ]; then
   out=$(env -i PATH="$PATH" HOME="$HOME" ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" QA_ROLE="$role" \
+    ${QA_SHOW_DIR:+"QA_SHOW_DIR=$QA_SHOW_DIR"} \
     claude -p --agent "$role" \
     --settings "docs/qa-team/settings/$role.json" \
     --setting-sources project,local \
@@ -149,6 +151,7 @@ else
   # USER and LOGNAME are not secrets; on macOS the login lives in the keychain and
   # claude cannot find it without them ("Not logged in" in a bare environment)
   out=$(env -i PATH="$PATH" HOME="$HOME" USER="${USER:-}" LOGNAME="${LOGNAME:-${USER:-}}" QA_ROLE="$role" \
+    ${QA_SHOW_DIR:+"QA_SHOW_DIR=$QA_SHOW_DIR"} \
     claude -p --agent "$role" \
     --settings "docs/qa-team/settings/$role.json" \
     --setting-sources project,local \

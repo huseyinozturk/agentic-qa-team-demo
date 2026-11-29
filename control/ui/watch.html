@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Watch tests - TokenMart bench</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="watch.css">
+</head>
+<body class="watch">
+  <header class="w-top">
+    <a href="/" class="btn" data-testid="watch-back">&larr; Bench</a>
+    <h1>Watch tests</h1>
+    <label class="w-pick">Recording
+      <select id="recording" data-testid="watch-recording"></select>
+    </label>
+    <details class="w-new" id="new-run">
+      <summary class="btn primary" data-testid="watch-new">Run tests now</summary>
+      <div class="w-new-body">
+        <p>Runs the web tests on the running app and records them. No AI model, no cost. The app's data is reset before each test; the workspace's results and score do not change.</p>
+        <label>Tests
+          <select id="source" data-testid="watch-source">
+            <option value="workspace">The team's tests (workspace)</option>
+            <option value="repository">The bench's own tests (repository)</option>
+          </select>
+        </label>
+        <label class="check"><input type="checkbox" id="slow" data-testid="watch-slow" checked> <span>Slow motion: easier to follow live. It changes the timing, so do not use the result as test evidence.</span></label>
+        <button type="button" class="btn primary" id="start" data-testid="watch-start">Run and record</button>
+      </div>
+    </details>
+    <button type="button" class="btn danger" id="stop" data-testid="watch-stop" hidden>Stop after this test</button>
+  </header>
+
+  <div class="action-error" id="error" data-testid="watch-error" role="alert" hidden></div>
+
+  <main class="w-main" id="player">
+    <section class="w-left">
+      <div class="w-case" aria-live="polite">
+        <span class="w-badge" id="badge" data-testid="watch-state">-</span>
+        <strong id="case-id" data-testid="watch-case"></strong>
+        <span id="case-name" data-testid="watch-case-name"></span>
+        <span class="muted" id="case-count" data-testid="watch-count"></span>
+      </div>
+      <div class="w-stage">
+        <img id="screen" data-testid="watch-screen" alt="The app's screen during the test" hidden>
+        <div id="api" class="w-api" data-testid="watch-api" hidden></div>
+        <p id="empty" class="w-empty" data-testid="watch-empty">No recording yet. Choose "Run tests now".</p>
+        <div id="verdict" class="w-verdict" data-testid="watch-verdict" hidden></div>
+      </div>
+      <p class="w-now" id="now" data-testid="watch-now"></p>
+      <div class="w-controls">
+        <button type="button" class="btn" id="prev" title="Previous test (left arrow)" aria-label="Previous test">&#9198;</button>
+        <button type="button" class="btn primary" id="play" data-testid="watch-play" title="Space">Play</button>
+        <button type="button" class="btn" id="next" title="Next test (right arrow)" aria-label="Next test">&#9197;</button>
+        <input type="range" id="seek" data-testid="watch-seek" min="0" max="0" value="0" step="10" aria-label="Position in the recording">
+        <span class="w-time" id="time"></span>
+        <label class="w-speed">Speed
+          <select id="speed" data-testid="watch-speed">
+            <option value="0.25">0.25x</option>
+            <option value="0.5">0.5x</option>
+            <option value="1">1x</option>
+            <option value="2">2x</option>
+            <option value="4">4x</option>
+            <option value="8">8x</option>
+          </select>
+        </label>
+        <label class="check w-skip"><input type="checkbox" id="skip" data-testid="watch-skip" checked> <span>Skip waits</span></label>
+        <button type="button" class="btn" id="live" data-testid="watch-live" hidden>Go live</button>
+        <button type="button" class="btn" id="full" data-testid="watch-full" title="F">Full screen</button>
+      </div>
+    </section>
+    <aside class="w-right">
+      <h2>Steps</h2>
+      <ol id="steps" class="w-steps" data-testid="watch-steps"></ol>
+      <h2>Test cases <span class="muted" id="totals" data-testid="watch-totals"></span></h2>
+      <ul id="cases" class="w-cases" data-testid="watch-cases"></ul>
+    </aside>
+  </main>
+  <script src="watch.js"></script>
+</body>
+</html>

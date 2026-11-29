@@ -57,6 +57,8 @@ import {
   revertChange,
 } from '../../scripts/workspace.ts';
 
+import { SOURCES, listShows, showEvents, showFrame, showDir, countSpecs, demoStatus, startDemo, stopDemo, type Source } from './show.ts';
+
 const WORKSPACE_ROLES = ['watcher', 'analyst', 'automation-engineer', 'runner', 'qa-lead'];
 const WORKSPACE_BRIEFS = [...WORKSPACE_ROLES, ...STEPS.map((s) => s.name)];
 const WS_RUN_ID_RE = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
@@ -1534,6 +1536,10 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       send(res, 409, { error: `a run is already going (${id}); one at a time`, problems: [] });
       return;
     }
+    if (stepDef?.needsApp && demoStatus().running) {
+      send(res, 409, { error: 'a demo run uses the app right now; stop it on the Watch page first', problems: [] });
+      return;
+    }
     const team = readTeam();
     if (team.problems.length) {
       send(res, 400, { error: 'the team settings cannot be read', problems: team.problems });
@@ -1567,6 +1573,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       QA_WORKSPACE: workspacePath(),
       QA_AUTH: resolved.auth,
       TEAM_CONFIG: teamFile(),
+      QA_SHOW_DIR: showDir(), // the tests this role runs can be watched
       ...(locked ? { QA_API_LOCK: '1' } : {}),
     };
     const child = spawn(process.execPath, args, { cwd: ROOT, env, detached: true, stdio: ['ignore', 'ignore', 'ignore'] });
@@ -1739,6 +1746,66 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     return;
   }
 
+  // ---- the Watch page ----
+  if (method === 'GET' && route === '/api/show') {
+    send(res, 200, {
+      recordings: listShows(),
+      demo: demoStatus(),
+      specs: Object.fromEntries(SOURCES.map((s) => [s, countSpecs(s)])),
+    } as unknown as Json);
+    return;
+  }
+  const showEventsMatch = /^\/api\/show\/([0-9a-f-]+)\/events$/.exec(route);
+  if (method === 'GET' && showEventsMatch) {
+    const r = showEvents(showEventsMatch[1], Number(url.searchParams.get('from') ?? 0));
+    if (r) send(res, 200, r as unknown as Json);
+    else send(res, 404, { error: 'no such recording' });
+    return;
+  }
+  const showFrameMatch = /^\/api\/show\/([0-9a-f-]+)\/frame\/([A-Za-z0-9-]+\.jpg)$/.exec(route);
+  if (method === 'GET' && showFrameMatch) {
+    const image = showFrame(showFrameMatch[1], showFrameMatch[2]);
+    if (!image) {
+      send(res, 404, { error: 'no such frame' });
+      return;
+    }
+    // a frame never changes once written
+    res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'private, max-age=86400, immutable' });
+    res.end(image);
+    return;
+  }
+  if (method === 'POST' && route === '/api/show/run') {
+    const body = await readJson(req);
+    const source = body?.source as Source;
+    if (!SOURCES.includes(source)) {
+      send(res, 400, { error: `the source must be one of: ${SOURCES.join(', ')}`, problems: [] });
+      return;
+    }
+    if ((await settledRoleRun()) || currentRun) {
+      send(res, 409, { error: 'a team run is going; wait for it or stop it first', problems: [] });
+      return;
+    }
+    const cli = await runCli(['stack', 'status']);
+    let stack: { running?: boolean; ports?: Record<string, number> } = {};
+    try {
+      stack = JSON.parse(cli.output.slice(cli.output.indexOf('{'))) as typeof stack;
+    } catch {
+      /* no stack record: not running */
+    }
+    if (!stack.running) {
+      send(res, 409, { error: 'the app is not running; start the stack first', problems: [] });
+      return;
+    }
+    const r = startDemo(source, stack.ports ?? {}, body?.slow === true);
+    send(res, r.code, r.body as Json);
+    return;
+  }
+  if (method === 'POST' && route === '/api/show/stop') {
+    if (stopDemo()) send(res, 200, { ok: true });
+    else send(res, 400, { error: 'no demo run is going', problems: [] });
+    return;
+  }
+
   if (method === 'GET' && route === '/api/stack') {
     const cli = await runCli(['stack', 'status']);
     let running = false;
@@ -1784,12 +1851,15 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
   send(res, 404, { error: `no such route: ${method} ${route}`, problems: [] });
 }
 
-// The static route: only the three UI files, nothing else (no traversal).
+// The static route: only the UI's own files, nothing else (no traversal).
 const STATIC: Record<string, { file: string; type: string }> = {
   '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/index.html': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
   '/style.css': { file: 'style.css', type: 'text/css; charset=utf-8' },
+  '/watch.html': { file: 'watch.html', type: 'text/html; charset=utf-8' },
+  '/watch.js': { file: 'watch.js', type: 'text/javascript; charset=utf-8' },
+  '/watch.css': { file: 'watch.css', type: 'text/css; charset=utf-8' },
 };
 
 export async function startUi(portArg: number): Promise<number> {

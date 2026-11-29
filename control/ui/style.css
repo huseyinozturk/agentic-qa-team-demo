@@ -209,6 +209,7 @@ code { font-family: var(--mono); font-size: 0.95em; }
   min-height: 38px;
 }
 .navtab:hover { color: var(--fg); background: var(--soft); }
+.navlink { display: inline-flex; align-items: center; text-decoration: none; }
 .navtab[aria-current="page"] { color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }
 
 .action-error {

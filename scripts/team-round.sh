@@ -19,6 +19,8 @@
 #                          skills, fingerprint of the inputs) into DIR;
 #                          --base/--strategy-from refuse a DIR saved from another
 #                          scenario, from other inputs or without a fingerprint
+#     --watch              record the live test runs for the panel's Watch page
+#                          (~/qa-workspace/recordings, or QA_SHOW_DIR)
 #     --dry                prepare the workspace (reset, restore, refresh, the
 #                          saved strategy) and list the steps; no model, no stack
 #
@@ -27,7 +29,7 @@
 # before running it. Skills parked with "off" are moved to a temp folder;
 # `node scripts/workspace.ts refresh` reinstalls them on the next round.
 set -u
-usage() { sed -n 2,28p "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n 2,30p "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 SCEN=${1:-}; SKILLS=${2:-}
 [ -n "$SCEN" ] && [ -n "$SKILLS" ] || usage
 case "$SKILLS" in on|off) ;; *) usage ;; esac
@@ -40,6 +42,7 @@ while [ $# -gt 0 ]; do
     --from) FROM=${2:?}; shift 2 ;;
     --base) BASE=${2:?}; shift 2 ;;
     --save) SAVE=${2:?}; shift 2 ;;
+    --watch) export QA_SHOW_DIR="${QA_SHOW_DIR:-$HOME/qa-workspace/recordings}"; shift ;;
     --dry) DRY=1; shift ;;
     *) usage ;;
   esac
