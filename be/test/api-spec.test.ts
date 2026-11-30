@@ -127,6 +127,38 @@ test('API §3 and §4: the cart and the campaign codes', async () => {
   await call('POST', '/admin/price', { productId: 'p-1003', priceCents: 1000 });
 });
 
+test('API §5.1 and §5.2: a payment that is not approved answers 200 and changes neither the stock nor the cart', async () => {
+  const t = await customer();
+  for (const [productId, qty] of [['p-1003', 2], ['p-2001', 1]]) await call('POST', '/cart/items', { productId, qty }, t);
+  await call('POST', '/cart/campaign', { code: 'SAVE10' }, t);
+  const state = async () => [
+    (await call('GET', '/cart', undefined, t)).body.cart,
+    (await call('GET', '/products/p-1003')).body.stock,
+    (await call('GET', '/products/p-2001')).body.stock,
+  ];
+  const before = await state();
+  const checkout = async (name: string, status: string) => {
+    const started = performance.now();
+    const res = await call('POST', '/checkout', { paymentMethod: 'card' }, t);
+    const took = performance.now() - started;
+    assert.deepEqual([res.status, res.body.order?.status], [200, status], `§5.1 ${name}`);
+    assert.equal((await call('GET', `/orders/${res.body.order.id}`, undefined, t)).body.status, status, `§5.2 ${name}, the stored order`);
+    assert.deepEqual(await state(), before, `§5.2 ${name}`);
+    return took;
+  };
+  for (const [mode, status] of [['decline', 'payment_declined'], ['three-ds-required', 'requires_action']]) {
+    await call('POST', `${payment}/admin/mode`, { mode });
+    await checkout(mode, status);
+  }
+  await call('POST', `${payment}/admin/mode`, { mode: 'timeout' }); // holds the request for 10 seconds
+  const took = await checkout('no answer', 'payment_timeout');
+  assert.ok(took >= 2990 && took < 4000, `§5.2 3 seconds, and an answer in less than 4: ${Math.round(took)} ms`);
+  await call('POST', `${payment}/admin/mode`, { mode: 'none' });
+  await call('POST', '/admin/config', { paymentUrl: `http://127.0.0.1:${await freePort()}` });
+  await checkout('no connection', 'payment_timeout');
+  await call('POST', '/admin/config', { paymentUrl: payment });
+});
+
 test('API §5, §6 and §8: checkout, the order, the webhook and the shipment', async () => {
   const t = await customer();
   const pay = (body: unknown = { paymentMethod: 'card' }) => call('POST', '/checkout', body, t);

@@ -1,0 +1,297 @@
+# The format is explained in scripts/answer-key.ts. The Analyst must never see this file.
+section: API §5 (checkout)
+scenario: baseline-clean
+status: draft
+
+statements:
+  - id: API §5.1
+    parts:
+      - { text: "`POST /checkout` takes `{ paymentMethod }`", rules: [API §5.1-R1, API §5.1-R2] }
+      - { text: "(the only value is `card`)", rules: [API §5.1-R1, API §5.1-R2, API §5.1-R5] }
+      - { text: "and answers 200 `{ order }`,", rules: [API §5.1-R1, API §5.1-R2] }
+      - { text: "also when the payment is not approved;", rules: [API §5.1-R2] }
+      - { text: "an empty cart returns HTTP 400 with `cart_empty`,", rules: [API §5.1-R3] }
+      - { text: "and a missing", rules: [API §5.1-R4] }
+      - { text: "or other", rules: [API §5.1-R5] }
+      - { text: "`paymentMethod` returns HTTP 400 with `bad_request`.", rules: [API §5.1-R4, API §5.1-R5] }
+      - { text: "When the stock no longer covers a line,", rules: [API §5.1-R6, API §5.1-R7, API §5.1-R8, API §5.1-R9] }
+      - { text: "it returns HTTP 409 with `insufficient_stock`", rules: [API §5.1-R6] }
+      - { text: "before any payment:", rules: [API §5.1-R7] }
+      - { text: "no order is created", rules: [API §5.1-R8] }
+      - { text: "and the cart is kept.", rules: [API §5.1-R9] }
+  - id: API §5.2
+    parts:
+      - { text: "An order is `pending`", rules: [API §5.2-R1, API §5.2-R2] }
+      - { text: "only", rules: [API §5.2-R2] }
+      - { text: "while its payment request is running.", rules: [API §5.2-R1, API §5.2-R2] }
+      - { text: "An approved payment", rules: [API §5.2-R3, API §5.2-R4, API §5.2-R5, API §5.2-R6] }
+      - { text: "sets the order to `paid`,", rules: [API §5.2-R3] }
+      - { text: "lowers the stock by each line quantity,", rules: [API §5.2-R4] }
+      - { text: "empties the cart", rules: [API §5.2-R5] }
+      - { text: "and removes its campaign code.", rules: [API §5.2-R6] }
+      - { text: "Declined, unanswered, unreachable and extra-confirmation cases", rules: [API §5.2-R7, API §5.2-R8, API §5.2-R9, API §5.2-R10, API §5.2-R11, API §5.2-R12] }
+      - { text: "leave the stock", rules: [API §5.2-R7] }
+      - { text: "and the cart alone", rules: [API §5.2-R8] }
+      - { text: "(order statuses `payment_declined`,", rules: [API §5.2-R9] }
+      - { text: "`payment_timeout`,", rules: [API §5.2-R11, API §5.2-R12] }
+      - { text: "`requires_action`).", rules: [API §5.2-R10] }
+      - { text: "The backend waits 3 seconds for the payment provider by default;", rules: [API §5.2-R13, API §5.2-R14] }
+      - { text: "no answer in that time,", rules: [API §5.2-R12, API §5.2-R14] }
+      - { text: "or no connection,", rules: [API §5.2-R11] }
+      - { text: "gives `payment_timeout`.", rules: [API §5.2-R11, API §5.2-R12] }
+      - { text: "Without an answer, the checkout itself answers in less than 4 seconds.", rules: [API §5.2-R15] }
+  - id: API §5.3
+    parts:
+      - { text: "The order object is `{ id, status, totalCents, paidCents, lines }`", rules: [API §5.3-R1] }
+      - { text: "and `id` has the form `o-<number>`;", rules: [API §5.3-R2] }
+      - { text: "a line has the same fields as a cart line (§3.1).", rules: [API §5.3-R3] }
+      - { text: "§8.1 adds the shipment fields.", no_rule: "Only points to API §8.1. The shipment fields get their rules there." }
+  - id: API §5.4
+    parts:
+      - { text: "Only for setting up a test environment, not a product feature:", no_rule: "Says that the section is not product behaviour." }
+      - { text: "`POST /admin/config` sets the URLs of the payment provider, the sellers feed and the shipping carrier, and the payment and shipping client timeouts, at runtime;", no_rule: "Test setup, as the section itself says. The QA Lead left it out for the same reason." }
+      - { text: "`GET /admin/config` returns them.", no_rule: "Test setup, as the section itself says." }
+
+rules:
+  - id: API §5.1-R1
+    when: "POST /checkout with paymentMethod card, and the payment is approved"
+    then: "HTTP 200, and the body has the order in `order`"
+    also:
+      - { source: PRD §6.1, quotes: ["Checkout takes a card payment method"] }
+      - { source: TM-106 AC1, quotes: ["checkout takes a card payment method"] }
+  - id: API §5.1-R2
+    when: "POST /checkout with paymentMethod card, and the payment is not approved"
+    then: "Still HTTP 200 with the order in `order`, not an HTTP error"
+    each: [declined, extra_confirmation, no_answer, no_connection]
+  - id: API §5.1-R3
+    when: "POST /checkout with card and an empty cart"
+    then: "HTTP 400 with cart_empty"
+  - id: API §5.1-R4
+    when: "POST /checkout without paymentMethod"
+    then: "HTTP 400 with bad_request"
+  - id: API §5.1-R5
+    when: "POST /checkout with a paymentMethod that is not card"
+    then: "HTTP 400 with bad_request"
+  - id: API §5.1-R6
+    when: "POST /checkout with card when the stock no longer covers a line"
+    then: "HTTP 409 with insufficient_stock"
+    also:
+      - { source: PRD §6.1, quotes: ["The stock is checked again before the payment", "when it no longer covers a line"] }
+  - id: API §5.1-R7
+    when: "The checkout is refused because the stock no longer covers a line"
+    then: "No payment is requested, so nothing is charged"
+    also:
+      - { source: PRD §6.1, quotes: ["when it no longer covers a line", "nothing is charged"] }
+  - id: API §5.1-R8
+    when: "The checkout is refused because the stock no longer covers a line"
+    then: "No order is created (an answer without an order does not prove this)"
+    also:
+      - { source: PRD §6.1, quotes: ["when it no longer covers a line", "no order is created"] }
+  - id: API §5.1-R9
+    when: "The checkout is refused because the stock no longer covers a line"
+    then: "The cart stays the same: every line, the amounts and the campaign code"
+    also:
+      - { source: PRD §6.1, quotes: ["when it no longer covers a line", "the cart is kept"] }
+
+  - id: API §5.2-R1
+    when: "The payment request of an order is running"
+    then: "The order's status is pending"
+    also:
+      - { source: PRD §7.1, quotes: ["It is pending only while its payment request is running"] }
+  - id: API §5.2-R2
+    when: "The checkout has answered"
+    then: "The stored order is not pending"
+    each: [approved, declined, extra_confirmation, no_answer, no_connection]
+    also:
+      - { source: PRD §7.1, quotes: ["so a finished checkout never leaves it pending"] }
+  - id: API §5.2-R3
+    when: "The payment is approved"
+    then: "The order's status is paid"
+    also:
+      - { source: PRD §6.2, quotes: ["An approved payment pays the order"] }
+      - { source: TM-106 AC2, quotes: ["an approved payment pays the order"] }
+  - id: API §5.2-R4
+    when: "The payment is approved for a cart with several products in different quantities"
+    then: "The stock of each product is lower by the quantity of its own line"
+    also:
+      - { source: PRD §6.2, quotes: ["An approved payment", "lowers the stock by the bought quantities"] }
+  - id: API §5.2-R5
+    when: "The payment is approved"
+    then: "The cart has no lines"
+    also:
+      - { source: PRD §6.2, quotes: ["An approved payment", "empties the cart"] }
+      - { source: TM-106 AC2, quotes: ["an approved payment", "empties the cart"] }
+  - id: API §5.2-R6
+    when: "The payment is approved for a cart with a campaign code"
+    then: "The code is gone: it gives no discount on the customer's next cart"
+  - id: API §5.2-R7
+    when: "The payment is not approved"
+    then: "The stock of every product in the cart is unchanged"
+    each: [declined, extra_confirmation, no_answer, no_connection]
+  - id: API §5.2-R8
+    when: "The payment is not approved"
+    then: "The cart is unchanged: every line, the amounts and the campaign code"
+    each: [declined, extra_confirmation, no_answer, no_connection]
+    also:
+      - { source: PRD §6.3, quotes: ["A declined payment", "the cart is kept"] }
+      - { source: PRD §6.4, quotes: ["When the payment provider cannot be reached in time", "the cart is kept"] }
+      - { source: PRD §6.5, quotes: ["A payment that needs extra confirmation", "the cart is kept"] }
+      - { source: TM-106 AC3, quotes: ["a declined payment", "keeps the cart"] }
+  - id: API §5.2-R9
+    when: "The payment is declined"
+    then: "The order's status is payment_declined"
+    also:
+      - { source: PRD §6.3, quotes: ["A declined payment leaves the order unpaid (status payment_declined)"] }
+      - { source: TM-106 AC3, quotes: ["a declined payment leaves the order unpaid with status payment_declined"] }
+  - id: API §5.2-R10
+    when: "The payment needs extra confirmation"
+    then: "The order's status is requires_action"
+    also:
+      - { source: PRD §6.5, quotes: ["A payment that needs extra confirmation leaves the order in status requires_action"] }
+  - id: API §5.2-R11
+    when: "The backend cannot connect to the payment provider"
+    then: "The order's status is payment_timeout"
+    also:
+      - { source: PRD §6.4, quotes: ["When the payment provider cannot be reached in time, the order stays unpaid (status payment_timeout)"] }
+  - id: API §5.2-R12
+    when: "The payment provider does not answer within 3 seconds (default setting)"
+    then: "The order's status is payment_timeout"
+    also:
+      - { source: PRD §6.4, quotes: ["When the payment provider cannot be reached in time, the order stays unpaid (status payment_timeout)"] }
+  - id: API §5.2-R13
+    when: "The payment provider answers just before 3 seconds (default setting)"
+    then: "The backend still waits for that answer and uses it"
+  - id: API §5.2-R14
+    when: "The payment provider does not answer within 3 seconds (default setting)"
+    then: "The checkout does not answer before 3 seconds have passed"
+  - id: API §5.2-R15
+    when: "The payment provider does not answer within 3 seconds (default setting)"
+    then: "The checkout answers in less than 4 seconds"
+
+  - id: API §5.3-R1
+    when: "The API returns an order"
+    then: "The order has id, status, totalCents, paidCents and lines"
+    each: [checkout_answer, get_order]
+  - id: API §5.3-R2
+    when: "The API returns an order"
+    then: "Its id has the form o-<number>"
+    each: [checkout_answer, get_order]
+  - id: API §5.3-R3
+    when: "The API returns an order"
+    then: "Each line has productId, qty, unitPriceCents and lineCents"
+    each: [checkout_answer, get_order]
+    details_from:
+      - { source: API §3.1, quotes: ["A line has `productId`, `qty`, `unitPriceCents` (the current product price) and `lineCents`."] }
+
+# Two products in different quantities and a campaign code, so that a bug in only
+# one line, or in the code, cannot hide.
+setups:
+  full_cart: "New customer with an empty cart. Note `campaign` of the empty cart. Add 2 Desk Lamps (p-1003) and 1 Pocket Compass (p-2001), apply SAVE10. Note GET /cart and the stock of both products. Keep the default 3-second payment wait."
+
+cases:
+  - id: key-checkout-001
+    title: A missing or other payment method is refused
+    setup: "New customer with 1 Desk Lamp (p-1003) in the cart, so that only the payment method is wrong."
+    steps:
+      - { do: "POST /checkout with the body {}", expect: "HTTP 400 with bad_request", checks: [API §5.1-R4] }
+      - { do: "POST /checkout with { paymentMethod: \"cash\" }", expect: "HTTP 400 with bad_request", checks: [API §5.1-R5] }
+
+  - id: key-checkout-002
+    title: An empty cart is refused
+    setup: "New customer with an empty cart."
+    steps:
+      - { do: "POST /checkout with { paymentMethod: \"card\" }", expect: "HTTP 400 with cart_empty", checks: [API §5.1-R3] }
+
+  - id: key-checkout-003
+    title: The checkout is refused when the stock no longer covers one of two lines
+    setup: "Take a product with 2 to 10 units in stock (other customers buy units first if there is none). The customer adds all its units and 1 Pocket Compass (p-2001), and applies SAVE10. A second customer then buys 1 unit of the first product. Note the first customer's GET /cart, the provider's request log and the first customer's stored orders."
+    needs:
+      - "The payment provider's request log, to see that no payment was requested"
+      - "A test helper that lists a customer's stored orders. The API only returns an order whose id is known"
+    steps:
+      - { do: "As the first customer, POST /checkout with card", expect: "HTTP 409 with insufficient_stock", checks: [API §5.1-R6] }
+      - { do: "Read the provider's request log again", expect: "There is no new request for this checkout", checks: [API §5.1-R7] }
+      - { do: "List the first customer's stored orders again", expect: "There is no new order", checks: [API §5.1-R8] }
+      - { do: "GET /cart", expect: "The same lines, amounts and campaign code as before the checkout", checks: [API §5.1-R9] }
+
+  - id: key-checkout-004
+    title: An approved payment of two products
+    setup: full_cart
+    steps:
+      - { do: "POST /checkout with card and an approved payment", expect: "HTTP 200, and the body has the order in `order`", checks: [API §5.1-R1] }
+      - { do: "Look at the order in the answer", expect: "It has id, status, totalCents, paidCents and lines", checks: [API §5.3-R1/checkout_answer] }
+      - { do: "Look at its id", expect: "It has the form o-<number>", checks: [API §5.3-R2/checkout_answer] }
+      - { do: "Look at each of its two lines", expect: "Each has productId, qty, unitPriceCents and lineCents", checks: [API §5.3-R3/checkout_answer] }
+      - { do: "Look at its status, then GET /orders/<id>", expect: "Both are paid, so the stored order is not pending", checks: [API §5.2-R3, API §5.2-R2/approved] }
+      - { do: "Look at the order from GET /orders/<id>", expect: "It has id, status, totalCents, paidCents and lines", checks: [API §5.3-R1/get_order] }
+      - { do: "Look at its id", expect: "It has the form o-<number>", checks: [API §5.3-R2/get_order] }
+      - { do: "Look at each of its two lines", expect: "Each has productId, qty, unitPriceCents and lineCents", checks: [API §5.3-R3/get_order] }
+      - { do: "Compare its lines with the noted cart", expect: "Exactly the same two lines: products, quantities, unit prices and line amounts", checks: [PRD §6.1-R1] }
+      - { do: "Compare its totalCents with the noted cart", expect: "The cart's totalCents, with the SAVE10 discount and the tax", checks: [PRD §6.1-R2] }
+      - { do: "GET /products/p-1003 and GET /products/p-2001", expect: "The stock of p-1003 is 2 lower and the stock of p-2001 is 1 lower", checks: [API §5.2-R4] }
+      - { do: "GET /cart", expect: "It has no lines", checks: [API §5.2-R5] }
+      - { do: "Add 1 Desk Lamp (p-1003) and look at the cart", expect: "`campaign` is as noted for the cart without a code, and discountCents is 0", checks: [API §5.2-R6] }
+
+  - id: key-checkout-005
+    title: A declined payment
+    setup: full_cart
+    steps:
+      - { do: "POST /checkout with card while the provider declines", expect: "HTTP 200, and the body has the order in `order`", checks: [API §5.1-R2/declined] }
+      - { do: "Look at its status, then GET /orders/<id>", expect: "Both are payment_declined, so the stored order is not pending", checks: [API §5.2-R9, API §5.2-R2/declined] }
+      - { do: "Read the stock of both products", expect: "Both are unchanged", checks: [API §5.2-R7/declined] }
+      - { do: "GET /cart", expect: "The same lines, amounts and campaign code as before", checks: [API §5.2-R8/declined] }
+
+  - id: key-checkout-006
+    title: A payment that needs extra confirmation
+    setup: full_cart
+    steps:
+      - { do: "POST /checkout with card while the provider asks for extra confirmation", expect: "HTTP 200, and the body has the order in `order`", checks: [API §5.1-R2/extra_confirmation] }
+      - { do: "Look at its status, then GET /orders/<id>", expect: "Both are requires_action, so the stored order is not pending", checks: [API §5.2-R10, API §5.2-R2/extra_confirmation] }
+      - { do: "Read the stock of both products", expect: "Both are unchanged", checks: [API §5.2-R7/extra_confirmation] }
+      - { do: "GET /cart", expect: "The same lines, amounts and campaign code as before", checks: [API §5.2-R8/extra_confirmation] }
+
+  - id: key-checkout-007
+    title: No connection to the payment provider
+    setup: full_cart
+    steps:
+      - { do: "POST /checkout with card while the backend cannot connect to the provider", expect: "HTTP 200, and the body has the order in `order`", checks: [API §5.1-R2/no_connection] }
+      - { do: "Look at its status, then GET /orders/<id>", expect: "Both are payment_timeout, so the stored order is not pending", checks: [API §5.2-R11, API §5.2-R2/no_connection] }
+      - { do: "Read the stock of both products", expect: "Both are unchanged", checks: [API §5.2-R7/no_connection] }
+      - { do: "GET /cart", expect: "The same lines, amounts and campaign code as before", checks: [API §5.2-R8/no_connection] }
+
+  - id: key-checkout-008
+    title: The payment provider does not answer in time
+    setup: full_cart
+    steps:
+      - { do: "POST /checkout with card while the provider holds the request for 10 seconds; measure the time", expect: "HTTP 200, and the body has the order in `order`", checks: [API §5.1-R2/no_answer] }
+      - { do: "Look at the measured time", expect: "At least 3 seconds and less than 4", checks: [API §5.2-R14, API §5.2-R15] }
+      - { do: "Look at its status, then GET /orders/<id>", expect: "Both are payment_timeout, so the stored order is not pending", checks: [API §5.2-R12, API §5.2-R2/no_answer] }
+      - { do: "Read the stock of both products", expect: "Both are unchanged", checks: [API §5.2-R7/no_answer] }
+      - { do: "GET /cart", expect: "The same lines, amounts and campaign code as before", checks: [API §5.2-R8/no_answer] }
+
+  - id: key-checkout-009
+    title: Pending while the payment runs, and an answer just before 3 seconds is used
+    setup: full_cart
+    needs:
+      - "A chosen delay for the payment provider's answer (2.5 seconds)"
+      - "The order id that the payment provider received, to read the order while the payment runs"
+    steps:
+      - { do: "POST /checkout with card while the provider approves after 2.5 seconds. Before it answers, GET /orders/<id>", expect: "The status is pending", checks: [API §5.2-R1] }
+      - { do: "Wait for the checkout answer", expect: "The status is paid: the provider's answer was used", checks: [API §5.2-R13] }
+
+  - id: key-checkout-010
+    title: An answer just after 3 seconds is too late
+    setup: full_cart
+    needs:
+      - "A chosen delay for the payment provider's answer (3.5 seconds), without a webhook (a webhook would set the order to paid, API §6.2)"
+    steps:
+      - { do: "POST /checkout with card while the provider approves after 3.5 seconds and sends no webhook; measure the time", expect: "The status in the answer is payment_timeout", checks: [API §5.2-R12] }
+      - { do: "Look at the measured time", expect: "At least 3 seconds and less than 4", checks: [API §5.2-R14, API §5.2-R15] }
+
+# A rule on another screen or with another result is not the same rule. These get
+# their own rules when their document is done.
+not_here:
+  - { source: DESIGN checkout D3, quote: "A declined payment shows \"Payment declined\" and stays on the checkout", why: "A message on the screen, not the API's answer." }
+  - { source: DESIGN checkout D4, quote: "A payment that times out shows \"Payment timed out, please try again\"", why: "A message on the screen, not the API's answer." }
+  - { source: DESIGN checkout D5, quote: "Paying with an empty cart shows \"Your cart is empty\"", why: "A message on the screen, not the API's answer." }
+  - { source: API §8.3, quote: "An order that was not paid never gets a shipment", why: "A rule of API §8.3 (one of the 17 gaps). It is done with API §8." }

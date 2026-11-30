@@ -1,0 +1,56 @@
+# The format is explained in scripts/answer-key.ts. The Analyst must never see this file.
+# Most of PRD §6 says the same as API §5, so its parts name the rules of API §5 and
+# each rule counts once. Only "from the cart's lines and total" is new here; its
+# steps are in key-checkout-004 (api-5-checkout.yaml).
+section: PRD §6 (checkout and payment)
+scenario: baseline-clean
+status: draft
+
+statements:
+  - id: PRD §6.1
+    parts:
+      - { text: "Checkout takes a card payment method", rules: [API §5.1-R1] }
+      - { text: "and creates the order from the cart's", rules: [PRD §6.1-R1, PRD §6.1-R2] }
+      - { text: "lines", rules: [PRD §6.1-R1] }
+      - { text: "and total.", rules: [PRD §6.1-R2] }
+      - { text: "The stock is checked again before the payment:", rules: [API §5.1-R6] }
+      - { text: "when it no longer covers a line,", rules: [API §5.1-R6, API §5.1-R7, API §5.1-R8, API §5.1-R9] }
+      - { text: "nothing is charged,", rules: [API §5.1-R7] }
+      - { text: "no order is created", rules: [API §5.1-R8] }
+      - { text: "and the cart is kept.", rules: [API §5.1-R9] }
+  - id: PRD §6.2
+    parts:
+      - { text: "An approved payment", rules: [API §5.2-R3, API §5.2-R4, API §5.2-R5] }
+      - { text: "pays the order,", rules: [API §5.2-R3] }
+      - { text: "lowers the stock by the bought quantities", rules: [API §5.2-R4] }
+      - { text: "and empties the cart.", rules: [API §5.2-R5] }
+  - id: PRD §6.3
+    parts:
+      - { text: "A declined payment", rules: [API §5.2-R8, API §5.2-R9] }
+      - { text: "leaves the order unpaid (status payment_declined)", rules: [API §5.2-R9] }
+      - { text: "and the cart is kept.", rules: [API §5.2-R8] }
+  - id: PRD §6.4
+    parts:
+      - { text: "When the payment provider cannot be reached in time,", rules: [API §5.2-R8, API §5.2-R11, API §5.2-R12] }
+      - { text: "the order stays unpaid (status payment_timeout)", rules: [API §5.2-R11, API §5.2-R12] }
+      - { text: "and the cart is kept.", rules: [API §5.2-R8] }
+  - id: PRD §6.5
+    parts:
+      - { text: "A payment that needs extra confirmation", rules: [API §5.2-R8, API §5.2-R10] }
+      - { text: "leaves the order in status requires_action", rules: [API §5.2-R10] }
+      - { text: "and the cart is kept.", rules: [API §5.2-R8] }
+
+rules:
+  - id: PRD §6.1-R1
+    when: "A checkout creates an order"
+    then: "The order has exactly the cart's lines: the same products, quantities, unit prices and line amounts"
+    also:
+      - { source: TM-106 AC1, quotes: ["creates the order from the cart"] }
+  - id: PRD §6.1-R2
+    when: "A checkout creates an order from a cart with a campaign code"
+    then: "The order's total is the cart's total, with the discount and the tax"
+
+cases: []
+
+open_decisions:
+  - "What must happen when the provider approves a payment after the checkout stopped waiting? The customer may be charged while the order is payment_timeout and the cart is kept, and could then pay again. No document prevents a second charge, and the app does not either. A new PRD rule needs an app change too, so nothing was added yet."

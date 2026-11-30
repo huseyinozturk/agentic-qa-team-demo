@@ -143,6 +143,24 @@ models and review those judgements, also where the models agree. A rule that no
 source states can only appear as a source problem. Answered clarifications are
 not in the list of statements yet.
 
+### The case answer key (being built)
+
+`answer-key/baseline-clean/` holds the rules of the documents and the reference
+cases that check them. The Analyst must never see it, and a test proves that it
+does not reach a team's folder. It is not part of the score. `expected.yaml`
+stays the answer key for bugs, conflicts and the other checks.
+
+- `node scripts/answer-key.ts check` shows the problems, the open questions and
+  the statements that nobody has split yet. The whole text of a split statement
+  must be in its parts, word for word. Each part names its rules, says why it
+  has none (`no_rule`), or stays `open` until its question is answered. So when
+  a document changes, the check fails until its split is updated.
+- `node scripts/answer-key.ts view` writes one readable file per section to
+  `~/qa-workspace/answer-key-draft`. Change the YAML files, not these.
+
+The comment at the top of `scripts/answer-key.ts` explains the format. The check
+cannot judge the meaning: other models review each section, then the owner.
+
 ### Watch tests (demos)
 
 The **Watch tests** tab shows the web tests while they run: the app's screen,
