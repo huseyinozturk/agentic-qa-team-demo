@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS products (id TEXT PRIMARY KEY, name TEXT NOT NULL, ca
 CREATE TABLE IF NOT EXISTS campaigns (code TEXT PRIMARY KEY, percent INTEGER NOT NULL, validUntil TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, userId INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS otp_requests (email TEXT PRIMARY KEY, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS otp_codes (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, code TEXT NOT NULL UNIQUE, at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS carts (id INTEGER PRIMARY KEY AUTOINCREMENT, userId INTEGER NOT NULL UNIQUE, campaignCode TEXT);
 CREATE TABLE IF NOT EXISTS cart_lines (cartId INTEGER NOT NULL, productId TEXT NOT NULL, qty INTEGER NOT NULL, addedPriceCents INTEGER NOT NULL, PRIMARY KEY (cartId, productId));
 CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, userId INTEGER NOT NULL, status TEXT NOT NULL, totalCents INTEGER NOT NULL, paidCents INTEGER NOT NULL DEFAULT 0);
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS webhook_events (eventId TEXT PRIMARY KEY, orderId INT
 CREATE TABLE IF NOT EXISTS seller_products (sellerId TEXT NOT NULL, sku TEXT NOT NULL, productId TEXT NOT NULL, PRIMARY KEY (sellerId, sku));
 CREATE TABLE IF NOT EXISTS shipments (orderId INTEGER PRIMARY KEY, trackingCode TEXT, status TEXT, error TEXT);`;
 
-const TABLE_NAMES = ['webhook_events', 'seller_products', 'shipments', 'order_lines', 'orders', 'cart_lines', 'carts', 'otp_requests', 'sessions', 'users', 'campaigns', 'products', 'categories'];
+const TABLE_NAMES = ['webhook_events', 'seller_products', 'shipments', 'order_lines', 'orders', 'cart_lines', 'carts', 'otp_codes', 'sessions', 'users', 'campaigns', 'products', 'categories'];
 
 export function openDb(file = dbFile()): DatabaseSync {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -200,17 +200,30 @@ export function createSession(db: DatabaseSync, userId: number): string {
 export const userByToken = (db: DatabaseSync, token: string) =>
   db.prepare('SELECT u.id, u.email FROM sessions s JOIN users u ON u.id = s.userId WHERE s.token = ?').get(token) as { id: number; email: string } | undefined;
 
-export const OTP_CODE = '123456';
 export const OTP_TTL_MS = 10 * 60_000; // PRD section 1.2: a one-time code is valid for 10 minutes
 
-export function requestOtp(db: DatabaseSync, email: string, atMs = Date.now()): void {
-  db.prepare('INSERT INTO otp_requests (email, at) VALUES (?, ?) ON CONFLICT(email) DO UPDATE SET at = excluded.at').run(email, atMs);
+// Every request gets its own code, different from every other code since the
+// last reset. No code starts with 0, so 000000 is always a wrong one. An older
+// code keeps its own 10 minutes.
+export function requestOtp(db: DatabaseSync, email: string, atMs = Date.now()): string {
+  let code: string;
+  do code = String(crypto.randomInt(100_000, 1_000_000));
+  while (db.prepare('SELECT 1 FROM otp_codes WHERE code = ?').get(code));
+  db.prepare('INSERT INTO otp_codes (email, code, at) VALUES (?, ?, ?)').run(email, code, atMs);
+  return code;
 }
+
+// The test environment sends no e-mail: the test mailbox lists the codes, the newest first.
+export const listOtps = (db: DatabaseSync, email?: string) =>
+  (email === undefined
+    ? db.prepare('SELECT email, code, at FROM otp_codes ORDER BY id DESC LIMIT 20').all()
+    : db.prepare('SELECT email, code, at FROM otp_codes WHERE email = ? ORDER BY id DESC').all(email)) as { email: string; code: string; at: number }[];
 
 export function verifyOtp(db: DatabaseSync, email: unknown, code: unknown, nowMs = Date.now()): string {
   if (typeof email !== 'string' || typeof code !== 'string') throw new ApiError(401, 'invalid_code');
-  const row = db.prepare('SELECT at FROM otp_requests WHERE email = ?').get(email) as { at: number } | undefined;
-  if (!row || code !== OTP_CODE || nowMs - row.at > OTP_TTL_MS) throw new ApiError(401, 'invalid_code');
+  const row = db.prepare('SELECT id, at FROM otp_codes WHERE email = ? AND code = ? AND used = 0').get(email, code) as { id: number; at: number } | undefined;
+  if (!row || nowMs - row.at > OTP_TTL_MS) throw new ApiError(401, 'invalid_code');
+  db.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(row.id); // PRD section 1.1: a code works only once
   const user = userByEmail(db, email) ?? createUser(db, email); // the first verify creates the user
   return createSession(db, user.id);
 }

@@ -12,12 +12,14 @@ export default function CartScreen({
   flags,
   cart,
   onCartChange,
+  dropOlderAnswers,
   onUnauthorized,
 }: {
   api: Api;
   flags: Record<string, boolean>;
   cart: Cart | null;
   onCartChange: (cart: Cart) => void;
+  dropOlderAnswers: () => void;
   onUnauthorized: () => void;
 }) {
   const [display, setDisplay] = useState<Cart | null>(cart);
@@ -40,6 +42,7 @@ export default function CartScreen({
       setDisplay(c); // the line disappears from the screen
       if (isFlagOn(flags, 'WEB-cart-badge-stale')) {
         // SEEDED BUG WEB-cart-badge-stale: when ON the badge is not refreshed after a removal (the header keeps the old cart)
+        dropOlderAnswers(); // only the badge is wrong: a late answer must not bring the line back
       } else {
         onCartChange(c); // correct: the badge follows every cart change
       }

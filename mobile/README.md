@@ -36,7 +36,7 @@ emulator steps (with what must be installed first) are in the owner's guide,
 **Apps** tab of the control page.
 
 The token lives in memory only: after an app restart the user signs in again
-(e-mail + code `123456`, as in every mock of this project).
+(e-mail + the new code from the test mailbox; the **Apps** tab has the link).
 
 ## Run a flow with Maestro
 

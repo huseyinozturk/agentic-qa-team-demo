@@ -1,0 +1,107 @@
+# The format is explained in scripts/answer-key.ts. The Analyst must never see this file.
+section: PRD §5 (campaign codes)
+scenario: baseline-clean
+status: draft
+
+statements:
+  - id: PRD §5.1
+    parts:
+      - { text: "A campaign code is entered in the cart", rules: [PRD §5.1-R1] }
+      - { text: "and gives a fixed percent off the cart subtotal;", rules: [PRD §5.1-R1, PRD §5.1-R2] }
+      - { text: "the discount is rounded half up to the cent.", rules: [PRD §5.1-R3] }
+  - id: PRD §5.2
+    parts:
+      - { text: "Only one campaign code can be applied to an order;", rules: [PRD §5.2-R1] }
+      - { text: "applying another code replaces the first.", rules: [PRD §5.2-R2] }
+  - id: PRD §5.3
+    parts:
+      - { text: "An expired campaign code is rejected", rules: [PRD §5.3-R1, PRD §5.3-R2] }
+      - { text: "with a clear message.", rules: [PRD §5.3-R3] }
+
+rules:
+  - id: PRD §5.1-R1
+    when: "The user enters a valid campaign code in the cart and applies it"
+    then: "The discount is the code's own percent of the subtotal"
+    each: [SAVE10, SAVE25]
+    also:
+      - { source: TM-105 AC1, quotes: ["a valid campaign code takes its percent off the cart subtotal"] }
+    details_from:
+      - { source: DESIGN cart D8, quotes: ["SAVE10 is a valid campaign code worth 10 percent off the subtotal", "SAVE25 is another valid code, worth 25 percent"] }
+  - id: PRD §5.1-R2
+    when: "The subtotal changes after a code was applied"
+    then: "The discount is the same percent of the new subtotal"
+    each: [units_added, line_removed]
+  - id: PRD §5.1-R3
+    when: "The percent of the subtotal is not a whole number of cents"
+    then: "The discount is rounded half up to the cent"
+    each: [below_half, exactly_half, above_half]
+  - id: PRD §5.2-R1
+    when: "The user applies a valid code to a cart that already has a code"
+    then: "Only one code gives a discount: the discounts do not add up"
+    each: [another_code, same_code_again]
+    also:
+      - { source: TM-105 AC2, quotes: ["only one campaign code can be applied to an order"] }
+      - { source: DESIGN cart D6, quotes: ["only the last applied code gives a discount"] }
+  - id: PRD §5.2-R2
+    when: "The user applies another valid code to a cart that already has a code"
+    then: "The new code gives the discount instead of the first one"
+    each: [higher_percent, lower_percent]
+    also:
+      - { source: API §4.1, quotes: ["another valid code replaces the first"] }
+      - { source: DESIGN cart D6, quotes: ["Applying a second code replaces the first"] }
+  - id: PRD §5.3-R1
+    when: "The user applies an expired code to a cart without a code"
+    then: "The expired code gives no discount"
+    also:
+      - { source: TM-105 AC3, quotes: ["an expired campaign code is rejected"] }
+  - id: PRD §5.3-R2
+    when: "The user applies an expired code to a cart that already has a valid code"
+    then: "The expired code does not replace the valid one: the discount stays as it was"
+    also:
+      - { source: API §4.2, quotes: ["an expired one returns HTTP 400", "A refused code leaves the cart as it was."] }
+      - { source: DESIGN cart D5, quotes: ["An expired code shows", "the amounts stay as they were"] }
+  - id: PRD §5.3-R3
+    when: "The user applies an expired code"
+    then: "A message says that the code has expired"
+    also:
+      - { source: TM-105 AC3, quotes: ["an expired campaign code is rejected with a clear message"] }
+      - { source: DESIGN cart D5, quotes: ["An expired code shows \"This campaign has expired\""] }
+
+# The codes come from DESIGN cart D8: SAVE10 and SAVE25 are valid, OLD20 has expired.
+cases:
+  - id: key-campaign-001
+    title: A code takes its own percent off, also after the cart changes
+    setup: "Data after a reset and a catalog sync. A signed-in customer with 2 Desk Lamps (USD 10.00 each) in the cart."
+    steps:
+      - { do: "Enter SAVE10 in the cart and apply it", expect: "Subtotal USD 20.00, discount USD 2.00", checks: [PRD §5.1-R1/SAVE10] }
+      - { do: "Add 2 Pocket Compasses (USD 12.50 each) and open the cart", expect: "Subtotal USD 45.00, discount USD 4.50", checks: [PRD §5.1-R2/units_added] }
+      - { do: "Remove Desk Lamp", expect: "Subtotal USD 25.00, discount USD 2.50", checks: [PRD §5.1-R2/line_removed] }
+
+  - id: key-campaign-002
+    title: A new code replaces the first one
+    setup: "Data after a reset. A signed-in customer with 1 Desk Lamp (USD 10.00) in the cart and the code SAVE10 (discount USD 1.00)."
+    steps:
+      - { do: "Apply SAVE10 again", expect: "The discount is still USD 1.00, not 2.00", checks: [PRD §5.2-R1/same_code_again] }
+      - { do: "Apply SAVE25", expect: "The discount is USD 2.50 (25 percent)", checks: [PRD §5.1-R1/SAVE25, PRD §5.2-R2/higher_percent] }
+      - { do: "Compare with the discounts of both codes together", expect: "The discount is not USD 3.50 (both codes) and not USD 3.25 (one code after the other)", checks: [PRD §5.2-R1/another_code] }
+      - { do: "Apply SAVE10", expect: "The discount is USD 1.00: the last code counts, not the better one", checks: [PRD §5.2-R2/lower_percent] }
+
+  - id: key-campaign-003
+    title: The discount is rounded half up
+    setup: "Data after a reset and a catalog sync. Three new signed-in customers, each with an empty cart. Check that Trail Socks (p-2003) costs USD 8.99. The three carts use SAVE25."
+    steps:
+      - { do: "Cart 1: add 1 Pocket Compass (USD 12.50) and apply SAVE25", expect: "Discount USD 3.13: 25 percent is exactly 3.125. Rounding to the even cent would give 3.12", checks: [PRD §5.1-R3/exactly_half] }
+      - { do: "Cart 2: add 3 Trail Socks (USD 26.97) and apply SAVE25", expect: "Discount USD 6.74: 25 percent is 6.7425", checks: [PRD §5.1-R3/below_half] }
+      - { do: "Cart 3: add 1 Trail Socks (USD 8.99) and apply SAVE25", expect: "Discount USD 2.25: 25 percent is 2.2475", checks: [PRD §5.1-R3/above_half] }
+
+  - id: key-campaign-004
+    title: An expired code is rejected with a clear message
+    setup: "Data after a reset. A signed-in customer with 1 Desk Lamp (USD 10.00) in the cart and no code."
+    steps:
+      - { do: "Apply OLD20 and look at the message", expect: "It says that the code has expired", checks: [PRD §5.3-R3] }
+      - { do: "Look at the discount", expect: "USD 0.00", checks: [PRD §5.3-R1] }
+      - { do: "Apply SAVE10 (discount USD 1.00), then apply OLD20 again and look at the discount", expect: "It is still USD 1.00", checks: [PRD §5.3-R2] }
+
+not_here:
+  - { source: API §4.2, quote: "An unknown campaign code returns HTTP 404 with `campaign_unknown`", why: "PRD §5 does not name unknown codes. It becomes a rule of API §4.2." }
+  - { source: DESIGN cart D3, quote: "The campaign error is cleared on every new apply attempt.", why: "PRD §5 does not say how long a message stays. It becomes a rule of the cart design." }

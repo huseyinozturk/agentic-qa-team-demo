@@ -4,7 +4,7 @@
 import http from 'node:http';
 import {
   ApiError, openDb, resetDb, listCategories, listProducts, requireProduct, updateProductPrice,
-  requestOtp, verifyOtp, userByToken, dbFile,
+  requestOtp, verifyOtp, listOtps, userByToken, dbFile,
 } from './db.ts';
 import { isOn, getAll, setFlags, loadFromScenario } from './flags.ts';
 import { buildCart, addItem, removeItem, applyCampaign } from './cart.ts';
@@ -179,6 +179,7 @@ const server = http.createServer(async (req, res) => {
       const b = await readBody(req);
       return send(res, 200, handlePaymentWebhook(db, b.eventId, b.orderId, b.amountCents));
     }
+    if (method === 'GET' && p === '/admin/mailbox') return send(res, 200, { items: listOtps(db, q.get('email') ?? undefined) });
     if (method === 'POST' && p === '/admin/reset') {
       resetDb(db);
       loadFromScenario(); // flags go back to the scenario defaults

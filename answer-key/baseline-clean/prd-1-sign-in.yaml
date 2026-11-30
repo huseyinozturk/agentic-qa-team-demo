@@ -7,13 +7,20 @@ statements:
   - id: PRD §1.1
     parts:
       - { text: "A user signs in with an e-mail address and a 6-digit", rules: [PRD §1.1-R1, PRD §1.1-R2] }
-      - { text: "one-time", open: "Can a code be used again after a successful sign-in? No document says." }
+      - { text: "one-time", rules: [PRD §1.1-R3] }
       - { text: "code sent to it.", rules: [PRD §1.1-R1, PRD §1.1-R2] }
+      - { text: "A code works only once:", rules: [PRD §1.1-R3] }
+      - { text: "after a successful sign-in it is refused", rules: [PRD §1.1-R3] }
+      - { text: "like a wrong one.", rules: [PRD §1.1-R4, PRD §1.1-R5] }
+      - { text: "A code works only for the e-mail address it was sent to.", rules: [PRD §1.1-R1, PRD §1.1-R6] }
   - id: PRD §1.2
     parts:
       - { text: "A one-time code is valid for 10 minutes", rules: [PRD §1.2-R1, PRD §1.2-R2] }
       - { text: "after it is delivered.", rules: [PRD §1.2-R1, PRD §1.2-R2] }
       - { text: "The user may request a new code at any time.", rules: [PRD §1.2-R3] }
+      - { text: "A new code does not end an older one:", rules: [PRD §1.2-R6] }
+      - { text: "an unused older code stays valid", rules: [PRD §1.2-R6] }
+      - { text: "for its own 10 minutes.", rules: [PRD §1.2-R6, PRD §1.2-R7] }
       - { text: "An expired code is refused", rules: [PRD §1.2-R2] }
       - { text: "like a wrong one.", rules: [PRD §1.2-R4, PRD §1.2-R5] }
   - id: PRD §1.3
@@ -33,6 +40,22 @@ rules:
     then: "A 6-digit code is sent to that address"
     also:
       - { source: API §1.1, quotes: ["`POST /otp/request` sends a 6-digit code to the e-mail."] }
+  - id: PRD §1.1-R3
+    when: "The user enters a code that already signed them in, less than 10 minutes after its delivery"
+    then: "The code is refused: the user is not signed in"
+    also:
+      - { source: API §1.3, quotes: ["a code that was already used", "do not create a session"] }
+  - id: PRD §1.1-R4
+    when: "The user enters a code that was already used"
+    then: "The same error as for a wrong code is shown"
+  - id: PRD §1.1-R5
+    when: "The user enters a code that was already used"
+    then: "The user stays on the sign-in screen, as with a wrong code"
+  - id: PRD §1.1-R6
+    when: "The user enters a valid, unused code that was sent to another address"
+    then: "The code is refused: the user is not signed in"
+    also:
+      - { source: API §1.3, quotes: ["a code sent to another e-mail", "do not create a session"] }
   - id: PRD §1.2-R1
     when: "The user enters the code just before 10 minutes have passed since its delivery"
     then: "The user is signed in"
@@ -43,6 +66,7 @@ rules:
     then: "The code is refused: the user is not signed in"
     also:
       - { source: TM-111 AC1, quotes: ["a code older than 10 minutes is refused"] }
+      - { source: API §1.2, quotes: ["An expired code", "does not create a session"] }
   - id: PRD §1.2-R3
     when: "The user requests a new code and enters the new code"
     then: "A new code is sent, and the user is signed in with it"
@@ -53,6 +77,12 @@ rules:
   - id: PRD §1.2-R5
     when: "The user enters an expired code"
     then: "The user stays on the sign-in screen, as with a wrong code"
+  - id: PRD §1.2-R6
+    when: "The user requests a new code and enters an older, unused code before 10 minutes have passed since the older one's delivery"
+    then: "The user is signed in"
+  - id: PRD §1.2-R7
+    when: "The user requests a new code and enters an older, unused code just after 10 minutes have passed since the older one's delivery"
+    then: "The older code is refused, although the new one is still valid"
   - id: PRD §1.3-R1
     when: "The user enters a wrong code"
     then: "An error is shown"
@@ -67,11 +97,9 @@ rules:
 cases:
   - id: key-signin-001
     title: Sign in with the code sent to the e-mail address
-    setup: "A new e-mail address, the sign-in screen, and a mailbox the test can read."
-    needs:
-      - "A mailbox the test can read. The test environment sends no e-mail, so a run with its fixed code cannot check step 1"
+    setup: "A new e-mail address, the sign-in screen, and the test mailbox (DESIGN sign-in D4). It stands in for the real e-mail, which the test environment never sends."
     steps:
-      - { do: "Enter the address, request a code and open the mailbox of that address", expect: "One new message holds a 6-digit code", checks: [PRD §1.1-R2] }
+      - { do: "Enter the address, request a code and open the test mailbox for that address", expect: "One new message holds a 6-digit code", checks: [PRD §1.1-R2] }
       - { do: "Enter that code and verify it", expect: "The user is signed in", checks: [PRD §1.1-R1] }
 
   - id: key-signin-002
@@ -101,25 +129,49 @@ cases:
 
   - id: key-signin-005
     title: A new code before the first one expires
-    setup: "A new e-mail address on the sign-in screen. Request a code for it."
-    needs:
-      - "Codes that differ, and a way to read each one. The fixed code 123456 works even when no new code was sent"
+    setup: "A new e-mail address on the sign-in screen. Request a code for it and note it."
     steps:
-      - { do: "At once, request a new code for the same address. Read the new code, enter it and verify it", expect: "A new code was sent, and the user is signed in with it", checks: [PRD §1.2-R3/before_the_first_expires] }
+      - { do: "At once, request a new code for the same address. Read the new code in the test mailbox, enter it and verify it", expect: "A new code was sent, different from the noted one, and the user is signed in with it", checks: [PRD §1.2-R3/before_the_first_expires] }
 
   - id: key-signin-006
     title: A new code after the first one expired
     setup: "A new e-mail address on the sign-in screen. Request a code for it."
     needs:
       - "A clock the test can move, or a wait of just over 10 minutes"
-      - "A way to read each code. Without it, the test only proves that a new request makes a sign-in possible again"
     steps:
-      - { do: "10 minutes and 10 seconds after the delivery, request a new code for the same address. Read the new code, enter it and verify it", expect: "A new code was sent, and the user is signed in with it", checks: [PRD §1.2-R3/after_the_first_expired] }
+      - { do: "10 minutes and 10 seconds after the delivery, request a new code for the same address. Read the new code in the test mailbox, enter it and verify it", expect: "A new code was sent, and the user is signed in with it", checks: [PRD §1.2-R3/after_the_first_expired] }
+
+  - id: key-signin-007
+    title: A code works only once, and is then refused like a wrong one
+    setup: "With one new e-mail address, request a code, enter a wrong one and note the error. With a second new address, request one code and sign in with it. Then open a new browser session on the sign-in screen, where nobody is signed in. Request no other code. Do the steps within 10 minutes of the delivery, so that the code has not expired."
+    steps:
+      - { do: "Enter the second address and the used code and verify it", expect: "The user is not signed in", checks: [PRD §1.1-R3] }
+      - { do: "Compare the error with the noted one", expect: "It is the same error", checks: [PRD §1.1-R4] }
+      - { do: "Look at the screen", expect: "It is still the sign-in screen", checks: [PRD §1.1-R5] }
+
+  - id: key-signin-008
+    title: A code works only for its own address
+    setup: "Two new e-mail addresses, A and B. Request a code for each and read both in the test mailbox. Both codes are unused and differ."
+    steps:
+      - { do: "Enter address B with the code of A and verify it", expect: "The user is not signed in", checks: [PRD §1.1-R6] }
+      - { do: "Enter address A with the code of A and verify it. This shows that the code itself was valid", expect: "The user is signed in as A", checks: [PRD §1.1-R1] }
+
+  - id: key-signin-009
+    title: A new code does not end an older one
+    setup: "A new e-mail address on the sign-in screen. Request a code and note it, then request a new code. Read both in the test mailbox."
+    steps:
+      - { do: "Within 10 minutes of the first delivery, enter the first code, which is unused, and verify it", expect: "The user is signed in", checks: [PRD §1.2-R6] }
+
+  - id: key-signin-010
+    title: A new code does not give an older one more time
+    setup: "A new e-mail address on the sign-in screen. Request a code and note it and its delivery time. 9 minutes later, request a new code. Use neither of them."
+    needs:
+      - "A clock the test can move, or a wait of just over 10 minutes"
+    steps:
+      - { do: "10 minutes and 10 seconds after the first delivery, enter the first code and verify it", expect: "The user is not signed in", checks: [PRD §1.2-R7] }
+      - { do: "Enter the second code and verify it. This shows that the new code was still valid", expect: "The user is signed in", checks: [PRD §1.1-R1] }
 
 not_here:
   - { source: DESIGN sign-in D2, quote: "shows \"Invalid code\" in `signin-error-text`", why: "The exact text of the error. PRD §1 only says that there is one." }
   - { source: DESIGN sign-in D3, quote: "the header shows the e-mail in `signed-in-email-text`", why: "How the screen shows who is signed in. PRD §1 only says that the user is." }
   - { source: API §1.2, quote: "a new request starts a new 10 minutes", why: "PRD §1 does not say when the 10 minutes of a new code start. It becomes a rule of API §1.2." }
-
-open_decisions:
-  - "Must a code sent to one address be refused for another address? PRD §1.1 says the code is sent to the user's address, but no document says that it works only there. The key has no rule for this yet. The recommendation is to add the rule to PRD §1.1 and API §1.3, and to check that the app follows it."

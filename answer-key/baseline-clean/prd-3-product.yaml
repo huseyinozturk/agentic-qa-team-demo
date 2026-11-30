@@ -1,0 +1,116 @@
+# The format is explained in scripts/answer-key.ts. The Analyst must never see this file.
+section: PRD §3 (product detail)
+scenario: baseline-clean
+status: draft
+
+statements:
+  - id: PRD §3.1
+    parts:
+      - { text: "A product detail shows name,", rules: [PRD §3.1-R1] }
+      - { text: "price,", rules: [PRD §3.1-R2] }
+      - { text: "stock count", rules: [PRD §3.1-R3] }
+      - { text: "and seller.", rules: [PRD §3.4-R1, PRD §3.4-R2] }
+  - id: PRD §3.2
+    parts:
+      - { text: "A product that is out of stock cannot be added to the cart.", rules: [PRD §3.2-R1] }
+  - id: PRD §3.3
+    parts:
+      - { text: "Some products are sold by third-party sellers;", rules: [PRD §3.3-R1] }
+      - { text: "the catalog imports them from the sellers' feeds.", rules: [PRD §3.3-R1] }
+  - id: PRD §3.4
+    parts:
+      - { text: "The product page says who sells a product:", rules: [PRD §3.4-R1, PRD §3.4-R2] }
+      - { text: "\"Sold by <seller>\";", rules: [PRD §3.4-R1] }
+      - { text: "products sold by the shop itself say \"Sold by TokenMart\".", rules: [PRD §3.4-R2] }
+
+rules:
+  - id: PRD §3.1-R1
+    when: "The user opens a product"
+    then: "Its page shows its name"
+    each: [shop_product, imported_product]
+    also:
+      - { source: TM-103 AC1, quotes: ["the detail page shows name"] }
+      - { source: DESIGN-NOTES §2.1, quotes: ["The detail page shows name"] }
+      - { source: DESIGN product D1, quotes: ["The detail page shows name"] }
+  - id: PRD §3.1-R2
+    when: "The user opens a product"
+    then: "Its page shows its price"
+    each: [shop_product, imported_product]
+    also:
+      - { source: TM-103 AC1, quotes: ["the detail page shows", "price"] }
+      - { source: DESIGN-NOTES §2.1, quotes: ["The detail page shows", "price"] }
+      - { source: DESIGN product D1, quotes: ["The detail page shows", "price"] }
+  - id: PRD §3.1-R3
+    when: "The user opens a product"
+    then: "Its page shows how many units are in stock"
+    each: [shop_product, imported_product, out_of_stock]
+    also:
+      - { source: TM-103 AC1, quotes: ["the detail page shows", "stock"] }
+      - { source: DESIGN-NOTES §2.1, quotes: ["The detail page shows", "stock"] }
+      - { source: DESIGN product D1, quotes: ["The detail page shows", "stock count"] }
+  - id: PRD §3.2-R1
+    when: "A signed-in customer tries to add a product that is out of stock"
+    then: "The product does not get into the cart"
+    each: [product_page, api]
+    also:
+      - { source: TM-103 AC2, quotes: ["an out-of-stock product cannot be added to the cart"] }
+    details_from:
+      - { source: DESIGN-NOTES §2.1, quotes: ["disabled when the product is out of stock"] }
+      - { source: API §3.2, quotes: ["adding more units than the stock holds returns HTTP 409 with `insufficient_stock`"] }
+  - id: PRD §3.3-R1
+    when: "The sellers' feeds hold valid products and the catalog sync has run"
+    then: "All these products are in the catalog"
+    also:
+      - { source: API §7.1, quotes: ["Third-party seller feeds are imported into the catalog"] }
+  - id: PRD §3.4-R1
+    when: "The user opens a product of a third-party seller"
+    then: "The page says \"Sold by <seller>\" with the name of its own seller"
+    also:
+      - { source: PRD §3.1, quotes: ["A product detail shows", "seller"] }
+      - { source: TM-103 AC1, quotes: ["the detail page shows", "seller"] }
+      - { source: DESIGN-NOTES §2.2, quotes: ["The product page shows \"Sold by <seller>\""] }
+      - { source: DESIGN product D1, quotes: ["who sells the product"] }
+    details_from:
+      - { source: DESIGN product D4, quotes: ["its page says \"Sold by Acme Outdoor\""] }
+  - id: PRD §3.4-R2
+    when: "The user opens a product that the shop itself sells"
+    then: "The page says \"Sold by TokenMart\""
+    also:
+      - { source: PRD §3.1, quotes: ["A product detail shows", "seller"] }
+      - { source: TM-103 AC1, quotes: ["the detail page shows", "seller"] }
+      - { source: DESIGN-NOTES §2.2, quotes: ["the shop's own products show \"Sold by TokenMart\""] }
+      - { source: DESIGN product D1, quotes: ["who sells the product"] }
+
+cases:
+  - id: key-product-001
+    title: A product page shows the name, the price, the stock and the seller
+    setup: "Data after a reset and a catalog sync. Note the stock of Pocket Compass (p-2001) from GET /products/p-2001."
+    steps:
+      - { do: "Open Desk Lamp (p-1003) and look at the name", expect: "Desk Lamp", checks: [PRD §3.1-R1/shop_product] }
+      - { do: "Look at the price", expect: "USD 10.00", checks: [PRD §3.1-R2/shop_product] }
+      - { do: "Look at the stock", expect: "50", checks: [PRD §3.1-R3/shop_product] }
+      - { do: "Look at the seller", expect: "Sold by TokenMart", checks: [PRD §3.4-R2] }
+      - { do: "Open Pocket Compass (p-2001) and look at the name", expect: "Pocket Compass", checks: [PRD §3.1-R1/imported_product] }
+      - { do: "Look at the price", expect: "USD 12.50", checks: [PRD §3.1-R2/imported_product] }
+      - { do: "Look at the stock", expect: "The noted stock", checks: [PRD §3.1-R3/imported_product] }
+      - { do: "Look at the seller", expect: "Sold by Acme Outdoor", checks: [PRD §3.4-R1] }
+      - { do: "Open Herb Scissors (p-1016), which is out of stock, and look at the stock", expect: "0", checks: [PRD §3.1-R3/out_of_stock] }
+
+  - id: key-product-002
+    title: Every imported product names its own seller
+    setup: "Data after a reset and a catalog sync. Note every product of GET /products?pageSize=100 whose seller is not null."
+    steps:
+      - { do: "Count the noted products per category", expect: "6 in all: Outdoor 3, Garden 1, Kitchen 1 and Books 1 (DESIGN catalog D6)", checks: [PRD §3.3-R1] }
+      - { do: "Open the page of each noted product", expect: "Each page says \"Sold by \" and the noted seller of that product. The products do not all have the same seller", checks: [PRD §3.4-R1] }
+
+  - id: key-product-003
+    title: A product that is out of stock cannot be added
+    setup: "Data after a reset. A signed-in customer with an empty cart, so that no sign-in hides the result. Herb Scissors (p-1016) is out of stock."
+    steps:
+      - { do: "Open Herb Scissors, try to add 1 unit, then open the cart", expect: "The product cannot be added, and the cart is still empty", checks: [PRD §3.2-R1/product_page] }
+      - { do: "POST /cart/items with p-1016 and qty 1, then GET /cart", expect: "The call is refused, and the cart is still empty", checks: [PRD §3.2-R1/api] }
+
+not_here:
+  - { source: DESIGN-NOTES §2.1, quote: "an \"Add to cart\" button that is disabled when the product is out of stock", why: "How the page stops the customer. PRD §3.2 only says that the product cannot be added." }
+  - { source: API §3.2, quote: "returns HTTP 409 with `insufficient_stock`", why: "How the API answers. PRD §3.2 only says that the product cannot be added." }
+  - { source: API §7.3, quote: "A record is skipped when", why: "Which records of a feed are not imported becomes rules of API §7.3." }

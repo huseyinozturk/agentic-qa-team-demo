@@ -140,7 +140,8 @@ test('API client against the real backend', async () => {
     await rejects(api.getCart(), 401, 'unauthorized');                                  // not signed in yet
     await api.requestCode('web@example.test');
     await rejects(api.verifyCode('web@example.test', '000000'), 401, 'invalid_code');
-    const token = await api.verifyCode('web@example.test', '123456');
+    const mail = await (await fetch(`${be.base}/admin/mailbox?email=web@example.test`)).json() as any;
+    const token = await api.verifyCode('web@example.test', mail.items[0].code);
     assert.ok(typeof token === 'string' && token.length > 5);
     assert.equal(api.getToken(), token);
 

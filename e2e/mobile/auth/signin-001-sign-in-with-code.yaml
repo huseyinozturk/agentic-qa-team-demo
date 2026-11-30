@@ -26,10 +26,12 @@ tags:
 - assertVisible:
     id: "signin-error-text"
     text: "Invalid code"
+- runScript:
+    file: ../scripts/read-code.js
 - tapOn:
     id: "code-input"
 - eraseText
-- inputText: "123456"
+- inputText: "${output.code}"
 - tapOn:
     id: "verify-code-button"
 - extendedWaitUntil:

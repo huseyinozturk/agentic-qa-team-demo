@@ -41,11 +41,12 @@ async function call(method: string, route: string, body?: unknown, token?: strin
   return { status: res.status, body: await res.json() };
 }
 const refused = (r: { status: number; body: any }) => `${r.status} ${r.body.error}`;
+const newestCode = async (email: string): Promise<string> => (await call('GET', `/admin/mailbox?email=${email}`)).body.items[0].code;
 let users = 0;
 async function customer(): Promise<string> {
   const email = `spec-${++users}@example.test`;
   await call('POST', '/otp/request', { email });
-  return (await call('POST', '/otp/verify', { email, code: '123456' })).body.token;
+  return (await call('POST', '/otp/verify', { email, code: await newestCode(email) })).body.token;
 }
 
 before(async () => {
@@ -63,6 +64,11 @@ after(async () => {
 test('API §1: the token, a wrong code, and calls without a token', async () => {
   await call('POST', '/otp/request', { email: 'wrong@example.test' });
   assert.equal(refused(await call('POST', '/otp/verify', { email: 'wrong@example.test', code: '000000' })), '401 invalid_code', '§1.3');
+  const wrongCode = await newestCode('wrong@example.test');
+  await call('POST', '/otp/request', { email: 'other@example.test' });
+  assert.equal(refused(await call('POST', '/otp/verify', { email: 'other@example.test', code: wrongCode })), '401 invalid_code', '§1.3: sent to another e-mail');
+  assert.equal((await call('POST', '/otp/verify', { email: 'wrong@example.test', code: wrongCode })).status, 200);
+  assert.equal(refused(await call('POST', '/otp/verify', { email: 'wrong@example.test', code: wrongCode })), '401 invalid_code', '§1.3: already used');
   for (const [m, r] of [['GET', '/cart'], ['POST', '/cart/items'], ['DELETE', '/cart/items/p-1003'], ['POST', '/cart/campaign'], ['POST', '/checkout'], ['GET', '/orders/o-1']])
     assert.equal(refused(await call(m, r, m === 'POST' ? {} : undefined)), '401 unauthorized', `§1.1 ${m} ${r}`);
   assert.ok(await customer(), '§1.1 { token }');

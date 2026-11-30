@@ -16,6 +16,9 @@ const rejects = async (p: Promise<unknown>, status: number, code: string) => {
   });
 };
 
+const newestCode = async (base: string, email: string): Promise<string> =>
+  ((await (await fetch(`${base}/admin/mailbox?email=${email}`)).json()) as { items: { code: string }[] }).items[0].code;
+
 test('categories, search, filters and pagination', async () => {
   const be = await startBackend();
   try {
@@ -54,7 +57,7 @@ test('sign in: a wrong code is refused; the correct code stores the token', asyn
     await rejects(api.getCart(), 401, 'unauthorized'); // not signed in yet
     await api.requestCode('web@example.test');
     await rejects(api.verifyCode('web@example.test', '000000'), 401, 'invalid_code');
-    const token = await api.verifyCode('web@example.test', '123456');
+    const token = await api.verifyCode('web@example.test', await newestCode(be.base, 'web@example.test'));
     assert.ok(typeof token === 'string' && token.length > 5);
     assert.equal(api.getToken(), token);
     assert.equal((await api.getCart()).lines.length, 0);
@@ -66,7 +69,7 @@ test('cart: add, quantity limit, campaign, remove; the token is sent on every ca
   try {
     const api = createApi(be.base);
     await api.requestCode('cart@example.test');
-    await api.verifyCode('cart@example.test', '123456');
+    await api.verifyCode('cart@example.test', await newestCode(be.base, 'cart@example.test'));
     const cart = await api.addToCart('p-1003', 2);
     assert.equal(cart.subtotalCents, 2000);
     assert.equal(cart.taxCents, 165);
@@ -92,7 +95,7 @@ test('checkout and order against a live payment service', async () => {
     await wirePayment(be, `http://127.0.0.1:${payPort}`);
     const api = createApi(be.base);
     await api.requestCode('buy@example.test');
-    await api.verifyCode('buy@example.test', '123456');
+    await api.verifyCode('buy@example.test', await newestCode(be.base, 'buy@example.test'));
     await api.addToCart('p-1003', 1); // total 1083
     const order = await api.checkout('card');
     assert.equal(order.status, 'paid');

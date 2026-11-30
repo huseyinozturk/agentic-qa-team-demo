@@ -19,8 +19,7 @@ tmpDirs.push(d); return d; };
 after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 const clearFlags = () => setFlags([], flagIds());
 const newUser = (db: DatabaseSync, email = 't@example.test'): number => {
-  requestOtp(db, email);
-  return userByToken(db, verifyOtp(db, email, '123456'))!.id;
+  return userByToken(db, verifyOtp(db, email, requestOtp(db, email)))!.id;
 };
 
 type Stack = { db: DatabaseSync; dbFile: string; payBase: string; stop: () => Promise<void>; cfg: { paymentUrl: string; paymentClientTimeoutMs: number } };

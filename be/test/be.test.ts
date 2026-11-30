@@ -8,7 +8,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   openDb, resetDb, listCategories, requireProduct, updateProductPrice, productById,
-  listProducts, campaignByCode, requestOtp, verifyOtp, userByToken, ApiError, ensureCart, cartRow,
+  listProducts, campaignByCode, requestOtp, verifyOtp, listOtps, userByToken, ApiError, ensureCart, cartRow,
 } from '../db.ts';
 import { flagIds, isOn, getAll, setFlags, loadFromScenario } from '../flags.ts';
 import { buildCart, addItem, removeItem, applyCampaign } from '../cart.ts';
@@ -19,8 +19,7 @@ tmpDirs.push(d); return d; };
 after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 const clearFlags = () => setFlags([], flagIds());
 const newUser = (db: DatabaseSync, email = 't@example.test'): number => {
-  requestOtp(db, email);
-  return userByToken(db, verifyOtp(db, email, '123456'))!.id;
+  return userByToken(db, verifyOtp(db, email, requestOtp(db, email)))!.id;
 };
 
 test('seed: 32 products across 5 categories, the fixed products, two campaigns', () => {
@@ -265,7 +264,7 @@ test('persistence: sessions, carts and prices survive a reopen of the database f
   const db = openDb(file);
   const uid = newUser(db, 'keep@example.test');
   addItem(db, uid, 'p-1003', 2);
-  const token = verifyOtp(db, 'keep@example.test', '123456');
+  const token = verifyOtp(db, 'keep@example.test', requestOtp(db, 'keep@example.test'));
   updateProductPrice(db, 'p-1003', 1200);
   db.close();
   const db2 = openDb(file); // reopen: seedIfEmpty must not re-seed
@@ -281,10 +280,30 @@ test('otp: wrong code and expired code are refused with 401 invalid_code', () =>
   const email = 'o@example.test';
   requestOtp(db, email);
   assert.throws(() => verifyOtp(db, email, '000000'), (e: ApiError) => e.status === 401 && e.code === 'invalid_code');
-  requestOtp(db, email, Date.now() - 11 * 60_000); // older than the 10-minute window
-  assert.throws(() => verifyOtp(db, email, '123456'), (e: ApiError) => e.status === 401 && e.code === 'invalid_code');
-  requestOtp(db, email, Date.now() - 9 * 60_000); // inside the window
-  assert.ok(verifyOtp(db, email, '123456').length > 5);
+  const now = Date.now();
+  const expired = requestOtp(db, email, now - 10 * 60_000 - 1); // just outside the 10-minute window
+  assert.throws(() => verifyOtp(db, email, expired, now), (e: ApiError) => e.status === 401 && e.code === 'invalid_code');
+  const valid = requestOtp(db, email, now - 10 * 60_000); // just inside the window
+  assert.ok(verifyOtp(db, email, valid, now).length > 5);
+  db.close();
+});
+
+test('otp: each request gets its own code; a code works once and only for its address', () => {
+  clearFlags();
+  const db = openDb(path.join(tmp(), 'be.sqlite'));
+  const refused = (email: string, code: string) =>
+    assert.throws(() => verifyOtp(db, email, code), (e: ApiError) => e.status === 401 && e.code === 'invalid_code');
+  const [a, b] = ['a@example.test', 'b@example.test'];
+  const [a1, b1, a2] = [requestOtp(db, a), requestOtp(db, b), requestOtp(db, a)];
+  assert.equal(new Set([a1, b1, a2]).size, 3, 'the codes differ');
+  for (const c of [a1, b1, a2]) assert.match(c, /^[1-9]\d{5}$/);
+  assert.deepEqual(listOtps(db, a).map((m) => m.code), [a2, a1], 'the newest first, only this address');
+  assert.deepEqual(listOtps(db).map((m) => m.code), [a2, b1, a1]);
+  refused(b, a1); // sent to another address
+  assert.ok(verifyOtp(db, a, a1), 'the refused try did not use it up, and a newer code does not end its 10 minutes');
+  refused(a, a1); // used
+  assert.ok(verifyOtp(db, a, a2));
+  assert.ok(verifyOtp(db, b, b1));
   db.close();
 });
 

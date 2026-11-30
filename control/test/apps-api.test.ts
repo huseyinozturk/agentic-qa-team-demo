@@ -107,7 +107,7 @@ test('addresses from the port variables, up/down from real probes, simulators fr
     assert.equal(by.sellers.up, false);
     assert.equal(by.shipping.up, false);
     assert.equal(apps.stack.running, false, 'the stack is not all up');
-    assert.equal(apps.signIn.code, '123456');
+    assert.equal(apps.signIn.mailbox, `http://127.0.0.1:${ports.backend}/admin/mailbox`);
     assert.equal(apps.stackCommand, 'node control/cli.ts stack start');
     assert.deepEqual(apps.ios.simulators, [
       { name: 'Phone 15', udid: 'FAKE-UDID-1', state: 'Shutdown' },

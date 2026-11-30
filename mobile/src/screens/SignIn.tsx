@@ -1,4 +1,4 @@
-// Sign in: e-mail one-time code (the fixed code of this mock is 123456).
+// Sign in: e-mail one-time code (in this mock it is in the backend's test mailbox).
 import { useState } from 'react';
 import { StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import type { Api } from '../api.ts';
@@ -40,13 +40,13 @@ export default function SignIn({ api, onAuth }: { api: Api; onAuth: (email: stri
   return (
     <View style={styles.screen}>
       <Text style={styles.h1}>Sign in</Text>
-      <Text>Enter your e-mail; the code is always 123456 in this mock.</Text>
+      <Text>Enter your e-mail, then the 6-digit code sent to it.</Text>
       <TextInput testID="email-input" style={styles.input} value={email} placeholder="you@example.test" keyboardType="email-address" autoCapitalize="none" onChangeText={setEmail} />
       <TouchableOpacity testID="send-code-button" style={styles.button} onPress={send} disabled={busy || email === ''}>
         <Text style={styles.buttonText}>Send code</Text>
       </TouchableOpacity>
       {sent ? <Text>Code sent.</Text> : null}
-      <TextInput testID="code-input" style={styles.input} value={code} placeholder="123456" keyboardType="number-pad" onChangeText={setCode} />
+      <TextInput testID="code-input" style={styles.input} value={code} placeholder="6-digit code" keyboardType="number-pad" onChangeText={setCode} />
       <TouchableOpacity testID="verify-code-button" style={styles.button} onPress={verify} disabled={busy || code === ''}>
         <Text style={styles.buttonText}>Verify</Text>
       </TouchableOpacity>

@@ -1,4 +1,4 @@
-// Sign in: e-mail one-time code (the fixed code is 123456 in this mock).
+// Sign in: e-mail one-time code (in this mock it is in the backend's test mailbox).
 import { useState } from 'react';
 import type { Api } from '../api.ts';
 import { ApiError } from '../api.ts';
@@ -39,11 +39,11 @@ export default function SignIn({ api, onAuth }: { api: Api; onAuth: (token: stri
   return (
     <section>
       <h1>Sign in</h1>
-      <p>Enter your e-mail; the code is always 123456 in this mock.</p>
+      <p>Enter your e-mail, then the 6-digit code sent to it.</p>
       <input data-testid="email-input" type="email" value={email} placeholder="you@example.test" onChange={(e) => setEmail(e.target.value)} />
       <button data-testid="send-code-button" type="button" onClick={send} disabled={busy || email === ''}>Send code</button>
       {sent && <p>Code sent.</p>}
-      <input data-testid="code-input" type="text" value={code} placeholder="123456" onChange={(e) => setCode(e.target.value)} />
+      <input data-testid="code-input" type="text" value={code} placeholder="6-digit code" onChange={(e) => setCode(e.target.value)} />
       <button data-testid="verify-code-button" type="button" onClick={verify} disabled={busy || code === ''}>Verify</button>
       {error !== '' && <p data-testid="signin-error-text" className="error-text">{error}</p>}
     </section>

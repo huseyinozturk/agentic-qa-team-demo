@@ -31,11 +31,11 @@ one back to `none` in a spec. The file does not say which defect is present.
 
 ## Helpers in `e2e/web/support.ts`
 
-- `signIn(page, email)`: `/#/signin`, fills `email-input`, clicks
-  `send-code-button`, fills `code-input` with the fixed code `123456`, clicks
-  `verify-code-button`, waits for `signed-in-email-text` to show the address.
-- `uniqueEmail(prefix)`: a fresh `<prefix>-<time>-<random>@example.test`, so
-  every spec has its own user.
+- `signIn(page, email)`: signs in on `/#/signin` with the new code from the
+  test mailbox and waits for `signed-in-email-text` to show the address.
+- `readCodes(email)`: its codes, newest first; each differs, never `000000`.
+- `newCode(email, send)`: runs `send` (it must request a code), returns the new one.
+- `uniqueEmail(prefix)`: a fresh address, so every spec has its own user.
 - `addToCartViaUi(page, productId, qty)`: opens `/#/product/<id>`, fills
   `quantity-input`, clicks `add-to-cart-button`, expects `/#/cart`.
 - `apiSignIn(email)` signs a customer in through the API and returns the

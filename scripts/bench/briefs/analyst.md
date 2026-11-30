@@ -70,7 +70,8 @@ exact shape:
   at a time; a payment provider, a carrier or a sellers service that cannot be
   reached; a sellers feed that is 72 hours old, fails, or holds a record with a
   negative price, no name, EUR as its currency or a repeated SKU, and the
-  catalog sync; a new catalog price for a product. Every test starts after a
+  catalog sync; a new catalog price for a product; the sign-in codes sent to an
+  address (each request gets a different one). Every test starts after a
   sync, so check a refused feed record in the sync's answer (API §7.1). When
   one of these setups can check a rule, write a case that uses it. A variant
   that needs more (an exact age, its own feed records) is an extra case, never

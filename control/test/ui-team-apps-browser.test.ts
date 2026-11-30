@@ -99,7 +99,8 @@ test('the Team tab saves a model and the lock, and the Apps tab shows the web li
   assert.ok(((await page.locator('[data-testid="ui-apps"]').textContent()) ?? '').includes('not running'), 'the down state is explained');
   // the sign-in hint and the stack command
   const status = await page.locator('[data-testid="ui-apps-status"]').textContent();
-  assert.match(status ?? '', /123456/);
+  assert.match(status ?? '', /test mailbox/);
+  assert.match((await page.locator('[data-testid="ui-apps-mailbox"]').getAttribute('href')) ?? '', /^http:\/\/127\.0\.0\.1:\d+\/admin\/mailbox$/);
   assert.match(status ?? '', /node control\/cli\.ts stack start/);
   // the iOS and Android blocks carry their commands with copy buttons
   assert.ok(await page.locator('[data-testid="ui-apps-ios"]').count() > 0);

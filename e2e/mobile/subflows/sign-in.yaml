@@ -8,9 +8,11 @@ appId: com.example.tokenmart
 - inputText: "${EMAIL}"
 - tapOn:
     id: "send-code-button"
+- runScript:
+    file: ../scripts/read-code.js
 - tapOn:
     id: "code-input"
-- inputText: "123456"
+- inputText: "${output.code}"
 - tapOn:
     id: "verify-code-button"
 - extendedWaitUntil:

@@ -1070,7 +1070,8 @@ async function renderAppsPanel() {
   // status and refresh
   const status = el('div', { 'data-testid': 'ui-apps-status', class: 'muted' });
   status.append(
-    el('p', { text: `Sign in with any e-mail address (example.test is fine); the one-time code is always ${apps.signIn?.code ?? '123456'}.` }),
+    el('p', {}, 'Sign in with any e-mail address (example.test is fine). Each request gets a new code, which works once: ',
+      el('a', { href: apps.signIn.mailbox, target: '_blank', rel: 'noreferrer', 'data-testid': 'ui-apps-mailbox', text: 'open the test mailbox' }), ' (the newest code is first).'),
     el('p', { text: `What to do first: start the stack - ${apps.stackCommand} (the Stack button at the top).` }),
   );
   panel.append(status);

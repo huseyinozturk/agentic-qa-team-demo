@@ -437,7 +437,7 @@ test('GET /api/apps: addresses, what is up, simulators, Android tools', async ()
     assert.equal(svc('web').up, true, 'something answers on the web port');
     for (const n of ['backend', 'payment', 'sellers', 'shipping']) assert.equal(svc(n).up, false, `${n} is down`);
     assert.equal(a.body.stack.running, false);
-    assert.equal(a.body.signIn.code, '123456');
+    assert.equal(a.body.signIn.mailbox, `http://127.0.0.1:${ports.be}/admin/mailbox`);
     assert.match(a.body.stackCommand, /control\/cli\.ts stack start/);
     // iOS: the simulators the machine reports, and the command
     assert.deepEqual(a.body.ios.simulators.map((s: any) => [s.name, s.udid, s.state]), [['iPhone 17 Pro', 'U-AAAA', 'Shutdown'], ['iPhone 17', 'U-BBBB', 'Booted']]);
@@ -475,7 +475,7 @@ test('the page has the Team and Apps panels', () => {
 test('docs and own tests', () => {
   const guide = read(ROOT, 'docs/mock-project-guide.md');
   assert.ok(/Choosing the models and the billing/.test(guide) && /Opening the apps yourself/.test(guide));
-  for (const s of ['team.json', 'TEAM_CONFIG', 'extra usage', '--model', '127.0.0.1:5173', '123456', 'expo run:ios', 'expo prebuild', 'Android Studio', 'adb']) assert.ok(guide.includes(s), `the guide must mention ${s}`);
+  for (const s of ['team.json', 'TEAM_CONFIG', 'extra usage', '--model', '127.0.0.1:5173', 'admin/mailbox', 'expo run:ios', 'expo prebuild', 'Android Studio', 'adb']) assert.ok(guide.includes(s), `the guide must mention ${s}`);
   assert.ok(/Phase 6D/.test(read(ROOT, 'docs/mock-project-decisions.md')));
   const cr = read(ROOT, 'control/README.md');
   assert.ok(/\/api\/team/.test(cr) && /\/api\/apps/.test(cr));

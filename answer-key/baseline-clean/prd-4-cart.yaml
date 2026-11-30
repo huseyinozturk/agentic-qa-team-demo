@@ -1,0 +1,220 @@
+# The format is explained in scripts/answer-key.ts. The Analyst must never see this file.
+section: PRD §4 (cart)
+scenario: baseline-clean
+status: draft
+
+statements:
+  - id: PRD §4.1
+    parts:
+      - { text: "A signed-in user can add products to the cart,", rules: [PRD §4.1-R1] }
+      - { text: "change a quantity by adding more units of the same product,", rules: [PRD §4.1-R2] }
+      - { text: "and remove a line.", rules: [PRD §4.1-R3, PRD §4.1-R4] }
+      - { text: "A signed-out user who tries to add a product is sent to sign in.", rules: [PRD §4.1-R5] }
+  - id: PRD §4.2
+    parts:
+      - { text: "The cart holds at most 10 units", rules: [PRD §4.2-R1, PRD §4.2-R2] }
+      - { text: "of one product.", rules: [PRD §4.2-R1, PRD §4.2-R2, PRD §4.2-R3] }
+  - id: PRD §4.3
+    parts:
+      - { text: "While the cart has lines, it shows the subtotal", rules: [PRD §4.3-R1] }
+      - { text: "(the sum of the line totals,", rules: [PRD §4.3-R2] }
+      - { text: "at the products' current prices),", rules: [PRD §4.3-R3] }
+      - { text: "the campaign discount, the tax and the total,", rules: [PRD §4.3-R1] }
+      - { text: "and they are always visible: no panel hides them,", rules: [PRD §4.3-R4] }
+      - { text: "and they scroll with the page.", rules: [PRD §4.3-R5] }
+      - { text: "An empty cart shows no amounts.", rules: [PRD §4.3-R6] }
+  - id: PRD §4.4
+    parts:
+      - { text: "The tax is 8.25 percent of the subtotal after the campaign discount,", rules: [PRD §4.4-R1] }
+      - { text: "rounded half up to the cent;", rules: [PRD §4.4-R2] }
+      - { text: "the total is the subtotal minus the discount plus the tax.", rules: [PRD §4.4-R3] }
+  - id: PRD §4.5
+    parts:
+      - { text: "The header shows a cart badge with the number of units in the cart", rules: [PRD §4.5-R1] }
+      - { text: "(the sum of the line quantities);", rules: [PRD §4.5-R1] }
+      - { text: "it follows every cart change.", rules: [PRD §4.5-R2] }
+
+rules:
+  - id: PRD §4.1-R1
+    when: "A signed-in user adds a product that is not in the cart yet"
+    then: "The cart has a line with that product and the added quantity"
+    also:
+      - { source: TM-104 AC1, quotes: ["a user can add products"] }
+      - { source: API §3.1, quotes: ["`POST /cart/items`", "adds a product"] }
+  - id: PRD §4.1-R2
+    when: "A signed-in user adds more units of a product that is already in the cart"
+    then: "Its one line has the old and the new quantity together"
+    also:
+      - { source: TM-104 AC1, quotes: ["change quantities"] }
+      - { source: API §3.1, quotes: ["quantities add up per product"] }
+  - id: PRD §4.1-R3
+    when: "A signed-in user removes a line"
+    then: "That line is no longer in the cart"
+    also:
+      - { source: API §3.1, quotes: ["`DELETE /cart/items/<productId>` removes the line"] }
+  - id: PRD §4.1-R4
+    when: "A signed-in user removes one of several lines"
+    then: "The other lines stay as they were"
+  - id: PRD §4.1-R5
+    when: "A signed-out user tries to add a product"
+    then: "The sign-in screen opens"
+    also:
+      - { source: DESIGN product D3, quotes: ["A signed-out user who adds a product goes to the sign-in screen instead."] }
+  - id: PRD §4.2-R1
+    when: "A customer has 10 units of one product in the cart (the stock is high enough)"
+    then: "The cart holds all 10 units"
+    also:
+      - { source: TM-104 AC2, quotes: ["the cart holds at most 10 units of one product"] }
+  - id: PRD §4.2-R2
+    when: "A customer adds units that would make more than 10 of one product (the stock is high enough)"
+    then: "The units are not added: the quantity in the cart stays as it was"
+    each: [in_one_add, together_with_the_cart]
+    also:
+      - { source: TM-104 AC2, quotes: ["the cart holds at most 10 units of one product"] }
+    details_from:
+      - { source: API §3.2, quotes: ["Both count the units already in the cart"] }
+  - id: PRD §4.2-R3
+    when: "A customer has 10 units of one product and adds another product"
+    then: "The other product is added: the limit is per product, not for the whole cart"
+  - id: PRD §4.3-R1
+    when: "The cart has lines and a campaign code"
+    then: "The cart shows this amount"
+    each: [subtotal, discount, tax, total]
+    also:
+      - { source: DESIGN cart D1, quotes: ["While it has lines, the cart shows subtotal, discount, tax and total"] }
+  - id: PRD §4.3-R2
+    when: "The cart has several products in different quantities"
+    then: "The subtotal is the sum of every line's price times its quantity"
+  - id: PRD §4.3-R3
+    when: "The price of a product changes after it was added, and the customer looks at the cart again"
+    then: "The subtotal uses the new price"
+    each: [api, opened_again_in_the_app, page_reloaded]
+    details_from:
+      - { source: API §3.1, quotes: ["`unitPriceCents` (the current product price)"] }
+  - id: PRD §4.3-R4
+    when: "The customer opens a cart that has lines"
+    then: "The subtotal, the discount, the tax and the total can be seen without opening anything (in a long cart, after scrolling)"
+    each: [short_cart, long_cart]
+    also:
+      - { source: DESIGN-NOTES §3.1, quotes: ["while the cart has lines, the subtotal, discount, tax and total", "are always visible (no panel hides them"] }
+      - { source: TM-104 AC3, quotes: ["the cart total is always visible while the cart has lines"] }
+  - id: PRD §4.3-R5
+    when: "The customer scrolls a cart that is longer than the screen"
+    then: "The amounts move with the page: they do not stay at one place on the screen"
+    also:
+      - { source: DESIGN-NOTES §3.1, quotes: ["they scroll with the page"] }
+  - id: PRD §4.3-R6
+    when: "The cart is empty"
+    then: "No subtotal, discount, tax or total is shown"
+    each: [never_filled, last_line_removed]
+    also:
+      - { source: DESIGN cart D2, quotes: ["Removing the last line shows", "without the amounts"] }
+  - id: PRD §4.4-R1
+    when: "The cart has lines"
+    then: "The tax is 8.25 percent of the subtotal minus the discount"
+    each: [without_code, with_code]
+    also:
+      - { source: DESIGN cart D4, quotes: ["The tax is 8.25 percent of the subtotal minus the discount"] }
+  - id: PRD §4.4-R2
+    when: "8.25 percent is not a whole number of cents"
+    then: "The tax is rounded half up to the cent"
+    each: [below_half, exactly_half, above_half]
+    also:
+      - { source: DESIGN cart D4, quotes: ["rounded half up to the cent"] }
+  - id: PRD §4.4-R3
+    when: "The cart has lines and a campaign code"
+    then: "The total is the subtotal minus the discount plus the tax"
+    also:
+      - { source: DESIGN cart D4, quotes: ["the total is the subtotal minus the discount plus the tax"] }
+  - id: PRD §4.5-R1
+    when: "The cart has several products in different quantities"
+    then: "The cart badge in the header shows the sum of the line quantities, not the number of lines"
+    also:
+      - { source: DESIGN cart D7, quotes: ["The badge in `cart-badge` shows the number of units in the cart (the sum of the line quantities)"] }
+  - id: PRD §4.5-R2
+    when: "The cart changes"
+    then: "The badge shows the new number of units without a page reload"
+    each: [product_added, quantity_raised, line_removed, order_paid]
+    also:
+      - { source: DESIGN cart D7, quotes: ["follows every cart change"] }
+
+# Prices come from DESIGN cart D4 and D8 and DESIGN product D4: Desk Lamp (p-1003)
+# costs USD 10.00 and Pocket Compass (p-2001) USD 12.50. Both have enough stock.
+cases:
+  - id: key-cart-001
+    title: Add, raise a quantity and remove a line, with the badge
+    setup: "Data after a reset and a catalog sync. A signed-in customer with an empty cart. Use the app without reloading the page."
+    steps:
+      - { do: "On the Desk Lamp page, add 2 units and open the cart", expect: "One line: Desk Lamp, quantity 2", checks: [PRD §4.1-R1] }
+      - { do: "Look at the badge", expect: "2", checks: [PRD §4.5-R2/product_added] }
+      - { do: "Add 1 more Desk Lamp and open the cart", expect: "Still one line for Desk Lamp, quantity 3", checks: [PRD §4.1-R2] }
+      - { do: "Look at the badge", expect: "3", checks: [PRD §4.5-R2/quantity_raised] }
+      - { do: "Add 2 Pocket Compasses and look at the badge", expect: "5 (3 + 2 units, in 2 lines)", checks: [PRD §4.5-R1] }
+      - { do: "In the cart, remove Desk Lamp", expect: "The Desk Lamp line is gone", checks: [PRD §4.1-R3] }
+      - { do: "Look at the other line", expect: "Pocket Compass, quantity 2", checks: [PRD §4.1-R4] }
+      - { do: "Look at the badge", expect: "2", checks: [PRD §4.5-R2/line_removed] }
+      - { do: "Check out and pay with an approved payment, then look at the badge", expect: "0", checks: [PRD §4.5-R2/order_paid] }
+
+  - id: key-cart-002
+    title: A signed-out user is sent to sign in
+    setup: "A new browser session where nobody is signed in."
+    steps:
+      - { do: "On the Desk Lamp page, add 1 unit", expect: "The sign-in screen opens", checks: [PRD §4.1-R5] }
+
+  - id: key-cart-003
+    title: At most 10 units of one product
+    setup: "Data after a reset (Desk Lamp has 50 in stock, so only the limit can refuse). A signed-in customer with an empty cart."
+    steps:
+      - { do: "Add 11 Desk Lamps at once, then open the cart", expect: "It is refused, and the cart is still empty", checks: [PRD §4.2-R2/in_one_add] }
+      - { do: "Add 10 Desk Lamps, then open the cart", expect: "Desk Lamp, quantity 10", checks: [PRD §4.2-R1] }
+      - { do: "Add 1 more Desk Lamp, then open the cart", expect: "It is refused, and the quantity is still 10", checks: [PRD §4.2-R2/together_with_the_cart] }
+      - { do: "Add 1 Pocket Compass, then open the cart", expect: "Desk Lamp, quantity 10, and Pocket Compass, quantity 1", checks: [PRD §4.2-R3] }
+
+  - id: key-cart-004
+    title: The amounts of several products with a campaign code
+    setup: "Data after a reset and a catalog sync. A signed-in customer with 3 Desk Lamps and 2 Pocket Compasses in the cart and the code SAVE10. The amounts are worked out from the prices: 30.00 + 25.00 = 55.00; 10 percent is 5.50; 8.25 percent of 49.50 is 4.08375."
+    steps:
+      - { do: "Open the cart and look for the subtotal", expect: "It is shown", checks: [PRD §4.3-R1/subtotal] }
+      - { do: "Compare the subtotal with both lines", expect: "USD 55.00", checks: [PRD §4.3-R2] }
+      - { do: "Look for the discount", expect: "It is shown: USD 5.50", checks: [PRD §4.3-R1/discount] }
+      - { do: "Look for the tax", expect: "It is shown: USD 4.08 (tax on 49.50, not on 55.00)", checks: [PRD §4.3-R1/tax, PRD §4.4-R1/with_code] }
+      - { do: "Look for the total", expect: "It is shown: USD 53.58 (55.00 - 5.50 + 4.08)", checks: [PRD §4.3-R1/total, PRD §4.4-R3] }
+      - { do: "Use nothing but scrolling", expect: "All four amounts can be seen: nothing has to be opened", checks: [PRD §4.3-R4/short_cart] }
+
+  - id: key-cart-005
+    title: The tax is rounded half up
+    setup: "Data after a reset. A signed-in customer with 1 Desk Lamp (USD 10.00) in the cart."
+    steps:
+      - { do: "Look at the tax without a code", expect: "USD 0.83: 8.25 percent of 10.00 is exactly 0.825. Rounding to the even cent would give 0.82", checks: [PRD §4.4-R1/without_code, PRD §4.4-R2/exactly_half] }
+      - { do: "Apply SAVE10 and look at the tax", expect: "USD 0.74: 8.25 percent of 9.00 is 0.7425", checks: [PRD §4.4-R2/below_half] }
+      - { do: "Apply SAVE25 and look at the tax", expect: "USD 0.62: 8.25 percent of 7.50 is 0.61875", checks: [PRD §4.4-R2/above_half] }
+
+  - id: key-cart-006
+    title: The cart uses the current price
+    setup: "Data after a reset. A signed-in customer adds 2 Desk Lamps and sees the subtotal USD 20.00. The customer then opens the catalog, in the same page and without a reload."
+    steps:
+      - { do: "Change the Desk Lamp price to USD 12.00 and call GET /cart", expect: "unitPriceCents is 1200 and subtotalCents is 2400", checks: [PRD §4.3-R3/api] }
+      - { do: "Open the cart with its link in the header, without a reload", expect: "Subtotal USD 24.00", checks: [PRD §4.3-R3/opened_again_in_the_app] }
+      - { do: "Change the price to USD 13.00 and reload the cart page", expect: "Subtotal USD 26.00", checks: [PRD §4.3-R3/page_reloaded] }
+
+  - id: key-cart-007
+    title: The amounts of a long cart scroll with the page
+    setup: "A signed-in customer with 1 unit each of at least 15 products that are in stock. Use a window that is too low to show the whole cart at once."
+    steps:
+      - { do: "Open the cart and scroll to the amounts without opening anything", expect: "The subtotal, the discount, the tax and the total can be seen", checks: [PRD §4.3-R4/long_cart] }
+      - { do: "Note where the total is on the screen and scroll a little", expect: "The total moved by as much as the page", checks: [PRD §4.3-R5] }
+
+  - id: key-cart-008
+    title: An empty cart shows no amounts
+    setup: "A new signed-in customer who has never added a product."
+    steps:
+      - { do: "Open the cart", expect: "No subtotal, discount, tax or total", checks: [PRD §4.3-R6/never_filled] }
+      - { do: "Add 1 Desk Lamp, see the amounts in the cart, then remove the line", expect: "No subtotal, discount, tax or total any more", checks: [PRD §4.3-R6/last_line_removed] }
+
+not_here:
+  - { source: API §3.2, quote: "returns HTTP 400 with `quantity_limit`", why: "How the API refuses. PRD §4.2 only says how many units the cart can hold." }
+  - { source: API §3.2, quote: "adding more units than the stock holds returns HTTP 409", why: "PRD §4 does not name the stock. It becomes a rule of API §3.2." }
+  - { source: DESIGN cart D1, quote: "all in USD with two decimals", why: "The format of the amounts. It becomes a rule of the cart design." }
+  - { source: DESIGN cart D2, quote: "shows \"Your cart is empty\"", why: "The text of an empty cart. PRD §4.3 only says that there are no amounts." }
+  - { source: DESIGN cart element cart-badge, quote: "on every screen", why: "PRD §4.5 only says that the badge is in the header. It becomes a rule of the cart design." }
+  - { source: TM-107 AC1, quote: "removing a line updates the cart total at once", why: "PRD §4 does not say when the total follows a removal. It becomes a rule of TM-107." }

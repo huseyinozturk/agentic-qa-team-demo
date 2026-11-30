@@ -990,7 +990,7 @@ async function appsView(): Promise<Json> {
   return {
     services,
     stack: { running: services.every((s) => s.up) },
-    signIn: { code: '123456', note: 'any e-mail address works (use example.test); the one-time code is always 123456' },
+    signIn: { mailbox: `http://127.0.0.1:${servicePort('backend')}/admin/mailbox`, note: 'any e-mail address works (use example.test); the test mailbox shows the codes, the newest first' },
     stackCommand: 'node control/cli.ts stack start',
     ios: {
       simulators: await simctlList(),

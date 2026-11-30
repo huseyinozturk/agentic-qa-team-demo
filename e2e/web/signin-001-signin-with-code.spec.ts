@@ -5,7 +5,7 @@
 import { test, expect } from '@playwright/test';
 import { uniqueEmail, signIn } from './support.ts';
 
-test('sign in with a new e-mail and code 123456', async ({ page }) => {
+test('sign in with a new e-mail and the code sent to it', async ({ page }) => {
   const email = uniqueEmail('signin');
   await signIn(page, email);
   await expect(page.getByTestId('signed-in-email-text')).toHaveText(email);

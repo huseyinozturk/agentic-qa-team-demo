@@ -393,8 +393,10 @@ The Stack button at the top starts and stops the stack.
    about half a minute; the Apps tab shows what came up.
 
 2. **The web site**: <http://127.0.0.1:5173> - the Apps tab has the link.
-   Sign in with any e-mail address (use `name@example.test`) and the one-time
-   code `123456`. The other four services are what the web app talks to:
+   Sign in with any e-mail address (use `name@example.test`). The code is in
+   the test mailbox, `http://127.0.0.1:4010/admin/mailbox` (the Apps tab has
+   the link; the newest code is first). Each request gets a new code, and a
+   code works once. The other four services are what the web app talks to:
    the backend (the shop's API), the payment provider mock, the sellers feed
    mock and the shipping mock - you rarely open them directly, but the Apps
    tab lists their addresses and whether they answer.

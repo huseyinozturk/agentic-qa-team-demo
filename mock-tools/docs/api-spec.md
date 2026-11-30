@@ -6,7 +6,7 @@ Owner: Backend team (Sam Rivera, a fake role). Second in the source hierarchy: i
 
 §1.1 `POST /otp/request` sends a 6-digit code to the e-mail. `POST /otp/verify` checks it and returns a session token as `{ token }`. The cart, checkout and order calls send it as `Authorization: Bearer <token>`; without a valid token they return HTTP 401 with `unauthorized`.
 §1.2 A code is valid for 10 minutes after delivery; a new request starts a new 10 minutes. An expired code returns HTTP 401 with `invalid_code`, like a wrong one, and does not create a session.
-§1.3 A wrong code returns HTTP 401 with `invalid_code` and does not create a session.
+§1.3 A wrong code, a code that was already used and a code sent to another e-mail return HTTP 401 with `invalid_code` and do not create a session.
 
 ### §2 Catalog
 

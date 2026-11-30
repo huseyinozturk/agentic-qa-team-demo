@@ -72,7 +72,8 @@ test('stack: the payment service sends webhooks to the backend (paidCents comes 
     const be = `http://127.0.0.1:${e.BE_PORT}`;
     const j = async (m: string, p: string, b?: unknown, t?: string) => (await fetch(be + p, { method: m, headers: { 'content-type': 'application/json', ...(t ? { authorization: `Bearer ${t}` } : {}) }, body: b ? JSON.stringify(b) : undefined })).json() as Promise<any>;
     await j('POST', '/otp/request', { email: 'stack@example.test' });
-    const { token } = await j('POST', '/otp/verify', { email: 'stack@example.test', code: '123456' });
+    const { items } = await j('GET', '/admin/mailbox?email=stack@example.test');
+    const { token } = await j('POST', '/otp/verify', { email: 'stack@example.test', code: items[0].code });
     await j('POST', '/cart/items', { productId: 'p-1003', qty: 1 }, token);
     const { order } = await j('POST', '/checkout', { paymentMethod: 'card' }, token);
     assert.equal(order.status, 'paid');

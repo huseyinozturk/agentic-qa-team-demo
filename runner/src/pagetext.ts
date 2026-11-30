@@ -26,7 +26,10 @@ type Customer = { email: string; token: string };
 async function newCustomer(): Promise<Customer> {
   const email = `page-text-${Date.now()}@example.test`;
   await post('/otp/request', { email });
-  return { email, token: String((await post('/otp/verify', { email, code: '123456' })).token) };
+  const mail = await fetch(`${apiUrl()}/admin/mailbox?email=${encodeURIComponent(email)}`, { signal: AbortSignal.timeout(10_000) });
+  if (!mail.ok) throw new Error(`GET /admin/mailbox answered HTTP ${mail.status}`);
+  const code = ((await mail.json()) as { items: { code: string }[] }).items[0]?.code;
+  return { email, token: String((await post('/otp/verify', { email, code })).token) };
 }
 async function newOrder(c: Customer): Promise<string> {
   await post('/cart/items', { productId: 'p-1003', qty: 1 }, c.token);

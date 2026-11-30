@@ -4,8 +4,8 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 
 ### §1 Sign-in
 
-§1.1 A user signs in with an e-mail address and a 6-digit one-time code sent to it.
-§1.2 A one-time code is valid for 10 minutes after it is delivered. The user may request a new code at any time. An expired code is refused like a wrong one.
+§1.1 A user signs in with an e-mail address and a 6-digit one-time code sent to it. A code works only once: after a successful sign-in it is refused like a wrong one. A code works only for the e-mail address it was sent to.
+§1.2 A one-time code is valid for 10 minutes after it is delivered. The user may request a new code at any time. A new code does not end an older one: an unused older code stays valid for its own 10 minutes. An expired code is refused like a wrong one.
 §1.3 A wrong code shows an error and keeps the user on the sign-in screen.
 
 ### §2 Catalog and search

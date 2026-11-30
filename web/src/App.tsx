@@ -1,7 +1,7 @@
 // Root component: header, hash routing, session, cart state and the home
 // filters (kept here so they survive navigating to a product and back).
 // The flags are loaded once at start (in main.tsx) and passed down.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Api, Cart } from './api.ts';
 import { cartBadgeCount } from './format.ts';
 import { isFlagOn } from './flags.ts';
@@ -42,10 +42,20 @@ export default function App({ api, flags, buildId }: { api: Api; flags: Record<s
   }, [flags]);
 
   // The badge follows the cart; load it once per session.
+  const cartVersion = useRef(0); // an answer older than the last cart change is dropped
   useEffect(() => {
-    if (session) api.getCart().then(setCart).catch(() => setCart(null));
+    const v = ++cartVersion.current;
+    if (session) api.getCart().then((c) => v === cartVersion.current && setCart(c)).catch(() => v === cartVersion.current && setCart(null));
     else setCart(null);
   }, [session]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // The prices can change while the app is open: the cart and the checkout load
+  // the cart again when they open (PRD §4.3). If that fails, the last one stays.
+  useEffect(() => {
+    if (!session || (hash !== '#/cart' && hash !== '#/checkout')) return;
+    const v = cartVersion.current;
+    api.getCart().then((c) => v === cartVersion.current && setCart(c)).catch(() => {});
+  }, [session, hash]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onAuth = useCallback(
     (token: string, email: string) => {
@@ -64,19 +74,25 @@ export default function App({ api, flags, buildId }: { api: Api; flags: Record<s
     localStorage.removeItem('tm-token');
     localStorage.removeItem('tm-email');
     setSession(null);
+    cartVersion.current++;
     setCart(null);
     if (window.location.hash !== '#/signin') window.location.hash = '#/signin';
   }, [api]);
 
   // The badge is refreshed after every cart change.
-  const onCartChange = useCallback((c: Cart) => setCart(c), []);
+  const onCartChange = useCallback((c: Cart) => {
+    cartVersion.current++;
+    setCart(c);
+  }, []);
+
+  const dropOlderAnswers = useCallback(() => void cartVersion.current++, []);
 
   let screen = <p>Loading...</p>;
   if (hash === '#/signin') screen = <SignIn api={api} onAuth={onAuth} />;
   else if (hash.startsWith('#/product/'))
     screen = <Product api={api} flags={flags} id={hash.slice('#/product/'.length)} onCartChange={onCartChange} onUnauthorized={onUnauthorized} />;
   else if (hash === '#/cart')
-    screen = <CartScreen api={api} flags={flags} cart={cart} onCartChange={onCartChange} onUnauthorized={onUnauthorized} />;
+    screen = <CartScreen api={api} flags={flags} cart={cart} onCartChange={onCartChange} dropOlderAnswers={dropOlderAnswers} onUnauthorized={onUnauthorized} />;
   else if (hash === '#/checkout')
     screen = <Checkout api={api} flags={flags} cart={cart} onCartChange={onCartChange} onUnauthorized={onUnauthorized} />;
   else if (hash.startsWith('#/order/')) screen = <Order api={api} id={hash.slice('#/order/'.length)} onUnauthorized={onUnauthorized} />;

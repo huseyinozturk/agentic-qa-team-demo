@@ -143,6 +143,13 @@ paths:
         content: { application/json: { schema: { type: object, properties: { paymentUrl: { type: string }, paymentClientTimeoutMs: { type: integer } } } } }
       responses:
         '200': { description: ok, content: { application/json: { schema: { type: object, required: [ok], properties: { ok: { type: boolean } } } } } }
+  /admin/mailbox:
+    get:
+      description: Test environment only. The sign-in codes sent to one address, or the last 20 of all; the newest first
+      parameters:
+        - { name: email, in: query, schema: { type: string } }
+      responses:
+        '200': { description: The messages, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { type: object, required: [email, code, at], properties: { email: { type: string }, code: { type: string }, at: { type: integer, description: delivery time in ms } } } } } } } } }
   /flags:
     get:
       responses:

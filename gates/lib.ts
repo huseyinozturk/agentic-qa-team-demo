@@ -59,7 +59,8 @@ export async function startServer(script: string, env: Record<string, string>, p
 
 export async function login(base: string, email = 'gate@example.test'): Promise<string> {
   await call('POST', `${base}/otp/request`, { email });
-  const v = await call('POST', `${base}/otp/verify`, { email, code: '123456' });
+  const mail = await call('GET', `${base}/admin/mailbox?email=${encodeURIComponent(email)}`);
+  const v = await call('POST', `${base}/otp/verify`, { email, code: mail.body.items[0].code });
   if (!v.body.token) throw new Error(`login failed: ${JSON.stringify(v.body)}`);
   return v.body.token as string;
 }

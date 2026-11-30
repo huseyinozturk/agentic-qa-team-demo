@@ -53,7 +53,7 @@ async function trio() {
   const advance = () => call('POST', `${shipping.base}/admin/advance`);
   const buy = async (email = 'ship@example.test') => {
     await call('POST', `${be.base}/otp/request`, { email });
-    const t = String(((await call('POST', `${be.base}/otp/verify`, { email, code: '123456' })).body as Record<string, unknown>).token);
+    const t = String(((await call('POST', `${be.base}/otp/verify`, { email, code: await newestCode(be.base, email) })).body as Record<string, unknown>).token);
     await call('POST', `${be.base}/cart/items`, { productId: 'p-1003', qty: 1 }, t);
     const r = await call('POST', `${be.base}/checkout`, { paymentMethod: 'card' }, t);
     return { t, order: r.body.order as Record<string, any> };
@@ -65,6 +65,7 @@ async function trio() {
   };
 }
 
+const newestCode = async (base: string, email: string): Promise<string> => (await call('GET', `${base}/admin/mailbox?email=${email}`)).body.items[0].code;
 async function call(method: string, url: string, body?: unknown, token?: string): Promise<{ status: number; body: Record<string, any> }> {
   const res = await fetch(url, {
     method,
@@ -168,7 +169,7 @@ test('the old checkout behaviour works with no shipping service at all', async (
   try {
     await call('POST', `${be.base}/admin/config`, { paymentUrl: payment.base, paymentClientTimeoutMs: 1500 });
     await call('POST', `${be.base}/otp/request`, { email: 'noship@example.test' });
-    const t = String(((await call('POST', `${be.base}/otp/verify`, { email: 'noship@example.test', code: '123456' })).body as Record<string, unknown>).token);
+    const t = String(((await call('POST', `${be.base}/otp/verify`, { email: 'noship@example.test', code: await newestCode(be.base, 'noship@example.test') })).body as Record<string, unknown>).token);
     await call('POST', `${be.base}/cart/items`, { productId: 'p-1003', qty: 1 }, t);
     const r = await call('POST', `${be.base}/checkout`, { paymentMethod: 'card' }, t);
     assert.equal(r.body.order.status, 'paid');

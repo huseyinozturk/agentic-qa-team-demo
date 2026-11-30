@@ -127,6 +127,8 @@ async function runFlowLive(f: Flow, surface: 'ios' | 'android'): Promise<{ ok: b
       `API_URL=${apiUrl}`,
       '-e',
       `PAYMENT_URL=${paymentUrl}`,
+      '-e',
+      `MAILBOX_URL=http://127.0.0.1:${be}/admin/mailbox`, // read by a script on this machine, not by the app
       ...(device ? ['--device', device] : []),
     ],
     { cwd: path.dirname(path.join(ROOT, f.file)), encoding: 'utf8', timeout: 600_000 },

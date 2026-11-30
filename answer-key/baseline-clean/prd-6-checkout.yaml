@@ -53,4 +53,4 @@ rules:
 cases: []
 
 open_decisions:
-  - "What must happen when the provider approves a payment after the checkout stopped waiting? The customer may be charged while the order is payment_timeout and the cart is kept, and could then pay again. No document prevents a second charge, and the app does not either. A new PRD rule needs an app change too, so nothing was added yet."
+  - "What must happen when the provider approves a payment after the checkout stopped waiting? The customer may be charged while the order is payment_timeout and the cart is kept, and could then pay again. No document prevents a second charge, and the app does not either. The owner approved the idea of a rule against it on 2026-12-01. The owner wants stock and shipment to follow a late approval automatically. What happens when the stock is gone by then is not decided, and the rule needs an app change too, so nothing was added. It should go into PRD §6.4, because conflicting-specs already uses §6.6."

@@ -59,7 +59,7 @@ specification. The request bodies:
 | Request | Body | Token |
 | --- | --- | --- |
 | `POST /otp/request` | `{ email }` | no |
-| `POST /otp/verify` | `{ email, code }` (the code is `123456`) | no |
+| `POST /otp/verify` | `{ email, code }` (read the code with `readCodes(email)`) | no |
 | `GET /cart`, `DELETE /cart/items/<productId>` | none | yes |
 | `POST /cart/items` | `{ productId, qty }` | yes |
 | `POST /cart/campaign` | `{ code }` | yes |

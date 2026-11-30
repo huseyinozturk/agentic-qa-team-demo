@@ -12,12 +12,29 @@ export function uniqueEmail(prefix = 'user'): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.test`;
 }
 
-// Sign in through the UI: the fixed code of this mock is 123456.
+// The codes sent to an address, the newest first. The test environment sends no
+// e-mail: the backend keeps the codes in a test mailbox.
+export async function readCodes(email: string): Promise<string[]> {
+  const res = await fetch(`${API_URL}/admin/mailbox?email=${encodeURIComponent(email)}`);
+  if (!res.ok) throw new Error(`readCodes() failed: HTTP ${res.status}`);
+  return ((await res.json()) as { items: { code: string }[] }).items.map((m) => m.code);
+}
+
+// Run send (it must request a code for this address), wait until the new code
+// is in the mailbox and return it. It fails when no new code arrives.
+export async function newCode(email: string, send: () => Promise<unknown>): Promise<string> {
+  const before = (await readCodes(email)).length;
+  await send();
+  await expect.poll(async () => (await readCodes(email)).length, { message: `a new code for ${email}` }).toBeGreaterThan(before);
+  return (await readCodes(email))[0];
+}
+
+// Sign in through the UI with the code from the test mailbox.
 export async function signIn(page: Page, email: string): Promise<void> {
   await page.goto('/#/signin');
   await page.getByTestId('email-input').fill(email);
-  await page.getByTestId('send-code-button').click();
-  await page.getByTestId('code-input').fill('123456');
+  const code = await newCode(email, () => page.getByTestId('send-code-button').click());
+  await page.getByTestId('code-input').fill(code);
   await page.getByTestId('verify-code-button').click();
   await expect(page.getByTestId('signed-in-email-text')).toHaveText(email);
 }
@@ -60,7 +77,8 @@ export async function apiCall(
 export async function apiSignIn(email: string): Promise<string> {
   const sent = await apiCall('POST', '/otp/request', { body: { email } });
   if (sent.status !== 200) throw new Error(`apiSignIn() failed: POST /otp/request answered HTTP ${sent.status}`);
-  const res = await apiCall('POST', '/otp/verify', { body: { email, code: '123456' } });
+  const [code] = await readCodes(email);
+  const res = await apiCall('POST', '/otp/verify', { body: { email, code } });
   if (res.status !== 200 || typeof res.body?.token !== 'string') throw new Error(`apiSignIn() failed: POST /otp/verify answered HTTP ${res.status}`);
   return res.body.token;
 }
