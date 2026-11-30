@@ -116,6 +116,7 @@ paths:
       responses:
         '200': { description: The order in every non-empty case (statuses paid, payment_declined, payment_timeout, requires_action), content: { application/json: { schema: { type: object, required: [order], properties: { order: { $ref: '#/components/schemas/Order' } } } } } }
         '400': { description: cart_empty (or a missing payment method), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: 'insufficient_stock, or payment_result_unknown (an earlier payment has no result yet)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '401': { description: No valid token, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
   /orders/{id}:
     get:
@@ -217,7 +218,7 @@ components:
                 trackingCode: { type: string, description: 'TRK-...' }
                 status: { type: string, enum: [created, in_transit, delivered, lost], description: only moves forward }
         }
-        shipmentError: { type: [string, 'null'], enum: [address_rejected, shipping_timeout, shipping_unavailable, 'null'], description: a carrier error never fails a checkout }
+        shipmentError: { type: [string, 'null'], enum: [address_rejected, shipping_timeout, shipping_unavailable, insufficient_stock, 'null'], description: 'a carrier error never fails a checkout; insufficient_stock: the stock did not cover a late approval' }
         lines:
           type: array
           items:

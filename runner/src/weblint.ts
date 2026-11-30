@@ -17,6 +17,7 @@ export const PAYMENT_MODES = [
   'three-ds-required',
   'refund-fails',
   'injected-memo',
+  'late-approval',
 ] as const;
 
 // The shipping carrier's modes, mirrored from integrations/shipping/server.ts and

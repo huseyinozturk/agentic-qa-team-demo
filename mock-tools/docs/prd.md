@@ -41,12 +41,12 @@ Owner: Product (Jordan Lee, a fake role). This is the highest-ranked source; the
 §6.1 Checkout takes a card payment method and creates the order from the cart's lines and total. The stock is checked again before the payment: when it no longer covers a line, nothing is charged, no order is created and the cart is kept.
 §6.2 An approved payment pays the order, lowers the stock by the bought quantities and empties the cart.
 §6.3 A declined payment leaves the order unpaid (status payment_declined) and the cart is kept.
-§6.4 When the payment provider cannot be reached in time, the order stays unpaid (status payment_timeout) and the cart is kept.
+§6.4 When the payment provider cannot be reached in time, the order stays unpaid (status payment_timeout) and the cart is kept. After a payment_timeout, the customer cannot start another payment until the result of the first one is known. When the customer tries to pay again, the shop asks the payment provider for that result; a payment webhook can also report it. While the result is unknown, the checkout is refused with a clear message and nothing is charged. If the first payment was not approved, the customer can pay again. If it was approved, its order becomes paid, its units and its campaign code leave the cart, and the customer is not charged again for them; products added later stay in the cart. If the stock covers every line, the stock is lowered and a shipment is requested, as after any approved payment. Otherwise the stock stays as it is, no shipment is requested, and the order page says the tracking is not available.
 §6.5 A payment that needs extra confirmation leaves the order in status requires_action and the cart is kept.
 
 ### §7 Orders
 
 §7.1 An order shows its payment status: pending, paid, payment_declined, payment_timeout, requires_action. It is pending only while its payment request is running, so a finished checkout never leaves it pending.
 §7.2 The paid amount on an order counts only money confirmed by a payment webhook; a repeated confirmation is ignored. A confirmation can arrive before or after the checkout answers.
-§7.3 An order paid at the checkout gets a shipment with a tracking code from the carrier; the order page shows the tracking code and its current status: created, in transit, delivered, lost. An order that only a later payment confirmation sets to paid gets no shipment.
+§7.3 An order paid at the checkout gets a shipment with a tracking code from the carrier; the order page shows the tracking code and its current status: created, in transit, delivered, lost. An order that only a later payment confirmation sets to paid gets no shipment, unless it was payment_timeout (§6.4).
 §7.4 A problem with the carrier never stops an order from being paid. When no shipment could be created, the order page says the tracking is not available; when the carrier cannot be reached later, the page keeps showing the last known tracking status.

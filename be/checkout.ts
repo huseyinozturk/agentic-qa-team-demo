@@ -1,8 +1,9 @@
 // be/checkout.ts: orders, the checkout flow (calls the payment provider), the
 // payment webhook handler, and shipments through the shipping carrier.
 // paidCents counts ONLY webhook-confirmed money.
+import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { ApiError, ensureCart, requireProduct } from './db.ts';
+import { ApiError, cartRow, ensureCart, requireProduct } from './db.ts';
 import { isOn } from './flags.ts';
 import { buildCart, type CartLine } from './cart.ts';
 
@@ -93,6 +94,9 @@ export async function getOrder(db: DatabaseSync, userId: number, orderId: number
 // early (while the provider is answering) is handled correctly.
 export async function checkout(db: DatabaseSync, userId: number, paymentMethod: unknown, cfg: PaymentConfig & ShipConfig) {
   if (paymentMethod !== 'card') throw new ApiError(400, 'bad_request'); // card is the only method
+  // an earlier payment without an answer may have been approved since: never charge twice (PRD §6.4)
+  const approvedLate = await resolveOpenPayments(db, userId, cfg);
+  if (approvedLate !== null) return getOrder(db, userId, approvedLate);
   const cart = buildCart(db, userId);
   if (cart.lines.length === 0) throw new ApiError(400, 'cart_empty');
   // the stock can have dropped since the product was added: refuse before any
@@ -101,12 +105,13 @@ export async function checkout(db: DatabaseSync, userId: number, paymentMethod: 
     throw new ApiError(409, 'insufficient_stock');
   const orderId = createOrder(db, userId, 'pending', cart.totalCents, cart.lines);
 
+  const reference = crypto.randomUUID(); // order ids start again after a reset, a reference never does
   let status: string;
   try {
     const res = await fetch(`${cfg.paymentUrl}/payments`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ orderId: `o-${orderId}`, amountCents: cart.totalCents, method: paymentMethod }),
+      body: JSON.stringify({ orderId: `o-${orderId}`, amountCents: cart.totalCents, method: paymentMethod, reference }),
       signal: AbortSignal.timeout(cfg.paymentClientTimeoutMs), // give up after the client timeout
     });
     let b: { status?: string } = {};
@@ -119,7 +124,11 @@ export async function checkout(db: DatabaseSync, userId: number, paymentMethod: 
     status = 'payment_timeout'; // client timeout or unreachable provider
   }
 
+  // the webhook can arrive while the answer is missing: then the result is known
+  if (status === 'payment_timeout' && orderRow(db, orderId)?.status === 'paid') status = 'paid';
   setOrderStatus(db, orderId, status);
+  if (status === 'payment_timeout')
+    db.prepare('INSERT INTO open_payments (orderId, userId, reference, campaignCode) VALUES (?, ?, ?, ?)').run(orderId, userId, reference, cart.campaign);
   if (status === 'paid') {
     // stock goes down by each line quantity, the cart is emptied; paidCents is NOT touched here
     const dec = db.prepare('UPDATE products SET stock = stock - ? WHERE id = ?');
@@ -132,6 +141,77 @@ export async function checkout(db: DatabaseSync, userId: number, paymentMethod: 
   }
   // every non-paid case: stock unchanged, cart kept, the carrier is never called
   return getOrder(db, userId, orderId);
+}
+
+// --- late approvals (PRD §6.4, API §5.5 and §5.6) ---
+// open_payments holds the orders whose payment got no answer. Whoever removes
+// the row first (the webhook or the next checkout) applies the result, so it is
+// applied once.
+
+const closeOpenPayment = (db: DatabaseSync, orderId: number): boolean =>
+  db.prepare('DELETE FROM open_payments WHERE orderId = ?').run(orderId).changes === 1;
+
+// The order is paid. Its units and its code leave the cart; what was added later
+// stays. The stock is lowered only when it covers every line. Returns true when
+// the caller must ask for a shipment. No await in here: nothing can come between.
+function applyLateApproval(db: DatabaseSync, orderId: number): boolean {
+  const open = db.prepare('SELECT userId, campaignCode FROM open_payments WHERE orderId = ?').get(orderId) as { userId: number; campaignCode: string | null } | undefined;
+  if (!open || !closeOpenPayment(db, orderId)) return false;
+  setOrderStatus(db, orderId, 'paid');
+  const lines = orderLines(db, orderId);
+  const cartId = ensureCart(db, open.userId);
+  for (const l of lines) db.prepare('UPDATE cart_lines SET qty = qty - ? WHERE cartId = ? AND productId = ?').run(l.qty, cartId, l.productId);
+  db.prepare('DELETE FROM cart_lines WHERE cartId = ? AND qty <= 0').run(cartId);
+  if (open.campaignCode && cartRow(db, cartId).campaignCode === open.campaignCode)
+    db.prepare('UPDATE carts SET campaignCode = NULL WHERE id = ?').run(cartId);
+  if (lines.some((l) => l.qty > requireProduct(db, l.productId).stock)) {
+    db.prepare("INSERT OR REPLACE INTO shipments (orderId, trackingCode, status, error) VALUES (?, NULL, NULL, 'insufficient_stock')").run(orderId);
+    return false;
+  }
+  for (const l of lines) db.prepare('UPDATE products SET stock = stock - ? WHERE id = ?').run(l.qty, l.productId);
+  return true;
+}
+
+// The checkout must still answer in less than 4 seconds (API §5.2), also when a
+// new payment follows and gets no answer: so the question gets little time.
+const RESULT_TIMEOUT_MS = 500;
+
+// Ask the provider for the result of one payment. Only a clear answer counts;
+// everything else (pending, no answer, no connection, an error) is unknown.
+async function paymentResult(cfg: PaymentConfig, reference: string): Promise<'approved' | 'not_approved' | 'unknown'> {
+  try {
+    const res = await fetch(`${cfg.paymentUrl}/payments/${reference}`, { signal: AbortSignal.timeout(Math.min(RESULT_TIMEOUT_MS, cfg.paymentClientTimeoutMs)) });
+    const b = (await res.json()) as { status?: string; error?: string };
+    if (res.status === 200 && b.status === 'approved') return 'approved';
+    if (res.status === 200 && (b.status === 'declined' || b.status === 'failed')) return 'not_approved';
+    if (res.status === 404 && b.error === 'payment_not_found') return 'not_approved'; // the provider never got it
+  } catch {
+    // no answer or no connection
+  }
+  return 'unknown';
+}
+
+// Resolve the customer's payments without an answer. Returns the newest order
+// that was approved late, or null when the customer can pay.
+async function resolveOpenPayments(db: DatabaseSync, userId: number, cfg: PaymentConfig & ShipConfig): Promise<number | null> {
+  const open = db.prepare('SELECT orderId, reference FROM open_payments WHERE userId = ? ORDER BY orderId ASC').all(userId) as { orderId: number; reference: string }[];
+  const results = await Promise.all(open.map((o) => paymentResult(cfg, o.reference)));
+  let approved: number | null = null;
+  let unknown = false;
+  for (const [i, { orderId }] of open.entries()) {
+    const result = results[i];
+    const stillOpen = db.prepare('SELECT 1 FROM open_payments WHERE orderId = ?').get(orderId) !== undefined;
+    if (!stillOpen) {
+      // the webhook or another checkout applied the result in the meantime
+      if (orderRow(db, orderId)?.status === 'paid') approved = orderId;
+    } else if (result === 'approved') {
+      approved = orderId;
+      if (applyLateApproval(db, orderId)) await createShipment(db, orderId, cfg);
+    } else if (result === 'not_approved') closeOpenPayment(db, orderId);
+    else unknown = true;
+  }
+  if (unknown) throw new ApiError(409, 'payment_result_unknown');
+  return approved;
 }
 
 // --- shipments ---
@@ -174,6 +254,7 @@ export async function createShipment(db: DatabaseSync, orderId: number, cfg: Shi
 
 // The first time an eventId is seen: add amountCents to paidCents and set the order paid.
 // A repeated eventId is ignored (still 200). paidCents comes only from here.
+// ship: the order was approved late, and the caller must ask for its shipment.
 export function handlePaymentWebhook(db: DatabaseSync, eventId: unknown, orderId: unknown, amountCents: unknown) {
   if (typeof eventId !== 'string' || !eventId || typeof orderId !== 'string' || !orderId.startsWith('o-') || !Number.isInteger(amountCents))
     throw new ApiError(400, 'bad_request');
@@ -186,5 +267,5 @@ export function handlePaymentWebhook(db: DatabaseSync, eventId: unknown, orderId
     first = r.changes === 1;
   } // SEEDED BUG BE-duplicate-webhook-double-credit: when ON the de-duplication is skipped, so a repeated event adds the amount again
   if (first) db.prepare('UPDATE orders SET paidCents = paidCents + ?, status = ? WHERE id = ?').run(amountCents, 'paid', oid);
-  return { ok: true };
+  return { ok: true, orderId: oid, ship: first && applyLateApproval(db, oid) };
 }

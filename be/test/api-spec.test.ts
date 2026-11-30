@@ -51,7 +51,7 @@ async function customer(): Promise<string> {
 
 before(async () => {
   const bePort = await freePort();
-  payment = await start('integrations/payment/server.ts', await freePort(), { WEBHOOK_URL: `http://127.0.0.1:${bePort}/webhooks/payment` });
+  payment = await start('integrations/payment/server.ts', await freePort(), { PAYMENT_WEBHOOK_URL: `http://127.0.0.1:${bePort}/webhooks/payment`, PAYMENT_LATE_MS: '4500' });
   const sellers = await start('integrations/sellers/server.ts', await freePort());
   shipping = await start('integrations/shipping/server.ts', await freePort());
   be = await start('be/server.ts', bePort, { BE_DB: path.join(dir, 'be.sqlite'), PAYMENT_URL: payment, SELLERS_URL: sellers, SHIPPING_URL: shipping });
@@ -156,13 +156,15 @@ test('API §5.1 and §5.2: a payment that is not approved answers 200 and change
     await call('POST', `${payment}/admin/mode`, { mode });
     await checkout(mode, status);
   }
-  await call('POST', `${payment}/admin/mode`, { mode: 'timeout' }); // holds the request for 10 seconds
-  const took = await checkout('no answer', 'payment_timeout');
-  assert.ok(took >= 2990 && took < 4000, `§5.2 3 seconds, and an answer in less than 4: ${Math.round(took)} ms`);
-  await call('POST', `${payment}/admin/mode`, { mode: 'none' });
   await call('POST', '/admin/config', { paymentUrl: `http://127.0.0.1:${await freePort()}` });
   await checkout('no connection', 'payment_timeout');
-  await call('POST', '/admin/config', { paymentUrl: payment });
+  assert.equal(refused(await call('POST', '/checkout', { paymentMethod: 'card' }, t)), '409 payment_result_unknown', '§5.5 the provider cannot be reached');
+  await call('POST', '/admin/config', { paymentUrl: payment }); // it never received that payment, so the next one may start (§5.5)
+  await call('POST', `${payment}/admin/mode`, { mode: 'timeout' }); // holds the answer for 10 seconds
+  const took = await checkout('no answer', 'payment_timeout');
+  // one quick question to the provider comes first, so there is a little more than 3 seconds
+  assert.ok(took >= 2990 && took < 4000, `§5.2 3 seconds, and an answer in less than 4: ${Math.round(took)} ms`);
+  await call('POST', `${payment}/admin/mode`, { mode: 'none' });
 });
 
 test('API §5, §6 and §8: checkout, the order, the webhook and the shipment', async () => {
@@ -218,4 +220,27 @@ test('API §5, §6 and §8: checkout, the order, the webhook and the shipment', 
   await call('POST', `${shipping}/admin/mode`, { mode: 'none' });
   const cfg = (await call('GET', '/admin/config')).body;
   assert.deepEqual([cfg.paymentUrl, cfg.paymentClientTimeoutMs], [payment, 3000], '§5.4, §5.2 the default wait');
+});
+
+test('API §5.5, §5.6 and §6.2: a late approval on the real services', async () => {
+  const t = await customer();
+  const pay = () => call('POST', '/checkout', { paymentMethod: 'card' }, t);
+  await call('POST', '/cart/items', { productId: 'p-1006', qty: 2 }, t);
+  const stock = async () => (await call('GET', '/products/p-1006')).body.stock;
+  const before = await stock();
+  await call('POST', `${payment}/admin/mode`, { mode: 'late-approval' }); // approves after 4.5 seconds here
+  const first = (await pay()).body.order;
+  await call('POST', `${payment}/admin/mode`, { mode: 'none' });
+  assert.equal(first.status, 'payment_timeout');
+  assert.equal(refused(await pay()), '409 payment_result_unknown', '§5.5 still pending');
+  assert.equal(await stock(), before);
+  await call('POST', '/cart/items', { productId: 'p-1003', qty: 1 }, t);
+  let o: any;
+  for (let i = 0; i < 50 && !o?.shipment; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    o = (await call('GET', `/orders/${first.id}`, undefined, t)).body;
+  }
+  assert.deepEqual([o.status, o.paidCents, o.shipment?.status, o.shipmentError], ['paid', first.totalCents, 'created', null], '§5.6, found by the webhook');
+  assert.equal(await stock(), before - 2, '§5.6');
+  assert.deepEqual((await call('GET', '/cart', undefined, t)).body.cart.lines.map((l: any) => [l.productId, l.qty]), [['p-1003', 1]], '§5.6 what was added later stays');
 });

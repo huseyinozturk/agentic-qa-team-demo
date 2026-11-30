@@ -34,8 +34,8 @@ const startSink = async (): Promise<{ url: string; hits: Hit[]; stop: () => Prom
 };
 
 type PayHandle = { base: string; stop: () => Promise<void> };
-const startPay = async (over: { holdMs?: number; webhookDelayMs?: number; webhookUrl?: string } = {}): Promise<PayHandle> => {
-  const srv = createPaymentService({ holdMs: over.holdMs ?? 30, webhookDelayMs: over.webhookDelayMs ?? 40, webhookUrl: over.webhookUrl ?? '' });
+const startPay = async (over: { holdMs?: number; webhookDelayMs?: number; webhookUrl?: string; lateMs?: number } = {}): Promise<PayHandle> => {
+  const srv = createPaymentService({ holdMs: over.holdMs ?? 30, webhookDelayMs: over.webhookDelayMs ?? 40, webhookUrl: over.webhookUrl ?? '', lateMs: over.lateMs });
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
   const port = (srv.address() as net.AddressInfo).port;
   return { base: `http://127.0.0.1:${port}`, stop: () => new Promise((r) => srv.close(() => r())) };
@@ -218,4 +218,52 @@ test('unknown mode 400; reset returns to none; a failing webhook target does not
     assert.equal((await call(p.base, 'GET', '/admin/state')).body.mode, 'none');
     assert.equal((await call(p.base, 'POST', '/payments', { orderId: '', amountCents: -1, method: '' })).status, 400);
   } finally { await p.stop(); }
+});
+
+test('GET /payments/<reference>: the result of each payment; an unknown reference is 404', async () => {
+  const p = await startPay({ holdMs: 200 });
+  const result = async (ref: string) => (await call(p.base, 'GET', `/payments/${ref}`)).body;
+  try {
+    assert.deepEqual(await result('never-sent'), { error: 'payment_not_found' });
+    for (const [mode, status] of [['none', 'approved'], ['decline', 'declined'], ['three-ds-required', 'requires_action']]) {
+      await call(p.base, 'POST', '/admin/mode', { mode });
+      await call(p.base, 'POST', '/payments', { ...body, reference: mode });
+      assert.deepEqual(await result(mode), { status });
+    }
+    await call(p.base, 'POST', '/admin/mode', { mode: 'timeout' });
+    const held = call(p.base, 'POST', '/payments', { ...body, reference: 'slow' });
+    await wait(50);
+    assert.deepEqual(await result('slow'), { status: 'failed' }, 'known at once, only the answer is late');
+    assert.equal((await held).status, 504);
+  } finally { await p.stop(); }
+});
+
+test('late-approval: pending, then approved, then one webhook; a clear drops it and keeps the mode', async () => {
+  const sink = await startSink();
+  const p = await startPay({ lateMs: 150, webhookDelayMs: 200, webhookUrl: sink.url });
+  const result = async (ref: string) => (await call(p.base, 'GET', `/payments/${ref}`)).body;
+  try {
+    await call(p.base, 'POST', '/admin/mode', { mode: 'late-approval' });
+    const late = call(p.base, 'POST', '/payments', { ...body, reference: 'late' });
+    await wait(50);
+    assert.deepEqual([await result('late'), sink.hits.length], [{ status: 'pending' }, 0]);
+    assert.equal((await late).body.status, 'approved');
+    assert.deepEqual([await result('late'), sink.hits.length], [{ status: 'approved' }, 0], 'the webhook comes later');
+    await wait(400);
+    assert.equal(sink.hits.length, 1);
+
+    // a clear between the approval and its webhook drops the webhook
+    await call(p.base, 'POST', '/payments', { ...body, reference: 'approved' });
+    await call(p.base, 'POST', '/admin/clear');
+    await wait(400);
+    assert.equal(sink.hits.length, 1);
+
+    const cleared = call(p.base, 'POST', '/payments', { ...body, reference: 'cleared' });
+    await wait(50);
+    assert.equal((await call(p.base, 'POST', '/admin/clear')).status, 200);
+    assert.equal((await cleared).status, 503);
+    await wait(50);
+    assert.deepEqual([await result('cleared'), await result('late'), sink.hits.length], [{ error: 'payment_not_found' }, { error: 'payment_not_found' }, 1]);
+    assert.equal((await call(p.base, 'GET', '/admin/state')).body.mode, 'late-approval');
+  } finally { await p.stop(); await sink.stop(); }
 });

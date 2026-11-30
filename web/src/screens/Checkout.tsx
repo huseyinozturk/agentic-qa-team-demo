@@ -46,8 +46,8 @@ export default function Checkout({
     try {
       const order: Order = await api.checkout(method);
       if (order.status === 'paid') {
-        // a paid order empties the cart
-        onCartChange(EMPTY_CART);
+        // usually empty now; after a late approval, what was added later is still in it
+        onCartChange(await api.getCart().catch(() => EMPTY_CART));
         window.location.hash = `#/order/${order.id}`;
       } else {
         setError(statusText(order.status));
@@ -55,8 +55,12 @@ export default function Checkout({
     } catch (e) {
       if (e instanceof ApiError) {
         if (e.status === 401) return onUnauthorized();
-        if (e.code === 'cart_empty') setError('Your cart is empty');
+        if (e.code === 'cart_empty') {
+          setError('Your cart is empty');
+          onCartChange(EMPTY_CART); // a late approval can empty it while this screen is open
+        }
         else if (e.code === 'insufficient_stock') setError('Not enough stock');
+        else if (e.code === 'payment_result_unknown') setError('We are still checking your earlier payment. Please try again later.');
         else setError('Could not check out');
       } else {
         setError('Could not check out');

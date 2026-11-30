@@ -64,8 +64,8 @@ exact shape:
   service knows (for example that it got no request) counts as a special setup
   too. Never leave a check out because its setup is hard.
 - **What the test environment can set up:** a payment that is declined, times
-  out or needs extra confirmation, or whose webhook comes about 2 seconds late
-  or twice; a carrier that rejects the address, times out, fails, loses the
+  out or needs extra confirmation, or is approved only after about 8 seconds,
+  or whose webhook comes about 2 seconds late or twice; a carrier that rejects the address, times out, fails, loses the
   package, reports a status backwards or never moves it, and one scan forward
   at a time; a payment provider, a carrier or a sellers service that cannot be
   reached; a sellers feed that is 72 hours old, fails, or holds a record with a

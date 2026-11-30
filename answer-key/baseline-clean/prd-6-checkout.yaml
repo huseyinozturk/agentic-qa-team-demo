@@ -1,7 +1,7 @@
 # The format is explained in scripts/answer-key.ts. The Analyst must never see this file.
 # Most of PRD §6 says the same as API §5, so its parts name the rules of API §5 and
-# each rule counts once. Only "from the cart's lines and total" is new here; its
-# steps are in key-checkout-004 (api-5-checkout.yaml).
+# each rule counts once. New here: "from the cart's lines and total" (its steps are in
+# key-checkout-004) and two things on the screens (key-checkout-019 and 022).
 section: PRD §6 (checkout and payment)
 scenario: baseline-clean
 status: draft
@@ -34,6 +34,22 @@ statements:
       - { text: "When the payment provider cannot be reached in time,", rules: [API §5.2-R8, API §5.2-R11, API §5.2-R12] }
       - { text: "the order stays unpaid (status payment_timeout)", rules: [API §5.2-R11, API §5.2-R12] }
       - { text: "and the cart is kept.", rules: [API §5.2-R8] }
+      - { text: "After a payment_timeout, the customer cannot start another payment until the result of the first one is known.", rules: [API §5.5-R5, API §5.5-R7] }
+      - { text: "When the customer tries to pay again, the shop asks the payment provider for that result;", rules: [API §5.5-R1] }
+      - { text: "a payment webhook can also report it.", rules: [API §5.5-R13, API §5.6-R2] }
+      - { text: "While the result is unknown, the checkout is refused", rules: [API §5.5-R5] }
+      - { text: "with a clear message", rules: [PRD §6.4-R1] }
+      - { text: "and nothing is charged.", rules: [API §5.5-R7] }
+      - { text: "If the first payment was not approved, the customer can pay again.", rules: [API §5.5-R12] }
+      - { text: "If it was approved, its order becomes paid,", rules: [API §5.6-R2] }
+      - { text: "its units and its campaign code leave the cart,", rules: [API §5.6-R3, API §5.6-R5] }
+      - { text: "and the customer is not charged again for them;", rules: [API §5.5-R9] }
+      - { text: "products added later stay in the cart.", rules: [API §5.6-R4] }
+      - { text: "If the stock covers every line, the stock is lowered", rules: [API §5.6-R7] }
+      - { text: "and a shipment is requested, as after any approved payment.", rules: [API §5.6-R8] }
+      - { text: "Otherwise the stock stays as it is,", rules: [API §5.6-R9] }
+      - { text: "no shipment is requested,", rules: [API §5.6-R10] }
+      - { text: "and the order page says the tracking is not available.", rules: [PRD §6.4-R2] }
   - id: PRD §6.5
     parts:
       - { text: "A payment that needs extra confirmation", rules: [API §5.2-R8, API §5.2-R10] }
@@ -49,8 +65,22 @@ rules:
   - id: PRD §6.1-R2
     when: "A checkout creates an order from a cart with a campaign code"
     then: "The order's total is the cart's total, with the discount and the tax"
+  - id: PRD §6.4-R1
+    when: "The customer pays again on the checkout screen while the result of the earlier payment is unknown"
+    then: "A message says that the earlier payment is still being checked"
+    also:
+      - { source: DESIGN checkout D6, quotes: ["While the result of an earlier payment is unknown, paying shows \"We are still checking your earlier payment. Please try again later.\""] }
+  - id: PRD §6.4-R2
+    when: "A payment_timeout order turns out to be approved, and the stock does not cover one of its lines"
+    then: "Its order page says that the tracking is not available"
 
-cases: []
+cases:
+  - id: key-checkout-022
+    title: "The screen says that the earlier payment is still being checked"
+    setup: "A signed-in customer with 1 Desk Lamp (p-1003) on the checkout screen. The provider approves the payment only after 8 seconds and sends its webhook 2 seconds later (late-approval). Pay: the payment times out after about 3 seconds."
+    steps:
+      - { do: "Pay again at once, before 8 seconds have passed since the first payment", expect: "A message says that the earlier payment is still being checked", checks: [PRD §6.4-R1] }
 
 open_decisions:
-  - "What must happen when the provider approves a payment after the checkout stopped waiting? The customer may be charged while the order is payment_timeout and the cart is kept, and could then pay again. No document prevents a second charge, and the app does not either. The owner approved the idea of a rule against it on 2026-12-01. The owner wants stock and shipment to follow a late approval automatically. What happens when the stock is gone by then is not decided, and the rule needs an app change too, so nothing was added. It should go into PRD §6.4, because conflicting-specs already uses §6.6."
+  - "Does the rule of PRD §6.4 also apply to requires_action orders? A customer can pay again while the extra confirmation is still open, and a confirmation that comes later could charge twice. No document covers this. The recommendation is to decide it separately, with its own design."
+  - "How does the customer learn that a webhook reported the late approval? If nothing else is in the cart, paying again only says that the cart is empty, and no link leads to the paid order. The recommendation is to show the customer the paid order."

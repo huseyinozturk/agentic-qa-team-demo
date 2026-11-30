@@ -57,9 +57,8 @@ one back to `none` in a spec. The file does not say which defect is present.
   the mode. Nothing moves by itself.
 
 A spec changes a mode or makes a service unreachable only through these
-wrappers, and only when the case's
-subject is that outcome (for example a declined payment or a rejected
-address); otherwise it runs under the mode in effect and reports the failure.
+wrappers, and only when the case's subject is that
+outcome (for example a declined payment or a rejected address); otherwise it runs under the mode in effect and reports the failure.
 The web lint refuses a direct `setPaymentMode(...)` or `setShippingMode(...)`
 call and `withPaymentMode('none', ...)` / `withShippingMode('none', ...)`.
 `withSellersMode('none', ...)` is refused in the same way.
@@ -70,7 +69,8 @@ call and `withPaymentMode('none', ...)` / `withShippingMode('none', ...)`.
 | --- | --- |
 | `none` | Each payment is approved once and sends one webhook. |
 | `decline` | Every payment is declined (HTTP 402, `card_declined`). |
-| `timeout` | The payment request is held (10 s by default), then answered 504. |
+| `timeout` | The payment fails at once, but its answer (504) comes after 10 s by default. |
+| `late-approval` | Approved only after 8 s by default; its webhook comes 2 s after that. |
 | `duplicate-webhook` | Approved, and the same webhook event id is sent twice. |
 | `delayed-webhook` | Approved, and the webhook arrives about 2 s later. |
 | `three-ds-required` | The payment answers `requires_action` instead of approving. |

@@ -8,7 +8,7 @@ import {
 } from './db.ts';
 import { isOn, getAll, setFlags, loadFromScenario } from './flags.ts';
 import { buildCart, addItem, removeItem, applyCampaign } from './cart.ts';
-import { checkout, handlePaymentWebhook, getOrder, type PaymentConfig, type ShipConfig } from './checkout.ts';
+import { checkout, createShipment, handlePaymentWebhook, getOrder, type PaymentConfig, type ShipConfig } from './checkout.ts';
 import { syncCatalog } from './sync.ts';
 import { readState, servicePort } from '../control/lib.ts';
 
@@ -177,7 +177,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'POST' && p === '/webhooks/payment') {
       const b = await readBody(req);
-      return send(res, 200, handlePaymentWebhook(db, b.eventId, b.orderId, b.amountCents));
+      const r = handlePaymentWebhook(db, b.eventId, b.orderId, b.amountCents);
+      if (r.ship) await createShipment(db, r.orderId, cfg);
+      return send(res, 200, { ok: true });
     }
     if (method === 'GET' && p === '/admin/mailbox') return send(res, 200, { items: listOtps(db, q.get('email') ?? undefined) });
     if (method === 'POST' && p === '/admin/reset') {

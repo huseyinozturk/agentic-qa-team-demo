@@ -51,6 +51,39 @@ statements:
       - { text: "Only for setting up a test environment, not a product feature:", no_rule: "Says that the section is not product behaviour." }
       - { text: "`POST /admin/config` sets the URLs of the payment provider, the sellers feed and the shipping carrier, and the payment and shipping client timeouts, at runtime;", no_rule: "Test setup, as the section itself says. The QA Lead left it out for the same reason." }
       - { text: "`GET /admin/config` returns them.", no_rule: "Test setup, as the section itself says." }
+  - id: API §5.5
+    parts:
+      - { text: "While a customer has a `payment_timeout` order without a known result, `POST /checkout` first asks the payment provider for that result,", rules: [API §5.5-R1] }
+      - { text: "before it looks at the cart.", rules: [API §5.5-R2] }
+      - { text: "An invalid `paymentMethod` is still refused first.", rules: [API §5.5-R3] }
+      - { text: "The backend waits at most 0.5 seconds for that result.", rules: [API §5.5-R4] }
+      - { text: "While the result is unknown, also when the provider does not answer in that time or cannot be reached,", rules: [API §5.5-R5, API §5.5-R6, API §5.5-R7, API §5.5-R8] }
+      - { text: "it returns HTTP 409 with `payment_result_unknown`:", rules: [API §5.5-R5] }
+      - { text: "no order is created,", rules: [API §5.5-R6] }
+      - { text: "nothing is charged", rules: [API §5.5-R7] }
+      - { text: "and the cart is kept.", rules: [API §5.5-R8] }
+      - { text: "If the payment was approved, the call starts no new payment", rules: [API §5.5-R9] }
+      - { text: "and answers 200 with the earlier order, now `paid`.", rules: [API §5.5-R10] }
+      - { text: "If it was not approved, or the provider never received it,", rules: [API §5.5-R11, API §5.5-R12] }
+      - { text: "the earlier order stays `payment_timeout`", rules: [API §5.5-R11] }
+      - { text: "and the checkout continues as usual.", rules: [API §5.5-R12] }
+      - { text: "A webhook (§6.2) that reports the approval also makes the result known.", rules: [API §5.5-R13, API §5.6-R2] }
+      - { text: "When it arrives while the payment request is still running, a missing answer does not give `payment_timeout`:", rules: [API §5.5-R14] }
+      - { text: "the order is `paid`,", rules: [API §5.5-R14] }
+      - { text: "as after an approved payment (§5.2).", rules: [API §5.5-R15] }
+  - id: API §5.6
+    parts:
+      - { text: "When a `payment_timeout` order without a known result turns out to be approved, this happens once,", rules: [API §5.6-R1] }
+      - { text: "whether the checkout or the webhook learns it first:", rules: [API §5.6-R1, API §5.6-R2, API §5.6-R3, API §5.6-R7, API §5.6-R8] }
+      - { text: "the order becomes `paid`;", rules: [API §5.6-R2] }
+      - { text: "its quantities are taken off the cart lines of the same products,", rules: [API §5.6-R3] }
+      - { text: "so units and products added later stay;", rules: [API §5.6-R4] }
+      - { text: "and its campaign code is removed if it is still the cart's code.", rules: [API §5.6-R5, API §5.6-R6] }
+      - { text: "If the stock covers every line of the order, the stock is lowered by each line quantity", rules: [API §5.6-R7] }
+      - { text: "and the carrier is asked for a shipment.", rules: [API §5.6-R8] }
+      - { text: "If at least one line is not covered, no stock changes,", rules: [API §5.6-R9] }
+      - { text: "no shipment is requested", rules: [API §5.6-R10] }
+      - { text: "and `shipmentError` is `insufficient_stock`.", rules: [API §5.6-R11] }
 
 rules:
   - id: API §5.1-R1
@@ -182,6 +215,124 @@ rules:
     each: [checkout_answer, get_order]
     details_from:
       - { source: API §3.1, quotes: ["A line has `productId`, `qty`, `unitPriceCents` (the current product price) and `lineCents`."] }
+  - id: API §5.5-R1
+    when: "A customer has a payment_timeout order whose result is not known, and the customer tries to pay again"
+    then: "The shop asks the payment provider for the result, so it can know an approval before any webhook"
+    also:
+      - { source: PRD §6.4, quotes: ["When the customer tries to pay again, the shop asks the payment provider for that result"] }
+  - id: API §5.5-R2
+    when: "A customer has a payment_timeout order whose result is not known, and POST /checkout is sent with card and an empty cart"
+    then: "HTTP 409 with payment_result_unknown, not cart_empty"
+  - id: API §5.5-R3
+    when: "A customer has a payment_timeout order whose result is not known, and POST /checkout is sent with a paymentMethod that is not card"
+    then: "HTTP 400 with bad_request, not payment_result_unknown"
+  - id: API §5.5-R4
+    when: "A customer has a payment_timeout order whose result is not known, and the provider does not answer the question for the result"
+    then: "The backend stops waiting for it after 0.5 seconds"
+  - id: API §5.5-R5
+    when: "A customer has a payment_timeout order whose result is not known, and POST /checkout is sent with card"
+    then: "HTTP 409 with payment_result_unknown"
+    each: [pending, no_answer, no_connection]
+    also:
+      - { source: PRD §6.4, quotes: ["the customer cannot start another payment until the result of the first one is known", "While the result is unknown, the checkout is refused"] }
+  - id: API §5.5-R6
+    when: "The checkout is refused because the earlier result is unknown"
+    then: "No order is created (an answer without an order does not prove this)"
+  - id: API §5.5-R7
+    when: "The checkout is refused because the earlier result is unknown"
+    then: "No payment is requested, so nothing is charged"
+    also:
+      - { source: PRD §6.4, quotes: ["the customer cannot start another payment until the result of the first one is known", "While the result is unknown", "nothing is charged"] }
+  - id: API §5.5-R8
+    when: "The checkout is refused because the earlier result is unknown"
+    then: "The cart stays the same: every line, the amounts and the campaign code"
+  - id: API §5.5-R9
+    when: "The provider says at the next checkout that the earlier payment was approved"
+    then: "That call requests no new payment"
+    also:
+      - { source: PRD §6.4, quotes: ["If it was approved", "the customer is not charged again for them"] }
+  - id: API §5.5-R10
+    when: "The provider says at the next checkout that the earlier payment was approved"
+    then: "HTTP 200, and `order` is the earlier order"
+  - id: API §5.5-R11
+    when: "The provider says that the earlier payment was not approved, or never received it, and the customer pays again"
+    then: "The earlier order is still payment_timeout"
+    each: [not_approved, never_received]
+  - id: API §5.5-R12
+    when: "The provider says that the earlier payment was not approved, or never received it, and the customer pays again"
+    then: "The checkout continues: a new order with its own payment"
+    each: [not_approved, never_received]
+    also:
+      - { source: PRD §6.4, quotes: ["If the first payment was not approved, the customer can pay again"] }
+  - id: API §5.5-R13
+    when: "A webhook has reported that the earlier payment was approved, and the customer pays for another cart"
+    then: "The checkout is not refused: it makes a new order"
+    also:
+      - { source: PRD §6.4, quotes: ["a payment webhook can also report it"] }
+  - id: API §5.5-R14
+    when: "The webhook arrives while the payment request is still running, and the provider never answers that request"
+    then: "The order is paid, not payment_timeout"
+  - id: API §5.5-R15
+    when: "The webhook arrives while the payment request is still running, and the provider never answers that request"
+    then: "The rest is as after an approved payment"
+    each: [stock_lowered, cart_emptied, code_removed, shipment]
+  - id: API §5.6-R1
+    when: "A late approval has been applied, and the approval is reported again"
+    then: "The stock, the cart and the shipment do not change again"
+    each: [webhook_after_checkout, webhook_repeated]
+  - id: API §5.6-R2
+    when: "A payment_timeout order turns out to be approved"
+    then: "The order's status is paid"
+    each: [checkout_learns_it, webhook_learns_it]
+    also:
+      - { source: PRD §6.4, quotes: ["a payment webhook can also report it", "If it was approved, its order becomes paid"] }
+      - { source: API §5.5, quotes: ["A webhook (§6.2) that reports the approval also makes the result known"] }
+  - id: API §5.6-R3
+    when: "A payment_timeout order turns out to be approved"
+    then: "The order's quantities are taken off the cart lines of its products, and a line with nothing left is gone"
+    each: [checkout_learns_it, webhook_learns_it]
+    also:
+      - { source: PRD §6.4, quotes: ["If it was approved", "its units", "leave the cart"] }
+  - id: API §5.6-R4
+    when: "The customer added something to the cart after the payment_timeout, and the order turns out to be approved"
+    then: "What was added stays in the cart"
+    each: [more_units_of_an_ordered_product, another_product]
+    also:
+      - { source: PRD §6.4, quotes: ["products added later stay in the cart"] }
+  - id: API §5.6-R5
+    when: "A payment_timeout order turns out to be approved, and its campaign code is still the cart's code"
+    then: "The code is removed from the cart"
+    also:
+      - { source: PRD §6.4, quotes: ["If it was approved", "its campaign code leave the cart"] }
+  - id: API §5.6-R6
+    when: "A payment_timeout order turns out to be approved, and the cart has another campaign code by then"
+    then: "The other code stays in the cart"
+  - id: API §5.6-R7
+    when: "A payment_timeout order turns out to be approved, and the stock covers every line"
+    then: "The stock of each product is lower by the quantity of its own line"
+    each: [checkout_learns_it, webhook_learns_it]
+    also:
+      - { source: PRD §6.4, quotes: ["If the stock covers every line, the stock is lowered"] }
+  - id: API §5.6-R8
+    when: "A payment_timeout order turns out to be approved, and the stock covers every line"
+    then: "The carrier is asked for a shipment, and the order gets it"
+    each: [checkout_learns_it, webhook_learns_it]
+    also:
+      - { source: PRD §6.4, quotes: ["If the stock covers every line", "a shipment is requested"] }
+      - { source: PRD §7.3, quotes: ["unless it was payment_timeout (§6.4)"] }
+  - id: API §5.6-R9
+    when: "A payment_timeout order turns out to be approved, and the stock does not cover one of its lines"
+    then: "No stock changes, also not for the lines that are covered"
+    also:
+      - { source: PRD §6.4, quotes: ["Otherwise the stock stays as it is"] }
+  - id: API §5.6-R10
+    when: "A payment_timeout order turns out to be approved, and the stock does not cover one of its lines"
+    then: "No shipment is requested from the carrier"
+    also:
+      - { source: PRD §6.4, quotes: ["Otherwise", "no shipment is requested"] }
+  - id: API §5.6-R11
+    when: "A payment_timeout order turns out to be approved, and the stock does not cover one of its lines"
+    then: "shipmentError is insufficient_stock"
 
 # Two products in different quantities and a campaign code, so that a bug in only
 # one line, or in the code, cannot hide.
@@ -288,10 +439,116 @@ cases:
       - { do: "POST /checkout with card while the provider approves after 3.5 seconds and sends no webhook; measure the time", expect: "The status in the answer is payment_timeout", checks: [API §5.2-R12] }
       - { do: "Look at the measured time", expect: "At least 3 seconds and less than 4", checks: [API §5.2-R14, API §5.2-R15] }
 
+  - id: key-checkout-011
+    title: "While the result is pending, a new payment is refused"
+    setup: "Customer, cart and code as in full_cart. The provider approves the payment only after 8 seconds and sends its webhook 2 seconds later (late-approval). POST /checkout with card gives payment_timeout after about 3 seconds. Do all steps at once after that, before 8 seconds have passed since the first request."
+    steps:
+      - { do: "POST /checkout with { paymentMethod: \"cash\" }", expect: "HTTP 400 with bad_request", checks: [API §5.5-R3] }
+      - { do: "POST /checkout with card", expect: "HTTP 409 with payment_result_unknown", checks: [API §5.5-R5/pending] }
+      - { do: "GET /cart", expect: "The same lines, amounts and campaign code as before", checks: [API §5.5-R8] }
+      - { do: "Remove both lines, then POST /checkout with card", expect: "HTTP 409 with payment_result_unknown, not cart_empty", checks: [API §5.5-R2] }
+
+  - id: key-checkout-012
+    title: "No connection: refused while it lasts; a payment that never arrived does not block later"
+    setup: "Customer, cart and code as in full_cart. While the backend cannot connect to the provider, POST /checkout with card gives payment_timeout."
+    steps:
+      - { do: "Still without a connection, POST /checkout with card", expect: "HTTP 409 with payment_result_unknown", checks: [API §5.5-R5/no_connection] }
+      - { do: "Connect again and POST /checkout with card and an approved payment", expect: "HTTP 200 with a new order (another id), and it is paid", checks: [API §5.5-R12/never_received] }
+      - { do: "GET the first order", expect: "It is still payment_timeout", checks: [API §5.5-R11/never_received] }
+
+  - id: key-checkout-013
+    title: "A payment that was not approved does not block the next one"
+    setup: "Customer, cart and code as in full_cart. The provider fails the payment at once but holds its answer for 10 seconds (timeout). POST /checkout with card gives payment_timeout."
+    steps:
+      - { do: "Let the provider approve payments again and POST /checkout with card", expect: "HTTP 200 with a new order (another id), and it is paid", checks: [API §5.5-R12/not_approved] }
+      - { do: "GET the first order", expect: "It is still payment_timeout", checks: [API §5.5-R11/not_approved] }
+
+  - id: key-checkout-014
+    title: "No answer to the question: refused after 0.5 seconds, without an order or a payment"
+    setup: "Customer, cart and code as in full_cart, with a payment_timeout order. The provider does not answer the question for its result. Note the provider's payment requests and the customer's stored orders."
+    needs:
+      - "A provider that does not answer the question for a result, and a log that shows how long each question stayed open"
+      - "The payment provider's request log, to see that no payment was requested"
+      - "A test helper that lists a customer's stored orders. The API only returns an order whose id is known"
+    steps:
+      - { do: "POST /checkout with card", expect: "HTTP 409 with payment_result_unknown", checks: [API §5.5-R5/no_answer] }
+      - { do: "Look in the log how long the question was open", expect: "The backend closed it after about 0.5 seconds", checks: [API §5.5-R4] }
+      - { do: "List the customer's stored orders again", expect: "There is no new order", checks: [API §5.5-R6] }
+      - { do: "Read the provider's payment requests again", expect: "There is no new payment request", checks: [API §5.5-R7] }
+
+  - id: key-checkout-015
+    title: "Approved late, and the next checkout learns it before the webhook"
+    setup: "Customer, cart and code as in full_cart (2 Desk Lamps, 1 Pocket Compass, SAVE10). The provider approves the payment only after 8 seconds and sends its webhook 2 seconds later (late-approval). POST /checkout with card gives payment_timeout. Then add 1 more Desk Lamp and 1 Enamel Mug (p-1006). Note the stock. Do the first two steps between 8 and 10 seconds after the first request."
+    steps:
+      - { do: "POST /checkout with card", expect: "HTTP 200, and `order` has the id of the first order", checks: [API §5.5-R10] }
+      - { do: "Look at its status and paidCents", expect: "It is paid, and paidCents is 0: no webhook has come, so the shop asked the provider", checks: [API §5.6-R2/checkout_learns_it, API §5.5-R1] }
+      - { do: "GET /cart and look for what was ordered", expect: "Pocket Compass is gone, and 2 of the 3 Desk Lamps are gone", checks: [API §5.6-R3/checkout_learns_it] }
+      - { do: "Look at the Desk Lamp line", expect: "The 1 unit that was added later is there", checks: [API §5.6-R4/more_units_of_an_ordered_product] }
+      - { do: "Look at the Enamel Mug line", expect: "1 unit, as added", checks: [API §5.6-R4/another_product] }
+      - { do: "Look at the campaign code", expect: "SAVE10 is gone", checks: [API §5.6-R5] }
+      - { do: "Compare the stock with the noted one", expect: "Desk Lamp is 2 lower, Pocket Compass 1 lower and Enamel Mug unchanged", checks: [API §5.6-R7/checkout_learns_it] }
+      - { do: "GET the first order", expect: "It has a shipment with a tracking code", checks: [API §5.6-R8/checkout_learns_it] }
+      - { do: "Wait until paidCents is the total (the webhook has come), then look at the stock, the cart and the tracking code again", expect: "None of them has changed", checks: [API §5.6-R1/webhook_after_checkout] }
+
+  - id: key-checkout-016
+    title: "Approved late: the next checkout requests no new payment"
+    setup: "As in key-checkout-015. Note the provider's payment requests before the second checkout."
+    needs:
+      - "The payment provider's request log, to see that no payment was requested"
+    steps:
+      - { do: "Between 8 and 10 seconds after the first request, POST /checkout with card and read the provider's payment requests again", expect: "There is no new payment request", checks: [API §5.5-R9] }
+
+  - id: key-checkout-017
+    title: "Approved late, and the webhook learns it first"
+    setup: "Customer, cart and code as in full_cart. While the backend cannot connect to the provider, POST /checkout with card gives payment_timeout. Connect again. Then add 1 Enamel Mug (p-1006) and note the stock. Send the webhook in the test: POST /webhooks/payment with a new eventId, the id of the order and its totalCents."
+    steps:
+      - { do: "GET the order", expect: "It is paid", checks: [API §5.6-R2/webhook_learns_it] }
+      - { do: "GET /cart", expect: "Only the Enamel Mug is left", checks: [API §5.6-R3/webhook_learns_it] }
+      - { do: "Compare the stock with the noted one", expect: "Desk Lamp is 2 lower, Pocket Compass 1 lower and Enamel Mug unchanged", checks: [API §5.6-R7/webhook_learns_it] }
+      - { do: "Look at the shipment of the order", expect: "It has a shipment with a tracking code. Note it", checks: [API §5.6-R8/webhook_learns_it] }
+      - { do: "Add 1 Desk Lamp to the cart, send the same webhook again, then look at the stock, the cart and the tracking code", expect: "The stock and the tracking code are the same, and the Desk Lamp is still in the cart", checks: [API §5.6-R1/webhook_repeated] }
+      - { do: "POST /checkout with card and an approved payment", expect: "HTTP 200 with a new order (another id) for the rest of the cart, and it is paid", checks: [API §5.5-R13] }
+
+  - id: key-checkout-018
+    title: "Approved late: another campaign code stays"
+    setup: "Customer, cart and code as in full_cart. While the backend cannot connect to the provider, POST /checkout with card gives payment_timeout. Connect again, add 1 Enamel Mug (p-1006) and apply SAVE25 instead of SAVE10. Then send the webhook as in key-checkout-017."
+    steps:
+      - { do: "GET /cart", expect: "The campaign is still SAVE25, and the Enamel Mug gets its discount", checks: [API §5.6-R6] }
+
+  - id: key-checkout-019
+    title: "Approved late, but the stock no longer covers one of two lines"
+    setup: "Data after a reset. The first customer adds all 5 Trail Backpacks (p-1001) and 2 Desk Lamps (p-1003). While the backend cannot connect to the provider, POST /checkout with card gives payment_timeout. Connect again. A second customer buys 1 Trail Backpack. Note the stock of both products. Then send the webhook for the first order as in key-checkout-017."
+    steps:
+      - { do: "Read the stock of both products", expect: "Both are unchanged, also Desk Lamp, whose line is covered", checks: [API §5.6-R9] }
+      - { do: "GET the first order", expect: "It is paid, and shipmentError is insufficient_stock", checks: [API §5.6-R11] }
+      - { do: "Open its order page", expect: "It says that the tracking is not available", checks: [PRD §6.4-R2] }
+
+  - id: key-checkout-020
+    title: "Approved late without enough stock: the carrier is not asked"
+    setup: "As in key-checkout-019. Note the carrier's requests just before the webhook is sent."
+    needs:
+      - "The carrier's request log. An order without a shipment does not prove that none was requested"
+    steps:
+      - { do: "Send the webhook and read the carrier's requests again", expect: "There is no new request for a shipment", checks: [API §5.6-R10] }
+
+  - id: key-checkout-021
+    title: "The webhook arrives while the payment request is running, and no answer comes"
+    setup: "Customer, cart and code as in full_cart. The provider never answers the payment request. Send the webhook for this order in the test before 3 seconds have passed."
+    needs:
+      - "The order id that the payment provider received, to send the webhook while the payment runs"
+      - "A provider that never answers a payment and gives no other result for it"
+    steps:
+      - { do: "Wait for the checkout answer, then GET the order", expect: "Both are paid, not payment_timeout", checks: [API §5.5-R14] }
+      - { do: "Compare the stock", expect: "Desk Lamp is 2 lower and Pocket Compass 1 lower", checks: [API §5.5-R15/stock_lowered] }
+      - { do: "GET /cart", expect: "It has no lines", checks: [API §5.5-R15/cart_emptied] }
+      - { do: "Look at the campaign code", expect: "SAVE10 is gone", checks: [API §5.5-R15/code_removed] }
+      - { do: "Look at the shipment of the order", expect: "It has a shipment with a tracking code", checks: [API §5.5-R15/shipment] }
+
 # A rule on another screen or with another result is not the same rule. These get
 # their own rules when their document is done.
 not_here:
   - { source: DESIGN checkout D3, quote: "A declined payment shows \"Payment declined\" and stays on the checkout", why: "A message on the screen, not the API's answer." }
   - { source: DESIGN checkout D4, quote: "A payment that times out shows \"Payment timed out, please try again\"", why: "A message on the screen, not the API's answer." }
   - { source: DESIGN checkout D5, quote: "Paying with an empty cart shows \"Your cart is empty\"", why: "A message on the screen, not the API's answer." }
+  - { source: DESIGN checkout D6, quote: "shows \"We are still checking your earlier payment. Please try again later.\"", why: "The exact message on the screen. PRD §6.4 only says that it is clear." }
   - { source: API §8.3, quote: "An order that was not paid never gets a shipment", why: "A rule of API §8.3 (one of the 17 gaps). It is done with API §8." }

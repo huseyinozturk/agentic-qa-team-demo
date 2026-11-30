@@ -561,7 +561,8 @@ rules, so the automation engineer and the runner can check specs offline.
   spec: the engineer writes them under `e2e/web/`.
 - **Payment modes**: `e2e/web/support.ts` exports `PAYMENT_MODES` (`none`,
   `decline`, `timeout`, `duplicate-webhook`, `delayed-webhook`,
-  `three-ds-required`, `refund-fails`, `injected-memo`), `getPaymentMode()` and
+  `three-ds-required`, `refund-fails`, `injected-memo`, `late-approval`),
+  `getPaymentMode()` and
   `withPaymentMode(mode, fn)`; `e2e/web/README.md` says what each mode does.
 - A role calls the runner from the workspace root:
 

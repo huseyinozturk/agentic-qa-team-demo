@@ -98,7 +98,8 @@ applies them (and then runs the catalog sync) when it starts:
 ```yaml
 integrations:
   payment: { mode: none }        # none, decline, timeout, duplicate-webhook,
-                                 # delayed-webhook, three-ds-required, refund-fails
+                                 # delayed-webhook, three-ds-required, refund-fails,
+                                 # injected-memo, late-approval
   sellers:  { mode: none }       # none, stale-feed, malformed-record, wrong-currency,
                                  # duplicate-sku, injected-description, outage
   shipping: { mode: none }       # none, delayed-scans, lost-package, tracking-regression,

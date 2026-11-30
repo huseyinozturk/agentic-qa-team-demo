@@ -94,6 +94,7 @@ export const PAYMENT_MODES = [
   'three-ds-required',
   'refund-fails',
   'injected-memo',
+  'late-approval',
 ] as const;
 export type PaymentMode = (typeof PAYMENT_MODES)[number];
 

@@ -1,0 +1,185 @@
+# The format is explained in scripts/answer-key.ts. The Analyst must never see this file.
+# "Pending" in PRD §7.1 is the rule of API §5.2, and the exception at the end of
+# PRD §7.3 is a rule of API §5.6, so each of them counts once.
+section: PRD §7 (orders)
+scenario: baseline-clean
+status: draft
+
+statements:
+  - id: PRD §7.1
+    parts:
+      - { text: "An order shows its payment status: pending, paid, payment_declined, payment_timeout, requires_action.", rules: [PRD §7.1-R1] }
+      - { text: "It is pending only while its payment request is running,", rules: [API §5.2-R1] }
+      - { text: "so a finished checkout never leaves it pending.", rules: [API §5.2-R2] }
+  - id: PRD §7.2
+    parts:
+      - { text: "The paid amount on an order counts only money confirmed by a payment webhook;", rules: [PRD §7.2-R1, PRD §7.2-R2] }
+      - { text: "a repeated confirmation is ignored.", rules: [PRD §7.2-R3] }
+      - { text: "A confirmation can arrive before or after the checkout answers.", rules: [PRD §7.2-R4] }
+  - id: PRD §7.3
+    parts:
+      - { text: "An order paid at the checkout gets a shipment with a tracking code from the carrier;", rules: [PRD §7.3-R1] }
+      - { text: "the order page shows the tracking code", rules: [PRD §7.3-R2] }
+      - { text: "and its current status: created, in transit, delivered, lost.", rules: [PRD §7.3-R3] }
+      - { text: "An order that only a later payment confirmation sets to paid gets no shipment,", rules: [PRD §7.3-R4] }
+      - { text: "unless it was payment_timeout (§6.4).", rules: [API §5.6-R8] }
+  - id: PRD §7.4
+    parts:
+      - { text: "A problem with the carrier never stops an order from being paid.", rules: [PRD §7.4-R1] }
+      - { text: "When no shipment could be created, the order page says the tracking is not available;", rules: [PRD §7.4-R2] }
+      - { text: "when the carrier cannot be reached later, the page keeps showing the last known tracking status.", rules: [PRD §7.4-R3] }
+
+rules:
+  - id: PRD §7.1-R1
+    when: "The customer opens the page of an order"
+    then: "It shows the order's payment status"
+    each: [pending, paid, payment_declined, payment_timeout, requires_action]
+    also:
+      - { source: TM-108 AC1, quotes: ["an order shows its payment status: pending, paid, payment_declined, payment_timeout, requires_action"] }
+      - { source: DESIGN-NOTES §5.1, quotes: ["The order view shows the payment status (pending, paid, payment_declined, payment_timeout, requires_action)"] }
+  - id: PRD §7.2-R1
+    when: "A payment webhook confirms an amount for an order for the first time"
+    then: "The order's paid amount goes up by exactly that amount"
+    also:
+      - { source: API §6.2, quotes: ["the first time an event id is seen it adds `amountCents` to the order's `paidCents`"] }
+      - { source: API §6.3, quotes: ["`paidCents` counts only money confirmed by payment webhooks"] }
+  - id: PRD §7.2-R2
+    when: "The payment is approved, but no webhook has confirmed it yet"
+    then: "The order's paid amount is still 0"
+    also:
+      - { source: API §6.3, quotes: ["the checkout answer itself never adds to it"] }
+  - id: PRD §7.2-R3
+    when: "The same webhook confirmation arrives again"
+    then: "The paid amount does not change"
+    also:
+      - { source: API §6.2, quotes: ["a repeated event id is ignored"] }
+  - id: PRD §7.2-R4
+    when: "A webhook confirms the payment"
+    then: "It counts, whenever it arrives"
+    each: [before_the_checkout_answers, after_the_checkout_answered]
+    also:
+      - { source: API §6.3, quotes: ["A webhook that arrives before the checkout answers is already counted in that answer"] }
+  - id: PRD §7.3-R1
+    when: "The payment is approved at the checkout, and the carrier works"
+    then: "The order gets a shipment with the tracking code of the carrier"
+    also:
+      - { source: API §8.1, quotes: ["After a checkout with an approved payment", "the backend asks the shipping carrier for a shipment"] }
+  - id: PRD §7.3-R2
+    when: "The customer opens the page of an order with a shipment"
+    then: "The page shows its tracking code"
+    also:
+      - { source: TM-108 AC2, quotes: ["an order paid at the checkout shows its tracking code"] }
+      - { source: DESIGN-NOTES §5.2, quotes: ["The order view shows \"Tracking: <code>"] }
+  - id: PRD §7.3-R3
+    when: "The carrier reports a new status and the customer opens the order page"
+    then: "The page shows that status"
+    each: [created, in_transit, delivered, lost]
+    also:
+      - { source: TM-108 AC2, quotes: ["its current tracking status: created, in transit, delivered, lost"] }
+      - { source: DESIGN-NOTES §5.2, quotes: ["with the status in words (created, in transit, delivered, lost)"] }
+  - id: PRD §7.3-R4
+    when: "Only a later webhook sets an unpaid order to paid, and the order was not payment_timeout"
+    then: "The order gets no shipment"
+    each: [payment_declined, requires_action]
+  - id: PRD §7.4-R1
+    when: "The payment is approved, but the carrier has a problem"
+    then: "The order is paid"
+    each: [address_rejected, no_answer, outage, no_connection]
+    also:
+      - { source: API §8.4, quotes: ["A carrier error (rejected address, timeout, outage, unreachable) never fails a checkout: the order stays `paid`"] }
+  - id: PRD §7.4-R2
+    when: "No shipment could be created for a paid order because of a carrier problem, and the customer opens its page"
+    then: "The page says that the tracking is not available"
+    each: [address_rejected, no_answer, outage, no_connection]
+    also:
+      - { source: TM-108 AC3, quotes: ["when no shipment could be created the order page says the tracking is not available"] }
+  - id: PRD §7.4-R3
+    when: "The carrier cannot be reached after it reported a status, and the customer opens the order page"
+    then: "The page still shows the last known status"
+    also:
+      - { source: API §8.2, quotes: ["If the carrier cannot be reached, the stored status is shown."] }
+      - { source: TM-108 AC3, quotes: ["when the carrier cannot be reached later it keeps the last known tracking status"] }
+
+cases:
+  - id: key-order-001
+    title: "The order page shows the payment status"
+    setup: "Four new signed-in customers, each with 1 Desk Lamp (p-1003) in the cart. Note each order id from the checkout answer. Open each order page as its own customer."
+    steps:
+      - { do: "Pay with an approved payment and open the order page", expect: "The status is paid", checks: [PRD §7.1-R1/paid] }
+      - { do: "Pay while the provider declines and open the order page", expect: "The status is payment_declined", checks: [PRD §7.1-R1/payment_declined] }
+      - { do: "Pay while the backend cannot connect to the provider and open the order page", expect: "The status is payment_timeout", checks: [PRD §7.1-R1/payment_timeout] }
+      - { do: "Pay while the provider asks for extra confirmation and open the order page", expect: "The status is requires_action", checks: [PRD §7.1-R1/requires_action] }
+
+  - id: key-order-002
+    title: "The order page shows pending while the payment runs"
+    setup: "A signed-in customer with 1 Desk Lamp in the cart and two browser pages. The provider holds the payment."
+    needs:
+      - "The order id that the payment provider received, to open the order page while the payment runs"
+    steps:
+      - { do: "Pay on one page. Before the checkout answers, open the order on the other page", expect: "The status is pending", checks: [PRD §7.1-R1/pending] }
+
+  - id: key-order-003
+    title: "The paid amount counts only what webhooks confirm, each one once"
+    setup: "A new customer with 1 Desk Lamp (total 1083 cents). The provider approves the payment and sends its webhook about 2 seconds later (delayed-webhook)."
+    steps:
+      - { do: "POST /checkout with card and look at the order in the answer at once", expect: "It is paid, and paidCents is 0", checks: [PRD §7.2-R2] }
+      - { do: "GET the order until its paidCents changes, for at most 5 seconds", expect: "paidCents is 1083", checks: [PRD §7.2-R4/after_the_checkout_answered] }
+      - { do: "Send POST /webhooks/payment in the test with a new eventId, this order id and amountCents 5, then GET the order", expect: "paidCents is 1088: it goes up by exactly 5", checks: [PRD §7.2-R1] }
+      - { do: "Send exactly the same webhook again, then GET the order", expect: "paidCents is still 1088", checks: [PRD §7.2-R3] }
+
+  - id: key-order-004
+    title: "A confirmation before the checkout answers counts too"
+    setup: "A new customer with 1 Desk Lamp (total 1083 cents). The provider sends no webhook of its own and approves the payment after 2 seconds. Send a webhook for 1083 cents in the test before that."
+    needs:
+      - "The order id that the payment provider received, to send the webhook while the payment runs"
+      - "A chosen delay for the payment provider's answer, without a webhook of its own"
+    steps:
+      - { do: "Wait for the checkout answer and look at paidCents", expect: "1083", checks: [PRD §7.2-R4/before_the_checkout_answers] }
+
+  - id: key-order-005
+    title: "A paid order gets a shipment, and the page follows it to delivered"
+    setup: "A signed-in customer buys 1 Desk Lamp with an approved payment. The carrier works normally. Note the shipment of the order from GET /orders/<id>."
+    steps:
+      - { do: "Look at the noted shipment", expect: "It has a tracking code", checks: [PRD §7.3-R1] }
+      - { do: "Open the order page and look at the tracking code", expect: "It is the noted code", checks: [PRD §7.3-R2] }
+      - { do: "Look at the status", expect: "created", checks: [PRD §7.3-R3/created] }
+      - { do: "Move the shipment one scan forward and reload the page", expect: "in transit", checks: [PRD §7.3-R3/in_transit] }
+      - { do: "Move the shipment one more scan forward and reload the page", expect: "delivered", checks: [PRD §7.3-R3/delivered] }
+
+  - id: key-order-006
+    title: "The page shows a lost package"
+    setup: "The carrier loses the package (lost-package). A signed-in customer buys 1 Desk Lamp with an approved payment."
+    steps:
+      - { do: "Move the shipment two scans forward and open the order page", expect: "The status is lost", checks: [PRD §7.3-R3/lost] }
+
+  - id: key-order-007
+    title: "A later confirmation brings no shipment to a declined or requires_action order"
+    setup: "Two new customers, each with 1 Desk Lamp. One payment is declined, and one needs extra confirmation. Note both order ids. The carrier works normally."
+    steps:
+      - { do: "Send a webhook for the declined order in the test (a new eventId and its totalCents), then GET the order", expect: "It is paid and has no shipment", checks: [PRD §7.3-R4/payment_declined] }
+      - { do: "Do the same for the requires_action order", expect: "It is paid and has no shipment", checks: [PRD §7.3-R4/requires_action] }
+
+  - id: key-order-008
+    title: "A carrier problem does not stop the payment, and the page says so"
+    setup: "For each carrier problem, a new signed-in customer buys 1 Desk Lamp with an approved payment."
+    steps:
+      - { do: "Buy while the carrier rejects the address and look at the order status", expect: "paid", checks: [PRD §7.4-R1/address_rejected] }
+      - { do: "Open its order page", expect: "The tracking is not available", checks: [PRD §7.4-R2/address_rejected] }
+      - { do: "Buy while the carrier does not answer in time and look at the order status", expect: "paid", checks: [PRD §7.4-R1/no_answer] }
+      - { do: "Open its order page", expect: "The tracking is not available", checks: [PRD §7.4-R2/no_answer] }
+      - { do: "Buy while the carrier has an outage and look at the order status", expect: "paid", checks: [PRD §7.4-R1/outage] }
+      - { do: "Open its order page", expect: "The tracking is not available", checks: [PRD §7.4-R2/outage] }
+      - { do: "Buy while the backend cannot connect to the carrier and look at the order status", expect: "paid", checks: [PRD §7.4-R1/no_connection] }
+      - { do: "Open its order page", expect: "The tracking is not available", checks: [PRD §7.4-R2/no_connection] }
+
+  - id: key-order-009
+    title: "The last known tracking status stays when the carrier cannot be reached"
+    setup: "A signed-in customer buys 1 Desk Lamp with an approved payment. Move the shipment one scan forward and open the order page: the status is in transit. (created would not show that the last status was kept.) Move it one more scan forward, but do not open or read the order before the step."
+    steps:
+      - { do: "Make the backend unable to connect to the carrier and reload the order page", expect: "The page still shows the tracking code and in transit", checks: [PRD §7.4-R3] }
+
+not_here:
+  - { source: API §8.2, quote: "a backwards status from the carrier is ignored", why: "PRD §7.3 does not say how the status may change. It becomes a rule of API §8.2." }
+  - { source: API §8.3, quote: "An order that was not paid never gets a shipment", why: "PRD §7 does not say what the shipment of an unpaid order is. It becomes a rule of API §8.3." }
+  - { source: API §8.4, quote: "the error is recorded in `shipmentError`", why: "The codes are part of the API's answer. They become rules of API §8.4." }
+  - { source: DESIGN-NOTES §5.1, quote: "the lines (product id, quantity and line amount), the total and the paid amount", why: "PRD §7 names only the status and the tracking for the page. The rest becomes rules of DESIGN-NOTES §5.1." }

@@ -162,12 +162,14 @@ async function readServiceUrls(base: string): Promise<ServiceUrls | null> {
 }
 // Order ids start again after every backend reset, so the carrier must forget its
 // shipments too: it answers for a known order id with the old shipment, which an
-// earlier spec may have delivered. Its mode is kept.
-async function clearShipments(base: string): Promise<void> {
+// earlier spec may have delivered. The payment service drops its late approvals
+// and webhooks, which would reach a new order with an old id; this must happen
+// before the backend reset. The modes are kept.
+async function clearService(base: string): Promise<void> {
   try {
     await fetch(`${base}/admin/clear`, { method: 'POST', signal: AbortSignal.timeout(1500) });
   } catch {
-    /* a silent carrier is an environment fact: the spec reports it */
+    /* a silent service is an environment fact: the spec reports it */
   }
 }
 
@@ -334,9 +336,10 @@ async function runSpecLive(
   const shipping = process.env.SHIPPING_PORT ?? '4023';
   const web = process.env.WEB_PORT ?? '5173';
   const t0 = Date.now();
+  await clearService(integrationUrls().payment);
   const unavailable = await resetBackendForSpec(`http://127.0.0.1:${be}`);
   if (unavailable) return { ok: false, error: unavailable, durationMs: Date.now() - t0, errorContext: null };
-  await clearShipments(integrationUrls().shipping);
+  await clearService(integrationUrls().shipping);
   const serviceUrls = await readServiceUrls(`http://127.0.0.1:${be}`);
   const modes = await readIntegrationModes();
   const outFile = path.join(os.tmpdir(), `pw-${f.caseId}-${Date.now()}.json`);
