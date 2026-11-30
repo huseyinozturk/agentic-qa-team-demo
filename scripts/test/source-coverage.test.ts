@@ -140,6 +140,18 @@ test('a complete answer passes; the run comes from our records, not from the mod
   assert.equal(checkAnswer({ ...s, runs: { 'cart-001': false, 'cart-002': true } }, JSON.stringify(a)).counts['covered, failed'], 1);
 });
 
+test('quotes that cannot show a missing rule are listed, also when the format is fine', () => {
+  const a = answer();
+  a.units[0].rules = PRD11; // each rule quotes its own words
+  assert.deepEqual(checkAnswer(s, JSON.stringify(a)).weak, []);
+  a.units[0].rules = [rule(s.units[0].text, 'missing'), PRD11[0]]; // the empty cart has no rule of its own
+  const c = checkAnswer(s, JSON.stringify(a));
+  assert.deepEqual([c.problems, c.weak], [[], ['PRD §1.1: 1 of 2 rules quote the whole unit']]);
+  const long = { ...s, units: s.units.map((u, i) => (i ? u : { ...u, text: `${u.text} It also has a limit for every single customer.` })) };
+  a.units[0].rules = [rule(long.units[0].text, 'missing')];
+  assert.deepEqual(checkAnswer(long, JSON.stringify(a)).weak, ['PRD §1.1: one rule for 22 words']);
+});
+
 test('a saved chat answer in several blocks is read as one', () => {
   const a = answer();
   const part = (units: unknown[]) => '```json\n' + JSON.stringify({ pack_id: s.packId, units }) + '\n```\n';

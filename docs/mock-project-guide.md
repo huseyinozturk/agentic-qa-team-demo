@@ -132,6 +132,11 @@ direction. It calls no model and does not change the score.
    passing check. With two or more answers it also lists the statements where
    the number of rules per status differs.
 
+"FORMAT OK" is not a coverage result. A rule can quote a whole statement and
+pass the word check even when other rules of it are missing, so the check lists
+the statements where a rule does that and the long ones that are one rule. Read
+those again yourself.
+
 The check cannot prove that a step really tests its rule, that a statement was
 split finely enough or that `not_testable` is right. Use at least two different
 models and review those judgements, also where the models agree. A rule that no
