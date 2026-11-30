@@ -6,6 +6,19 @@ import path from 'node:path';
 
 export type CaseCoverage = { ready: number; run: number; notRun: string[] };
 
+/** The cases of the last live regression batch: case id -> every record passed. */
+export function lastLiveRun(dir: string): Map<string, boolean> {
+  const file = path.join(dir, 'results', 'runs.jsonl');
+  type Rec = { caseId: string; batchId: string; suite: string; mode: string; ok: boolean };
+  const runs = fs.existsSync(file)
+    ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Rec).filter((r) => r.suite === 'regression' && r.mode === 'live')
+    : [];
+  const last = runs.map((r) => r.batchId).sort().at(-1);
+  const out = new Map<string, boolean>();
+  for (const r of runs) if (r.batchId === last) out.set(r.caseId, (out.get(r.caseId) ?? true) && r.ok);
+  return out;
+}
+
 export function caseCoverage(dir: string): CaseCoverage | null {
   const casesDir = path.join(dir, 'docs', 'cases');
   if (!fs.existsSync(casesDir)) return null;
@@ -16,13 +29,7 @@ export function caseCoverage(dir: string): CaseCoverage | null {
       if (id && /^type:.*\bstatus: ready\b/m.test(b)) ready.push(id);
     }
   if (!ready.length) return null;
-  const file = path.join(dir, 'results', 'runs.jsonl');
-  type Rec = { caseId: string; batchId: string; suite: string; mode: string };
-  const runs = fs.existsSync(file)
-    ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Rec).filter((r) => r.suite === 'regression' && r.mode === 'live')
-    : [];
-  const last = runs.map((r) => r.batchId).sort().at(-1);
-  const ran = new Set(runs.filter((r) => r.batchId === last).map((r) => r.caseId));
+  const ran = lastLiveRun(dir);
   const notRun = ready.filter((id) => !ran.has(id));
   return { ready: ready.length, run: ready.length - notRun.length, notRun };
 }

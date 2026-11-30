@@ -64,6 +64,8 @@ local `Host`, else 403 and nothing changes):
 | `GET /api/workspace/app` | whether the app is up: the five services (web and api are required), from the stack's ports at request time |
 | `POST /api/workspace/score` | collects the workspace into a temporary bundle and scores it against its scenario's key; returns the stored card (400 without a workspace, 409 while a run goes) |
 | `GET /api/workspace/scores` | the workspace score history, newest first (`[]` when none) |
+| `GET /api/workspace/coverage` | `{ cases, rows }`: every statement of the sources, the cases that cite it and whether they ran (400 when the workspace, a case or a step cannot be read). No model; the score does not change |
+| `GET /api/workspace/coverage/pack` | downloads the review file for another model; it and its snapshot are written to the `.coverage` folder next to the workspace (400 without cases) |
 | `GET /api/workspace/report` | builds the round report from the workspace as it is now and answers `{ markdown, report, path, jsonPath }`; the files are written next to the scorecards, never inside the workspace or the repository (400 without a workspace or with a scores folder in either) |
 | `GET /api/workspace/file?path=<relative>` | the text of one file inside the workspace (absolute paths, `..`, symlinks that leave the workspace, folders and files over 1 MB are refused) |
 | `GET /api/workspace/changes` | `{ changes: [{ name, description, ids }], applied: { name, at } | null }` |

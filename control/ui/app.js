@@ -1358,6 +1358,47 @@ function wsScorePanel(scores) {
   return wrap;
 }
 
+// Do the cases cover the sources? One row per statement, from the citations.
+function wsCoveragePanel(cov) {
+  const rows = cov.rows ?? [];
+  const states = ['no case', 'not run', 'failed', 'partly run', 'run', 'left out'];
+  const n = (state) => rows.filter((r) => r.state === state).length;
+  const body = el('tbody', { 'data-testid': 'ui-ws-coverage-rows' });
+  const filter = el('select', { 'data-testid': 'ui-ws-coverage-filter' },
+    el('option', { value: 'gaps', text: `not fully run (${rows.length - n('run') - n('left out')})` }),
+    ...states.map((s) => el('option', { value: s, text: `${s} (${n(s)})` })),
+    el('option', { value: 'all', text: `all (${rows.length})` }));
+  const draw = () => {
+    const f = filter.value;
+    body.textContent = '';
+    for (const r of rows) {
+      if (f === 'gaps' ? r.state === 'run' || r.state === 'left out' : f !== 'all' && r.state !== f) continue;
+      const cases = r.cases.map((c) => `${c.id}${c.run === null ? ' (not run)' : c.run ? '' : ' (failed)'}`).join(', ');
+      body.append(el('tr', {},
+        el('td', { text: r.id, title: r.text }),
+        el('td', { text: r.state }),
+        el('td', { text: cases || r.why || 'none' })));
+    }
+  };
+  filter.onchange = draw;
+  draw();
+  const wrap = makeSection('ws.coverage', [
+    el('span', { class: 'section-title', text: 'Do the test cases cover the documents?' }),
+    el('span', { class: 'badge', text: cov.error ? 'cannot be read' : `${n('no case')} of ${rows.length} statements have no case` }),
+  ], cov.error ? [el('div', { class: 'muted', text: cov.error })] : [
+    el('p', { class: 'muted', text: 'This table counts citations (for a screen element: its test id), not rules. One statement can hold several rules, so a row marked "run" can still have an untested rule. "partly run" means that some of its cases did not run. It does not change the score.' }),
+    el('p', { class: 'muted', text: 'To check every rule, download the review file and give it to another model. It holds the sources and the cases, without the answer key or the run results. Then check the answer with "node scripts/source-coverage.ts check"; the snapshot it needs is saved in the folder next to the workspace that ends in ".coverage".' }),
+    el('div', { class: 'scenario-actions' },
+      cov.cases ? el('a', { class: 'btn primary', href: '/api/workspace/coverage/pack', download: '', 'data-testid': 'ui-ws-coverage-pack', text: 'Download the review file' }) : el('span', { class: 'muted', text: 'no test cases yet' }),
+      el('label', { text: 'show' }, filter)),
+    el('div', { class: 'ws-coverage' }, el('table', {},
+      el('thead', {}, el('tr', {}, el('th', { text: 'Statement' }), el('th', { text: 'State' }), el('th', { text: 'Cases, or why it was left out' }))),
+      body)),
+  ], { className: 'scenario-card', open: false });
+  wrap.setAttribute('data-testid', 'ui-ws-coverage');
+  return wrap;
+}
+
 async function wsScore() {
   clearActionError();
   try {
@@ -1608,6 +1649,7 @@ async function renderWorkspacePanel() {
   const app = ws?.exists ? await get('/api/workspace/app').catch(() => null) : null;
   const scores = ws?.exists ? await get('/api/workspace/scores').catch(() => []) : [];
   const changes = ws?.exists ? await get('/api/workspace/changes').catch(() => null) : null;
+  const coverage = ws?.exists ? await get('/api/workspace/coverage').catch((e) => ({ error: e.message })) : null;
   if (token !== WS_RENDER) return; // a newer render owns the view now
   const locked = team?.lockApi === true;
   const effAuth = team?.effectiveAuth ?? 'api';
@@ -1658,6 +1700,7 @@ async function renderWorkspacePanel() {
 
   // the score of the workspace (phase 7C-3) and the report/file viewer (phase 7E)
   if (ws?.exists) panel.append(wsScorePanel(scores));
+  if (ws?.exists && coverage) panel.append(wsCoveragePanel(coverage));
   if (ws?.exists) panel.append(wsViewerPanel());
 
   if (ws?.exists) {

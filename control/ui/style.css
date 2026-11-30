@@ -587,6 +587,12 @@ details.scenario-card + details.scenario-card { margin-top: var(--space-2); }
 #ws-viewer-body .md th, #ws-viewer-body .md td { border: 1px solid var(--border); padding: 2px var(--space-2); text-align: left; }
 #ws-viewer-body .md ul { margin: var(--space-1) 0; padding-left: var(--space-5); }
 
+/* the coverage table: long, so it scrolls in its own box */
+a.btn { display: inline-flex; align-items: center; text-decoration: none; }
+.ws-coverage { max-height: 60vh; overflow: auto; margin-top: var(--space-3); }
+.ws-coverage table { border-collapse: collapse; width: 100%; font-size: var(--text-sm); }
+.ws-coverage th, .ws-coverage td { border: 1px solid var(--border); padding: 2px var(--space-2); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+
 /* --------------------------------------------------------------- responsive */
 @media (max-width: 1000px) {
   body[data-area="run"] main { display: flex; }

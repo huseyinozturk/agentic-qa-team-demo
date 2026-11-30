@@ -56,6 +56,7 @@ import {
   applyChange,
   revertChange,
 } from '../../scripts/workspace.ts';
+import { snapshot, table, writePack } from '../../scripts/source-coverage.ts';
 
 import { SOURCES, listShows, showEvents, showFrame, showDir, countSpecs, demoStatus, startDemo, stopDemo, type Source } from './show.ts';
 
@@ -1357,6 +1358,26 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
 
   if (method === 'GET' && route === '/api/workspace/scores') {
     send(res, 200, listScores() as unknown as Json);
+    return;
+  }
+
+  // ---- do the cases cover the sources? (no model; nothing leaves this machine) ----
+  if (method === 'GET' && (route === '/api/workspace/coverage' || route === '/api/workspace/coverage/pack')) {
+    try {
+      const dir = workspacePath();
+      const marker = readMarker(dir);
+      if (!marker) throw new Error('no workspace yet - run Init first');
+      if (route === '/api/workspace/coverage') {
+        const s = snapshot(dir, marker.scenario);
+        send(res, 200, { cases: s.cases.length, rows: table(s) } as unknown as Json);
+      } else {
+        const p = writePack(dir, marker.scenario, `${dir}.coverage`);
+        res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8', 'content-disposition': `attachment; filename="${p.name}"`, 'cache-control': 'no-store' });
+        res.end(p.text);
+      }
+    } catch (e) {
+      send(res, 400, { error: (e as Error).message, problems: [] });
+    }
     return;
   }
 

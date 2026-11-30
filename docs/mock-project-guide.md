@@ -103,6 +103,41 @@ refused with 403). The API behind it (`/api/state`, `/api/scenarios`,
 `/api/stack`, ...) goes through the same control code as the CLI - nothing the
 page does bypasses the validators.
 
+### Do the test cases cover the documents?
+
+`source_share` checks that every step has a source. It does not check that
+every rule in the sources has a step. `scripts/source-coverage.ts` checks that
+direction. It calls no model and does not change the score.
+
+1. **The table** (Workspace tab, "Do the test cases cover the documents?", or
+   `node scripts/source-coverage.ts table`): every statement of the PRD, the
+   API specification, the design notes, the screen designs (their element
+   lines too) and the ticket acceptance criteria, with its cases and their
+   last run. It counts citations. A statement can hold several rules, so "run"
+   does not mean that all of them were tested.
+2. **The review file** ("Download the review file", or `node
+   scripts/source-coverage.ts pack`): one file you can give to any model. It
+   holds the instructions, every statement, every case and what the Lead left
+   out, but not the answer key, the run results or the table. The model splits
+   each statement into rules and names the steps that check each rule. The
+   file and its snapshot are saved in `~/qa-workspace/tokenmart.coverage`.
+   Giving the file to an outside tool shares its content with that tool.
+3. **The check:** save each model's whole answer to a file, then run
+
+       node scripts/source-coverage.ts check <snapshot> <answer> [<answer> ...]
+
+   It refuses an answer that skips a statement or any of its words (joining
+   words such as "and" do not count), or that invents a quote or a step. It
+   adds the run results from the snapshot and lists every rule without a
+   passing check. With two or more answers it also lists the statements where
+   the number of rules per status differs.
+
+The check cannot prove that a step really tests its rule, that a statement was
+split finely enough or that `not_testable` is right. Use at least two different
+models and review those judgements, also where the models agree. A rule that no
+source states can only appear as a source problem. Answered clarifications are
+not in the list of statements yet.
+
 ### Watch tests (demos)
 
 The **Watch tests** tab shows the web tests while they run: the app's screen,

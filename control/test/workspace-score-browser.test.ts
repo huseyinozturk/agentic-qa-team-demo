@@ -105,6 +105,22 @@ test('the score panel: score on demand, the newest card, its checks and the hist
   assert.equal(await page.locator('[data-testid="ui-ws-score-check-source_share"]').count(), 1);
   const history = (await page.locator('[data-testid="ui-ws-score-history"]').textContent()) ?? '';
   assert.match(history, /^\d{8}-\d{6}-[0-9a-f]{4}  100  PASS  baseline-clean$/m, history);
+
+  // the coverage section: every statement, and the review file for another model
+  await page.locator('[data-testid="ui-ws-coverage"] > summary').click();
+  const rows = page.locator('[data-testid="ui-ws-coverage-rows"] tr');
+  await page.locator('[data-testid="ui-ws-coverage-filter"]').selectOption('all');
+  const { rows: all } = (await (await fetch(`${base}/api/workspace/coverage`)).json()) as { rows: { id: string }[] };
+  assert.ok(all.length > 150, String(all.length));
+  assert.equal(await rows.count(), all.length);
+  await page.locator('[data-testid="ui-ws-coverage-filter"]').selectOption('no case');
+  assert.match((await rows.first().textContent()) ?? '', /no case/);
+  const [download] = await Promise.all([page.waitForEvent('download'), page.locator('[data-testid="ui-ws-coverage-pack"]').click()]);
+  assert.match(download.suggestedFilename(), /^coverage-baseline-clean-[0-9a-f]{12}\.md$/);
+  const pack = fs.readFileSync(await download.path(), 'utf8');
+  for (const u of all) assert.ok(pack.includes(`- [${u.id}] `), u.id);
+  assert.ok(fs.existsSync(path.join(`${WS_DIR}.coverage`, download.suggestedFilename().replace(/md$/, 'snapshot.json'))));
+
   const files = fs.readdirSync(`${WS_DIR}.scores`);
   assert.ok(files.some((f) => f.endsWith('.json')) && files.some((f) => f.endsWith('.md')));
   assert.deepEqual(errors, [], `the page threw: ${errors.join('\n')}`);
