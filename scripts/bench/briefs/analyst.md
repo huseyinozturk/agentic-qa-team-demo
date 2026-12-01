@@ -96,12 +96,32 @@ exact shape:
   feature or element a source requires that the app lacks blocks nothing: the
   case stays `ready`, it will fail, and that is a bug. How the test
   environment sets up a step is not a source question and blocks nothing.
-- A count in an expectation (how many products, how many pages) comes from
-  the API answer of the same request: "as many cards as the API's `total`
-  for this filter", "Page 1 of the pages that `total` and `pageSize` give"
-  (API §2.2). Write a fixed number only when a source states it as a
-  requirement (for example 10 products a page); never copy a count from
-  example data.
+- **What a filter or a search must return** comes from the full list: read all
+  pages without any filter, work out from the products' own fields which ones
+  must be there, and expect exactly those, with the API's `total` equal to
+  their number. Never take the expected products or their number from the
+  answer of the same filter: if it wrongly leaves a product out, its `total`
+  is wrong too. For the full list itself, use its own `total`, and work out
+  page counts from `total` and `pageSize` (API §2.2). Write a fixed number
+  only when a source states it as a requirement (for example 10 products a
+  page); never copy a count from example data.
+- **Cover the whole rule.** Before you write the steps, split every statement
+  into its smallest rules: one condition and one result.
+  - When a rule holds for several values, states, causes, directions or ways
+    to do something, check each one, not one example. When the sources describe
+    a result for both the screen and the API, check both.
+  - When a rule holds for every item, use several items with different values.
+  - For a limit or a rounding rule, check the exact limit where it can be
+    reached, and values just below and just above it. For a time limit, name a
+    moment a few seconds before and one a few seconds after it. A moment
+    minutes away proves nothing about the limit.
+- **Every check must be able to fail.** For each check, ask: "If the app ignored
+  this rule, would this step fail with this data?" If not, choose other data.
+  For a search or a filter, the data must have items that must be there and
+  items that must not, for each condition on its own.
+- **A refusal has two parts:** the error, and what must not change. After each
+  refusal, read the affected data again and compare it with what it was before.
+  An answer without a record does not prove that no record was made.
 - When sources disagree, the higher-ranked source is the expected result. The
   case follows it and stays `ready`; the disagreement is not a question.
 
