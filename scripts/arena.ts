@@ -216,7 +216,9 @@ function build(name: string, outDir: string): number {
   // checker's "Planted:" markers. A marker tells the source checks that one
   // scenario's design lists a test id the app lacks on purpose; the team must
   // not read it as a hint (or as a rule for every scenario), so the team's copy
-  // drops the line and the manifest drops `planted` (with the new sha256)
+  // drops the line and the manifest drops `planted` (with the new sha256).
+  // The manifest also drops the scenario's name and each file's origin: they
+  // say whether bugs are planted and which documents the scenario changed
   const eff = sourcesEffective(name, path.join(dir, 'inputs'), undefined, undefined);
   if (eff.problems.length) fail(eff.problems.join('\n'), 2);
   {
@@ -230,7 +232,8 @@ function build(name: string, outDir: string): number {
       f.sha256 = crypto.createHash('sha256').update(text).digest('hex');
       delete f.planted;
     }
-    fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + '\n');
+    const files = manifest.files.map((f) => ({ path: f.path, sha256: f.sha256 }));
+    fs.writeFileSync(manifestFile, JSON.stringify({ files }, null, 2) + '\n');
   }
 
   // the effective tracker at the clock, redacted: every ticket, whole

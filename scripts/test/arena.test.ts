@@ -70,6 +70,14 @@ test('build: the checker\'s Planted marker never reaches the team (design line a
   assert.equal(entry!.sha256, crypto.createHash('sha256').update(design).digest('hex'), 'the sha256 is of the team\'s copy');
 });
 
+test('build: sources.json names neither the scenario nor the files it changed', () => {
+  const arena = buildArena('conflicting-specs');
+  const manifest = JSON.parse(fs.readFileSync(path.join(arena, 'inputs', 'sources.json'), 'utf8')) as { files: object[] };
+  assert.deepEqual(Object.keys(manifest), ['files']);
+  assert.ok(manifest.files.length > 5);
+  for (const f of manifest.files) assert.deepEqual(Object.keys(f), ['path', 'sha256']);
+});
+
 test('build: the layout a team has, the briefs of the five roles, and nothing of the answer', () => {
   const arena = buildArena('payment-outage');
   for (const p of [
