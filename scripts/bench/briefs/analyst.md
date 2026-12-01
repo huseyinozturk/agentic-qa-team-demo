@@ -63,6 +63,12 @@ exact shape:
   goes in a new case with the next free id. Seeing something only another
   service knows (for example that it got no request) counts as a special setup
   too. Never leave a check out because its setup is hard.
+- **Need only the services that the rule needs.** When a service is down, every
+  later step of a case stops with it and can hide a bug that has nothing to do
+  with that service. So use the shop's own products for every rule that is not
+  about imported products (these need the sellers service), also when a rule
+  needs several products: read their prices and stock from the API. Do not
+  make an approved payment a step before a check that does not need one.
 - **What the test environment can set up:** a payment that is declined, times
   out or needs extra confirmation, or is approved only after about 8 seconds,
   or whose webhook comes about 2 seconds late or twice; a carrier that rejects the address, times out, fails, loses the
