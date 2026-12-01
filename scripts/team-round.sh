@@ -170,6 +170,28 @@ for s in "${STEPS[@]}"; do
   limit_stop "$line"
   tail -1 "$WS/docs/qa-team/cost.tsv"
   pay
+  # which cases to automate is not the engineer's choice: work that leaves ready
+  # cases out goes back once; after that the round stops, so that the runner and
+  # the lead never work on a part of it
+  if [ "$s" = "web" ]; then
+    LEFT=$(node scripts/unwritten-cases.ts "$WS"); code=$?
+    if [ "$code" = 1 ]; then
+      echo "WEB INCOMPLETE: $(echo "$LEFT" | wc -l | tr -d ' ') ready cases left out, sent back once: $(echo "$LEFT" | tr '\n' ' ')"
+      t=$(date +%s)
+      # shellcheck disable=SC2086
+      line=$(node scripts/workspace.ts run-role $step 2>&1 | tail -1)
+      echo "$line"
+      echo "STEP $step (sent back) WALL_SECONDS=$(( $(date +%s) - t ))"
+      limit_stop "$line"
+      tail -1 "$WS/docs/qa-team/cost.tsv"
+      LEFT=$(node scripts/unwritten-cases.ts "$WS"); code=$?
+    fi
+    case "$code" in
+      0) echo "WEB COMPLETE: every ready case has a spec or a named need" ;;
+      1) echo "ROUND STOPPED: $(echo "$LEFT" | wc -l | tr -d ' ') ready cases still left out after one return: $(echo "$LEFT" | tr '\n' ' ')"; exit 4 ;;
+      *) echo "ROUND STOPPED: the ready cases could not be checked"; exit 4 ;;
+    esac
+  fi
 done
 [ "$DRY" = 1 ] && { echo "DRY END (nothing ran)"; exit 0; }
 node scripts/workspace.ts score | tail -2

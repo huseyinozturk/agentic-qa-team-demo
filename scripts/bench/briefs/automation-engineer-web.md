@@ -80,14 +80,19 @@ pass).
 Evidence is the runner's result line with the full batch id. Write each spec as
 a path: `e2e/web/<file>`.
 
-Work through **every** ready case: each one ends with a row in the table. A
-long list is no reason to stop, and neither is a guess that the budget will not
-be enough: the run stops by itself at its real limit, so keep going until then.
+**Which cases to automate is not your choice.** Automate every ready case. Do
+not pick, skip or postpone any. The only exceptions are the states `not in app`
+and `not automated` above, for a concrete need that makes the spec impossible.
+The budget, the time and the number of cases are never a reason; the run stops
+by itself at its real limit, so keep working until every case is done. A
+check runs after this step: it counts every ready case that has neither a spec
+with a test nor such a row. If any is left, the work comes back to you.
+
 To save turns, write several specs before you run them, and put shared steps in
-one helper file. Create the report early and add the rows as you go, so that it
-shows what is done when the run stops. When only part of the cases can be done,
-no area may be left out completely: first take the flows in `inputs/flows.md`,
-then go through the areas in turn, API cases included.
+one helper file. Create the report early and add the rows as you go. When there
+are specs already, this is such a return: keep them and their rows, and do every
+ready case that is left. `node runner/src/cli.ts list --surface web` and the
+report show what is there.
 
 ## Rules
 
