@@ -144,6 +144,9 @@ test('compare: links by citation, also through the same rule elsewhere, and list
   const line = new Map([['DESIGN cart element line-${id}', 'a line'], ['DESIGN cart element other', 'x']]);
   const ui = [{ ...cases[0], steps: [{ id: 'cart-001.1', text: 'see [ui: line-${productId}]', cites: [] }] }];
   assert.deepEqual(compare([], line, ui).unlinked, ['DESIGN cart element other']);
+  const named = (id: string) => [{ ...cases[0], steps: [{ id: 'cart-001.1', text: `see [ui: ${id}]`, cites: [] }] }];
+  assert.deepEqual(compare([], line, named('line-p-1003')).unlinked, ['DESIGN cart element other'], 'a real product id is a dynamic id too');
+  assert.equal(compare([], line, named('line-qty-p-1003')).unlinked.length, 2, 'but never of another element');
   const [missing, linked] = compareText(key(), units, cases, c).split('## Rules whose linked steps');
   assert.match(missing, /### API §1\.1-R1\n/);
   assert.match(linked, /### API §1\.1-R2\/late\n[^#]*Linked steps: cart-001\.1, cart-001\.2\n[^]*- cart-001\.1: text of cart-001\.1/);

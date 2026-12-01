@@ -36,8 +36,8 @@ export type Snapshot = {
 const read = (f: string) => fs.readFileSync(f, 'utf8');
 const mdFiles = (dir: string) => (fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.md')).sort() : []);
 const squash = (s: string) => s.replace(/\s+/g, ' ').trim();
-// `cart-line-${id}` and `cart-line-${productId}` are the same dynamic id
-const template = (s: string) => s.replace(/\$\{[^}]*\}/g, '${}');
+// `cart-line-${id}`, `cart-line-${productId}` and `cart-line-p-1003` are the same dynamic id
+const template = (s: string) => s.replace(/\$\{[^}]*\}|\bp-\d+\b/g, '${}');
 
 // ---------------------------------------------------------------- what must be covered
 
