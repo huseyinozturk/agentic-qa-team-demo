@@ -143,12 +143,15 @@ export function snapshot(dir: string, scenario: string): Snapshot {
 
 export type Row = { id: string; source: string; text: string; state: 'no case' | 'not run' | 'failed' | 'partly run' | 'run' | 'left out'; why: string; cases: { id: string; run: boolean | null }[] };
 
+// an element line cannot be cited: a step that names its test id is the only link
+export function links(step: Step, unitId: string): boolean {
+  const element = unitId.match(/ element (.+)$/)?.[1];
+  return element ? template(step.text).includes(`[ui: ${template(element)}]`) : step.cites.includes(unitId);
+}
+
 export function table(s: Snapshot): Row[] {
   return s.units.map((u) => {
-    // an element line cannot be cited: a case that names its test id is the only link
-    const element = u.id.match(/ element (.+)$/)?.[1];
-    const linked = s.cases.filter((c) => c.steps.some((x) =>
-      element ? template(x.text).includes(`[ui: ${template(element)}]`) : x.cites.includes(u.id)));
+    const linked = s.cases.filter((c) => c.steps.some((x) => links(x, u.id)));
     const cases = linked.map((c) => ({ id: c.id, run: s.runs[c.id] ?? null }));
     const ran = cases.filter((c) => c.run !== null);
     const state = !cases.length ? (s.leftOut[u.id] ? 'left out' : 'no case')

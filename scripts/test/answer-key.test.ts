@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { SCENARIO, checkKey, loadKey, scenarioUnits, viewText, type Section } from '../answer-key.ts';
+import { SCENARIO, checkKey, compare, compareText, loadKey, scenarioUnits, viewText, type Section } from '../answer-key.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'answer-key-test-'));
@@ -127,4 +127,24 @@ test('the command: usage, and the view outside the repository', () => {
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /NO PROBLEMS[\s\S]*statements split: \d+ of \d+/);
   assert.equal(fs.readdirSync(out).length, loadKey(path.join(ROOT, 'answer-key', SCENARIO)).length);
+});
+
+test('compare: links by citation, also through the same rule elsewhere, and lists what nothing cites', () => {
+  const step = (id: string, ...cites: string[]) => ({ id, text: `text of ${id}`, cites });
+  const cases = [{ id: 'cart-001', title: 'T', head: '', steps: [step('cart-001.1', 'PRD §1.1'), step('cart-001.2', 'PRD §9.9', 'PRD §1.1')] }];
+  const c = compare(key(), units, cases);
+  assert.deepEqual(c.unlinked, ['API §1.1', 'PRD §1.2']);
+  assert.deepEqual(c.unknown, ['cart-001.2: PRD §9.9']);
+  assert.deepEqual(c.rules, [
+    { target: 'API §1.1-R1', steps: [] },
+    { target: 'API §1.1-R2/declined', steps: ['cart-001.1', 'cart-001.2'] },
+    { target: 'API §1.1-R2/late', steps: ['cart-001.1', 'cart-001.2'] },
+  ]);
+  // an element of a design is linked by its test id
+  const line = new Map([['DESIGN cart element line-${id}', 'a line'], ['DESIGN cart element other', 'x']]);
+  const ui = [{ ...cases[0], steps: [{ id: 'cart-001.1', text: 'see [ui: line-${productId}]', cites: [] }] }];
+  assert.deepEqual(compare([], line, ui).unlinked, ['DESIGN cart element other']);
+  const [missing, linked] = compareText(key(), units, cases, c).split('## Rules whose linked steps');
+  assert.match(missing, /### API §1\.1-R1\n/);
+  assert.match(linked, /### API §1\.1-R2\/late\n[^#]*Linked steps: cart-001\.1, cart-001\.2\n[^]*- cart-001\.1: text of cart-001\.1/);
 });

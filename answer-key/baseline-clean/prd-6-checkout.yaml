@@ -81,6 +81,3 @@ cases:
     steps:
       - { do: "Pay again at once, before 8 seconds have passed since the first payment", expect: "A message says that the earlier payment is still being checked", checks: [PRD §6.4-R1] }
 
-open_decisions:
-  - "Does the rule of PRD §6.4 also apply to requires_action orders? A customer can pay again while the extra confirmation is still open, and a confirmation that comes later could charge twice. No document covers this. The recommendation is to decide it separately, with its own design."
-  - "How does the customer learn that a webhook reported the late approval? If nothing else is in the cart, paying again only says that the cart is empty, and no link leads to the paid order. The recommendation is to show the customer the paid order."

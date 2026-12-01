@@ -4,6 +4,14 @@
 //
 //   node scripts/answer-key.ts check                 the problems, what is open and what is left to do
 //   node scripts/answer-key.ts view [--out DIR]      one readable file per section, for the owner's review
+//   node scripts/answer-key.ts compare DIR [--out FILE]   the Analyst's cases in DIR/docs/cases against the key
+//
+// `compare` uses the `Source:` citations of the Analyst's steps (for an
+// element of a design, the `[ui: ...]` test ids). It finds the
+// statements no step links to (all statements, split or not) and, for each rule
+// (and value), the steps that cite its statement or the same rule elsewhere.
+// No such step means that nothing is linked to the rule. Such a step may still
+// test another rule of that statement, so it needs a check of its content.
 //
 // Format (answer-key/<scenario>/*.yaml, one file per section):
 //   statements: each statement cut into parts. The parts, joined with one space,
@@ -29,7 +37,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ROOT, loadYaml } from '../control/lib.ts';
-import { loadUnits } from './source-coverage.ts';
+import { links, loadCases, loadUnits, type Case } from './source-coverage.ts';
 
 type Link = { source: string; quotes: string[] };
 export type Part = { text: string; rules?: string[]; no_rule?: string; open?: string };
@@ -208,10 +216,74 @@ export function viewText(s: Section, r: Result): string {
   return L.join('\n') + '\n';
 }
 
+// ---------------------------------------------------------------- the comparison
+
+export type Compared = {
+  unlinked: string[]; // statements that no step cites or names
+  unknown: string[]; // citations that are no statement of the sources, each with its step
+  rules: { target: string; steps: string[] }[]; // the steps that may check it
+};
+
+export function compare(key: Section[], units: Map<string, string>, cases: Case[]): Compared {
+  const all = cases.flatMap((c) => c.steps);
+  const linked = new Map([...units.keys()].map((id) => [id, all.filter((s) => links(s, id)).map((s) => s.id)]));
+  const rules = key.flatMap((s) => s.rules).flatMap((r) => {
+    const sources = [r.id.replace(/-R\d+$/, ''), ...(r.also ?? []).map((a) => a.source)];
+    const steps = [...new Set(sources.flatMap((x) => linked.get(x) ?? []))];
+    return (r.each?.map((v) => `${r.id}/${v}`) ?? [r.id]).map((target) => ({ target, steps }));
+  });
+  return {
+    unlinked: [...units.keys()].filter((id) => !linked.get(id)!.length),
+    unknown: all.flatMap((s) => s.cites.filter((c) => !units.has(c)).map((c) => `${s.id}: ${c}`)),
+    rules,
+  };
+}
+
+export function compareText(key: Section[], units: Map<string, string>, cases: Case[], c: Compared): string {
+  const rules = new Map(key.flatMap((s) => s.rules).map((r) => [r.id, r]));
+  const L = ['# The Analyst\'s cases and the answer key', '', 'The Analyst must never see this file.', '', '## Statements with no linked step', '',
+    ...c.unlinked.map((id) => `- ${id}: ${units.get(id)}`), '', '## Citations that are no statement', '', ...c.unknown.map((x) => `- ${x}`), '',
+    '## Rules with no linked step'];
+  const entry = (target: string) => {
+    const r = rules.get(target.split('/')[0])!;
+    return ['', `### ${target}`, `When: ${r.when}`, `Then: ${r.then}`];
+  };
+  for (const x of c.rules.filter((r) => !r.steps.length)) L.push(...entry(x.target));
+  L.push('', '## Rules whose linked steps need a check of their content');
+  for (const x of c.rules.filter((r) => r.steps.length)) L.push(...entry(x.target), `Linked steps: ${x.steps.join(', ')}`);
+  L.push('', '## The cases');
+  for (const x of cases) L.push('', `### ${x.id}: ${x.title}`, x.head, ...x.steps.map((s) => `- ${s.id}: ${s.text}`));
+  return L.join('\n') + '\n';
+}
+
+function mainCompare(dir: string, out: string): number {
+  const key = loadKey(path.join(ROOT, 'answer-key', SCENARIO));
+  const units = scenarioUnits(SCENARIO);
+  const problems = checkKey(key, units).problems;
+  if (problems.length) throw new Error(`the key has ${problems.length} problems, run check first`);
+  const cases = loadCases(dir);
+  if (!cases.length) throw new Error(`no cases in ${dir}/docs/cases`);
+  const theirs = new Map(loadUnits(dir).map((u) => [u.id, squash(u.text)]));
+  const changed = [...new Set([...units.keys(), ...theirs.keys()])].filter((id) => units.get(id) !== theirs.get(id));
+  if (!theirs.size) console.log('WARNING: this folder has no inputs/, so it is unknown which documents the cases were written from');
+  else if (changed.length) console.log(`WARNING: the cases were written from other text than today's: ${changed.join(', ')}`);
+  const c = compare(key, units, cases);
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  fs.writeFileSync(out, compareText(key, units, cases, c));
+  console.log(`statements with a linked step: ${units.size - c.unlinked.length} of ${units.size}; with none: ${c.unlinked.join(', ') || 'none'}`);
+  console.log(`citations that are no statement: ${c.unknown.length}`);
+  const none = c.rules.filter((r) => !r.steps.length).map((r) => r.target);
+  console.log(`checks of the key: ${c.rules.length}; with no linked step: ${none.length}${none.length ? ` (${none.join(', ')})` : ''}; the other ${c.rules.length - none.length} need a check of their content`);
+  console.log(out);
+  return 0;
+}
+
 function main(argv: string[]): number {
   const [cmd, flag, out] = argv;
+  if (cmd === 'compare' && flag && (argv.length === 2 || (argv.length === 4 && out === '--out')))
+    return mainCompare(path.resolve(flag), path.resolve(argv[3] ?? path.join(os.homedir(), 'qa-workspace', 'answer-key-draft', 'compare.md')));
   if (!((cmd === 'check' && argv.length === 1) || (cmd === 'view' && (argv.length === 1 || (flag === '--out' && out && argv.length === 3))))) {
-    console.error('usage: node scripts/answer-key.ts check | view [--out DIR]');
+    console.error('usage: node scripts/answer-key.ts check | view [--out DIR] | compare DIR [--out FILE]');
     return 2;
   }
   const key = loadKey(path.join(ROOT, 'answer-key', SCENARIO));
