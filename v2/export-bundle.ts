@@ -82,6 +82,9 @@ function renderAreaCasesMd(areaOut: AreaCasesOutput): string {
       const unch = s.unchanged_checks?.length ? ` (Unchanged: ${s.unchanged_checks.join('; ')})` : '';
       const prefix = uiTags ? `${uiTags} ` : '';
       lines.push(`${idx + 1}. ${prefix}${s.action}${exp}${unch}. Source: ${s.sources.join(', ')}`);
+      for (const it of s.items ?? []) {
+        lines.push(`   - [${it.id}] (${it.kind}) ${it.text}. Source: ${it.source}`);
+      }
     });
     lines.push('');
   }

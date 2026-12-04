@@ -137,7 +137,16 @@ test('deterministic gates enforce strategy rules, area coverage, missing testids
           status: 'ready',
           covers_rules: ['R1'],
           can_fail_rationale: 'Reads order on UI',
-          steps: [{ kind: 'check', action: 'open order', expected: '404', sources: ['API §6.1'], ui_testids: ['missing-btn', 'cart-line-p-1003'] }],
+          steps: [
+          {
+            kind: 'check',
+            action: 'open order',
+            expected: '404',
+            sources: ['API §6.1'],
+            items: [{ id: 'order-001.1.a', kind: 'expectation', text: 'returns 404', source: 'API §6.1' }],
+            ui_testids: ['missing-btn', 'cart-line-p-1003'],
+          },
+        ],
         },
       ],
       clarifications: [],
@@ -167,6 +176,7 @@ test('deterministic gates enforce strategy rules, area coverage, missing testids
           action: 'check UI',
           expected: 'visible',
           sources: ['PRD §1.1'],
+          items: [{ id: 'order-001.1.a', kind: 'expectation', text: 'visible', source: 'PRD §1.1' }],
           ui_testids: ['pay-button', 'cart-line-p-1003', 'nonexistent-badge'],
         },
       ],
@@ -181,7 +191,7 @@ test('deterministic gates enforce strategy rules, area coverage, missing testids
     fs.mkdirSync(path.join(tmp, 'e2e', 'web'), { recursive: true });
     fs.writeFileSync(
       path.join(tmp, 'e2e', 'web', 'checkout-009-timeout.spec.ts'),
-      `test('checkout timeout', async () => { expect(elapsed).toBeLessThan(4500); });\n`,
+      `test('checkout timeout', async () => { expect(elapsed, 'checkout-009.1.a').toBeLessThan(4500); });\n`,
     );
     const timeoutCase: TestCase = {
       id: 'checkout-009',
@@ -193,7 +203,15 @@ test('deterministic gates enforce strategy rules, area coverage, missing testids
       status: 'ready',
       covers_rules: ['R1'],
       can_fail_rationale: 'Measures latency against 4s limit',
-      steps: [{ kind: 'check', action: 'POST /checkout', expected: 'answers under 4 seconds', sources: ['API §1.1'] }],
+      steps: [
+        {
+          kind: 'check',
+          action: 'POST /checkout',
+          expected: 'answers under 4 seconds',
+          sources: ['API §1.1'],
+          items: [{ id: 'checkout-009.1.a', kind: 'expectation', text: 'answers under 4 seconds', source: 'API §1.1' }],
+        },
+      ],
     };
     const autoBad = checkAutomationAreaGate(
       {

@@ -1,0 +1,664 @@
+// Deterministic 1-to-1 case-item <-> spec-assertion mapper and checker (no model).
+//
+// Enforces that:
+// 1. Every item `<case id>.<step>.<letter>` in a ready automated case has at
+//    least one real `expect(...)` assertion line (in the spec or an imported
+//    local helper) whose message carries that item ID.
+// 2. No spec references an unknown item ID that does not exist in its case
+//    (and no imported helper references an item ID outside the area's cases).
+// 3. Writes the item <-> assertion mapping table to `work/mapping/` so the
+//    independent auditor can evaluate each assertion row directly without
+//    reading entire spec files.
+import fs from 'node:fs';
+import path from 'node:path';
+import type { AreaCasesOutput, AutomationAreaOutput, CaseCheckItem, TestCase } from '../schemas.ts';
+
+export const ITEM_ID_RE = /\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/g;
+
+export type MappedAssertion = {
+  file: string;
+  line: number;
+  code: string;
+  context: string[];
+  helper_assertions?: string[];
+};
+
+export type SpecMappingRow = {
+  case_id: string;
+  area: string;
+  type: TestCase['type'];
+  state: 'verified' | 'failed' | 'not-automated' | 'not-in-app' | 'blocked';
+  spec_path: string | null;
+  missing_need?: string;
+  item_id: string;
+  item_kind: CaseCheckItem['kind'];
+  item_text: string;
+  source: string;
+  assertions: MappedAssertion[];
+};
+
+export type SpecMappingTable = {
+  version: 2;
+  generated_at: string;
+  summary: {
+    total_cases: number;
+    automated_cases: number;
+    not_automated_cases: number;
+    total_items: number;
+    mapped_items: number;
+    unmapped_items: number;
+  };
+  rows: SpecMappingRow[];
+};
+
+// Strips single-line (`//`) and block (`/* */`) comments while preserving
+// exact string/template literals and exact line numbers.
+export function stripCommentsPreserveLines(src: string): string {
+  const out: string[] = [];
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
+    const ch = src[i];
+    const next = src[i + 1];
+
+    // String literals: preserve verbatim
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out.push(ch);
+      i += 1;
+      while (i < n) {
+        const c = src[i];
+        out.push(c);
+        if (c === '\\' && i + 1 < n) {
+          out.push(src[i + 1]);
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === quote) break;
+      }
+      continue;
+    }
+
+    // Line comment
+    if (ch === '/' && next === '/') {
+      out.push(' ', ' ');
+      i += 2;
+      while (i < n && src[i] !== '\n') {
+        out.push(' ');
+        i += 1;
+      }
+      continue;
+    }
+
+    // Block comment
+    if (ch === '/' && next === '*') {
+      out.push(' ', ' ');
+      i += 2;
+      while (i < n) {
+        if (src[i] === '*' && src[i + 1] === '/') {
+          out.push(' ', ' ');
+          i += 2;
+          break;
+        }
+        out.push(src[i] === '\n' ? '\n' : ' ');
+        i += 1;
+      }
+      continue;
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+  return out.join('');
+}
+
+function lineNumberAt(src: string, index: number): number {
+  let line = 1;
+  for (let i = 0; i < index && i < src.length; i++) {
+    if (src[i] === '\n') line += 1;
+  }
+  return line;
+}
+
+function skipString(src: string, start: number): number {
+  const quote = src[start];
+  let i = start + 1;
+  while (i < src.length) {
+    if (src[i] === '\\' && i + 1 < src.length) {
+      i += 2;
+      continue;
+    }
+    if (src[i] === quote) return i + 1;
+    i += 1;
+  }
+  return i;
+}
+
+// Given index of opening `(`, `{`, or `[`, returns index right AFTER the matching closing char.
+function findMatchingDelim(src: string, openIdx: number): number {
+  const open = src[openIdx];
+  const close = open === '(' ? ')' : open === '{' ? '}' : ']';
+  let depth = 0;
+  let i = openIdx;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "'" || c === '"' || c === '`') {
+      i = skipString(src, i);
+      continue;
+    }
+    if (c === open) depth += 1;
+    else if (c === close) {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+// Extracts every string/template literal slice inside `slice` and returns all
+// ITEM_ID_RE matches found inside those literals.
+function extractItemIdsFromStringLiterals(slice: string): string[] {
+  const ids = new Set<string>();
+  let i = 0;
+  while (i < slice.length) {
+    const c = slice[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const end = skipString(slice, i);
+      const lit = slice.slice(i + 1, Math.max(i + 1, end - 1));
+      for (const m of lit.matchAll(ITEM_ID_RE)) {
+        ids.add(m[1]);
+      }
+      i = end;
+      continue;
+    }
+    i += 1;
+  }
+  return [...ids];
+}
+
+// Scans forward from the end of `expect(...)` to capture the full chained
+// matcher statement (e.g. `.not.toBe(404);`). Returns null if no matcher exists.
+function captureMatcherChain(stripped: string, afterExpectParen: number): { endIdx: number; hasMatcher: boolean } {
+  let i = afterExpectParen;
+  let hasMatcher = false;
+  while (i < stripped.length) {
+    while (i < stripped.length && /\s/.test(stripped[i])) i += 1;
+    if (stripped[i] === '.') {
+      i += 1;
+      while (i < stripped.length && /\s/.test(stripped[i])) i += 1;
+      const identStart = i;
+      while (i < stripped.length && /[A-Za-z0-9_$]/.test(stripped[i])) i += 1;
+      const ident = stripped.slice(identStart, i);
+      if (!ident) break;
+      if (ident === 'not' || ident === 'resolves' || ident === 'rejects') {
+        continue;
+      }
+      while (i < stripped.length && /\s/.test(stripped[i])) i += 1;
+      if (stripped[i] === '(') {
+        hasMatcher = true;
+        i = findMatchingDelim(stripped, i);
+        continue;
+      }
+      break;
+    }
+    if (stripped[i] === ';') {
+      i += 1;
+    }
+    break;
+  }
+  return { endIdx: i, hasMatcher };
+}
+
+function getPrecedingContext(rawLines: string[], oneBasedLine: number, maxLines = 6): string[] {
+  const out: string[] = [];
+  for (let idx = oneBasedLine - 2; idx >= 0 && out.length < maxLines; idx--) {
+    const t = rawLines[idx].trim();
+    if (!t) continue;
+    out.unshift(t);
+  }
+  return out;
+}
+
+type FileAssertionScan = {
+  relPath: string;
+  directAssertions: Array<{ itemIds: string[]; line: number; code: string; context: string[] }>;
+  allExpectStatements: Array<{ line: number; code: string }>;
+  allItemIdsInCode: Set<string>;
+  helperFunctionsWithExpect: Map<string, string[]>;
+  localImports: string[];
+};
+
+function scanTypeScriptFile(absPath: string, workspaceDir: string): FileAssertionScan {
+  const raw = fs.readFileSync(absPath, 'utf8');
+  const rawLines = raw.split('\n');
+  const stripped = stripCommentsPreserveLines(raw);
+  const relPath = path.relative(workspaceDir, absPath).split(path.sep).join('/');
+
+  const allItemIdsInCode = new Set<string>();
+  for (const m of stripped.matchAll(ITEM_ID_RE)) {
+    allItemIdsInCode.add(m[1]);
+  }
+
+  // Find local relative imports inside the same directory tree
+  const localImports: string[] = [];
+  const importRe = /\b(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
+  for (const m of stripped.matchAll(importRe)) {
+    const spec = m[1];
+    const baseDir = path.dirname(absPath);
+    const candidates = [
+      path.resolve(baseDir, spec),
+      path.resolve(baseDir, `${spec}.ts`),
+      path.resolve(baseDir, `${spec}.mjs`),
+      path.resolve(baseDir, `${spec}.js`),
+      path.resolve(baseDir, spec, 'index.ts'),
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+        localImports.push(c);
+        break;
+      }
+    }
+  }
+
+  // Scan all expect(...) / expect.soft(...) / expect.poll(...) calls
+  const directAssertions: FileAssertionScan['directAssertions'] = [];
+  const allExpectStatements: FileAssertionScan['allExpectStatements'] = [];
+  const expectRe = /\bexpect(?:\.(?:soft|poll))?\s*\(/g;
+  for (const m of stripped.matchAll(expectRe)) {
+    const startIdx = m.index ?? 0;
+    const openParen = stripped.indexOf('(', startIdx);
+    if (openParen < 0) continue;
+    const afterParen = findMatchingDelim(stripped, openParen);
+    const { endIdx, hasMatcher } = captureMatcherChain(stripped, afterParen);
+    if (!hasMatcher) continue;
+
+    const line = lineNumberAt(raw, startIdx);
+    const rawCode = raw.slice(startIdx, endIdx).replace(/\s+/g, ' ').trim();
+    allExpectStatements.push({ line, code: rawCode });
+
+    const argsSlice = stripped.slice(openParen + 1, Math.max(openParen + 1, afterParen - 1));
+    const itemIds = extractItemIdsFromStringLiterals(argsSlice);
+    if (itemIds.length > 0) {
+      directAssertions.push({
+        itemIds,
+        line,
+        code: rawCode,
+        context: getPrecedingContext(rawLines, line),
+      });
+    }
+  }
+
+  // Identify local helper functions whose bodies contain real expect(...) calls
+  const helperFunctionsWithExpect = new Map<string, string[]>();
+  const fnRe = /(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
+  for (const m of stripped.matchAll(fnRe)) {
+    const fnName = m[1];
+    const openParen = stripped.indexOf('(', m.index ?? 0);
+    if (openParen < 0) continue;
+    const afterParen = findMatchingDelim(stripped, openParen);
+    const braceIdx = stripped.indexOf('{', afterParen);
+    if (braceIdx < 0) continue;
+    // Ensure there isn't a semicolon before `{` (overload signature)
+    if (stripped.slice(afterParen, braceIdx).includes(';')) continue;
+    const endBrace = findMatchingDelim(stripped, braceIdx);
+    const bodyStripped = stripped.slice(braceIdx, endBrace);
+    const bodyExpects: string[] = [];
+    for (const em of bodyStripped.matchAll(expectRe)) {
+      const eStart = (em.index ?? 0) + braceIdx;
+      const eOpen = stripped.indexOf('(', eStart);
+      if (eOpen < 0) continue;
+      const eAfter = findMatchingDelim(stripped, eOpen);
+      const { endIdx, hasMatcher } = captureMatcherChain(stripped, eAfter);
+      if (hasMatcher) {
+        bodyExpects.push(raw.slice(eStart, endIdx).replace(/\s+/g, ' ').trim());
+      }
+    }
+    if (bodyExpects.length > 0) {
+      helperFunctionsWithExpect.set(fnName, bodyExpects);
+    }
+  }
+
+  return {
+    relPath,
+    directAssertions,
+    allExpectStatements,
+    allItemIdsInCode,
+    helperFunctionsWithExpect,
+    localImports,
+  };
+}
+
+function collectImportsRecursive(entryAbs: string, workspaceDir: string): {
+  specScan: FileAssertionScan;
+  helperScans: FileAssertionScan[];
+} {
+  const specScan = scanTypeScriptFile(entryAbs, workspaceDir);
+  const visited = new Set<string>([path.resolve(entryAbs)]);
+  const queue = [...specScan.localImports];
+  const helperScans: FileAssertionScan[] = [];
+  const e2eRoot = path.resolve(workspaceDir, 'e2e');
+
+  while (queue.length > 0) {
+    const cur = path.resolve(queue.shift()!);
+    if (visited.has(cur)) continue;
+    if (!cur.startsWith(e2eRoot)) continue;
+    visited.add(cur);
+    const scan = scanTypeScriptFile(cur, workspaceDir);
+    helperScans.push(scan);
+    for (const imp of scan.localImports) {
+      if (!visited.has(path.resolve(imp))) queue.push(imp);
+    }
+  }
+  return { specScan, helperScans };
+}
+
+export function extractCaseAssertions(
+  specAbsPath: string,
+  workspaceDir: string,
+  caseId: string,
+): {
+  byItemId: Map<string, MappedAssertion[]>;
+  specAllItemIds: Set<string>;
+  helperItemIds: Array<{ file: string; id: string }>;
+} {
+  const { specScan, helperScans } = collectImportsRecursive(specAbsPath, workspaceDir);
+  const byItemId = new Map<string, MappedAssertion[]>();
+  const addAssertion = (id: string, a: MappedAssertion) => {
+    const arr = byItemId.get(id) ?? [];
+    arr.push(a);
+    byItemId.set(id, arr);
+  };
+
+  // 1. Direct expect(...) assertions in the spec itself
+  for (const a of specScan.directAssertions) {
+    for (const id of a.itemIds) {
+      addAssertion(id, {
+        file: specScan.relPath,
+        line: a.line,
+        code: a.code,
+        context: a.context,
+      });
+    }
+  }
+
+  // 2. Direct expect(...) assertions in imported helpers matching this case
+  const helperItemIds: Array<{ file: string; id: string }> = [];
+  const helperFunctionsWithExpect = new Map<string, string[]>(specScan.helperFunctionsWithExpect);
+  for (const hs of helperScans) {
+    for (const [fn, exps] of hs.helperFunctionsWithExpect.entries()) {
+      helperFunctionsWithExpect.set(fn, exps);
+    }
+    for (const a of hs.directAssertions) {
+      for (const id of a.itemIds) {
+        helperItemIds.push({ file: hs.relPath, id });
+        if (id.startsWith(`${caseId}.`)) {
+          addAssertion(id, {
+            file: hs.relPath,
+            line: a.line,
+            code: a.code,
+            context: a.context,
+          });
+        }
+      }
+    }
+  }
+
+  // 3. Helper function calls inside the spec passing an item ID as an argument
+  if (helperFunctionsWithExpect.size > 0) {
+    const raw = fs.readFileSync(specAbsPath, 'utf8');
+    const rawLines = raw.split('\n');
+    const stripped = stripCommentsPreserveLines(raw);
+    for (const [fnName, helperExpects] of helperFunctionsWithExpect.entries()) {
+      const callRe = new RegExp(`(?<!function\\s+)\\b${fnName}\\s*\\(`, 'g');
+      for (const m of stripped.matchAll(callRe)) {
+        const startIdx = m.index ?? 0;
+        const openParen = stripped.indexOf('(', startIdx);
+        if (openParen < 0) continue;
+        const afterParen = findMatchingDelim(stripped, openParen);
+        const argsSlice = stripped.slice(openParen + 1, Math.max(openParen + 1, afterParen - 1));
+        const ids = extractItemIdsFromStringLiterals(argsSlice);
+        if (ids.length === 0) continue;
+        const line = lineNumberAt(raw, startIdx);
+        const code = raw.slice(startIdx, afterParen).replace(/\s+/g, ' ').trim();
+        const context = getPrecedingContext(rawLines, line);
+        for (const id of ids) {
+          addAssertion(id, {
+            file: specScan.relPath,
+            line,
+            code,
+            context,
+            helper_assertions: helperExpects,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    byItemId,
+    specAllItemIds: specScan.allItemIdsInCode,
+    helperItemIds,
+  };
+}
+
+export function collectCaseItems(c: TestCase): CaseCheckItem[] {
+  const out: CaseCheckItem[] = [];
+  for (const s of c.steps) {
+    if (Array.isArray(s.items)) {
+      for (const it of s.items) out.push(it);
+    }
+  }
+  return out;
+}
+
+export function checkAndBuildAreaMapping(
+  out: AutomationAreaOutput,
+  expectedCases: TestCase[],
+  workspaceDir: string,
+  allAreaCases?: TestCase[],
+): { errors: string[]; rows: SpecMappingRow[] } {
+  const errors: string[] = [];
+  const rows: SpecMappingRow[] = [];
+
+  const areaItemIds = new Set<string>();
+  for (const c of allAreaCases ?? expectedCases) {
+    for (const it of collectCaseItems(c)) areaItemIds.add(it.id);
+  }
+
+  const byCase = new Map(out.specs.map((s) => [s.case_id, s]));
+  const seenHelperErrors = new Set<string>();
+
+  for (const c of expectedCases) {
+    const items = collectCaseItems(c);
+    const entry = byCase.get(c.id);
+    if (!entry) continue;
+
+    if (entry.state === 'not-automated' || entry.state === 'not-in-app') {
+      for (const it of items) {
+        rows.push({
+          case_id: c.id,
+          area: out.area,
+          type: c.type,
+          state: entry.state,
+          spec_path: null,
+          missing_need: entry.missing_need,
+          item_id: it.id,
+          item_kind: it.kind,
+          item_text: it.text,
+          source: it.source,
+          assertions: [],
+        });
+      }
+      continue;
+    }
+
+    if (!entry.spec_path) continue;
+    const absSpec = path.join(workspaceDir, entry.spec_path);
+    if (!fs.existsSync(absSpec)) continue;
+
+    // If the case has structured items (always required for Analyst-authored cases),
+    // enforce strict 1-to-1 item <-> assertion mapping.
+    if (items.length === 0) continue;
+
+    const expectedItemMap = new Map(items.map((it) => [it.id, it]));
+    const { byItemId, specAllItemIds, helperItemIds } = extractCaseAssertions(absSpec, workspaceDir, c.id);
+
+    // 1. Every item in the case MUST have >= 1 assertion line
+    for (const it of items) {
+      const matched = byItemId.get(it.id) ?? [];
+      if (matched.length === 0) {
+        errors.push(
+          `case ${c.id} item ${it.id} (${it.kind}) has no assertion line in ${entry.spec_path} or its helpers`,
+        );
+      }
+      rows.push({
+        case_id: c.id,
+        area: out.area,
+        type: c.type,
+        state: entry.state,
+        spec_path: entry.spec_path,
+        item_id: it.id,
+        item_kind: it.kind,
+        item_text: it.text,
+        source: it.source,
+        assertions: matched,
+      });
+    }
+
+    // 2. Every item ID in the spec MUST belong to this case
+    for (const foundId of specAllItemIds) {
+      if (!expectedItemMap.has(foundId)) {
+        errors.push(`spec ${entry.spec_path} references unknown item id "${foundId}" not in case ${c.id}`);
+      }
+    }
+
+    // 3. Every hardcoded item ID in an imported helper MUST belong to some case in this area
+    for (const h of helperItemIds) {
+      if (!areaItemIds.has(h.id)) {
+        const key = `${h.file}:${h.id}`;
+        if (!seenHelperErrors.has(key)) {
+          seenHelperErrors.add(key);
+          errors.push(`helper ${h.file} references unknown item id "${h.id}" not in any case of area ${out.area}`);
+        }
+      }
+    }
+  }
+
+  return { errors, rows };
+}
+
+export function writeMappingFiles(
+  workspaceDir: string,
+  relJsonPath: string,
+  rows: SpecMappingRow[],
+  relMdPath?: string,
+): SpecMappingTable {
+  const caseStates = new Map<string, SpecMappingRow['state']>();
+  for (const r of rows) {
+    if (!caseStates.has(r.case_id)) caseStates.set(r.case_id, r.state);
+  }
+  const automatedCases = [...caseStates.values()].filter((s) => s === 'verified' || s === 'failed').length;
+  const notAutomatedCases = caseStates.size - automatedCases;
+  const mappedItems = rows.filter((r) => r.assertions.length > 0).length;
+  const unmappedItems = rows.length - mappedItems;
+
+  const table: SpecMappingTable = {
+    version: 2,
+    generated_at: new Date().toISOString(),
+    summary: {
+      total_cases: caseStates.size,
+      automated_cases: automatedCases,
+      not_automated_cases: notAutomatedCases,
+      total_items: rows.length,
+      mapped_items: mappedItems,
+      unmapped_items: unmappedItems,
+    },
+    rows,
+  };
+
+  const absJson = path.join(workspaceDir, relJsonPath);
+  fs.mkdirSync(path.dirname(absJson), { recursive: true });
+  fs.writeFileSync(absJson, JSON.stringify(table, null, 2) + '\n');
+
+  if (relMdPath) {
+    const mdLines: string[] = [
+      '# Case Item to Spec Assertion Mapping',
+      '',
+      `Cases: ${table.summary.total_cases} (${automatedCases} automated, ${notAutomatedCases} not automated) | Items: ${table.summary.total_items} (${mappedItems} mapped, ${unmappedItems} unmapped)`,
+      '',
+      '| Item ID | Kind | Source | Case Item | Assertion(s) |',
+      '| --- | --- | --- | --- | --- |',
+    ];
+    for (const r of rows) {
+      const escCell = (s: string) => s.replaceAll('|', '\\|').replaceAll('\n', ' ');
+      const asserts =
+        r.assertions.length > 0
+          ? r.assertions.map((a) => `${a.file}:${a.line} \`${a.code}\``).join('; ')
+          : `_(${r.state}${r.missing_need ? `: ${r.missing_need}` : ''})_`;
+      mdLines.push(
+        `| \`${r.item_id}\` | ${r.item_kind} | ${escCell(r.source)} | ${escCell(r.item_text)} | ${escCell(asserts)} |`,
+      );
+    }
+    const absMd = path.join(workspaceDir, relMdPath);
+    fs.mkdirSync(path.dirname(absMd), { recursive: true });
+    fs.writeFileSync(absMd, mdLines.join('\n') + '\n');
+  }
+
+  return table;
+}
+
+// Builds and writes the consolidated `work/mapping/spec-mapping.json` and
+// `work/mapping/spec-mapping.md` across all areas right before audit.
+export function writeConsolidatedMapping(
+  workspaceDir: string,
+  allAreaCases: AreaCasesOutput[],
+  automationOutputs: AutomationAreaOutput[],
+): SpecMappingTable {
+  const autoByAreaKind = new Map<string, AutomationAreaOutput>();
+  for (const ao of automationOutputs) {
+    autoByAreaKind.set(`${ao.area}:${ao.kind}`, ao);
+  }
+
+  const allRows: SpecMappingRow[] = [];
+  for (const areaOut of allAreaCases) {
+    const apiOut = autoByAreaKind.get(`${areaOut.area}:api`);
+    const webOut = autoByAreaKind.get(`${areaOut.area}:web`);
+
+    const readyApi = areaOut.cases.filter((c) => c.status === 'ready' && c.type === 'api');
+    const readyWeb = areaOut.cases.filter((c) => c.status === 'ready' && c.type !== 'api');
+    const blocked = areaOut.cases.filter((c) => c.status === 'blocked');
+
+    if (apiOut && readyApi.length > 0) {
+      allRows.push(...checkAndBuildAreaMapping(apiOut, readyApi, workspaceDir, areaOut.cases).rows);
+    }
+    if (webOut && readyWeb.length > 0) {
+      allRows.push(...checkAndBuildAreaMapping(webOut, readyWeb, workspaceDir, areaOut.cases).rows);
+    }
+    for (const c of blocked) {
+      for (const it of collectCaseItems(c)) {
+        allRows.push({
+          case_id: c.id,
+          area: areaOut.area,
+          type: c.type,
+          state: 'blocked',
+          spec_path: null,
+          missing_need: c.blocked_reason,
+          item_id: it.id,
+          item_kind: it.kind,
+          item_text: it.text,
+          source: it.source,
+          assertions: [],
+        });
+      }
+    }
+  }
+
+  return writeMappingFiles(
+    workspaceDir,
+    'work/mapping/spec-mapping.json',
+    allRows,
+    'work/mapping/spec-mapping.md',
+  );
+}

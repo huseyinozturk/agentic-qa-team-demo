@@ -1,31 +1,21 @@
 import type { ProviderId } from '../roles.ts';
 import type { ModelAdapter } from './types.ts';
-import { ClaudeAdapter } from './claude.ts';
-import { OpenCodeAdapter } from './opencode.ts';
-import { T3BridgeAdapter } from './t3-bridge.ts';
+import { FakeAdapter } from './fake.ts';
+import { OpenCodeAdapter, type OpenCodeAdapterOptions } from './opencode.ts';
 
 export * from './types.ts';
 export * from './sandbox.ts';
+export * from './opencode-home.ts';
 export * from './fake.ts';
-export * from './claude.ts';
 export * from './opencode.ts';
-export * from './t3-bridge.ts';
 
 export type AdapterRegistry = Record<ProviderId, ModelAdapter>;
 
-export function createDefaultAdapters(opts: { bridgeAll?: boolean } = {}): AdapterRegistry {
-  if (opts.bridgeAll) {
-    return {
-      claude: new T3BridgeAdapter('claude'),
-      opencode: new T3BridgeAdapter('opencode'),
-      antigravity: new T3BridgeAdapter('antigravity'),
-      fake: new T3BridgeAdapter('fake'),
-    };
-  }
+export function createDefaultAdapters(opts: OpenCodeAdapterOptions = {}): AdapterRegistry {
   return {
-    claude: new ClaudeAdapter(),
-    opencode: new OpenCodeAdapter(),
-    antigravity: new T3BridgeAdapter('antigravity'),
-    fake: new T3BridgeAdapter('fake'),
+    opencode: new OpenCodeAdapter(opts),
+    fake: new FakeAdapter(() => {
+      throw new Error('fake adapter cannot execute live jobs');
+    }),
   };
 }

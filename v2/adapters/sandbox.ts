@@ -2,8 +2,19 @@
 // for OpenCode standalone runs.
 //
 // Guarantees at the OS kernel level that the child process (and anything it
-// spawns via Bash) can NEVER read or write the repository, the control folder,
-// ~/qa-workspace, ~/qa-v2-benchmark (outside its own workspace), or ~/.ssh.
+// spawns via Bash) can NEVER read or write:
+// - $HOME (including ~/.local/share/opencode, ~/.config/opencode,
+//   ~/.cache/opencode, ~/.local/state/opencode, ~/.opencode, ~/.ssh,
+//   ~/qa-workspace, ~/qa-v2-benchmark outside its own workspace)
+// - the repository (except node_modules for automation roles)
+// - the control folder (state.json, meta.json, attempts/, snapshots/, sibling runtimes)
+// - /private/tmp, /private/var/tmp, /private/var/folders, or the host TMPDIR
+//
+// ONLY these paths are accessible:
+// - workspaceDir (read/write)
+// - jobTmpDir (this job's own private temp dir, read/write)
+// - opencodeHomeDir (this job's own empty XDG dir with auth-only DB, read/write)
+// - for automation roles only: repo/node_modules and ~/Library/Caches/ms-playwright (read-only)
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,14 +34,13 @@ function escapeSb(s: string): string {
   return s.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
 }
 
-// Collects every ancestor directory between `base` (inclusive) and `target` (exclusive)
+// Collects every ancestor directory from `/` down to the parent of `target`
 // so Seatbelt can grant file-read-metadata (stat/realpath traversal) without
-// allowing file-read-data (directory listing or file reads).
-function ancestorLiterals(base: string, target: string): string[] {
+// allowing file-read-data (directory listing or reading sibling files).
+function ancestorLiterals(target: string): string[] {
   const out = new Set<string>();
-  const normBase = canonical(base);
   let cur = path.dirname(canonical(target));
-  while (cur.startsWith(normBase) && cur.length >= normBase.length) {
+  while (cur && cur !== '/') {
     out.add(cur);
     const next = path.dirname(cur);
     if (next === cur) break;
@@ -42,6 +52,8 @@ function ancestorLiterals(base: string, target: string): string[] {
 export type SandboxProfileOptions = {
   workspaceDir: string;
   controlDir: string;
+  jobTmpDir: string;
+  opencodeHomeDir: string;
   allowNodeModulesAndPlaywright: boolean;
   extraReadSubpaths?: string[];
   extraWriteSubpaths?: string[];
@@ -51,62 +63,55 @@ export function buildOpenCodeSandboxProfile(opts: SandboxProfileOptions): string
   const home = canonical(os.homedir());
   const ws = canonical(opts.workspaceDir);
   const ctrl = canonical(opts.controlDir);
+  const jobTmp = canonical(opts.jobTmpDir);
+  const ocHome = canonical(opts.opencodeHomeDir);
   const repoRoot = canonical(ROOT);
-  const tmpDir = canonical(process.env.TMPDIR ?? os.tmpdir());
+  const hostTmpDir = canonical(process.env.TMPDIR ?? os.tmpdir());
 
-  const opencodeReadDirs = [
-    path.join(home, '.local', 'bin'),
-    path.join(home, '.local', 'share', 'opencode'),
-    path.join(home, '.config', 'opencode'),
-    path.join(home, '.cache', 'opencode'),
-    path.join(home, '.local', 'state', 'opencode'),
-    path.join(home, '.opencode'),
-  ].map(canonical);
-
-  const opencodeWriteDirs = [
-    path.join(home, '.local', 'share', 'opencode'),
-    path.join(home, '.cache', 'opencode'),
-    path.join(home, '.local', 'state', 'opencode'),
-    path.join(home, '.opencode'),
-  ].map(canonical);
-
-  const readSubpaths = new Set<string>([ws, tmpDir, ...opencodeReadDirs, ...(opts.extraReadSubpaths ?? []).map(canonical)]);
-  const writeSubpaths = new Set<string>([ws, tmpDir, ...opencodeWriteDirs, ...(opts.extraWriteSubpaths ?? []).map(canonical)]);
+  const readSubpaths = new Set<string>([ws, jobTmp, ocHome, ...(opts.extraReadSubpaths ?? []).map(canonical)]);
+  const writeSubpaths = new Set<string>([ws, jobTmp, ocHome, ...(opts.extraWriteSubpaths ?? []).map(canonical)]);
 
   if (opts.allowNodeModulesAndPlaywright) {
     readSubpaths.add(canonical(path.join(repoRoot, 'node_modules')));
     readSubpaths.add(canonical(path.join(home, 'Library', 'Caches', 'ms-playwright')));
   }
 
-  // Metadata-only traversal along ancestors inside $HOME (cannot list or read files)
+  // Metadata-only traversal along ancestors (cannot list or read sibling files)
   const metaLiterals = new Set<string>();
-  for (const sub of readSubpaths) {
-    for (const anc of ancestorLiterals(home, sub)) metaLiterals.add(anc);
+  for (const sub of [...readSubpaths, ...writeSubpaths]) {
+    for (const anc of ancestorLiterals(sub)) metaLiterals.add(anc);
   }
-  if (opts.allowNodeModulesAndPlaywright) {
-    for (const anc of ancestorLiterals(home, path.join(repoRoot, 'node_modules'))) metaLiterals.add(anc);
-  }
+
+  // Shared temporary directories denied wholesale before whitelisting jobTmp
+  const deniedTempRoots = new Set<string>([
+    '/private/tmp',
+    '/private/var/tmp',
+    '/private/var/folders',
+    hostTmpDir,
+  ]);
 
   const lines: string[] = [
     '(version 1)',
     '(allow default)',
-    // Deny ALL reads and writes across $HOME by default
+    // Deny ALL shared temporary roots (/private/tmp, /private/var/tmp, /private/var/folders, host TMPDIR)
+    ...[...deniedTempRoots].sort().flatMap((dir) => [
+      `(deny file-read* (subpath "${escapeSb(dir)}"))`,
+      `(deny file-write* (subpath "${escapeSb(dir)}"))`,
+    ]),
+    // Deny ALL reads and writes across $HOME (including all ~/.local/share/opencode, ~/.config/opencode, ~/.cache/opencode, ~/.local/state/opencode, ~/.opencode)
     `(deny file-read* (subpath "${escapeSb(home)}"))`,
     `(deny file-write* (subpath "${escapeSb(home)}"))`,
-    // Also explicitly deny repo root and control dir even if located outside $HOME (e.g., /tmp)
+    // Deny repository root and control dir (control dir stays sealed except the job's own opencodeHomeDir below)
     `(deny file-read* (subpath "${escapeSb(repoRoot)}"))`,
     `(deny file-write* (subpath "${escapeSb(repoRoot)}"))`,
     `(deny file-read* (subpath "${escapeSb(ctrl)}"))`,
     `(deny file-write* (subpath "${escapeSb(ctrl)}"))`,
     // Allow stat/realpath traversal on ancestor components only (no listing, no reading)
     ...[...metaLiterals].sort().map((lit) => `(allow file-read-metadata (literal "${escapeSb(lit)}"))`),
-    // Allow reading strictly whitelisted subpaths
+    // Allow reading strictly whitelisted subpaths (workspace, this job's own temp dir, this job's isolated OpenCode XDG dir)
     ...[...readSubpaths].sort().map((sub) => `(allow file-read* (subpath "${escapeSb(sub)}"))`),
     // Allow writing strictly whitelisted subpaths
     ...[...writeSubpaths].sort().map((sub) => `(allow file-write* (subpath "${escapeSb(sub)}"))`),
-    // Re-assert deny on controlDir in case a caller ever passed it under a whitelisted temp dir
-    `(deny file-read* (subpath "${escapeSb(ctrl)}"))`,
-    `(deny file-write* (subpath "${escapeSb(ctrl)}"))`,
   ];
 
   return lines.join('\n') + '\n';

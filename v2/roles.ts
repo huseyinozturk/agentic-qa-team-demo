@@ -1,13 +1,16 @@
 // Loads and validates v2/roles.yaml (single source of truth) and generates
-// per-role permission files deterministically so prompts and permissions never drift.
+// per-role OpenCode permission configs deterministically so prompts and
+// permissions never drift.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import type { SchemaName } from './schemas.ts';
 
-export type ProviderId = 'claude' | 'opencode' | 'antigravity' | 'fake';
-export type ModelFamily = 'claude' | 'deepseek' | 'gemini' | 'openai' | 'fake';
+export type ProviderId = 'opencode' | 'fake';
+export type ModelFamily = string;
+
+export const DEFAULT_OPENCODE_TIMEOUT_SECONDS = 900;
 
 export type FallbackSpec = {
   provider: ProviderId;
@@ -23,6 +26,7 @@ export type RoleSpec = {
   model_family: ModelFamily;
   options?: Record<string, unknown>;
   fallback?: FallbackSpec;
+  timeout_seconds?: number;
   sharded: 'none' | 'area';
   conditional: boolean;
   wake_when: string;
@@ -37,14 +41,14 @@ export type RolesManifest = {
   version: number;
   billing: 'subscription-only';
   defect_catalog_visible: boolean;
+  opencode_timeout_seconds: number;
   roles: Record<string, RoleSpec>;
 };
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_ROLES_FILE = path.join(HERE, 'roles.yaml');
 
-const VALID_PROVIDERS = new Set<string>(['claude', 'opencode', 'antigravity', 'fake']);
-const VALID_FAMILIES = new Set<string>(['claude', 'deepseek', 'gemini', 'openai', 'fake']);
+const VALID_PROVIDERS = new Set<string>(['opencode', 'fake']);
 const VALID_SCHEMAS = new Set<string>([
   'watch',
   'strategy',
@@ -57,6 +61,14 @@ const VALID_SCHEMAS = new Set<string>([
 ]);
 const BASH_ALLOWED_ROLES = new Set<string>(['automation-api', 'automation-web']);
 
+function baseModelId(model: string): string {
+  return model.trim().split('#')[0].toLowerCase();
+}
+
+export function isPlaceholderModel(model: string): boolean {
+  return /^TODO_MODEL_/i.test(model.trim());
+}
+
 export function validateRolesManifest(raw: unknown): { ok: boolean; errors: string[]; manifest?: RolesManifest } {
   const errors: string[] = [];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -66,6 +78,20 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
   if (m.version !== 2) errors.push('manifest.version must be 2');
   if (m.billing !== 'subscription-only') errors.push('manifest.billing must be "subscription-only" (no API keys)');
   if (m.defect_catalog_visible !== false) errors.push('manifest.defect_catalog_visible must be false');
+
+  let opencodeTimeoutSeconds = DEFAULT_OPENCODE_TIMEOUT_SECONDS;
+  if (m.opencode_timeout_seconds !== undefined) {
+    if (
+      typeof m.opencode_timeout_seconds !== 'number' ||
+      !Number.isFinite(m.opencode_timeout_seconds) ||
+      m.opencode_timeout_seconds <= 0
+    ) {
+      errors.push('manifest.opencode_timeout_seconds must be a positive number');
+    } else {
+      opencodeTimeoutSeconds = Math.floor(m.opencode_timeout_seconds);
+    }
+  }
+
   if (!m.roles || typeof m.roles !== 'object' || Array.isArray(m.roles)) {
     return { ok: false, errors: [...errors, 'manifest.roles must be an object'] };
   }
@@ -82,8 +108,14 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
       errors.push(`role ${id}: invalid provider ${String(r.provider)}`);
     }
     if (typeof r.model !== 'string' || !r.model.trim()) errors.push(`role ${id}: model is required`);
-    if (typeof r.model_family !== 'string' || !VALID_FAMILIES.has(r.model_family)) {
-      errors.push(`role ${id}: invalid model_family ${String(r.model_family)}`);
+    if (typeof r.model_family !== 'string' || !r.model_family.trim()) {
+      errors.push(`role ${id}: model_family is required`);
+    }
+    if (
+      r.timeout_seconds !== undefined &&
+      (typeof r.timeout_seconds !== 'number' || !Number.isFinite(r.timeout_seconds) || r.timeout_seconds <= 0)
+    ) {
+      errors.push(`role ${id}: timeout_seconds must be a positive number`);
     }
     if (r.sharded !== 'none' && r.sharded !== 'area') errors.push(`role ${id}: sharded must be none or area`);
     if (typeof r.conditional !== 'boolean') errors.push(`role ${id}: conditional must be boolean`);
@@ -118,9 +150,10 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
       purpose: String(r.purpose ?? ''),
       provider: r.provider as ProviderId,
       model: String(r.model ?? ''),
-      model_family: r.model_family as ModelFamily,
+      model_family: String(r.model_family ?? ''),
       options: (r.options as Record<string, unknown> | undefined) ?? undefined,
       fallback: r.fallback as FallbackSpec | undefined,
+      timeout_seconds: typeof r.timeout_seconds === 'number' ? Math.floor(r.timeout_seconds) : undefined,
       sharded: r.sharded as 'none' | 'area',
       conditional: Boolean(r.conditional),
       wake_when: String(r.wake_when ?? ''),
@@ -132,20 +165,19 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
     };
   }
 
-  // Cross-model invariant: the independent auditor must use a different model
-  // family from the primary strategist and analyst producers.
+  // Cross-model invariant: the independent auditor must use a DIFFERENT model
+  // from the spec writers (automation-api, automation-web) and upstream producers.
   const auditor = roles['auditor'];
-  const analyst = roles['analyst'];
-  const strategist = roles['strategist'];
-  if (auditor && analyst && auditor.model_family === analyst.model_family) {
-    errors.push(
-      `cross-model invariant violated: auditor (${auditor.model_family}) must differ from analyst (${analyst.model_family})`,
-    );
-  }
-  if (auditor && strategist && auditor.model_family === strategist.model_family) {
-    errors.push(
-      `cross-model invariant violated: auditor (${auditor.model_family}) must differ from strategist (${strategist.model_family})`,
-    );
+  if (auditor) {
+    const auditorModel = baseModelId(auditor.model);
+    for (const producerId of ['automation-api', 'automation-web', 'analyst', 'strategist'] as const) {
+      const producer = roles[producerId];
+      if (producer && baseModelId(producer.model) === auditorModel) {
+        errors.push(
+          `cross-model invariant violated: auditor (${auditor.model}) must use a different model from ${producerId} (${producer.model})`,
+        );
+      }
+    }
   }
 
   if (errors.length) return { ok: false, errors };
@@ -156,6 +188,7 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
       version: 2,
       billing: 'subscription-only',
       defect_catalog_visible: false,
+      opencode_timeout_seconds: opencodeTimeoutSeconds,
       roles,
     },
   };
@@ -170,59 +203,8 @@ export function loadRolesManifest(file = DEFAULT_ROLES_FILE): RolesManifest {
   return res.manifest;
 }
 
-// Built-in Claude Code skills denied for every team role so only explicit
-// workspace context reaches the model.
-const DENIED_BUILTIN_SKILLS = [
-  'dataviz',
-  'update-config',
-  'keybindings-help',
-  'code-review',
-  'simplify',
-  'ship-local',
-  'steward',
-  'fewer-permission-prompts',
-  'loop',
-  'schedule',
-  'claude-api',
-  'run',
-  'plugin-authoring',
-  'init',
-  'security-review',
-].map((s) => `Skill(${s})`);
-
-// Generates a strict Claude `dontAsk` permission profile straight from a RoleSpec.
-export function buildClaudePermissions(role: RoleSpec, area?: string): {
-  permissions: { defaultMode: 'dontAsk'; allow: string[]; deny: string[] };
-} {
-  const allow: string[] = ['Read(./**)'];
-  for (const w of role.writes) {
-    const resolved = area ? w.replaceAll('<area>', area) : w.replaceAll('<area>', '*');
-    const pattern = resolved.endsWith('/') ? `${resolved}**` : resolved;
-    if (role.tools.includes('Write') || role.writes.length > 0) {
-      allow.push(`Write(${pattern})`);
-      allow.push(`Edit(${pattern})`);
-    }
-  }
-  if (role.tools.includes('Bash')) {
-    for (const cmd of role.bash_allow) allow.push(`Bash(${cmd})`);
-  }
-
-  const deny: string[] = [
-    ...(role.tools.includes('Bash') ? [] : ['Bash']),
-    'WebFetch',
-    'WebSearch',
-    'mcp__*',
-    ...DENIED_BUILTIN_SKILLS,
-    'Read(./node_modules/**)',
-    'Read(./.env*)',
-    'Read(~/.ssh/**)',
-  ];
-
-  return { permissions: { defaultMode: 'dontAsk', allow, deny } };
-}
-
 // Generates a strict OpenCode native permission config (`OPENCODE_CONFIG_CONTENT`)
-// directly from a RoleSpec, mirroring buildClaudePermissions.
+// directly from a RoleSpec.
 export function buildOpenCodePermissions(role: RoleSpec, area?: string): {
   permission: Record<string, unknown>;
 } {
@@ -237,22 +219,24 @@ export function buildOpenCodePermissions(role: RoleSpec, area?: string): {
   if (role.tools.includes('Bash')) {
     const rules: Record<string, 'allow' | 'deny'> = { '*': 'deny' };
     for (const cmd of role.bash_allow) {
-      // Convert Claude's `cmd:*` suffix syntax into OpenCode's glob `cmd *`
+      // Convert `cmd:*` suffix syntax into OpenCode's glob `cmd *`
       rules[cmd.endsWith(':*') ? `${cmd.slice(0, -2)} *` : cmd] = 'allow';
     }
     bashRule = rules;
   }
 
+  const readRules: Record<string, 'allow' | 'deny'> = {
+    '*': 'allow',
+    '*.env': 'deny',
+    '*.env.*': 'deny',
+    'node_modules/**': 'deny',
+  };
+
   return {
     permission: {
       '*': 'deny',
       external_directory: 'deny',
-      read: {
-        '*': 'allow',
-        '*.env': 'deny',
-        '*.env.*': 'deny',
-        'node_modules/**': 'deny',
-      },
+      read: readRules,
       list: 'allow',
       glob: 'allow',
       grep: 'allow',

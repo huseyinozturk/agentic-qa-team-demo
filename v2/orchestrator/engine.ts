@@ -47,6 +47,7 @@ import {
 } from './gates.ts';
 import { buildEvidencePackets, executeLiveWebSuite, type SuiteExecutor } from './runner.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
+import { writeConsolidatedMapping } from './mapping.ts';
 
 export type PageTextCollector = (workspaceDir: string, missing: MissingTestIdRef[]) => Promise<Record<string, string>>;
 
@@ -136,8 +137,22 @@ async function runJobWithGate(params: {
   state: RunState;
   adapters: AdapterRegistry;
   allowFallback: boolean;
+  defaultTimeoutSeconds: number;
 }): Promise<JobRunOutcome> {
-  const { jobId, role, area, outputPath, contextFiles, buildPrompt, gate, meta, state, adapters, allowFallback } = params;
+  const {
+    jobId,
+    role,
+    area,
+    outputPath,
+    contextFiles,
+    buildPrompt,
+    gate,
+    meta,
+    state,
+    adapters,
+    allowFallback,
+    defaultTimeoutSeconds,
+  } = params;
 
   // Checkpoint hit: skip jobs already completed cleanly
   const existing = state.jobs[jobId];
@@ -203,6 +218,7 @@ async function runJobWithGate(params: {
         provider,
         model,
         options,
+        timeoutMs: (role.timeout_seconds ?? defaultTimeoutSeconds) * 1000,
       };
 
       const attemptStartedAt = new Date().toISOString();
@@ -373,6 +389,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       state,
       adapters: opts.adapters,
       allowFallback,
+      defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
     });
     if (wRes.kind !== 'done') {
       state.pausedReason = wRes.kind === 'pending_external' ? wRes.requestPath : wRes.reason;
@@ -398,6 +415,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     state,
     adapters: opts.adapters,
     allowFallback,
+    defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
   });
   if (sRes.kind !== 'done') {
     state.pausedReason = sRes.kind === 'pending_external' ? sRes.requestPath : sRes.reason;
@@ -467,6 +485,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       state,
       adapters: opts.adapters,
       allowFallback,
+      defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
     });
     return { area, jobId, outcome: r };
   });
@@ -544,6 +563,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       state,
       adapters: opts.adapters,
       allowFallback,
+      defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
     });
     if (tRes.kind !== 'done') {
       state.pausedReason = tRes.kind === 'pending_external' ? tRes.requestPath : tRes.reason;
@@ -563,13 +583,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   state.stage = 'automation';
   saveRunState(meta.controlDir, state);
 
-  type AutoShard = { kind: 'api' | 'web'; area: string; cases: TestCase[] };
+  type AutoShard = { kind: 'api' | 'web'; area: string; cases: TestCase[]; allAreaCases: TestCase[] };
   const autoShards: AutoShard[] = [];
   for (const areaOut of allAreaCases) {
     const readyApi = areaOut.cases.filter((c) => c.status === 'ready' && c.type === 'api');
     const readyWeb = areaOut.cases.filter((c) => c.status === 'ready' && c.type !== 'api');
-    if (readyApi.length > 0) autoShards.push({ kind: 'api', area: areaOut.area, cases: readyApi });
-    if (readyWeb.length > 0) autoShards.push({ kind: 'web', area: areaOut.area, cases: readyWeb });
+    if (readyApi.length > 0) autoShards.push({ kind: 'api', area: areaOut.area, cases: readyApi, allAreaCases: areaOut.cases });
+    if (readyWeb.length > 0) autoShards.push({ kind: 'web', area: areaOut.area, cases: readyWeb, allAreaCases: areaOut.cases });
   }
 
   const autoOutcomes = await runPool(autoShards, concurrency, async (shard) => {
@@ -584,11 +604,12 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       outputPath,
       contextFiles: ['inputs/env-capabilities.json', 'app-facts/testids.json', 'e2e/web/README.md', 'e2e/web/support.ts'],
       buildPrompt: (errs) => buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, outputPath, errs),
-      gate: (v) => checkAutomationAreaGate(v, shard.cases, meta.workspaceDir),
+      gate: (v) => checkAutomationAreaGate(v, shard.cases, meta.workspaceDir, shard.allAreaCases),
       meta,
       state,
       adapters: opts.adapters,
       allowFallback,
+      defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
     });
     return { shard, jobId, outcome: r };
   });
@@ -672,6 +693,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       state,
       adapters: opts.adapters,
       allowFallback,
+      defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
     });
     if (trRes.kind !== 'done') {
       state.pausedReason = trRes.kind === 'pending_external' ? trRes.requestPath : trRes.reason;
@@ -690,19 +712,22 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   // ------------------------------------------------------------------ Stage 8: Cross-Model Independent Auditor
   state.stage = 'audit';
   saveRunState(meta.controlDir, state);
+  const allAutomationOutputs = autoOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AutomationAreaOutput }).value);
+  writeConsolidatedMapping(meta.workspaceDir, allAreaCases, allAutomationOutputs);
   snapshotPreAudit(meta.workspaceDir, meta.controlDir);
 
   const audRes = await runJobWithGate({
     jobId: 'auditor',
     role: manifest.roles['auditor'],
     outputPath: 'work/audit.json',
-    contextFiles: ['work/strategy.json', 'work/cases/', 'work/automation/', 'work/triage.json'],
+    contextFiles: ['work/strategy.json', 'work/cases/', 'work/mapping/spec-mapping.json', 'work/triage.json'],
     buildPrompt: (errs) => buildAuditorPrompt(manifest.roles['auditor'], 'work/audit.json', errs),
     gate: (v) => checkAuditGate(v),
     meta,
     state,
     adapters: opts.adapters,
     allowFallback,
+    defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
   });
   if (audRes.kind !== 'done') {
     state.pausedReason = audRes.kind === 'pending_external' ? audRes.requestPath : audRes.reason;

@@ -20,6 +20,7 @@ import {
   type AuditOutput,
 } from '../schemas.ts';
 import type { StatementEntry, WorkspaceMeta } from './workspace.ts';
+import { checkAndBuildAreaMapping, writeMappingFiles } from './mapping.ts';
 
 export type GateResult = { ok: boolean; errors: string[]; warnings?: string[] };
 
@@ -147,6 +148,11 @@ export function checkAreaCasesGate(
       for (const src of s.sources) {
         if (!isValidSource(src)) errors.push(`case ${c.id} step ${j + 1} cites unknown source: ${src}`);
       }
+      for (const it of s.items ?? []) {
+        if (!isValidSource(it.source)) {
+          errors.push(`case ${c.id} item ${it.id} cites unknown source: ${it.source}`);
+        }
+      }
     }
   }
 
@@ -271,6 +277,7 @@ export function checkAutomationAreaGate(
   raw: unknown,
   expectedCases: TestCase[],
   workspaceDir: string,
+  allAreaCases?: TestCase[],
 ): GateResult {
   const schema = validateAutomationAreaOutput(raw);
   if (!schema.ok) return fail(schema.errors);
@@ -306,6 +313,19 @@ export function checkAutomationAreaGate(
     }
     const loosened = findLoosenedTimeThreshold(c, specText);
     if (loosened) errors.push(loosened);
+  }
+
+  // Deterministic 1-to-1 case item <-> spec assertion mapping check
+  const mapping = checkAndBuildAreaMapping(out, expectedCases, workspaceDir, allAreaCases);
+  errors.push(...mapping.errors);
+
+  if (errors.length === 0 && mapping.rows.length > 0) {
+    writeMappingFiles(
+      workspaceDir,
+      `work/mapping/${out.kind}-${out.area}.json`,
+      mapping.rows,
+      `work/mapping/${out.kind}-${out.area}.md`,
+    );
   }
 
   return errors.length ? fail(errors) : ok();

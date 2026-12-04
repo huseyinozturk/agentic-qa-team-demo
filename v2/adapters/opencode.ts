@@ -2,17 +2,27 @@
 // Defense-in-depth workspace isolation:
 // 1. Native OpenCode permissions (`OPENCODE_CONFIG_CONTENT`) generated directly
 //    from v2/roles.yaml (`tools`, `bash_allow`, `writes`, `external_directory: deny`).
-// 2. macOS kernel-level Seatbelt sandbox (`sandbox-exec`) denying all reads and
-//    writes outside the workspace, OpenCode's runtime dirs, and (for automation
-//    roles only) node_modules + Playwright browser cache.
-// 3. Subscription-only env with all `*_API_KEY` variables stripped unconditionally.
+// 2. Per-job isolated OpenCode XDG directories (`XDG_DATA_HOME`, `XDG_STATE_HOME`,
+//    `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`) under `<controlDir>/opencode-runtime/`
+//    seeded with ONLY auth tables (ZERO prior sessions/messages/projects) and
+//    removed in `finally` after the attempt ends.
+// 3. macOS kernel-level Seatbelt sandbox (`sandbox-exec`) denying all of $HOME
+//    (including ~/.local/share/opencode and all home OpenCode dirs), repo,
+//    controlDir, /private/tmp, /private/var/tmp, /private/var/folders, and host TMPDIR.
+// 4. Per-attempt private TMPDIR/TEMP/TMP and subscription-only env with all
+//    `*_API_KEY` variables stripped unconditionally.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { buildOpenCodePermissions } from '../roles.ts';
+import { buildOpenCodePermissions, DEFAULT_OPENCODE_TIMEOUT_SECONDS, isPlaceholderModel } from '../roles.ts';
 import { redact } from '../../scripts/redact.ts';
 import { buildOpenCodeSandboxProfile, isSandboxExecAvailable, SANDBOX_EXEC_BIN } from './sandbox.ts';
+import {
+  cleanupIsolatedOpenCodeHome,
+  prepareIsolatedOpenCodeHome,
+  resolveCanonicalBin,
+} from './opencode-home.ts';
 import {
   cleanSubscriptionEnv,
   EMPTY_USAGE,
@@ -24,8 +34,12 @@ import {
   type ModelAdapter,
 } from './types.ts';
 
+export const DEFAULT_OPENCODE_TIMEOUT_MS = DEFAULT_OPENCODE_TIMEOUT_SECONDS * 1000;
+
 export type OpenCodeAdapterOptions = {
   bin?: string;
+  timeoutMs?: number;
+  sourceOpenCodeDbPath?: string;
   extraReadSubpaths?: string[];
 };
 
@@ -61,15 +75,30 @@ function spawnCollect(
 export class OpenCodeAdapter implements ModelAdapter {
   readonly id = 'opencode' as const;
   private readonly bin: string;
+  readonly defaultTimeoutMs: number;
+  private readonly sourceOpenCodeDbPath?: string;
   private readonly extraReadSubpaths: string[];
 
   constructor(opts: OpenCodeAdapterOptions = {}) {
     this.bin = opts.bin ?? process.env.V2_OPENCODE_BIN ?? 'opencode';
+    this.defaultTimeoutMs = opts.timeoutMs ?? DEFAULT_OPENCODE_TIMEOUT_MS;
+    this.sourceOpenCodeDbPath = opts.sourceOpenCodeDbPath;
     this.extraReadSubpaths = opts.extraReadSubpaths ?? [];
   }
 
   async run(req: JobRequest): Promise<AdapterResult> {
     const started = Date.now();
+    if (isPlaceholderModel(req.model)) {
+      return {
+        status: 'error',
+        error: `placeholder model "${req.model}" is not configured for role "${req.role.id}"; set a real OpenCode model in v2/roles.yaml before running`,
+        usage: EMPTY_USAGE('api-equivalent'),
+        toolTrace: [],
+        denials: [],
+        provider: 'opencode',
+        model: req.model,
+      };
+    }
     if (!isSandboxExecAvailable()) {
       return {
         status: 'error',
@@ -82,10 +111,28 @@ export class OpenCodeAdapter implements ModelAdapter {
       };
     }
 
+    const hostTmp = os.tmpdir();
+    const jobTmpDir = fs.realpathSync(fs.mkdtempSync(path.join(hostTmp, 'v2-oc-tmp-')));
+    const sbDir = fs.mkdtempSync(path.join(hostTmp, 'v2-oc-sb-'));
+    const sbFile = path.join(sbDir, `${req.role.id}.sb`);
+    const isolatedHome = prepareIsolatedOpenCodeHome({
+      controlDir: req.controlDir,
+      jobId: req.jobId,
+      attempt: req.attempt,
+      sourceDbPath: this.sourceOpenCodeDbPath,
+    });
+
     const perms = buildOpenCodePermissions(req.role, req.area);
     const env = cleanSubscriptionEnv(process.env, {
       QA_ROLE: req.role.id,
       QA_V2_JOB: req.jobId,
+      TMPDIR: jobTmpDir,
+      TEMP: jobTmpDir,
+      TMP: jobTmpDir,
+      XDG_DATA_HOME: isolatedHome.dataHome,
+      XDG_STATE_HOME: isolatedHome.stateHome,
+      XDG_CACHE_HOME: isolatedHome.cacheHome,
+      XDG_CONFIG_HOME: isolatedHome.configHome,
       OPENCODE_CONFIG_CONTENT: JSON.stringify(perms),
     });
 
@@ -93,25 +140,26 @@ export class OpenCodeAdapter implements ModelAdapter {
     const profileText = buildOpenCodeSandboxProfile({
       workspaceDir: req.workspaceDir,
       controlDir: req.controlDir,
+      jobTmpDir,
+      opencodeHomeDir: isolatedHome.rootDir,
       allowNodeModulesAndPlaywright: allowAutomationDeps,
       extraReadSubpaths: this.extraReadSubpaths,
     });
 
-    const sbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'v2-oc-sb-'));
-    const sbFile = path.join(sbDir, `${req.role.id}.sb`);
     try {
       fs.writeFileSync(sbFile, profileText);
 
+      const resolvedBin = resolveCanonicalBin(this.bin);
       const variant = req.options && typeof req.options.variant === 'string' ? req.options.variant : null;
       const modelArg = variant && !req.model.includes('#') ? `${req.model}#${variant}` : req.model;
       const ocArgs = ['--standalone', 'run', '-m', modelArg, '--format', 'json', '--auto', '--archived', req.prompt];
 
       const res = await spawnCollect(
         SANDBOX_EXEC_BIN,
-        ['-f', sbFile, this.bin, ...ocArgs],
+        ['-f', sbFile, resolvedBin, ...ocArgs],
         req.workspaceDir,
         env,
-        req.timeoutMs ?? 600_000,
+        req.timeoutMs ?? this.defaultTimeoutMs,
       );
       const durationMs = Date.now() - started;
 
@@ -198,7 +246,10 @@ export class OpenCodeAdapter implements ModelAdapter {
 
       const absOut = path.join(req.workspaceDir, req.outputPath);
       const onDisk = readJsonIfExists(absOut);
-      if (onDisk.exists && !onDisk.error) {
+      const writtenDuringAttempt =
+        onDisk.exists && fs.existsSync(absOut) && fs.statSync(absOut).mtimeMs >= started - 50;
+
+      if (writtenDuringAttempt && !onDisk.error) {
         return { status: 'ok', rawOutput: resultText || rawOutput, parsed: onDisk.value, usage, toolTrace, denials, provider: 'opencode', model: req.model };
       }
       const extracted = extractJsonObject(resultText);
@@ -206,6 +257,9 @@ export class OpenCodeAdapter implements ModelAdapter {
         fs.mkdirSync(path.dirname(absOut), { recursive: true });
         fs.writeFileSync(absOut, JSON.stringify(extracted.value, null, 2) + '\n');
         return { status: 'ok', rawOutput: resultText || rawOutput, parsed: extracted.value, usage, toolTrace, denials, provider: 'opencode', model: req.model };
+      }
+      if (onDisk.exists && !onDisk.error) {
+        return { status: 'ok', rawOutput: resultText || rawOutput, parsed: onDisk.value, usage, toolTrace, denials, provider: 'opencode', model: req.model };
       }
       return {
         status: 'error',
@@ -219,6 +273,8 @@ export class OpenCodeAdapter implements ModelAdapter {
       };
     } finally {
       fs.rmSync(sbDir, { recursive: true, force: true });
+      fs.rmSync(jobTmpDir, { recursive: true, force: true });
+      cleanupIsolatedOpenCodeHome(isolatedHome);
     }
   }
 }

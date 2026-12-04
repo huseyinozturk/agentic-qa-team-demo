@@ -1,10 +1,11 @@
 version: 2
 billing: subscription-only
 defect_catalog_visible: false
+opencode_timeout_seconds: 900
 
-# Single source of truth for v2 agent roles, model families, tool allowlists,
-# write scopes, retry caps, and schema contracts. Per-role settings and prompt
-# headers are generated from this file so definitions never drift.
+# Single source of truth for v2b agent roles, tool allowlists, write scopes,
+# retry caps, timeout, and schema contracts. All roles run through OpenCode
+# inside a macOS sandbox-exec jail with per-job isolated XDG and temp dirs.
 
 roles:
   watcher:
@@ -12,13 +13,6 @@ roles:
     provider: opencode
     model: opencode-go/deepseek-v4.1-flash
     model_family: deepseek
-    options:
-      variant: high
-    fallback:
-      provider: claude
-      model: claude-haiku-5-5
-      options:
-        effort: medium
     sharded: none
     conditional: true
     wake_when: diff contains changed tickets or chat messages
@@ -30,16 +24,9 @@ roles:
 
   strategist:
     purpose: Group active product sources into business areas, choose smoke paths, and propose a test strategy for approval.
-    provider: claude
-    model: claude-opus-5-5
-    model_family: claude
-    options:
-      effort: high
-    fallback:
-      provider: antigravity
-      model: gemini-4-neon
-      options:
-        thought_level: high
+    provider: opencode
+    model: opencode-go/deepseek-v4.1-flash
+    model_family: deepseek
     sharded: none
     conditional: false
     wake_when: strategy missing or inputs changed
@@ -50,17 +37,10 @@ roles:
     output_schema: strategy
 
   analyst:
-    purpose: Decompose one approved strategy area into atomic rules, write verifiable test cases with sources and failure-capable data, and surface conflicts or gaps.
-    provider: claude
-    model: claude-opus-5-5
-    model_family: claude
-    options:
-      effort: high
-    fallback:
-      provider: antigravity
-      model: gemini-4-neon
-      options:
-        thought_level: high
+    purpose: Decompose one approved strategy area into atomic rules, write verifiable test cases with 1-to-1 check items and sources, and surface conflicts or gaps.
+    provider: opencode
+    model: opencode-go/deepseek-v4.1-flash
+    model_family: deepseek
     sharded: area
     conditional: false
     wake_when: after strategy approval, once per area
@@ -75,13 +55,6 @@ roles:
     provider: opencode
     model: opencode-go/deepseek-v4.1-flash
     model_family: deepseek
-    options:
-      variant: high
-    fallback:
-      provider: claude
-      model: claude-sonnet-5-5
-      options:
-        effort: medium
     sharded: none
     conditional: true
     wake_when: deterministic testid check finds at least one missing id
@@ -92,17 +65,10 @@ roles:
     output_schema: testability
 
   automation-api:
-    purpose: Turn ready API cases of one area into Playwright API specs, lint them, and verify each against the live stack.
+    purpose: Turn ready API cases of one area into Playwright API specs with 1-to-1 item assertions, lint them, and verify each against the live stack.
     provider: opencode
     model: opencode-go/deepseek-v4.1-flash
     model_family: deepseek
-    options:
-      variant: high
-    fallback:
-      provider: claude
-      model: claude-sonnet-5-5
-      options:
-        effort: high
     sharded: area
     conditional: true
     wake_when: area has at least one ready API case
@@ -117,17 +83,10 @@ roles:
     output_schema: automation-area
 
   automation-web:
-    purpose: Turn ready UI cases of one area into Playwright browser specs with explicit screen-transition checks, lint them, and verify each live.
-    provider: claude
-    model: claude-sonnet-5-5
-    model_family: claude
-    options:
-      effort: high
-    fallback:
-      provider: opencode
-      model: opencode-go/deepseek-v4.1-flash
-      options:
-        variant: high
+    purpose: Turn ready UI cases of one area into Playwright browser specs with explicit screen-transition checks and 1-to-1 item assertions, lint them, and verify each live.
+    provider: opencode
+    model: opencode-go/deepseek-v4.1-flash
+    model_family: deepseek
     sharded: area
     conditional: true
     wake_when: area has at least one ready UI case
@@ -143,16 +102,9 @@ roles:
 
   triage-drafter:
     purpose: Classify live failures from pre-packaged evidence packets and draft catalog-free bug, environment-note, and clarification proposals.
-    provider: claude
-    model: claude-sonnet-5-5
-    model_family: claude
-    options:
-      effort: high
-    fallback:
-      provider: claude
-      model: claude-opus-5-5
-      options:
-        effort: medium
+    provider: opencode
+    model: opencode-go/deepseek-v4.1-flash
+    model_family: deepseek
     sharded: none
     conditional: true
     wake_when: deterministic run has failures, or analyst/testability raised clarifications or missing features
@@ -163,17 +115,10 @@ roles:
     output_schema: triage
 
   auditor:
-    purpose: Independently audit source fidelity, spec-to-case assertion fidelity, and triage consistency using a different model family from producers.
-    provider: antigravity
-    model: gemini-4-neon
+    purpose: Independently audit source fidelity, assertion strength via the item-to-assertion mapping table, and triage consistency using a different model from spec producers.
+    provider: opencode
+    model: opencode-go/gemini-4-argon
     model_family: gemini
-    options:
-      thought_level: high
-    fallback:
-      provider: opencode
-      model: opencode-go/deepseek-v4.1-flash
-      options:
-        variant: max
     sharded: none
     conditional: false
     wake_when: after deterministic gates pass, before owner decision inbox

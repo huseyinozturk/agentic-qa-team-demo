@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadRolesManifest, validateRolesManifest, buildClaudePermissions } from '../roles.ts';
+import {
+  loadRolesManifest,
+  validateRolesManifest,
+  buildOpenCodePermissions,
+  DEFAULT_OPENCODE_TIMEOUT_SECONDS,
+} from '../roles.ts';
+import { buildAuditorPrompt } from '../prompts.ts';
 import {
   validateWatchOutput,
   validateStrategyOutput,
@@ -17,13 +23,16 @@ test('roles.yaml loads cleanly and satisfies all security & cross-model invarian
   assert.equal(m.version, 2);
   assert.equal(m.billing, 'subscription-only');
   assert.equal(m.defect_catalog_visible, false);
+  assert.equal(m.opencode_timeout_seconds, DEFAULT_OPENCODE_TIMEOUT_SECONDS);
+  assert.equal(m.opencode_timeout_seconds, 900);
   assert.deepEqual(
     Object.keys(m.roles).sort(),
     ['analyst', 'auditor', 'automation-api', 'automation-web', 'strategist', 'testability-judge', 'triage-drafter', 'watcher'],
   );
 
-  // Only automation roles may hold Bash
+  // Every role runs through OpenCode; only automation roles may hold Bash
   for (const role of Object.values(m.roles)) {
+    assert.equal(role.provider, 'opencode', `${role.id} must use opencode provider`);
     const hasBash = role.tools.includes('Bash');
     if (role.id === 'automation-api' || role.id === 'automation-web') {
       assert.equal(hasBash, true, `${role.id} should have Bash`);
@@ -34,12 +43,14 @@ test('roles.yaml loads cleanly and satisfies all security & cross-model invarian
     }
   }
 
-  // Auditor uses a different model family from producers
-  assert.notEqual(m.roles['auditor'].model_family, m.roles['analyst'].model_family);
-  assert.notEqual(m.roles['auditor'].model_family, m.roles['strategist'].model_family);
+  // Auditor uses a different model from spec writers and upstream producers
+  assert.notEqual(m.roles['auditor'].model, m.roles['automation-api'].model);
+  assert.notEqual(m.roles['auditor'].model, m.roles['automation-web'].model);
+  assert.notEqual(m.roles['auditor'].model, m.roles['analyst'].model);
+  assert.notEqual(m.roles['auditor'].model, m.roles['strategist'].model);
 });
 
-test('validateRolesManifest rejects API billing, defect catalog visibility, unauthorized Bash, and same-family auditor', () => {
+test('validateRolesManifest rejects API billing, defect catalog visibility, unauthorized Bash, non-OpenCode provider, and same-model auditor', () => {
   const m = loadRolesManifest();
   const bad = structuredClone(m) as unknown as Record<string, unknown>;
   bad.billing = 'api';
@@ -47,29 +58,65 @@ test('validateRolesManifest rejects API billing, defect catalog visibility, unau
   const roles = bad.roles as Record<string, Record<string, unknown>>;
   roles.watcher.tools = ['Read', 'Bash'];
   roles.watcher.bash_allow = ['ls'];
-  roles.auditor.model_family = roles.analyst.model_family;
+  roles.triage_bad_provider = structuredClone(roles['triage-drafter']);
+  roles.triage_bad_provider.provider = 'claude';
+  roles.auditor.model = roles['automation-api'].model;
 
   const res = validateRolesManifest(bad);
   assert.equal(res.ok, false);
   assert.ok(res.errors.some((e) => e.includes('subscription-only')));
   assert.ok(res.errors.some((e) => e.includes('defect_catalog_visible')));
   assert.ok(res.errors.some((e) => e.includes('Bash tool is forbidden')));
+  assert.ok(res.errors.some((e) => e.includes('invalid provider claude')));
   assert.ok(res.errors.some((e) => e.includes('cross-model invariant')));
 });
 
-test('buildClaudePermissions generates area-scoped permissions with Bash denied for read-only roles', () => {
+test('buildOpenCodePermissions generates area-scoped permissions with Bash denied for read-only roles', () => {
   const m = loadRolesManifest();
-  const analystPerm = buildClaudePermissions(m.roles['analyst'], 'cart');
-  assert.equal(analystPerm.permissions.defaultMode, 'dontAsk');
-  assert.ok(analystPerm.permissions.allow.includes('Write(work/cases/cart.json)'));
-  assert.ok(analystPerm.permissions.deny.includes('Bash'));
-  assert.ok(analystPerm.permissions.deny.includes('WebFetch'));
+  const analystPerm = buildOpenCodePermissions(m.roles['analyst'], 'cart');
+  assert.equal(analystPerm.permission.external_directory, 'deny');
+  assert.deepEqual(analystPerm.permission.write, { '*': 'deny', 'work/cases/cart.json': 'allow' });
+  assert.equal(analystPerm.permission.bash, 'deny');
+  assert.equal(analystPerm.permission.webfetch, 'deny');
 
-  const webPerm = buildClaudePermissions(m.roles['automation-web'], 'cart');
-  assert.ok(!webPerm.permissions.deny.includes('Bash'));
-  assert.ok(webPerm.permissions.allow.includes('Write(e2e/web/**)'));
-  assert.ok(webPerm.permissions.allow.includes('Write(work/automation/web-cart.json)'));
-  assert.ok(webPerm.permissions.allow.includes('Bash(node runner/src/cli.ts lint --surface web)'));
+  const webPerm = buildOpenCodePermissions(m.roles['automation-web'], 'cart');
+  assert.deepEqual(webPerm.permission.write, {
+    '*': 'deny',
+    'e2e/web/**': 'allow',
+    'work/automation/web-cart.json': 'allow',
+  });
+  const bash = webPerm.permission.bash as Record<string, string>;
+  assert.equal(bash['*'], 'deny');
+  assert.equal(bash['node runner/src/cli.ts lint --surface web'], 'allow');
+
+  const auditorPerm = buildOpenCodePermissions(m.roles['auditor']);
+  assert.equal(auditorPerm.permission.bash, 'deny');
+  assert.deepEqual(auditorPerm.permission.write, { '*': 'deny', 'work/audit.json': 'allow' });
+  const auditorRead = auditorPerm.permission.read as Record<string, string>;
+  assert.equal(auditorRead['*'], 'allow');
+  assert.equal(auditorRead['e2e/web/**'], undefined, 'auditor may read e2e/web specs and helpers when checking expected values/setup');
+});
+
+test('buildAuditorPrompt explicitly specifies mapping-table review and all required disagreement fields and allowed enum values', () => {
+  const m = loadRolesManifest();
+  const prompt = buildAuditorPrompt(m.roles['auditor'], 'work/audit.json');
+  assert.ok(prompt.includes('work/mapping/spec-mapping.json'));
+  for (const token of [
+    '"high"',
+    '"medium"',
+    '"low"',
+    '"source-fidelity"',
+    '"spec-fidelity"',
+    '"triage-consistency"',
+    '"coverage-gap"',
+    'target_ref',
+    'suggested_fix',
+    'reason',
+    '"agree"',
+    '"flag"',
+  ]) {
+    assert.ok(prompt.includes(token), `auditor prompt must document ${token}`);
+  }
 });
 
 test('schema validators accept valid payloads and reject structural bugs', () => {
@@ -125,12 +172,21 @@ test('schema validators accept valid payloads and reject structural bugs', () =>
         covers_rules: ['R1'],
         can_fail_rationale: 'Customer B has a different token from customer A; if ownership check is skipped, B receives 200.',
         steps: [
-          { kind: 'setup', action: 'Customer A creates a paid order', sources: ['API §5.1'] },
+          {
+            kind: 'setup',
+            action: 'Customer A creates a paid order',
+            sources: ['API §5.1'],
+            items: [{ id: 'checkout-001.1.a', kind: 'setup', text: 'Customer A has a paid order', source: 'API §5.1' }],
+          },
           {
             kind: 'check',
             action: 'Customer B requests GET /orders/<id>',
             expected: 'HTTP 404 not_found',
             sources: ['API §6.1'],
+            items: [
+              { id: 'checkout-001.2.a', kind: 'expectation', text: 'HTTP 404 not_found returned', source: 'API §6.1' },
+              { id: 'checkout-001.2.b', kind: 'expectation', text: 'Customer A still sees the order unchanged', source: 'API §6.1' },
+            ],
             is_refusal: true,
             unchanged_checks: ['Customer A still sees the order unchanged'],
           },
@@ -140,6 +196,17 @@ test('schema validators accept valid payloads and reject structural bugs', () =>
     clarifications: [],
   };
   assert.equal(validateAreaCasesOutput(goodCases).ok, true);
+
+  // Missing or malformed item IDs MUST fail
+  const badItemId = structuredClone(goodCases);
+  badItemId.cases[0].steps[1].items[0].id = 'checkout-001.9.a';
+  const badItemRes = validateAreaCasesOutput(badItemId);
+  assert.equal(badItemRes.ok, false);
+  assert.ok(badItemRes.errors.some((e) => e.includes('checkout-001.2.')));
+
+  const missingItems = structuredClone(goodCases);
+  missingItems.cases[0].steps[0].items = [];
+  assert.equal(validateAreaCasesOutput(missingItems).ok, false);
 
   const badRefusal = structuredClone(goodCases);
   delete (badRefusal.cases[0].steps[1] as { unchanged_checks?: string[] }).unchanged_checks;

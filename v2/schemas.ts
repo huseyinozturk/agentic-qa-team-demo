@@ -190,11 +190,19 @@ export type AtomicRule = {
   values_or_states?: string[];
 };
 
+export type CaseCheckItem = {
+  id: string;
+  kind: 'setup' | 'expectation';
+  text: string;
+  source: string;
+};
+
 export type CaseStep = {
   kind: 'setup' | 'check';
   action: string;
   expected?: string;
   sources: string[];
+  items: CaseCheckItem[];
   is_refusal?: boolean;
   unchanged_checks?: string[];
   ui_testids?: string[];
@@ -264,6 +272,7 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
     errors.push('cases must be a non-empty array');
   } else {
     const caseIds = new Set<string>();
+    const allItemIds = new Set<string>();
     for (const [i, c] of v.cases.entries()) {
       if (!isObj(c)) {
         errors.push(`cases[${i}] must be an object`);
@@ -322,6 +331,43 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
           }
           if (s.ui_testids !== undefined && !isStrArr(s.ui_testids)) {
             errors.push(`cases[${i}].steps[${j}].ui_testids must be string array`);
+          }
+          if (!Array.isArray(s.items) || s.items.length === 0) {
+            errors.push(`cases[${i}].steps[${j}].items must be a non-empty array`);
+          } else {
+            const stepNum = j + 1;
+            const idPrefix = isNonEmptyStr(c.id) ? `${c.id}.${stepNum}.` : '';
+            for (const [k, it] of s.items.entries()) {
+              if (!isObj(it)) {
+                errors.push(`cases[${i}].steps[${j}].items[${k}] must be an object`);
+                continue;
+              }
+              if (!isNonEmptyStr(it.id)) {
+                errors.push(`cases[${i}].steps[${j}].items[${k}].id is required`);
+              } else {
+                const validFmt = idPrefix
+                  ? it.id.startsWith(idPrefix) && /^[a-z]+$/.test(it.id.slice(idPrefix.length))
+                  : /^[a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+$/.test(it.id);
+                if (!validFmt) {
+                  errors.push(
+                    `cases[${i}].steps[${j}].items[${k}].id must match ${idPrefix || '<case-id>.<step>.'}<letter> (got ${it.id})`,
+                  );
+                } else if (allItemIds.has(it.id)) {
+                  errors.push(`duplicate check item id: ${it.id}`);
+                } else {
+                  allItemIds.add(it.id);
+                }
+              }
+              if (it.kind !== 'setup' && it.kind !== 'expectation') {
+                errors.push(`cases[${i}].steps[${j}].items[${k}].kind must be setup or expectation`);
+              }
+              if (!isNonEmptyStr(it.text)) {
+                errors.push(`cases[${i}].steps[${j}].items[${k}].text is required`);
+              }
+              if (!isNonEmptyStr(it.source)) {
+                errors.push(`cases[${i}].steps[${j}].items[${k}].source is required`);
+              }
+            }
           }
         }
         if (c.status === 'ready' && !hasCheck) {
@@ -598,8 +644,12 @@ export function validateAuditOutput(v: unknown): ValidationResult {
         continue;
       }
       if (!isNonEmptyStr(d.id)) errors.push(`disagreements[${i}].id is required`);
-      if (typeof d.severity !== 'string' || !AUDIT_SEV.has(d.severity)) errors.push(`disagreements[${i}].severity invalid`);
-      if (typeof d.category !== 'string' || !AUDIT_CAT.has(d.category)) errors.push(`disagreements[${i}].category invalid`);
+      if (typeof d.severity !== 'string' || !AUDIT_SEV.has(d.severity)) {
+        errors.push(`disagreements[${i}].severity invalid (allowed: high, medium, low)`);
+      }
+      if (typeof d.category !== 'string' || !AUDIT_CAT.has(d.category)) {
+        errors.push(`disagreements[${i}].category invalid (allowed: source-fidelity, spec-fidelity, triage-consistency, coverage-gap)`);
+      }
       if (!isNonEmptyStr(d.target_ref)) errors.push(`disagreements[${i}].target_ref is required`);
       if (!isNonEmptyStr(d.reason)) errors.push(`disagreements[${i}].reason is required`);
       if (!isNonEmptyStr(d.suggested_fix)) errors.push(`disagreements[${i}].suggested_fix is required`);

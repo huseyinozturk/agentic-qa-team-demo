@@ -95,17 +95,6 @@ export function archiveAttempt(input: AttemptArchiveInput): string {
     }
   }
 
-  // 7. If an external T3 bridge response.json exists, copy it into the attempt folder.
-  // If this attempt did NOT succeed (will retry), remove the active response.json
-  // so the bridge adapter writes a fresh request and waits for the new attempt's answer.
-  const extResp = path.join(req.controlDir, 'jobs', req.jobId, 'response.json');
-  if (fs.existsSync(extResp)) {
-    fs.copyFileSync(extResp, path.join(dir, 'external-response.json'));
-    if (outcome !== 'done') {
-      fs.unlinkSync(extResp);
-    }
-  }
-
   return dir;
 }
 

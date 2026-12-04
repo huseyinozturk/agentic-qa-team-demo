@@ -13,9 +13,9 @@ same TokenMart test bench, with zero edits to v1 or locked `gates/`.
 | Handoff format | Free-form Markdown parsed by regex | Schema-validated JSON contracts; Markdown generated deterministically |
 | Failure handling | Single-pass waterfall; rate limit drops unfinished work | Mechanical gates + bounded retry (max 2) + atomic checkpoint/resume |
 | Environment contract | Optional skill pull + duplicated brief prose | Mandatory `env-capabilities.json` generated deterministically |
-| Verification | Same-model (`Opus 5.5`) Lead review + `lead-check` | Hard mechanical `verify-gate` + cross-model `auditor` (`Gemini 4 Neon`) |
+| Verification | Same-model (`Opus 5.5`) Lead review + `lead-check` | Hard mechanical `verify-gate` + cross-model `auditor` |
 | Discovery honesty | Agents receive `inputs/defect-catalog.md` | Agents never see `defect-catalog.md` or scenario markers |
-| Billing | Subscription or API | Strictly subscription-only (`claude`, `opencode`, `antigravity`) |
+| Billing | Subscription or API | Strictly subscription-only (`opencode`, sandboxed per role) |
 
 ## Scenario Suite
 

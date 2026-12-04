@@ -6,7 +6,7 @@ import path from 'node:path';
 import { initWorkspace, controlDirFor } from '../orchestrator/workspace.ts';
 import { runPipeline } from '../orchestrator/engine.ts';
 import { decideItem, loadInbox, renderInboxMarkdown } from '../inbox.ts';
-import { FakeAdapter, T3BridgeAdapter, EMPTY_USAGE, type AdapterRegistry, type JobRequest } from '../adapters/index.ts';
+import { FakeAdapter, EMPTY_USAGE, type AdapterRegistry, type JobRequest } from '../adapters/index.ts';
 
 function tmpWorkspace(prefix: string): string {
   return path.join(fs.mkdtempSync(path.join(os.tmpdir(), prefix)), 'ws');
@@ -19,7 +19,7 @@ function makeFakeRegistry(handler: (req: JobRequest) => ReturnType<FakeAdapter['
   const fake = new FakeAdapter(handler);
   return {
     fake,
-    registry: { claude: fake, opencode: fake, antigravity: fake, fake },
+    registry: { opencode: fake, fake },
   };
 }
 
@@ -119,7 +119,16 @@ function standardFakeHandler(ws: string, opts: { failStratOnce?: boolean; rateLi
                 status: 'ready',
                 covers_rules: ['R-CART-1'],
                 can_fail_rationale: 'Fails if item is not added',
-                steps: [{ kind: 'check', action: 'add item', expected: 'shown', sources: ['PRD §4.1'], ui_testids: ['add-to-cart-button'] }],
+                steps: [
+                  {
+                    kind: 'check',
+                    action: 'add item',
+                    expected: 'shown',
+                    sources: ['PRD §4.1'],
+                    items: [{ id: 'cart-001.1.a', kind: 'expectation', text: 'item shown in cart', source: 'PRD §4.1' }],
+                    ui_testids: ['add-to-cart-button'],
+                  },
+                ],
               },
               {
                 id: 'cart-002',
@@ -131,7 +140,15 @@ function standardFakeHandler(ws: string, opts: { failStratOnce?: boolean; rateLi
                 status: 'ready',
                 covers_rules: ['R-CART-2'],
                 can_fail_rationale: 'Fails if cart API does not return 200',
-                steps: [{ kind: 'check', action: 'GET /cart', expected: '200', sources: ['API §3.1'] }],
+                steps: [
+                  {
+                    kind: 'check',
+                    action: 'GET /cart',
+                    expected: '200',
+                    sources: ['API §3.1'],
+                    items: [{ id: 'cart-002.1.a', kind: 'expectation', text: 'returns HTTP 200', source: 'API §3.1' }],
+                  },
+                ],
               },
             ],
             clarifications: [],
@@ -159,7 +176,16 @@ function standardFakeHandler(ws: string, opts: { failStratOnce?: boolean; rateLi
               status: 'ready',
               covers_rules: ['R-AUTH-1'],
               can_fail_rationale: 'Fails if sign-in fails',
-              steps: [{ kind: 'check', action: 'sign in', expected: 'email shown', sources: ['PRD §1.1'], ui_testids: ['signed-in-email-text'] }],
+              steps: [
+                {
+                  kind: 'check',
+                  action: 'sign in',
+                  expected: 'email shown',
+                  sources: ['PRD §1.1'],
+                  items: [{ id: 'signin-001.1.a', kind: 'expectation', text: 'signed-in email shown', source: 'PRD §1.1' }],
+                  ui_testids: ['signed-in-email-text'],
+                },
+              ],
             },
             {
               id: 'signin-002',
@@ -171,7 +197,15 @@ function standardFakeHandler(ws: string, opts: { failStratOnce?: boolean; rateLi
               status: 'ready',
               covers_rules: ['R-AUTH-2'],
               can_fail_rationale: 'Fails if OTP endpoint rejects valid email',
-              steps: [{ kind: 'check', action: 'POST /otp/request', expected: '200', sources: ['API §1.1'] }],
+              steps: [
+                {
+                  kind: 'check',
+                  action: 'POST /otp/request',
+                  expected: '200',
+                  sources: ['API §1.1'],
+                  items: [{ id: 'signin-002.1.a', kind: 'expectation', text: 'returns HTTP 200', source: 'API §1.1' }],
+                },
+              ],
             },
           ],
           clarifications: [],
@@ -183,14 +217,18 @@ function standardFakeHandler(ws: string, opts: { failStratOnce?: boolean; rateLi
     if (req.role.id === 'automation-api' || req.role.id === 'automation-web') {
       const kind = req.role.id === 'automation-api' ? 'api' : 'web';
       const areaCases = JSON.parse(fs.readFileSync(path.join(ws, 'work', 'cases', `${req.area}.json`), 'utf8')) as {
-        cases: Array<{ id: string; type: string; covers_rules: string[] }>;
+        cases: Array<{ id: string; type: string; covers_rules: string[]; steps: Array<{ items: Array<{ id: string }> }> }>;
       };
       const mine = areaCases.cases.filter((c) => (kind === 'api' ? c.type === 'api' : c.type !== 'api'));
       const specs = mine.map((c) => {
         const specRel = `e2e/web/${c.id}-auto.spec.ts`;
+        const asserts = c.steps
+          .flatMap((s) => s.items)
+          .map((it) => `  expect(true, '${it.id}').toBe(true);`)
+          .join('\n');
         fs.writeFileSync(
           path.join(ws, specRel),
-          `// case: ${c.id}\n// tickets: [none]\n// name: auto\n// tags: [regression]\ntest('${c.id}', async () => {});\n`,
+          `// case: ${c.id}\n// tickets: [none]\n// name: auto\n// tags: [regression]\ntest('${c.id}', async () => {\n${asserts}\n});\n`,
         );
         return {
           case_id: c.id,
@@ -339,18 +377,12 @@ test('rate limit checkpoints completed areas and resumes only the paused area', 
   }
 });
 
-test('T3BridgeAdapter pauses on cross-model auditor, then populates Decision Inbox with audit-flag on resume', async () => {
-  const ws = tmpWorkspace('v2-p3-bridge-');
+test('auditor runs natively via OpenCode adapter and populates Decision Inbox with audit-flag', async () => {
+  const ws = tmpWorkspace('v2-p3-audit-flag-');
   const parent = path.dirname(ws);
   try {
     initWorkspace('baseline-clean', ws);
-    const fake = new FakeAdapter(standardFakeHandler(ws));
-    const registry: AdapterRegistry = {
-      claude: fake,
-      opencode: fake,
-      antigravity: new T3BridgeAdapter('antigravity'),
-      fake,
-    };
+    const { fake, registry } = makeFakeRegistry(standardFakeHandler(ws, { flagAudit: true }));
 
     const suite = async () => [
       { caseId: 'signin-001', ok: true },
@@ -359,42 +391,14 @@ test('T3BridgeAdapter pauses on cross-model auditor, then populates Decision Inb
       { caseId: 'cart-002', ok: true },
     ];
 
-    const first = await runPipeline({ workspaceDir: ws, adapters: registry, autoAcceptStrategy: true, suiteExecutor: suite });
-    assert.equal(first.status, 'pending_external');
-    assert.deepEqual(first.pendingExternalJobs, ['auditor']);
-
+    const out = await runPipeline({ workspaceDir: ws, adapters: registry, autoAcceptStrategy: true, suiteExecutor: suite });
+    assert.equal(out.status, 'awaiting_decision');
+    assert.equal(out.stage, 'awaiting_findings_decision');
+    const auditorCall = fake.calls.find((c) => c.role.id === 'auditor');
+    assert.ok(auditorCall, 'auditor must run via OpenCode adapter');
+    assert.equal(auditorCall.provider, 'opencode');
+    assert.equal(auditorCall.timeoutMs, 900_000);
     const ctrl = controlDirFor(ws);
-    const reqFile = path.join(ctrl, 'jobs', 'auditor', 'request.json');
-    assert.equal(fs.existsSync(reqFile), true);
-
-    // Drop in external Gemini 4 Neon response flagging a spec-fidelity gap
-    fs.writeFileSync(
-      path.join(ctrl, 'jobs', 'auditor', 'response.json'),
-      JSON.stringify({
-        status: 'ok',
-        output: {
-          auditor_model: 'gemini-4-neon',
-          verdict: 'flag',
-          checks_performed: { cases_checked: 4, specs_checked: 4, findings_checked: 0 },
-          disagreements: [
-            {
-              id: 'A1',
-              severity: 'high',
-              category: 'spec-fidelity',
-              target_ref: 'cart-001',
-              reason: 'Spec skipped asserting item count',
-              suggested_fix: 'Assert line count equals 1',
-            },
-          ],
-          summary: 'Flagged cart-001 spec.',
-        },
-        usage: { costUsd: 0.12, turns: 2 },
-      }),
-    );
-
-    const second = await runPipeline({ workspaceDir: ws, adapters: registry, autoAcceptStrategy: true, suiteExecutor: suite });
-    assert.equal(second.status, 'awaiting_decision');
-    assert.equal(second.stage, 'awaiting_findings_decision');
     const inbox = loadInbox(ctrl);
     assert.ok(inbox.items.some((i) => i.kind === 'audit-flag' && i.status === 'pending'));
   } finally {

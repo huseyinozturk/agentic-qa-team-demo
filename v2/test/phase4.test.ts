@@ -116,7 +116,15 @@ test('exportBundle produces a bundle that grades cleanly through scripts/score.t
                 status: 'ready',
                 covers_rules: rules.map((r) => r.rule_id),
                 can_fail_rationale: 'Fails if rule broken',
-                steps: [{ kind: 'check', action: 'check screen', expected: 'matches source', sources: [allStmtInputs[0]] }],
+                steps: [
+                  {
+                    kind: 'check',
+                    action: 'check screen',
+                    expected: 'matches source',
+                    sources: [allStmtInputs[0]],
+                    items: [{ id: `${prefix}-001.1.a`, kind: 'expectation', text: 'screen matches source', source: allStmtInputs[0] }],
+                  },
+                ],
               },
               {
                 id: `${prefix}-002`,
@@ -128,7 +136,13 @@ test('exportBundle produces a bundle that grades cleanly through scripts/score.t
                 status: 'ready',
                 covers_rules: rules.map((r) => r.rule_id),
                 can_fail_rationale: 'Fails if API rule broken',
-                steps: apiSources.map((src) => ({ kind: 'check', action: `call ${src}`, expected: '200', sources: [src] })),
+                steps: apiSources.map((src, sIdx) => ({
+                  kind: 'check',
+                  action: `call ${src}`,
+                  expected: '200',
+                  sources: [src],
+                  items: [{ id: `${prefix}-002.${sIdx + 1}.a`, kind: 'expectation', text: `API ${src} returns 200`, source: src }],
+                })),
               },
             ],
             clarifications: [],
@@ -139,7 +153,7 @@ test('exportBundle produces a bundle that grades cleanly through scripts/score.t
       if (req.role.id === 'automation-api' || req.role.id === 'automation-web') {
         const kind = req.role.id === 'automation-api' ? 'api' : 'web';
         const areaCases = JSON.parse(fs.readFileSync(path.join(ws, 'work', 'cases', `${req.area}.json`), 'utf8')) as {
-          cases: Array<{ id: string; type: string; covers_rules: string[] }>;
+          cases: Array<{ id: string; type: string; covers_rules: string[]; steps: Array<{ items: Array<{ id: string }> }> }>;
         };
         const mine = areaCases.cases.filter((c) => (kind === 'api' ? c.type === 'api' : c.type !== 'api'));
         return {
@@ -149,7 +163,14 @@ test('exportBundle produces a bundle that grades cleanly through scripts/score.t
             area: req.area!,
             specs: mine.map((c) => {
               const rel = `e2e/web/${c.id}-test.spec.ts`;
-              fs.writeFileSync(path.join(ws, rel), `// case: ${c.id}\n// tickets: [none]\n// name: t\n// tags: [regression]\ntest('${c.id}', async () => {});\n`);
+              const asserts = c.steps
+                .flatMap((s) => s.items)
+                .map((it) => `  expect(true, '${it.id}').toBe(true);`)
+                .join('\n');
+              fs.writeFileSync(
+                path.join(ws, rel),
+                `// case: ${c.id}\n// tickets: [none]\n// name: t\n// tags: [regression]\ntest('${c.id}', async () => {\n${asserts}\n});\n`,
+              );
               return { case_id: c.id, spec_path: rel, state: 'verified' as const, evidence: 'ok', checked_rules: c.covers_rules };
             }),
           },
@@ -172,7 +193,7 @@ test('exportBundle produces a bundle that grades cleanly through scripts/score.t
       throw new Error(`unexpected role: ${req.role.id}`);
     });
 
-    const registry: AdapterRegistry = { claude: fake, opencode: fake, antigravity: fake, fake };
+    const registry: AdapterRegistry = { opencode: fake, fake };
     const run = await runPipeline({
       workspaceDir: ws,
       adapters: registry,

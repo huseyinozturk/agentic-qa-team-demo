@@ -2,8 +2,8 @@
 //
 // Usage:
 //   node v2/cli.ts init --scenario <name> --workspace <dir>
-//   node v2/cli.ts run --workspace <dir> [--concurrency N] [--auto-accept-strategy] [--allow-fallback] [--bridge-all]
-//   node v2/cli.ts resume --workspace <dir> [--concurrency N] [--auto-accept-strategy] [--allow-fallback] [--bridge-all]
+//   node v2/cli.ts run --workspace <dir> [--concurrency N] [--auto-accept-strategy] [--allow-fallback]
+//   node v2/cli.ts resume --workspace <dir> [--concurrency N] [--auto-accept-strategy] [--allow-fallback]
 //   node v2/cli.ts status --workspace <dir> [--json]
 //   node v2/cli.ts inbox --workspace <dir> [--json]
 //   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]
@@ -38,8 +38,8 @@ function usage(): void {
     [
       'usage: node v2/cli.ts <command> [options]',
       '  init    --scenario <name> --workspace <dir>',
-      '  run     --workspace <dir> [--concurrency N] [--auto-accept-strategy] [--allow-fallback] [--bridge-all]',
-      '  resume  --workspace <dir> [--concurrency N] [--auto-accept-strategy] [--allow-fallback] [--bridge-all]',
+      '  run     --workspace <dir> [--concurrency N] [--auto-accept-strategy] [--allow-fallback]',
+      '  resume  --workspace <dir> [--concurrency N] [--auto-accept-strategy] [--allow-fallback]',
       '  status  --workspace <dir> [--json]',
       '  inbox   --workspace <dir> [--json]',
       '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]',
@@ -80,7 +80,7 @@ export async function main(argv: string[]): Promise<number> {
       return 2;
     }
     const concurrency = Number(f.get('concurrency') ?? '2');
-    const adapters = createDefaultAdapters({ bridgeAll: f.has('bridge-all') });
+    const adapters = createDefaultAdapters();
     const out = await runPipeline({
       workspaceDir: ws,
       adapters,
