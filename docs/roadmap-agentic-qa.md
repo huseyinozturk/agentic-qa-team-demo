@@ -206,7 +206,7 @@ Two rules apply to every tool:
    - Use the judge on scenarios without a key only if κ ≥ 0.6.
    - The judge's model family must differ from the family that produced the work.
 5. **Auditor quality.**
-   - Recall and precision on a set of audit defects planted in a copy of a finished run: a weakened expected value, a moved boundary, a wrong source, a misclassified failure.
+   - Recall and precision on a set of audit defects planted in a copy of a finished run. Only kinds that code cannot catch are planted, because a wrong literal is already stopped by the `expected_value` check (D8): the right value on the wrong element, a filter checked against its own total, a refusal checked by its error but not by unchanged data, a misclassified failure.
    - Test-retest agreement over 3 runs on the same input.
 6. **Statistics.**
    - Run each configuration at least 3 times. Report the mean and the min–max range.
@@ -226,6 +226,30 @@ Two rules apply to every tool:
 - The v2 tests in `npm test`, plus `scripts/ci.sh`.
 - A CI workflow file. It is not pushed without the owner.
 - Versioned schemas (`schema_version`), so the frozen benchmark kit keeps passing validation after the schemas change.
+
+### D8. PRD analysis that code can check
+
+*Owner decision (4 Dec 2026).* The chain from a requirement to an assertion must be complete, readable and checkable by code: PRD statement → parts → rules → test cases → check items → assertions → last result.
+
+Most of the chain exists today:
+
+- code turns every `§x.y` line into a statement id (`v2/orchestrator/workspace.ts:68`);
+- the analyst writes atomic rules with a source (`rules[]`), and the gate fails when a rule has no case;
+- every step and check item cites its source;
+- `mapping.ts` requires an assertion carrying each check item's id.
+
+What changes:
+
+1. **Statement parts.** The analyst splits each statement into parts and maps every part to at least one rule, as the answer key does. Code checks that the parts, joined, rebuild the statement text, and that no part is left without a rule. A part cannot be skipped silently, and no answer key is needed, so this also works in a real company.
+   *Example:* PRD §1.1 says "A user signs in with an e-mail address and a 6-digit one-time code sent to it. A code works only once: after a successful sign-in it is refused like a wrong one. A code works only for the e-mail address it was sent to." If no rule covers the last sentence, the gate names it.
+2. **Rule ids anchored to the statement:** `PRD §1.1-R1` instead of `R1`.
+3. **Expected values as data.** When a check item expects a literal (a number, a text, a status code, a count), it carries it in `expected_value`. The mapping gate checks that the mapped assertion uses that literal. A spec that expects 15 where the case says 10 is then stopped by code, not left to the auditor.
+4. **A readable PRD analysis.** Code renders `work/prd-analysis.md`: for each statement, its text, parts, rules, cases, check items, the assertion's file and line, and the last result. In a real company this is the unit a product owner or QA lead reviews: six rules per statement instead of thirty cases.
+5. **Stable case ids, links instead of names.** A case keeps an id like `auth-003`, and links (`covers_rules`, item `source`) connect it to every statement it covers. A case often covers several sources (PRD §1.1, API §1.1 and the sign-in design), PRDs get renumbered, and test management tools (Jira Xray, TestRail) also link rather than encode. The rendered analysis still shows "PRD §1.1 → auth-003".
+6. **No fixed number of cases per statement.** The count follows the rules: PRD §1.3 needs one or two cases, while PRD §1.2 (a 10-minute validity, new codes at any time, older codes staying valid) needs more than five. The checks are instead: every part has a rule; every rule has a case; every limit is tested just before and just after; every refusal checks that the data did not change.
+7. **Silent sources stay questions.** Where a source does not define the expected result, the analyst writes a clarification and blocks the case instead of inventing an answer. This exists today (`kind: "gap"`).
+
+The frozen benchmark kit keeps `schema_version: 1`; parts, anchored rule ids and `expected_value` are required only for new analyst output (`schema_version: 2`).
 
 ---
 
@@ -330,23 +354,25 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 - **Done when:** on the three scenarios, the packet built through MCP equals the packet built from files today, and no tool returns data after the clock.
 - **Spend:** none.
 
-### Day 6: AST mapping and assertions that can fail
+### Day 6: A checkable chain from PRD to assertion
 
-- **Objective:** make the "AST" claim true, and reject assertions that cannot fail.
+- **Objective:** code checks every link from a PRD statement to an assertion, and rejects assertions that cannot fail.
 - **Changes:**
-  - Add `typescript` as a devDependency, pinned to an exact version.
-  - New `v2/orchestrator/mapping-ast.ts`, built on `ts.createSourceFile`.
-  - New rejections:
+  - Area-cases `schema_version: 2` (D8): `parts[]` per statement, rule ids anchored to the statement, `expected_value` on check items. The analyst prompt explains them with no example taken from any answer key.
+  - `checkAreaCasesGate` (`v2/orchestrator/gates.ts:123`): the parts rebuild each statement's text, every part has a rule, every rule has a case.
+  - Add `typescript` as a devDependency, pinned to an exact version, and a new `v2/orchestrator/mapping-ast.ts` built on `ts.createSourceFile`. New rejections:
+    - an assertion that does not use its check item's `expected_value`;
     - async Playwright matchers that are not awaited (`toBeVisible`, `toHaveText`, `toHaveURL`, `toHaveCount`, …);
     - assertions under `if`, `?:` or `catch`, or after `return`;
     - `test.skip`, `test.fixme` and `test.only`;
     - tautologies such as `expect(x).toBe(x)`;
     - expected values taken from the same response object as the actual value.
   - Keep the regex scanner as a cross-check until both agree on all fixtures and saved v2 specs.
-- **Contract:** each mapping row gets `ast_flags[]`.
-- **Validate:** the repository's own `e2e/web` specs (expect zero flags), plus planted bad specs.
-- **Concept:** static analysis; the test-oracle problem.
-- **Done when:** both scanners agree on 100% of the existing specs, and every planted pattern is rejected.
+  - `v2/prd-analysis.ts` renders `work/prd-analysis.md`, and the export bundle includes it.
+- **Contract:** each mapping row gets `ast_flags[]` and `expected_value_found`.
+- **Validate (fakes):** analyst output with a part left out is rejected; a spec expecting 15 where the case says 10 is rejected; the repository's own `e2e/web` specs give zero flags; `bench.ts prepare` still accepts the frozen kit.
+- **Concept:** requirements traceability; static analysis; the test-oracle problem.
+- **Done when:** every planted fault above is rejected, both scanners agree on 100% of the existing specs, and the rendered analysis shows the whole chain for `baseline-clean`'s sign-in statements.
 - **Spend:** none.
 
 ### Day 7: Bug-kill matrix
@@ -411,7 +437,7 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 - **Changes:**
   - `v2/evals/judge.ts`, a G-Eval-style judge: rubric steps written once, a structured verdict per item, temperature 0, and a judge family different from the producer's.
   - `v2/evals/calibrate.ts`: κ against the `baseline-clean` key on a stratified sample of 60 check items.
-  - `v2/evals/audit-defects/`: 12 defects planted in a copy of a finished development run.
+  - `v2/evals/audit-defects/`: 12 defects planted in a copy of a finished development run, only of the kinds code cannot catch (D5).
   - Auditor test-retest, 3 runs.
   - ADR: DeepEval as an optional Python adapter, or TypeScript-native.
 - **Validate:** `baseline-clean` (it has a key) and the development runs from Day 9.
@@ -730,6 +756,8 @@ The eval report (Day 13) fills in this table. There is no total score.
 | Rule coverage | `answer-key.ts compare` (keyed scenarios) | deterministic | ≥ v1 reference |
 | Ready cases run | run records with a test result / ready cases | deterministic | report |
 | Unfailable assertions | AST flags | deterministic | 0 |
+| Statement parts without a rule | parts check (D8) | deterministic | 0 |
+| Assertions missing their case's expected value | `expected_value` check (D8) | deterministic | 0 |
 | Analyst faithfulness | calibrated judge | judge (κ ≥ 0.6) | report |
 | Auditor recall / precision | planted audit defects | deterministic | report |
 | Repair proposals approved / rejected / stopped by checks; lost kills | repair checks and inbox | deterministic | lost kills = 0 |
@@ -753,8 +781,8 @@ The eval report (Day 13) fills in this table. There is no total score.
 - *Say:* "Each job runs in a kernel-enforced jail, and escape tests prove it. My own threat model found that test code written by the agents ran inside the jail that held the model credential, with the network open. I moved execution to a broker outside the jail and removed shell access from every role."
 - *Why this works:* finding the gap in your own system is the strongest security story you can tell. Never say "fully isolated" without the network part.
 
-**1-to-1 assertion mapping.**
-- *Say:* "Before anything runs, a static check (AST-based after Day 6) proves that every check item has an assertion carrying its id. A kill matrix proves that those assertions fail when the app is wrong."
+**Requirement-to-assertion traceability.**
+- *Say:* "Every PRD statement is split into parts and rules, and code rejects a part left without a rule. Before anything runs, a static check (AST-based after Day 6) proves that every check item has an assertion carrying its id and, where the case states a value, that value. A kill matrix proves those assertions fail when the app is wrong. One generated document shows the chain for every statement."
 - *Do not say* that it "proves test quality". Mapping proves that assertions exist and the kill matrix proves they are sensitive. Neither proves that the case is right; that is what the analyst eval checks.
 
 ### 7.3 Checklist for every claim
@@ -774,6 +802,7 @@ The eval report (Day 13) fills in this table. There is no total score.
 | What stops an injected product description from leaking your key? | `v2/THREAT-MODEL.md`, the broker, the jail contract suite |
 | Does the team change tests until they pass? | D3: app failures go to development as bugs; every test-script fix is a proposal the owner approves; Day 9 results on `change-rename-chat` and `missing-testids` |
 | What does a run cost, and how is it capped? | `budget:` in `roles.yaml`, the run report |
+| How do you know every requirement is tested? | `work/prd-analysis.md`: each statement's parts, rules, cases and assertions; code rejects a part without a rule; on the bench, the answer key measures the rest |
 | How would the team connect to our Jira and Slack? | `v2/CONNECTORS.md`: read-only MCP tools, writes only through an approved inbox |
 | What failed? | the eval report's limits section; ADRs for decisions that were reversed |
 
