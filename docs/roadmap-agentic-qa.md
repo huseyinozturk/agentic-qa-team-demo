@@ -10,7 +10,7 @@
 2. [Gap analysis: the deltas](#2-gap-analysis-the-deltas)
 3. [Ground rules for the 14 days](#3-ground-rules-for-the-14-days)
 4. [Day-by-day plan](#4-day-by-day-plan)
-5. [Contracts: healing patch and MCP tools](#5-contracts)
+5. [Contracts: repair proposals and MCP tools](#5-contracts)
 6. [Scorecard](#6-scorecard)
 7. [Portfolio packaging](#7-portfolio-packaging)
 8. [Owner decisions and risks](#8-owner-decisions-and-risks)
@@ -20,7 +20,7 @@
 
 ## 1. Verdict on the brief
 
-The direction is right: keep the deterministic orchestrator and the narrow roles, then add a closed loop, a tool layer, portability, evals and cost control. But six statements in the brief are not true of the code today, and three of the requested deltas, plus the validation plan, would weaken the system if built as written. Correct the claims first. A case study that a staff engineer can disprove in ten minutes does more harm than good.
+The direction is right: keep the deterministic orchestrator and the narrow roles, then add owner-approved repairs, a tool layer, portability, evals and cost control. But six statements in the brief are not true of the code today, and three of the requested deltas, plus the validation plan, would weaken the system if built as written. Correct the claims first. A case study that a staff engineer can disprove in ten minutes does more harm than good.
 
 ### 1.1 Claims to correct before they reach a case study
 
@@ -42,11 +42,12 @@ The direction is right: keep the deterministic orchestrator and the narrow roles
 
 A healer that follows the renamed button turns a product change into a silent pass. A healer that adds waits can hide a real timing bug.
 
-Build **heal-with-proof** instead (§2 D3):
+**Owner decision (4 Dec 2026): no self-healing.** The team heals nothing by itself.
 
-- Triage stays read-only and only *requests* a heal.
-- `automation-web` writes the patch.
-- Code accepts the patch only if no assertion changed, every check item still maps, the change is traced to an announced product change or to a test defect, and a spec that caught a seeded bug before still catches it.
+- **An app failure** is a bug. The team reports it, development fixes it, and the team runs the same case again. If it passes, the bug is fixed. That is the only "healing", and development does it.
+- **A failure caused by the test script or the environment** is the team's to fix. The team *proposes* the fix, and nothing changes before the owner approves it.
+
+What is left of the brief's item is **repair proposals** (§2 D3). Triage stays read-only, `automation-web` writes a proposed fix, code checks it before the owner sees it, and the owner approves or rejects every one.
 
 **MCP for `watcher` and `analyst`.** Both already get files that the orchestrator prepared. Giving them live tracker or chat access through MCP opens a new injection path and gains nothing. MCP is worth adding where it *removes* privilege:
 
@@ -142,25 +143,31 @@ A backend is accepted only when the whole suite passes on it.
 - **Container (CI):** two networks. `stack-net` is created with `--internal` and holds the stack and the broker's spec runner, with no route out. `agent-net` holds only the agent and the egress proxy.
 - **CI scope:** CI runs fake adapters, the deterministic gates and the jail contract suite. Real model runs stay local and need the owner's approval, because subscription logins do not belong on CI runners.
 
-### D3. Heal-with-proof: the closed loop
+### D3. Repair proposals, approved by the owner
+
+The owner's rule: the team never fixes anything automatically. An app failure goes to development as a bug, and after their fix the same case runs again. Only test-script and environment problems are the team's to fix, and every fix waits for the owner's approval.
+
+*Example.* The spec waits for `getByTestId('checkout-btn')`, but the design and the app have always said `checkout-button`, and no ticket changed it. That is a script error. The team proposes "use `checkout-button`", the owner approves, the spec changes, and the case runs again. If the app had renamed the button without any ticket or chat message announcing it, it would not be a script error. It would be a finding for development.
 
 **Flow:**
 
 1. The tests run.
-2. Triage (read-only) classifies each failure. It may attach a `heal` request to a finding whose class is `selector` or `test` and whose confidence is `settled`.
-3. The orchestrator builds a healing packet: the full aria snapshot of the page at the failure, the failing locator, the case's check items, and related watch entries marked as untrusted.
-4. `automation-web` in heal mode writes the edits and `work/healing-patch.json`.
-5. The deterministic healing gate checks the patch.
-6. The broker reruns the spec, and the kill-guard runs.
-7. The patch is accepted, sent to the owner for review, or rejected.
+2. Triage (read-only) classifies each failure:
+   - `app`: a bug draft for development. After their fix, the orchestrator reruns the failing cases (confirmation test).
+   - `env`: an environment note with a proposed action, for example "restart the sellers service" or "reset the test data". Nothing runs before the owner approves it.
+   - `selector` or `test` (the test script is wrong): a repair request on the finding, only when the confidence is `settled`.
+3. For each repair request, the orchestrator builds a packet: the full aria snapshot of the page at the failure, the failing locator, the case's check items, and related watch entries marked as untrusted.
+4. `automation-web` in repair mode writes the proposed edits into `work/repair-proposals.json`. It does not touch the spec file.
+5. Code checks the proposal (below), applies it to a copy of the spec, reruns the copy through the broker, and runs the kill-guard.
+6. The proposal and its check results go to the owner's inbox. Only an approved proposal changes the spec. A proposal that fails a check also goes to the inbox, marked as stopped and with the reason, so the owner sees what the team tried.
 
-**Gate invariants (code, no model):**
+**Checks before the owner sees a proposal (code, no model):**
 
 1. **Assertions are untouched.** The list of `expect(...)` calls, compared as normalized source text through the AST, is the same before and after. No item id is added or removed.
-2. **Allowed changes are limited.** The kind is one of `locator`, `wait`, `navigation` or `test-data`. Locators only move toward test ids or roles (`getByTestId` > `getByRole` > `getByLabel` > `getByText`), never to CSS or XPath. A heal must not drop a test id that the design names: that is a testability request, so it goes to `testability-judge`.
-3. **Provenance is required.** If the healed element's test id or accessible name changed in the app, the patch must cite a watch entry (a ticket or chat message) that announced the change. Otherwise it is not a heal but a finding, and it becomes a triage draft (bug or clarification). Every heal for a product change goes to the owner's inbox. A heal for a test defect can be accepted automatically.
-4. **It must work and still catch bugs.** The rerun passes on the current scenario. If the kill matrix (D5) shows that the original spec caught a seeded bug, the healed spec must still catch it with that flag on.
-5. **One heal per case per run.** A second failure of the same case is a finding.
+2. **Allowed changes are limited.** The kind is one of `locator`, `wait`, `navigation` or `test-data`. Locators only move toward test ids or roles (`getByTestId` > `getByRole` > `getByLabel` > `getByText`), never to CSS or XPath. A proposal must not drop a test id that the design names: that is a testability request, so it goes to `testability-judge`.
+3. **An app change is not a script error.** If the element's test id or accessible name changed in the app, the proposal must cite a watch entry (a ticket or chat message) that announced the change. Without one, it is a finding, and it becomes a triage draft (bug or clarification).
+4. **It must work and still catch bugs.** The copy passes on the current scenario. If the kill matrix (D5) shows that the original spec caught a seeded bug, the copy must still catch it with that flag on.
+5. **One proposal per case per run.** A second failure of the same case is a finding.
 
 Playwright already writes `error-context.md` with a page snapshot, but the evidence packet keeps only its first 4,000 characters (`v2/orchestrator/runner.ts:128`). Store the full aria snapshot as its own evidence file and pass that.
 
@@ -205,7 +212,7 @@ Two rules apply to every tool:
 ### D6. FinOps
 
 - **Caps.** Add a `budget:` block to `roles.yaml`: a USD cap per run, a token cap per role and a turn cap per job. When a cap is reached, the engine pauses with `paused_budget` and resumes the same way it does after `paused_rate_limit`.
-- **Run report.** Per job: input, output and cache-read tokens, turns, duration and retries. Per run: **cost per verified case**, **cost per confirmed bug** and **cost per accepted heal**.
+- **Run report.** Per job: input, output and cache-read tokens, turns, duration and retries. Per run: **cost per verified case**, **cost per confirmed bug** and **cost per approved repair**.
 - **Auditor credential.** Check which credential the auditor uses. If it is paid, cap it per run.
 
 ### D7. Production basics
@@ -348,33 +355,34 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 - **Done when:** the positive control kills every web bug the registry says it should.
 - **Spend:** none (run time only).
 
-### Day 8: Healing contracts and gate
+### Day 8: Repair proposals: contracts and checks
 
-- **Objective:** the healing loop works end to end with fake adapters.
+- **Objective:** the repair-proposal path works end to end with fake adapters and ends in the owner's inbox.
 - **Changes:**
-  - `TriageFinding.heal` in `v2/schemas.ts`, plus the `HealingPatch` schema and its validator.
-  - `v2/orchestrator/healing.ts`: the packet builder (with the full aria snapshot), the D3 gate, and the kill-guard using the matrix.
-  - A new engine stage, `healing`, between `triage` and `audit`.
-  - Inbox items for product-change heals.
+  - `TriageFinding.repair` in `v2/schemas.ts`, plus the `RepairProposal` schema and its validator.
+  - `v2/orchestrator/repair.ts`: the packet builder (with the full aria snapshot), the D3 checks, the trial run on a copy of the spec, and the kill-guard using the matrix.
+  - A new engine stage, `repair`, between `triage` and `audit`. It ends in the inbox, and `v2/cli.ts decide` applies an approved proposal.
+  - Confirmation test: `v2/cli.ts retest --cases <ids>` reruns the failing cases of a bug draft after development's fix.
 - **Contract:** §5.1.
 - **Validate (with fakes):**
-  - a valid locator heal is accepted;
-  - a heal that changes an expected value is rejected;
-  - a heal for a renamed test id without watch provenance becomes a finding;
-  - a heal on a `missing-testids` case is rejected.
-- **Concept:** closed-loop control with invariants; how healers hide bugs.
-- **Done when:** tests show all four fake cases behaving as described.
+  - a valid locator repair passes the checks and waits in the inbox;
+  - a proposal that changes an expected value is stopped by the checks;
+  - a renamed test id without a watch entry becomes a finding, not a proposal;
+  - a `missing-testids` case gets a bug draft, never a proposal;
+  - no spec changes before `decide --status approved`.
+- **Concept:** human-in-the-loop design; keeping who proposes, who checks and who decides apart.
+- **Done when:** tests show all five behaving as described.
 - **Spend:** none.
 
-### Day 9: Healing with real models
+### Day 9: Repair proposals with real models
 
-- **Objective:** see heal-with-proof work with real models.
-- **Changes:** a heal-mode prompt for `automation-web`, with no example taken from any scenario, and a size cap on the packet.
+- **Objective:** see the repair-proposal path work with real models.
+- **Changes:** a repair-mode prompt for `automation-web`, with no example taken from any scenario, and a size cap on the packet.
 - **Validate:**
-  - `change-rename-chat`: expect a heal whose provenance cites the chat message, sent to the owner's inbox rather than accepted automatically.
-  - `missing-testids`: expect no heal and a bug draft.
-  - A copy of a finished `baseline-clean` run with one locator broken on purpose: expect an accepted heal, and the kill-guard holds.
-- **Concept:** Playwright aria snapshots and role-based locators; repair vs. regression.
+  - `change-rename-chat`: expect a proposal that cites the chat message and waits for approval.
+  - `missing-testids`: expect no proposal and a bug draft.
+  - A copy of a finished `baseline-clean` run with one locator broken on purpose: expect a proposal that passes every check and waits for approval. After approval, the case passes and still catches its seeded bug.
+- **Concept:** Playwright aria snapshots and role-based locators; a script error vs. a product change.
 - **Done when:** all three outcomes are as expected, or each miss is written up as a finding.
 - **Spend:** real, within the approved budget.
 
@@ -388,7 +396,7 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
   - `LESSONS-LEARNED.md` §5, updated with the measured per-shard token peak from the audit stage of Day 9's runs.
 - **Validate:** a fake adapter that goes over the cap pauses the run, and the run resumes.
 - **Concept:** token economics: caching, context growth, choosing model tiers.
-- **Done when:** the report shows cost per verified case, per bug and per heal, and §5 cites a run.
+- **Done when:** the report shows cost per verified case, per bug and per approved repair, and §5 cites a run.
 - **Spend:** none.
 
 ### Day 11: Judges and calibration
@@ -443,11 +451,11 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 
 ## 5. Contracts
 
-### 5.1 `work/triage.json` → `work/healing-patch.json`
+### 5.1 `work/triage.json` → `work/repair-proposals.json`
 
 Both schemas use JSON Schema draft 2020-12.
 
-**(a) Triage extension.** `TriageFinding` gets an optional `heal` object. The finding schema allows it only when the class is `selector` or `test` and the confidence is `settled`.
+**(a) Triage extension.** `TriageFinding` gets an optional `repair` object (a repair request). The finding schema allows it only when the class is `selector` or `test` and the confidence is `settled`.
 
 ```json
 {
@@ -461,7 +469,7 @@ Both schemas use JSON Schema draft 2020-12.
     "evidence_refs": { "type": "array", "minItems": 1, "items": { "type": "string" } },
     "env_check": { "type": "string", "minLength": 1 },
     "reason": { "type": "string", "minLength": 1 },
-    "heal": {
+    "repair": {
       "type": "object",
       "required": ["reason_code", "failing_locator", "item_ids", "evidence"],
       "additionalProperties": false,
@@ -490,7 +498,7 @@ Both schemas use JSON Schema draft 2020-12.
   "allOf": [
     { "if": { "properties": { "confidence": { "const": "uncertain" } } },
       "then": { "properties": { "class": { "const": "unknown" } } } },
-    { "if": { "required": ["heal"] },
+    { "if": { "required": ["repair"] },
       "then": { "properties": { "class": { "enum": ["selector", "test"] }, "confidence": { "const": "settled" } } } }
   ]
 }
@@ -498,11 +506,11 @@ Both schemas use JSON Schema draft 2020-12.
 
 The first `allOf` rule is the existing invariant from `validateTriageOutput` (`v2/schemas.ts:535`). The second is new.
 
-**(b) Healing patch.** The model writes every field except `verification`, `decision` and `rejection_reasons`. The orchestrator adds those, and the gate rejects any model output that already contains them.
+**(b) Repair proposals** (the brief called this file `healing-patch.json`). The model writes every field except `verification`, `decision` and `rejection_reasons`. The orchestrator adds those, and the checks stop any model output that already contains them.
 
 ```json
 {
-  "$id": "qa-bench/healing-patch.v1",
+  "$id": "qa-bench/repair-proposals.v1",
   "type": "object",
   "required": ["schema_version", "run_id", "area", "patches"],
   "additionalProperties": false,
@@ -520,10 +528,10 @@ The first `allOf` rule is the existing invariant from `validateTriageOutput` (`v
                    "edits", "item_ids_before", "item_ids_after", "rationale"],
       "additionalProperties": false,
       "properties": {
-        "patch_id": { "type": "string", "pattern": "^heal-[a-z0-9-]+$" },
+        "patch_id": { "type": "string", "pattern": "^fix-[a-z0-9-]+$" },
         "case_id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*-\\d{3}$" },
         "spec_file": { "type": "string", "pattern": "^e2e/web/[a-z0-9-]+\\.spec\\.ts$" },
-        "triage_ref": { "type": "string", "description": "case_id of the triage finding whose heal request this answers" },
+        "triage_ref": { "type": "string", "description": "case_id of the triage finding whose repair request this answers" },
         "kind": { "enum": ["locator", "wait", "navigation", "test-data"] },
         "provenance": {
           "type": "object",
@@ -556,7 +564,7 @@ The first `allOf` rule is the existing invariant from `validateTriageOutput` (`v
         "item_ids_after": { "type": "array", "items": { "$ref": "#/$defs/itemId" } },
         "rationale": { "type": "string", "maxLength": 600 },
         "verification": { "$ref": "#/$defs/verification" },
-        "decision": { "enum": ["auto-accepted", "owner-review", "rejected"] },
+        "decision": { "enum": ["waiting-for-owner", "approved", "rejected-by-owner", "stopped-by-checks"] },
         "rejection_reasons": { "type": "array", "items": { "type": "string" } }
       }
     },
@@ -590,20 +598,20 @@ The first `allOf` rule is the existing invariant from `validateTriageOutput` (`v
 }
 ```
 
-**(c) Gate sketch** for `v2/orchestrator/healing.ts`. It is deterministic and runs before the rerun.
+**(c) Check sketch** for `v2/orchestrator/repair.ts`. It is deterministic and runs before the trial run. Its errors make the decision `stopped-by-checks`; otherwise the proposal waits for the owner.
 
 ```ts
-export function checkHealingPatch(p: HealingPatch, before: string, after: string, ctx: HealCtx): string[] {
+export function checkRepairProposal(p: RepairProposal, before: string, after: string, ctx: RepairCtx): string[] {
   const errs: string[] = [];
   if ('verification' in p || 'decision' in p) errs.push(`${p.patch_id}: verification and decision are written by the orchestrator`);
   const finding = ctx.triage.findings.find((f) => f.case_id === p.triage_ref);
-  if (!finding?.heal) errs.push(`${p.patch_id}: no heal request in triage for ${p.triage_ref}`);
+  if (!finding?.repair) errs.push(`${p.patch_id}: no repair request in triage for ${p.triage_ref}`);
   if (!sameMultiset(expectCalls(before), expectCalls(after))) errs.push(`${p.patch_id}: an assertion changed`); // AST, Day 6
   if (!sameSet(itemIds(before), itemIds(after))) errs.push(`${p.patch_id}: check item ids changed`);
   if (droppedTestIdLocator(before, after)) errs.push(`${p.patch_id}: drops a test id; route to testability-judge`);
   if (appRenamed(p, ctx.ariaSnapshot, ctx.designTestIds) && p.provenance.type !== 'product-change')
-    errs.push(`${p.patch_id}: the app changed without an announcement; draft a finding, do not heal`);
-  if (ctx.healedThisRun.has(p.case_id)) errs.push(`${p.patch_id}: one heal per case per run`);
+    errs.push(`${p.patch_id}: the app changed without an announcement; draft a finding, not a repair`);
+  if (ctx.proposedThisRun.has(p.case_id)) errs.push(`${p.patch_id}: one proposal per case per run`);
   return errs;
 }
 ```
@@ -718,7 +726,7 @@ The eval report (Day 13) fills in this table. There is no total score.
 | Unfailable assertions | AST flags | deterministic | 0 |
 | Analyst faithfulness | calibrated judge | judge (κ ≥ 0.6) | report |
 | Auditor recall / precision | planted audit defects | deterministic | report |
-| Heals accepted / rejected / lost kills | healing gate | deterministic | lost kills = 0 |
+| Repair proposals approved / rejected / stopped by checks; lost kills | repair checks and inbox | deterministic | lost kills = 0 |
 | Cost per verified case, per bug | run report | deterministic | report; bar set after Day 10 |
 
 ---
@@ -758,7 +766,7 @@ The eval report (Day 13) fills in this table. There is no total score.
 | How do you know the generated tests test anything? | AST flags (Day 6), kill matrix (Day 7) |
 | How do you evaluate a non-deterministic system? | `v2/EVAL-PROTOCOL.md`: held-out split, n ≥ 3, κ for judges |
 | What stops an injected product description from leaking your key? | `v2/THREAT-MODEL.md`, the broker, the jail contract suite |
-| Doesn't self-healing hide bugs? | D3 invariants, Day 9 results on `change-rename-chat` and `missing-testids` |
+| Does the team change tests until they pass? | D3: app failures go to development as bugs; every test-script fix is a proposal the owner approves; Day 9 results on `change-rename-chat` and `missing-testids` |
 | What does a run cost, and how is it capped? | `budget:` in `roles.yaml`, the run report |
 | What failed? | the eval report's limits section; ADRs for decisions that were reversed |
 
@@ -782,7 +790,7 @@ The metrics a VP reads first: cost per verified case, bugs found and false bug r
 | Quota runs out during held-out runs | Checkpoint/resume; if a configuration ends with n < 3, report n honestly |
 | OpenCode ignores `HTTPS_PROXY` | Allow port 443 only and accept the residual risk on paper, since no code execution is left in the jail |
 | A schema change breaks the frozen benchmark kit | `schema_version`; the reader accepts version 1 for frozen-input jobs |
-| Healing hides a real bug | The D3 invariants; product-change heals always go to the owner's inbox |
+| A test-script repair hides a real bug | The D3 checks run before the owner sees a proposal, and nothing changes without the owner's approval |
 | Tuning leaks into held-out results | The §3 split; held-out results trigger no change in the same series |
 | Fourteen days slip | Days 1–8 are independent of model quota. If time runs short, cut Day 13's third scenario first, never the escape suite |
 
