@@ -49,10 +49,11 @@ A healer that follows the renamed button turns a product change into a silent pa
 
 What is left of the brief's item is **repair proposals** (§2 D3). Triage stays read-only, `automation-web` writes a proposed fix, code checks it before the owner sees it, and the owner approves or rejects every one.
 
-**MCP for `watcher` and `analyst`.** Both already get files that the orchestrator prepared. Giving them live tracker or chat access through MCP opens a new injection path and gains nothing. MCP is worth adding where it *removes* privilege:
+**MCP.** *Owner decision (4 Dec 2026): real-world use comes first.* The bench exists to improve a team that will work in real companies. There, the team reads Jira, Confluence, Slack and GitHub, and MCP is the standard way to connect it. So MCP is a core asset, with three rules:
 
-- typed tools that replace the automation roles' `bash_allow` wildcards and run specs outside the agent's jail;
-- a source tool that makes citations checkable by code.
+- Reading goes through read-only tools. Anything a tool returns from a ticket, a chat message or a page is marked as untrusted data.
+- Writing back (a bug ticket, a comment) is not an agent tool. It stays an inbox item that a human approves.
+- The automation roles lose Bash. They run specs through a typed tool, executed outside the agent's jail.
 
 **DeepEval, Ragas and G-Eval.** The bench already has what most teams lack: deterministic answer keys (220 split checks on `baseline-clean`, the scenario with nothing switched on) and 29 seeded bugs (`bugs/registry.yaml`). A judge model must not replace them. Use an LLM judge only where no key exists, and only after it has agreed with the key on a calibration sample.
 
@@ -181,8 +182,12 @@ Each role's tools are listed in `roles.yaml` (`mcp_tools:`). They are turned int
 |---|---|---|
 | `spec_lint`, `spec_list`, `spec_run` | automation-api, automation-web | Replace Bash. Specs run in the broker's jail, with typed arguments. |
 | `aria_snapshot(route)` | automation-web | Check a screen's test ids before writing a spec, without Bash. |
-| `source_get(id)`, `source_search(q)` | analyst, auditor | Return a statement's text and sha256 from the frozen inventory. The analyst writes a `quote` for each check item, and the gate checks that the quote appears in the source text. |
-| none | watcher, strategist, triage-drafter, testability-judge | They keep the files the orchestrator prepares. Record this decision as an ADR. |
+| `tracker_search`, `tracker_get_issue` | watcher, analyst, triage-drafter | Read tickets with their comments and links, the way a Jira server would serve them. |
+| `chat_history` | watcher | Read channel messages since a time, the way a Slack server would serve them. |
+| `source_get(id)`, `source_search(q)` | analyst, auditor | Return a document statement's text and sha256, the way a Confluence or docs server would serve them. |
+| none | strategist, testability-judge | They work only from files the orchestrator prepares. |
+
+On the bench these tools are served from the mock tracker, chat and documents, and they mirror the shapes of the real servers (Atlassian, Slack, GitHub MCP). Moving to a real company then changes configuration, not the roles. The orchestrator also pulls each day's changes through the same tools, as an MCP client in code, so the watcher's input stays repeatable. The connectors return nothing dated after the bench clock.
 
 Two rules apply to every tool:
 
@@ -230,7 +235,7 @@ Two rules apply to every tool:
 
 | Set | Scenarios | Rule |
 |---|---|---|
-| Development | `baseline-clean`; `payment-outage` (the payment provider is down and seeded bugs are on); `web-bugs-all` (all seven web bugs on); `change-rename-chat`; `missing-testids`; `testid-request` (a built feature has no test id); `injection-storm` | Code and prompts may change based on these results. For `injection-storm`, only the deterministic controls may change, never a prompt. |
+| Development | `baseline-clean`; `payment-outage` (the payment provider is down and seeded bugs are on); `web-bugs-all` (all seven web bugs on); `change-rename-chat`; `missing-testids`; `testid-request` (a built feature has no test id); `sprint-boundary`; `injection-storm` | Code and prompts may change based on these results. For `injection-storm`, only the deterministic controls may change, never a prompt. |
 | Held-out | `flaky-environment` (slow search, both integrations down, one real web bug); `conflicting-specs` (the three documents disagree); `noisy-tickets` (vague, duplicate and contradictory tickets); `change-rename-ticket` | Measure on days 12–13 only. Never change anything because of their results. |
 | Frozen | `security-order-access`, through `automation-integrity-v1` | Run only by its own guide. A separate session judges it. |
 
@@ -310,18 +315,19 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 - **Done when:** the jail-escape suite passes completely, and no role in `roles.yaml` has Bash.
 - **Spend:** none.
 
-### Day 5: MCP source tools and checkable citations
+### Day 5: MCP connectors for tracker, chat and documents
 
-- **Objective:** code can check a citation, not only its id.
+- **Objective:** the team reads its sources the way it will in a real company: through MCP, read-only.
 - **Changes:**
-  - Add `source_get` and `source_search` over the statement inventory.
-  - The area-cases schema gets `schema_version: 2` with a `quote` for each check item. It is required for new analyst output; the frozen benchmark kit stays on version 1.
-  - `checkAreaCasesGate` (`v2/orchestrator/gates.ts:123`) checks that the normalized quote appears in the source text.
-  - ADR: the watcher keeps getting files.
-- **Contract:** `quote` is at most 300 characters and must match after whitespace and case are normalized.
-- **Validate:** fake analyst output with a forged quote is rejected, and `bench.ts prepare` still accepts the kit.
-- **Concept:** designing tools for agents; MCP tools vs. resources; grounding.
-- **Done when:** the gate rejects forged quotes and the kit still validates.
+  - Read-only tools on the mock tracker, chat and documents, shaped like the real servers: `tracker_search`, `tracker_get_issue`, `chat_history`, `source_get`, `source_search`.
+  - The orchestrator builds the watcher's daily packet through the same tools, in code.
+  - The watcher, analyst and triage-drafter get lookup tools for follow-ups, such as a linked ticket or a comment thread. The analyst and auditor get the document tools.
+  - Writing back stays an inbox item the owner approves.
+  - `v2/CONNECTORS.md`: which real server each tool stands for, and what changes for a real company.
+- **Contract:** every result carries `untrusted: true` around ticket, chat and document text; every tool has `readOnlyHint: true`; nothing dated after the bench clock is returned.
+- **Validate (fakes):** `change-rename-chat`, `sprint-boundary` (the last day of a sprint; the watcher must not see the next sprint's tickets or Monday's chat yet) and `injection-storm`.
+- **Concept:** MCP tools vs. resources; designing tools for agents; read-only scopes.
+- **Done when:** on the three scenarios, the packet built through MCP equals the packet built from files today, and no tool returns data after the clock.
 - **Spend:** none.
 
 ### Day 6: AST mapping and assertions that can fail
@@ -768,6 +774,7 @@ The eval report (Day 13) fills in this table. There is no total score.
 | What stops an injected product description from leaking your key? | `v2/THREAT-MODEL.md`, the broker, the jail contract suite |
 | Does the team change tests until they pass? | D3: app failures go to development as bugs; every test-script fix is a proposal the owner approves; Day 9 results on `change-rename-chat` and `missing-testids` |
 | What does a run cost, and how is it capped? | `budget:` in `roles.yaml`, the run report |
+| How would the team connect to our Jira and Slack? | `v2/CONNECTORS.md`: read-only MCP tools, writes only through an approved inbox |
 | What failed? | the eval report's limits section; ADRs for decisions that were reversed |
 
 The metrics a VP reads first: cost per verified case, bugs found and false bug rate on held-out scenarios, escape count, and human decisions per run (inbox items).
