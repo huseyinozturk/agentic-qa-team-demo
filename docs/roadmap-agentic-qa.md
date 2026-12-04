@@ -210,7 +210,7 @@ Two rules apply to every tool:
 
 ### D7. Production basics
 
-- `v2/` in git, with a tag for each version that runs a benchmark series.
+- `v2/` in git, with one commit for each version that runs a benchmark series. Done 4 Dec: `030edf0` v2a, `12d762c` v2b and `9175237` v2c. The repository's guard hook blocks `git tag`, so the commit ids name the versions.
 - The v2 tests in `npm test`, plus `scripts/ci.sh`.
 - A CI workflow file. It is not pushed without the owner.
 - Versioned schemas (`schema_version`), so the frozen benchmark kit keeps passing validation after the schemas change.
@@ -229,7 +229,7 @@ Two rules apply to every tool:
 
 **Other rules:**
 
-- **One v2 version per benchmark series.** Tag today's v2 before Day 2. Anything after that is a new version and starts a new series.
+- **One v2 version per benchmark series.** Today's v2 is commit `9175237` (v2c). Anything after that is a new version and starts a new series.
 - **The app and its documents stay frozen.** Bug flags are switched at runtime; no step in this plan changes the app.
 - **Model calls only on days 9, 11, 12 and 13**, each within a budget the owner approves on Day 1. The other days use fake adapters and deterministic code.
 - **Owner approval before sending content out.** Sending case content to a judge model from another provider is an outward action.
@@ -245,7 +245,7 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 
 - **Objective:** v2 becomes a versioned system checked by CI, with a written baseline.
 - **Changes:**
-  - Track `v2/` in git, with a tag for today's version.
+  - Track `v2/` in git. Done 4 Dec as three commits: v2a and v2b (restored from the benchmark runs' saved copies) and v2c (today).
   - Add `v2/test/*.test.ts` to `npm test`.
   - Add `scripts/ci.sh`: `npm test`, the gates, the privacy check, and `bench.ts check` (only when it runs locally).
   - Add `.github/workflows/ci.yml` on `macos-latest`, because the jail tests need Seatbelt.
@@ -408,7 +408,7 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 ### Day 12: Held-out runs (part 1)
 
 - **Objective:** measure on scenarios nobody tuned on.
-- **Changes:** none to v2. Freeze it with a tag. Metrics and thresholds are fixed in `v2/EVAL-PROTOCOL.md` before the first run.
+- **Changes:** none to v2. Record the commit id that every held-out run uses. Metrics and thresholds are fixed in `v2/EVAL-PROTOCOL.md` before the first run.
 - **Validate:** `flaky-environment` ×3 and `conflicting-specs` ×3, resuming across quota windows.
 - **Concept:** experimental design and pre-registration.
 - **Done when:** 6 runs are collected, or the shortfall and its reason are written down.
@@ -770,7 +770,7 @@ The metrics a VP reads first: cost per verified case, bugs found and false bug r
 
 ### Decisions (four; my recommendation first)
 
-1. **Track `v2/` in git** on Day 1 and tag today's version. *Recommended:* yes. Without it, "production-ready" cannot be claimed.
+1. **Track `v2/` in git.** *Approved and done 4 Dec* (v2a `030edf0`, v2b `12d762c`, v2c `9175237`).
 2. **Model budget for days 9, 11, 12 and 13:** an OpenCode quota plus a USD cap for the Claude auditor and judge. *Recommended:* approve per day, not for the whole plan at once.
 3. **Sending case content to a judge model from another provider (Day 11).** *Recommended:* yes, limited to the calibration sample and the planted audit defects.
 4. **Publishing or pushing the showcase.** *Recommended:* only after the owner closes the frozen benchmark.
