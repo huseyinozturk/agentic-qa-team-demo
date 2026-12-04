@@ -1,5 +1,7 @@
 # Roadmap: ideas to add to the agentic QA team
 
+> **Superseded (4 Dec 2026) by [`roadmap-agentic-qa.md`](roadmap-agentic-qa.md).** Items 1 and 3 now exist in another form in v2 (`runVerifyGate`, the cross-model `auditor`), and item 2 in part as the `security-order-access` scenario. The text below is kept as written.
+>
 > **Status: ideas, nothing is built yet.** Each item was found in a bookmarked X post (24 Nov 2026) and judged against how this repo works today. Order is a suggestion, not a commitment.
 
 ## How to read this
