@@ -1,0 +1,110 @@
+// Decision Inbox (`<controlDir>/decisions.json`).
+// Uniform approval envelope: today a human owner decides every pending item;
+// later a policy or autonomous decision agent can plug into the exact same API.
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  validateDecisionInbox,
+  type DecisionInbox,
+  type DecisionItem,
+  type DecisionKind,
+  type DecisionStatus,
+  type StrategyOutput,
+} from './schemas.ts';
+
+const inboxPath = (controlDir: string) => path.join(controlDir, 'decisions.json');
+
+export function loadInbox(controlDir: string): DecisionInbox {
+  const p = inboxPath(controlDir);
+  if (!fs.existsSync(p)) {
+    const empty: DecisionInbox = { version: 2, items: [] };
+    saveInbox(controlDir, empty);
+    return empty;
+  }
+  return JSON.parse(fs.readFileSync(p, 'utf8')) as DecisionInbox;
+}
+
+export function saveInbox(controlDir: string, inbox: DecisionInbox): void {
+  const check = validateDecisionInbox(inbox);
+  if (!check.ok) throw new Error(`invalid decision inbox: ${check.errors.join('; ')}`);
+  fs.mkdirSync(controlDir, { recursive: true });
+  const tmp = `${inboxPath(controlDir)}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(inbox, null, 2) + '\n');
+  fs.renameSync(tmp, inboxPath(controlDir));
+}
+
+export function upsertDecision(
+  controlDir: string,
+  item: { id: string; stage: 'strategy' | 'findings'; kind: DecisionKind; title: string; payload: unknown },
+): DecisionItem {
+  const inbox = loadInbox(controlDir);
+  const existing = inbox.items.find((x) => x.id === item.id);
+  if (existing) {
+    existing.title = item.title;
+    existing.payload = item.payload;
+    saveInbox(controlDir, inbox);
+    return existing;
+  }
+  const created: DecisionItem = {
+    id: item.id,
+    stage: item.stage,
+    kind: item.kind,
+    title: item.title,
+    status: 'pending',
+    decided_by: null,
+    decided_at: null,
+    rationale: null,
+    payload: item.payload,
+  };
+  inbox.items.push(created);
+  saveInbox(controlDir, inbox);
+  return created;
+}
+
+export function decideItem(
+  controlDir: string,
+  id: string,
+  status: Exclude<DecisionStatus, 'pending'>,
+  decidedBy: string,
+  rationale?: string,
+  editedPayload?: unknown,
+): DecisionItem {
+  const inbox = loadInbox(controlDir);
+  const target = inbox.items.find((x) => x.id === id);
+  if (!target) throw new Error(`decision item not found: ${id}`);
+  target.status = status;
+  target.decided_by = decidedBy;
+  target.decided_at = new Date().toISOString();
+  target.rationale = rationale ?? null;
+  if (status === 'edited' && editedPayload !== undefined) {
+    target.payload = editedPayload;
+  }
+  saveInbox(controlDir, inbox);
+  return target;
+}
+
+export function getApprovedStrategy(controlDir: string): StrategyOutput | null {
+  const inbox = loadInbox(controlDir);
+  const strat = inbox.items.find((x) => x.stage === 'strategy' && x.kind === 'strategy');
+  if (!strat) return null;
+  if (strat.status === 'approved' || strat.status === 'edited') {
+    return strat.payload as StrategyOutput;
+  }
+  return null;
+}
+
+export function renderInboxMarkdown(inbox: DecisionInbox): string {
+  const lines = ['# Decision Inbox', ''];
+  if (inbox.items.length === 0) {
+    lines.push('_No items in inbox._');
+    return lines.join('\n') + '\n';
+  }
+  lines.push('| ID | Stage | Kind | Status | Decided By | Title |');
+  lines.push('| --- | --- | --- | --- | --- | --- |');
+  for (const it of inbox.items) {
+    lines.push(
+      `| ${it.id} | ${it.stage} | ${it.kind} | ${it.status} | ${it.decided_by ?? '-'} | ${it.title.replaceAll('|', '\\|')} |`,
+    );
+  }
+  return lines.join('\n') + '\n';
+}

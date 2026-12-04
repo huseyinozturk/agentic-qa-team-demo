@@ -1,0 +1,224 @@
+// Subscription-only OpenCode CLI adapter (`opencode --standalone run --format json`).
+// Defense-in-depth workspace isolation:
+// 1. Native OpenCode permissions (`OPENCODE_CONFIG_CONTENT`) generated directly
+//    from v2/roles.yaml (`tools`, `bash_allow`, `writes`, `external_directory: deny`).
+// 2. macOS kernel-level Seatbelt sandbox (`sandbox-exec`) denying all reads and
+//    writes outside the workspace, OpenCode's runtime dirs, and (for automation
+//    roles only) node_modules + Playwright browser cache.
+// 3. Subscription-only env with all `*_API_KEY` variables stripped unconditionally.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { buildOpenCodePermissions } from '../roles.ts';
+import { redact } from '../../scripts/redact.ts';
+import { buildOpenCodeSandboxProfile, isSandboxExecAvailable, SANDBOX_EXEC_BIN } from './sandbox.ts';
+import {
+  cleanSubscriptionEnv,
+  EMPTY_USAGE,
+  extractJsonObject,
+  isRateLimitMessage,
+  readJsonIfExists,
+  type AdapterResult,
+  type JobRequest,
+  type ModelAdapter,
+} from './types.ts';
+
+export type OpenCodeAdapterOptions = {
+  bin?: string;
+  extraReadSubpaths?: string[];
+};
+
+function spawnCollect(
+  bin: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    child.stdout.on('data', (d) => (stdout += String(d)));
+    child.stderr.on('data', (d) => (stderr += String(d)));
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+    }, timeoutMs);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({ code: 127, stdout, stderr: `${stderr}\n${err.message}`, timedOut });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code: code ?? 1, stdout, stderr, timedOut });
+    });
+  });
+}
+
+export class OpenCodeAdapter implements ModelAdapter {
+  readonly id = 'opencode' as const;
+  private readonly bin: string;
+  private readonly extraReadSubpaths: string[];
+
+  constructor(opts: OpenCodeAdapterOptions = {}) {
+    this.bin = opts.bin ?? process.env.V2_OPENCODE_BIN ?? 'opencode';
+    this.extraReadSubpaths = opts.extraReadSubpaths ?? [];
+  }
+
+  async run(req: JobRequest): Promise<AdapterResult> {
+    const started = Date.now();
+    if (!isSandboxExecAvailable()) {
+      return {
+        status: 'error',
+        error: 'macOS sandbox-exec is unavailable; refusing to run OpenCode without kernel filesystem isolation',
+        usage: EMPTY_USAGE('api-equivalent'),
+        toolTrace: [],
+        denials: [],
+        provider: 'opencode',
+        model: req.model,
+      };
+    }
+
+    const perms = buildOpenCodePermissions(req.role, req.area);
+    const env = cleanSubscriptionEnv(process.env, {
+      QA_ROLE: req.role.id,
+      QA_V2_JOB: req.jobId,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify(perms),
+    });
+
+    const allowAutomationDeps = req.role.id === 'automation-api' || req.role.id === 'automation-web';
+    const profileText = buildOpenCodeSandboxProfile({
+      workspaceDir: req.workspaceDir,
+      controlDir: req.controlDir,
+      allowNodeModulesAndPlaywright: allowAutomationDeps,
+      extraReadSubpaths: this.extraReadSubpaths,
+    });
+
+    const sbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'v2-oc-sb-'));
+    const sbFile = path.join(sbDir, `${req.role.id}.sb`);
+    try {
+      fs.writeFileSync(sbFile, profileText);
+
+      const variant = req.options && typeof req.options.variant === 'string' ? req.options.variant : null;
+      const modelArg = variant && !req.model.includes('#') ? `${req.model}#${variant}` : req.model;
+      const ocArgs = ['--standalone', 'run', '-m', modelArg, '--format', 'json', '--auto', '--archived', req.prompt];
+
+      const res = await spawnCollect(
+        SANDBOX_EXEC_BIN,
+        ['-f', sbFile, this.bin, ...ocArgs],
+        req.workspaceDir,
+        env,
+        req.timeoutMs ?? 600_000,
+      );
+      const durationMs = Date.now() - started;
+
+      const toolTrace: { tool: string; input: string }[] = [];
+      const denials: string[] = [];
+      const usage = EMPTY_USAGE('api-equivalent');
+      usage.durationMs = durationMs;
+      const textParts: string[] = [];
+      let errorMsg = '';
+
+      for (const line of res.stdout.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const ev = JSON.parse(trimmed) as Record<string, unknown>;
+          if (ev.type === 'text' && ev.part && typeof ev.part === 'object') {
+            const t = (ev.part as { text?: unknown }).text;
+            if (typeof t === 'string') textParts.push(t);
+          } else if (ev.type === 'tool_use' && ev.part && typeof ev.part === 'object') {
+            const p = ev.part as {
+              tool?: string;
+              state?: { input?: unknown; status?: string; error?: string; output?: string };
+            };
+            const toolName = String(p.tool ?? 'tool');
+            const fullInput = redact(JSON.stringify(p.state?.input ?? {})).text;
+            toolTrace.push({ tool: toolName, input: fullInput });
+            const stErr = String(p.state?.error ?? '');
+            const stOut = String(p.state?.output ?? '');
+            if (
+              p.state?.status === 'error' &&
+              /(denied|permission|operation not permitted|EPERM|EACCES|rejected)/i.test(`${stErr} ${stOut}`)
+            ) {
+              denials.push(redact(`${toolName}: ${fullInput} -> ${stErr || stOut}`).text);
+            }
+          } else if (ev.type === 'step_finish' && ev.part && typeof ev.part === 'object') {
+            const p = ev.part as {
+              cost?: number;
+              tokens?: { input?: number; output?: number; cache?: { read?: number; write?: number } };
+            };
+            usage.turns += 1;
+            usage.costUsd += Number(p.cost ?? 0) || 0;
+            usage.inputTokens += Number(p.tokens?.input ?? 0) || 0;
+            usage.outputTokens += Number(p.tokens?.output ?? 0) || 0;
+            usage.cacheReadTokens += Number(p.tokens?.cache?.read ?? 0) || 0;
+            usage.cacheCreationTokens += Number(p.tokens?.cache?.write ?? 0) || 0;
+          } else if (ev.type === 'error') {
+            errorMsg = redact(JSON.stringify(ev.error ?? ev.message ?? ev)).text;
+          }
+        } catch {
+          // non-json line ignored
+        }
+      }
+
+      const resultText = redact(textParts.join('\n')).text.trim();
+      const rawOutput = redact(res.stdout + (res.stderr ? `\n--- STDERR ---\n${res.stderr}` : '')).text;
+      const combinedErr = redact(`${errorMsg}\n${res.stderr}\n${resultText}`).text.trim();
+      if (res.timedOut) {
+        return { status: 'error', rawOutput, error: 'opencode call timed out', usage, toolTrace, denials, provider: 'opencode', model: req.model };
+      }
+      if (isRateLimitMessage(combinedErr)) {
+        return {
+          status: 'rate_limited',
+          rawOutput,
+          error: combinedErr,
+          usage,
+          toolTrace,
+          denials,
+          provider: 'opencode',
+          model: req.model,
+        };
+      }
+      if (res.code !== 0 || errorMsg) {
+        return {
+          status: 'error',
+          rawOutput,
+          error: errorMsg || combinedErr || `opencode exited with code ${res.code}`,
+          usage,
+          toolTrace,
+          denials,
+          provider: 'opencode',
+          model: req.model,
+        };
+      }
+
+      const absOut = path.join(req.workspaceDir, req.outputPath);
+      const onDisk = readJsonIfExists(absOut);
+      if (onDisk.exists && !onDisk.error) {
+        return { status: 'ok', rawOutput: resultText || rawOutput, parsed: onDisk.value, usage, toolTrace, denials, provider: 'opencode', model: req.model };
+      }
+      const extracted = extractJsonObject(resultText);
+      if (extracted.ok) {
+        fs.mkdirSync(path.dirname(absOut), { recursive: true });
+        fs.writeFileSync(absOut, JSON.stringify(extracted.value, null, 2) + '\n');
+        return { status: 'ok', rawOutput: resultText || rawOutput, parsed: extracted.value, usage, toolTrace, denials, provider: 'opencode', model: req.model };
+      }
+      return {
+        status: 'error',
+        rawOutput: resultText || rawOutput,
+        error: onDisk.error ? `invalid JSON at ${req.outputPath}: ${onDisk.error}` : extracted.error,
+        usage,
+        toolTrace,
+        denials,
+        provider: 'opencode',
+        model: req.model,
+      };
+    } finally {
+      fs.rmSync(sbDir, { recursive: true, force: true });
+    }
+  }
+}
