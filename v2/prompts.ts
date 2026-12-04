@@ -192,27 +192,10 @@ export function buildTriagePrompt(
   ].join('\n');
 }
 
-export function buildAuditorPrompt(
-  role: RoleSpec,
-  outputPath: string,
-  priorErrors: string[] = [],
-): string {
+function auditorSchemaBlock(model: string): string[] {
   return [
-    `Role: ${role.id} (independent cross-model auditor) — ${role.purpose}`,
-    'Read: inputs/docs/, inputs/designs/, inputs/environment.json, work/strategy.json, work/cases/, work/mapping/spec-mapping.json, e2e/web/, work/triage.json (if present), work/evidence/ (if present)',
-    `Output JSON to: ${outputPath}`,
-    '',
-    'Task — audit strictly what mechanical gates cannot judge:',
-    '1. Source fidelity: do the written cases and their items accurately interpret their cited sources without missing values, directions, or edge boundaries?',
-    '2. Spec assertion strength: START from work/mapping/spec-mapping.json. For EVERY row, ask one question:',
-    '   "If this item were false or broken in the system under test, would this assertion line fail?"',
-    '   Read the referenced spec and helper files in e2e/web/ whenever needed to verify where the expected value comes from and whether the spec genuinely sets up the scenario required by the case.',
-    '   Flag any row whose assertion would still pass (e.g., tautological assertion, expected value copied from the tested response/screen itself, value read without checking, loosened limit, or setup condition not genuinely established).',
-    '3. Triage consistency: do failure classes and ticket drafts match the actual logs, page snapshots, and integrationModes?',
-    'Return verdict:"agree" ONLY if no substantive issues are found (with disagreements:[]); otherwise return verdict:"flag" with at least one concrete item in disagreements[].',
-    '',
     'Strict JSON schema (enforced mechanically):',
-    `- auditor_model: non-empty string (use "${role.model}")`,
+    `- auditor_model: non-empty string (use "${model}")`,
     '- verdict: ONLY "agree" or "flag" ("agree" requires disagreements:[]; "flag" requires non-empty disagreements[])',
     '- checks_performed: {"cases_checked": <int >= 0>, "specs_checked": <int >= 0>, "findings_checked": <int >= 0>}',
     '- disagreements[]: every object MUST include ALL 6 fields:',
@@ -225,9 +208,54 @@ export function buildAuditorPrompt(
     '- summary: non-empty string',
     '',
     'Required JSON shape (when verdict is "flag"):',
-    `{"auditor_model":"${role.model}","verdict":"flag","checks_performed":{"cases_checked":0,"specs_checked":0,"findings_checked":0},"disagreements":[{"id":"A1","severity":"high","category":"spec-fidelity","target_ref":"<case id>.<step>.<letter>","reason":"...","suggested_fix":"..."}],"summary":"..."}`,
+    `{"auditor_model":"${model}","verdict":"flag","checks_performed":{"cases_checked":0,"specs_checked":0,"findings_checked":0},"disagreements":[{"id":"A1","severity":"high","category":"spec-fidelity","target_ref":"<case id>.<step>.<letter>","reason":"...","suggested_fix":"..."}],"summary":"..."}`,
     'Required JSON shape (when verdict is "agree"):',
-    `{"auditor_model":"${role.model}","verdict":"agree","checks_performed":{"cases_checked":0,"specs_checked":0,"findings_checked":0},"disagreements":[],"summary":"..."}`,
+    `{"auditor_model":"${model}","verdict":"agree","checks_performed":{"cases_checked":0,"specs_checked":0,"findings_checked":0},"disagreements":[],"summary":"..."}`,
+  ];
+}
+
+export function buildAuditorPrompt(
+  role: RoleSpec,
+  outputPath: string,
+  priorErrors: string[] = [],
+  area?: string,
+): string {
+  if (area === 'triage') {
+    return [
+      `Role: ${role.id} (independent cross-model auditor, scope: triage) — ${role.purpose}`,
+      'Read: work/triage.json, inputs/environment.json, inputs/env-capabilities.json, work/evidence/, work/testability.json (if present)',
+      `Output JSON to: ${outputPath}`,
+      '',
+      'Task — audit strictly triage consistency (do NOT re-audit all specs here):',
+      '- Check every finding and draft in work/triage.json against the actual logs, page snapshots, and integrationModes in work/evidence/ and inputs/environment.json.',
+      '- Flag any misclassified failure class (e.g. env vs app, settled when uncertain), unsupported claim, missing root-cause grouping, or broken evidence reference.',
+      '- Set checks_performed.findings_checked to the number of findings/drafts audited (cases_checked and specs_checked may be 0).',
+      'Return verdict:"agree" ONLY if no substantive issues are found (with disagreements:[]); otherwise return verdict:"flag" with concrete disagreements[].',
+      '',
+      ...auditorSchemaBlock(role.model),
+      retryBlock(priorErrors),
+      SECURITY_FOOTER,
+    ].join('\n');
+  }
+
+  const mapRef = area ? `work/mapping/${area}.md` : 'work/mapping/spec-mapping.md';
+  const casesRef = area ? `work/cases/${area}.json` : 'work/cases/';
+  const scopeLabel = area ? `area: ${area}` : 'all areas';
+
+  return [
+    `Role: ${role.id} (independent cross-model auditor, ${scopeLabel}) — ${role.purpose}`,
+    `Read: ${mapRef} (START HERE), inputs/docs/, inputs/designs/, inputs/environment.json; open ${casesRef} or referenced e2e/web/ spec/helper files ONLY when needed to verify step context, expected-value origin, or setup fidelity`,
+    `Output JSON to: ${outputPath}`,
+    '',
+    `Task — audit strictly ${scopeLabel} for what mechanical gates cannot judge:`,
+    '1. Source fidelity: do the items in this area accurately interpret their cited sources without missing values, directions, or edge boundaries?',
+    `2. Spec assertion strength: START from ${mapRef}. For EVERY row, ask one question:`,
+    '   "If this item were false or broken in the system under test, would this assertion line fail?"',
+    '   Read the referenced spec and helper files in e2e/web/ whenever needed to verify where the expected value comes from and whether the spec genuinely sets up the scenario required by the case.',
+    '   Flag any row whose assertion would still pass (e.g., tautological assertion, expected value copied from the tested response/screen itself, value read without checking, loosened limit, or setup condition not genuinely established).',
+    'Return verdict:"agree" ONLY if no substantive issues are found (with disagreements:[]); otherwise return verdict:"flag" with at least one concrete item in disagreements[].',
+    '',
+    ...auditorSchemaBlock(role.model),
     retryBlock(priorErrors),
     SECURITY_FOOTER,
   ].join('\n');

@@ -609,8 +609,9 @@ export function writeMappingFiles(
   return table;
 }
 
-// Builds and writes the consolidated `work/mapping/spec-mapping.json` and
-// `work/mapping/spec-mapping.md` across all areas right before audit.
+// Builds and writes the consolidated `work/mapping/spec-mapping.json`,
+// `work/mapping/spec-mapping.md`, and compact per-area `work/mapping/<area>.md`
+// tables across all areas right before audit.
 export function writeConsolidatedMapping(
   workspaceDir: string,
   allAreaCases: AreaCasesOutput[],
@@ -630,15 +631,16 @@ export function writeConsolidatedMapping(
     const readyWeb = areaOut.cases.filter((c) => c.status === 'ready' && c.type !== 'api');
     const blocked = areaOut.cases.filter((c) => c.status === 'blocked');
 
+    const areaRows: SpecMappingRow[] = [];
     if (apiOut && readyApi.length > 0) {
-      allRows.push(...checkAndBuildAreaMapping(apiOut, readyApi, workspaceDir, areaOut.cases).rows);
+      areaRows.push(...checkAndBuildAreaMapping(apiOut, readyApi, workspaceDir, areaOut.cases).rows);
     }
     if (webOut && readyWeb.length > 0) {
-      allRows.push(...checkAndBuildAreaMapping(webOut, readyWeb, workspaceDir, areaOut.cases).rows);
+      areaRows.push(...checkAndBuildAreaMapping(webOut, readyWeb, workspaceDir, areaOut.cases).rows);
     }
     for (const c of blocked) {
       for (const it of collectCaseItems(c)) {
-        allRows.push({
+        areaRows.push({
           case_id: c.id,
           area: areaOut.area,
           type: c.type,
@@ -653,6 +655,15 @@ export function writeConsolidatedMapping(
         });
       }
     }
+
+    // Write compact per-area Markdown table for sharded auditor (10x smaller context than consolidated JSON)
+    writeMappingFiles(
+      workspaceDir,
+      `work/mapping/${areaOut.area}.json`,
+      areaRows,
+      `work/mapping/${areaOut.area}.md`,
+    );
+    allRows.push(...areaRows);
   }
 
   return writeMappingFiles(

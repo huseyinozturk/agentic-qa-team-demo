@@ -89,18 +89,18 @@ test('buildOpenCodePermissions generates area-scoped permissions with Bash denie
   assert.equal(bash['*'], 'deny');
   assert.equal(bash['node runner/src/cli.ts lint --surface web'], 'allow');
 
-  const auditorPerm = buildOpenCodePermissions(m.roles['auditor']);
+  const auditorPerm = buildOpenCodePermissions(m.roles['auditor'], 'cart');
   assert.equal(auditorPerm.permission.bash, 'deny');
-  assert.deepEqual(auditorPerm.permission.write, { '*': 'deny', 'work/audit.json': 'allow' });
+  assert.deepEqual(auditorPerm.permission.write, { '*': 'deny', 'work/audit/cart.json': 'allow' });
   const auditorRead = auditorPerm.permission.read as Record<string, string>;
   assert.equal(auditorRead['*'], 'allow');
   assert.equal(auditorRead['e2e/web/**'], undefined, 'auditor may read e2e/web specs and helpers when checking expected values/setup');
 });
 
-test('buildAuditorPrompt explicitly specifies mapping-table review and all required disagreement fields and allowed enum values', () => {
+test('buildAuditorPrompt explicitly specifies per-area mapping-table review, triage scope, and all required disagreement fields and allowed enum values', () => {
   const m = loadRolesManifest();
-  const prompt = buildAuditorPrompt(m.roles['auditor'], 'work/audit.json');
-  assert.ok(prompt.includes('work/mapping/spec-mapping.json'));
+  const areaPrompt = buildAuditorPrompt(m.roles['auditor'], 'work/audit/cart.json', [], 'cart');
+  assert.ok(areaPrompt.includes('work/mapping/cart.md'));
   for (const token of [
     '"high"',
     '"medium"',
@@ -115,8 +115,11 @@ test('buildAuditorPrompt explicitly specifies mapping-table review and all requi
     '"agree"',
     '"flag"',
   ]) {
-    assert.ok(prompt.includes(token), `auditor prompt must document ${token}`);
+    assert.ok(areaPrompt.includes(token), `auditor area prompt must document ${token}`);
   }
+  const triagePrompt = buildAuditorPrompt(m.roles['auditor'], 'work/audit/triage.json', [], 'triage');
+  assert.ok(triagePrompt.includes('work/triage.json'));
+  assert.ok(triagePrompt.includes('findings_checked'));
 });
 
 test('schema validators accept valid payloads and reject structural bugs', () => {

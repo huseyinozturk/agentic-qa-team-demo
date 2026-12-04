@@ -61,9 +61,9 @@ test('buildOpenCodePermissions enforces least-privilege rules for all OpenCode r
   assert.equal(triage.permission.bash, 'deny');
   assert.deepEqual(triage.permission.write, { '*': 'deny', 'work/triage.json': 'allow' });
 
-  const auditor = buildOpenCodePermissions(m.roles['auditor']);
+  const auditor = buildOpenCodePermissions(m.roles['auditor'], 'cart');
   assert.equal(auditor.permission.bash, 'deny');
-  assert.deepEqual(auditor.permission.write, { '*': 'deny', 'work/audit.json': 'allow' });
+  assert.deepEqual(auditor.permission.write, { '*': 'deny', 'work/audit/cart.json': 'allow' });
   assert.equal((auditor.permission.read as Record<string, string>)['e2e/web/**'], undefined);
 });
 
@@ -618,7 +618,8 @@ test('engine archives every attempt (including auditor via OpenCode), automation
       }
       if (req.role.id === 'auditor') {
         auditorCalls += 1;
-        // Confirm consolidated spec-mapping.json is already present before auditor runs
+        // Confirm compact per-area mapping Markdown AND consolidated mapping exist before auditor runs
+        assert.equal(fs.existsSync(path.join(ws, 'work', 'mapping', `${req.area}.md`)), true);
         assert.equal(fs.existsSync(path.join(ws, 'work', 'mapping', 'spec-mapping.json')), true);
         if (auditorCalls === 1) {
           return {
@@ -659,21 +660,26 @@ test('engine archives every attempt (including auditor via OpenCode), automation
     assert.ok(a1Spec.includes('4500'), 'attempt-1 snapshot must preserve pre-retry weakened spec');
     assert.ok(a2Spec.includes('4000'), 'attempt-2 snapshot must preserve fixed spec');
 
-    // Verify pre-audit snapshot includes consolidated mapping table
+    // Verify pre-audit snapshot includes consolidated AND per-area mapping tables
     assert.equal(fs.existsSync(path.join(ctrl, 'snapshots', 'pre-audit', 'e2e-web', 'cart-001-fast.spec.ts')), true);
     assert.equal(fs.existsSync(path.join(ctrl, 'snapshots', 'pre-audit', 'work', 'cases', 'cart.json')), true);
     assert.equal(fs.existsSync(path.join(ctrl, 'snapshots', 'pre-audit', 'work', 'mapping', 'spec-mapping.json')), true);
+    assert.equal(fs.existsSync(path.join(ctrl, 'snapshots', 'pre-audit', 'work', 'mapping', 'cart.md')), true);
+
+    // Verify merged work/audit.json was generated deterministically from sharded auditor:cart
+    assert.equal(fs.existsSync(path.join(ws, 'work', 'audit', 'cart.json')), true);
+    assert.equal(fs.existsSync(path.join(ws, 'work', 'audit.json')), true);
 
     for (const att of ['attempt-1', 'attempt-2']) {
-      const dir = path.join(ctrl, 'attempts', 'auditor', att);
+      const dir = path.join(ctrl, 'attempts', 'auditor__cart', att);
       for (const f of ['prompt.txt', 'raw-output.txt', 'tool-trace.json', 'denials.json', 'meta.json', 'output.json']) {
-        assert.equal(fs.existsSync(path.join(dir, f)), true, `auditor ${att} missing ${f}`);
+        assert.equal(fs.existsSync(path.join(dir, f)), true, `auditor:cart ${att} missing ${f}`);
       }
     }
-    const aud1Meta = JSON.parse(fs.readFileSync(path.join(ctrl, 'attempts', 'auditor', 'attempt-1', 'meta.json'), 'utf8'));
+    const aud1Meta = JSON.parse(fs.readFileSync(path.join(ctrl, 'attempts', 'auditor__cart', 'attempt-1', 'meta.json'), 'utf8'));
     assert.equal(aud1Meta.outcome, 'gate_rejected');
     assert.equal(aud1Meta.denialCount, 1);
-    const aud2Meta = JSON.parse(fs.readFileSync(path.join(ctrl, 'attempts', 'auditor', 'attempt-2', 'meta.json'), 'utf8'));
+    const aud2Meta = JSON.parse(fs.readFileSync(path.join(ctrl, 'attempts', 'auditor__cart', 'attempt-2', 'meta.json'), 'utf8'));
     assert.equal(aud2Meta.outcome, 'done');
   } finally {
     fs.rmSync(base, { recursive: true, force: true });

@@ -115,15 +115,15 @@ roles:
     output_schema: triage
 
   auditor:
-    purpose: Independently audit source fidelity, assertion strength via the item-to-assertion mapping table, and triage consistency using a different model from spec producers.
+    purpose: Independently audit source fidelity, assertion strength via per-area item-to-assertion mapping tables, and triage consistency using a different model from spec producers.
     provider: opencode
-    model: opencode-go/gemini-4-argon
-    model_family: gemini
-    sharded: none
+    model: anthropic/claude-sonnet-5-5
+    model_family: claude
+    sharded: area
     conditional: false
     wake_when: after deterministic gates pass, before owner decision inbox
     max_retries: 1
     tools: [Read]
     bash_allow: []
-    writes: [work/audit.json]
+    writes: [work/audit/<area>.json]
     output_schema: audit

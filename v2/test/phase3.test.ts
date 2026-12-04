@@ -321,7 +321,9 @@ test('clean pipeline pauses for strategy approval, skips testability & triage ($
     assert.equal(second.status, 'completed');
     assert.equal(second.state.jobs['testability-judge'].status, 'skipped');
     assert.equal(second.state.jobs['triage-drafter'].status, 'skipped');
-    assert.equal(second.state.jobs['auditor'].status, 'done');
+    assert.equal(second.state.jobs['auditor:auth'].status, 'done');
+    assert.equal(second.state.jobs['auditor:cart'].status, 'done');
+    assert.equal(fs.existsSync(path.join(ws, 'work', 'audit.json')), true);
     assert.ok(second.state.verifyStampPath && fs.existsSync(second.state.verifyStampPath));
     // Strategist was NOT called again on resume
     assert.equal(fake.calls.filter((c) => c.role.id === 'strategist').length, 2);
@@ -394,10 +396,19 @@ test('auditor runs natively via OpenCode adapter and populates Decision Inbox wi
     const out = await runPipeline({ workspaceDir: ws, adapters: registry, autoAcceptStrategy: true, suiteExecutor: suite });
     assert.equal(out.status, 'awaiting_decision');
     assert.equal(out.stage, 'awaiting_findings_decision');
-    const auditorCall = fake.calls.find((c) => c.role.id === 'auditor');
-    assert.ok(auditorCall, 'auditor must run via OpenCode adapter');
-    assert.equal(auditorCall.provider, 'opencode');
-    assert.equal(auditorCall.timeoutMs, 900_000);
+    const auditorCalls = fake.calls.filter((c) => c.role.id === 'auditor');
+    assert.equal(auditorCalls.length, 2, 'auditor must run once per area shard');
+    assert.deepEqual(
+      auditorCalls.map((c) => c.area).sort(),
+      ['auth', 'cart'],
+    );
+    assert.equal(auditorCalls[0].provider, 'opencode');
+    assert.equal(auditorCalls[0].timeoutMs, 900_000);
+    // Merged audit.json deduplicates colliding disagreement IDs ("A1" -> "A1" and "cart-A1")
+    const mergedAudit = JSON.parse(fs.readFileSync(path.join(ws, 'work', 'audit.json'), 'utf8'));
+    assert.equal(mergedAudit.verdict, 'flag');
+    assert.equal(mergedAudit.disagreements.length, 2);
+    assert.equal(new Set(mergedAudit.disagreements.map((d: { id: string }) => d.id)).size, 2);
     const ctrl = controlDirFor(ws);
     const inbox = loadInbox(ctrl);
     assert.ok(inbox.items.some((i) => i.kind === 'audit-flag' && i.status === 'pending'));

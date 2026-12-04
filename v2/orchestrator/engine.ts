@@ -716,31 +716,135 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   writeConsolidatedMapping(meta.workspaceDir, allAreaCases, allAutomationOutputs);
   snapshotPreAudit(meta.workspaceDir, meta.controlDir);
 
-  const audRes = await runJobWithGate({
-    jobId: 'auditor',
-    role: manifest.roles['auditor'],
-    outputPath: 'work/audit.json',
-    contextFiles: ['work/strategy.json', 'work/cases/', 'work/mapping/spec-mapping.json', 'work/triage.json'],
-    buildPrompt: (errs) => buildAuditorPrompt(manifest.roles['auditor'], 'work/audit.json', errs),
-    gate: (v) => checkAuditGate(v),
-    meta,
-    state,
-    adapters: opts.adapters,
-    allowFallback,
-    defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
-  });
-  if (audRes.kind !== 'done') {
-    state.pausedReason = audRes.kind === 'pending_external' ? audRes.requestPath : audRes.reason;
-    saveRunState(meta.controlDir, state);
-    return {
-      status: audRes.kind,
-      stage: state.stage,
-      message: audRes.kind === 'pending_external' ? 'awaiting external job: auditor' : audRes.reason,
-      state,
-      pendingExternalJobs: audRes.kind === 'pending_external' ? ['auditor'] : undefined,
+  const auditorRole = manifest.roles['auditor'];
+  let auditOut: AuditOutput;
+
+  if (auditorRole.sharded === 'area') {
+    const auditShards: string[] = [...areas];
+    if (needsTriage) auditShards.push('triage');
+
+    const auditOutcomes = await runPool(auditShards, concurrency, async (shard) => {
+      const isTriage = shard === 'triage';
+      const jobId = `auditor:${shard}`;
+      const outputPath = `work/audit/${shard}.json`;
+      const contextFiles = isTriage
+        ? ['work/triage.json', 'inputs/environment.json', 'inputs/env-capabilities.json', 'work/evidence/']
+        : [`work/mapping/${shard}.md`, `work/cases/${shard}.json`, 'inputs/docs/', 'inputs/designs/'];
+      const r = await runJobWithGate({
+        jobId,
+        role: auditorRole,
+        area: shard,
+        outputPath,
+        contextFiles,
+        buildPrompt: (errs) => buildAuditorPrompt(auditorRole, outputPath, errs, shard),
+        gate: (v) =>
+          checkAuditGate(v, {
+            scope: isTriage ? 'triage' : 'area',
+            expectedFindings: isTriage ? triageOut.findings.length + triageOut.drafts.length : 0,
+          }),
+        meta,
+        state,
+        adapters: opts.adapters,
+        allowFallback,
+        defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+      });
+      return { shard, jobId, outcome: r };
+    });
+
+    const nonDoneAudit = auditOutcomes.filter((x) => x.outcome.kind !== 'done');
+    if (nonDoneAudit.length > 0) {
+      const rateLimited = nonDoneAudit.find((x) => x.outcome.kind === 'paused_rate_limit');
+      const pendingExt = nonDoneAudit.filter((x) => x.outcome.kind === 'pending_external');
+      if (rateLimited && rateLimited.outcome.kind === 'paused_rate_limit') {
+        state.pausedReason = rateLimited.outcome.reason;
+        saveRunState(meta.controlDir, state);
+        return { status: 'paused_rate_limit', stage: state.stage, message: rateLimited.outcome.reason, state };
+      }
+      if (pendingExt.length > 0) {
+        state.pausedReason = `awaiting external audit jobs: ${pendingExt.map((x) => x.jobId).join(', ')}`;
+        saveRunState(meta.controlDir, state);
+        return {
+          status: 'pending_external',
+          stage: state.stage,
+          message: state.pausedReason,
+          state,
+          pendingExternalJobs: pendingExt.map((x) => x.jobId),
+        };
+      }
+      const firstFail = nonDoneAudit[0].outcome;
+      const msg = firstFail.kind === 'failed' ? firstFail.reason : 'audit failed';
+      state.pausedReason = msg;
+      saveRunState(meta.controlDir, state);
+      return { status: 'failed', stage: state.stage, message: msg, state };
+    }
+
+    // Deterministically merge sharded audit outputs into canonical `work/audit.json`
+    const seenIds = new Set<string>();
+    const mergedDisagreements: AuditOutput['disagreements'] = [];
+    const summaries: string[] = [];
+    let casesChecked = 0;
+    let specsChecked = 0;
+    let findingsChecked = 0;
+    let auditorModel = auditorRole.model;
+
+    for (const item of auditOutcomes) {
+      const part = (item.outcome as { kind: 'done'; value: AuditOutput }).value;
+      if (part.auditor_model) auditorModel = part.auditor_model;
+      casesChecked += part.checks_performed.cases_checked;
+      specsChecked += part.checks_performed.specs_checked;
+      findingsChecked += part.checks_performed.findings_checked;
+      summaries.push(`[${item.shard}] ${part.summary}`);
+      for (const d of part.disagreements) {
+        let uid = d.id;
+        if (seenIds.has(uid)) uid = `${item.shard}-${d.id}`;
+        let suffix = 2;
+        while (seenIds.has(uid)) {
+          uid = `${item.shard}-${d.id}-${suffix++}`;
+        }
+        seenIds.add(uid);
+        mergedDisagreements.push({ ...d, id: uid });
+      }
+    }
+
+    auditOut = {
+      auditor_model: auditorModel,
+      verdict: mergedDisagreements.length > 0 ? 'flag' : 'agree',
+      checks_performed: {
+        cases_checked: casesChecked,
+        specs_checked: specsChecked,
+        findings_checked: findingsChecked,
+      },
+      disagreements: mergedDisagreements,
+      summary: summaries.join(' | '),
     };
+    fs.writeFileSync(path.join(meta.workspaceDir, 'work', 'audit.json'), JSON.stringify(auditOut, null, 2) + '\n');
+  } else {
+    const audRes = await runJobWithGate({
+      jobId: 'auditor',
+      role: auditorRole,
+      outputPath: 'work/audit.json',
+      contextFiles: ['work/strategy.json', 'work/cases/', 'work/mapping/spec-mapping.md', 'work/triage.json'],
+      buildPrompt: (errs) => buildAuditorPrompt(auditorRole, 'work/audit.json', errs),
+      gate: (v) => checkAuditGate(v),
+      meta,
+      state,
+      adapters: opts.adapters,
+      allowFallback,
+      defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+    });
+    if (audRes.kind !== 'done') {
+      state.pausedReason = audRes.kind === 'pending_external' ? audRes.requestPath : audRes.reason;
+      saveRunState(meta.controlDir, state);
+      return {
+        status: audRes.kind,
+        stage: state.stage,
+        message: audRes.kind === 'pending_external' ? 'awaiting external job: auditor' : audRes.reason,
+        state,
+        pendingExternalJobs: audRes.kind === 'pending_external' ? ['auditor'] : undefined,
+      };
+    }
+    auditOut = audRes.value as AuditOutput;
   }
-  const auditOut = audRes.value as AuditOutput;
 
   // ------------------------------------------------------------------ Stage 9: Hard Verify-Gate + Findings Inbox
   state.stage = 'verify';

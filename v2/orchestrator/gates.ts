@@ -368,12 +368,19 @@ export function checkTriageGate(
   return errors.length ? fail(errors) : ok();
 }
 
-export function checkAuditGate(raw: unknown): GateResult {
+export function checkAuditGate(
+  raw: unknown,
+  opts: { scope?: 'area' | 'triage' | 'all'; expectedFindings?: number } = {},
+): GateResult {
   const schema = validateAuditOutput(raw);
   if (!schema.ok) return fail(schema.errors);
   const audit = raw as AuditOutput;
   const errors: string[] = [];
-  if (audit.checks_performed.cases_checked === 0 && audit.checks_performed.specs_checked === 0) {
+  if (opts.scope === 'triage') {
+    if ((opts.expectedFindings ?? 0) > 0 && audit.checks_performed.findings_checked === 0) {
+      errors.push('triage auditor checked zero findings/drafts');
+    }
+  } else if (audit.checks_performed.cases_checked === 0 && audit.checks_performed.specs_checked === 0) {
     errors.push('auditor checked zero cases and zero specs');
   }
   return errors.length ? fail(errors) : ok();
