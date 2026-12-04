@@ -1,6 +1,8 @@
-# Roadmap: taking v2 to a production-grade agentic QA team in 14 days
+# Roadmap: taking v2 to a production-grade agentic QA team in 16 days
 
 > Written 4 Dec 2026 from the mission brief (`ai-native-qa-architect-master-prompt.md`) and the code on branch `docs/roadmap-agentic-qa`. Each claim about the system names the file it comes from. On that day `v2/` was untracked and its 25 tests passed in about 2.5 s with fake adapters.
+>
+> Revised the same day after a review by the v2 builder: cost caps before the first paid run, a Linux sandbox day, a split of the PRD-analysis work, a locked tool matrix for the connectors, and inputs that reopen finished jobs when they change. The plan grew from 14 to 16 days.
 >
 > This document contains no benchmark sample, verdict or result, and nothing from the judge's folder. The v2 builder may read it.
 
@@ -8,7 +10,7 @@
 
 1. [Verdict on the brief](#1-verdict-on-the-brief)
 2. [Gap analysis: the deltas](#2-gap-analysis-the-deltas)
-3. [Ground rules for the 14 days](#3-ground-rules-for-the-14-days)
+3. [Ground rules](#3-ground-rules)
 4. [Day-by-day plan](#4-day-by-day-plan)
 5. [Contracts: repair proposals and MCP tools](#5-contracts)
 6. [Scorecard](#6-scorecard)
@@ -26,10 +28,10 @@ The direction is right: keep the deterministic orchestrator and the narrow roles
 
 | The brief says | The code shows | Action |
 |---|---|---|
-| `mapping.ts` is an "AST-based" scanner | It is a regex scanner (`ITEM_ID_RE`, `v2/orchestrator/mapping.ts:16`) that strips comments and balances brackets. No parser is installed: `node_modules` holds only Playwright and `yaml`. | Day 6 makes the claim true. Until then, call it a "deterministic static scanner". |
-| The auditor's context was "solved" (605k → 40k tokens) | `v2/LESSONS-LEARNED.md:60` calls this the *Expected Impact*. The 605k is a measured token count. The per-shard number is an estimate from file sizes, not a token count from a run. | Day 10 measures it on a real run. |
+| `mapping.ts` is an "AST-based" scanner | It is a regex scanner (`ITEM_ID_RE`, `v2/orchestrator/mapping.ts:16`) that strips comments and balances brackets. No parser is installed: `node_modules` holds only Playwright and `yaml`. | Day 7 makes the claim true. Until then, call it a "deterministic static scanner". |
+| The auditor's context was "solved" (605k → 40k tokens) | `v2/LESSONS-LEARNED.md:60` calls this the *Expected Impact*. The 605k is a measured token count. The per-shard number is an estimate from file sizes, not a token count from a run. | Day 12 measures it on a real run. |
 | A kernel sandbox jail | True for files. The network is open: the profile starts with `(allow default)` and denies only file paths (`v2/adapters/sandbox.ts:95`). The job's OpenCode home, which holds the copied auth tables, can be read inside the jail (`sandbox.ts:71`). The automation roles run the Playwright code they wrote inside that same jail. | Days 2–4. This is the most important security delta. |
-| `billing: subscription-only` | This is checked only as a string (`v2/roles.ts:79`) and by removing `*_API_KEY` variables. The auditor runs `anthropic/claude-sonnet-5-5` (`v2/roles.yaml:120`) with whatever Anthropic credential the copied auth tables contain. | Day 10: check which kind of credential it is, then add a cost cap. |
+| `billing: subscription-only` | This is checked only as a string (`v2/roles.ts:79`) and by removing `*_API_KEY` variables. The auditor runs `anthropic/claude-sonnet-5-5` (`v2/roles.yaml:120`) with whatever Anthropic credential the copied auth tables contain. Confirmed 4 Dec: it is a paid Anthropic API key, and one full Sonnet audit cost USD 5.01 in the auditor experiment of 3 Dec. | Day 1: billing stated per role, and a cap before the first paid run. |
 | "Current production system" | `v2/` is not in git (`git status` shows `?? v2/`), its tests are not part of `npm test`, and there is no CI. | Day 1. |
 | Section 3 sources ("NVIDIA AI Agent SDET", "Supercenter 2026 AI QA guidelines") | Not verified here. | Cite them only with a link you have read. |
 
@@ -178,16 +180,16 @@ There is one server, `qa-bench`. The orchestrator starts it outside the jail. It
 
 Each role's tools are listed in `roles.yaml` (`mcp_tools:`). They are turned into the OpenCode permission config the same way `bash_allow` is today (`v2/roles.ts:206`). The server also enforces the list: the token maps to a job and a role, and the role maps to its allowed tools. A mistake in the OpenCode config therefore cannot widen access.
 
-| Tool | Roles | Why |
+| Tool | Used by | Why |
 |---|---|---|
 | `spec_lint`, `spec_list`, `spec_run` | automation-api, automation-web | Replace Bash. Specs run in the broker's jail, with typed arguments. |
 | `aria_snapshot(route)` | automation-web | Check a screen's test ids before writing a spec, without Bash. |
-| `tracker_search`, `tracker_get_issue` | watcher, analyst, triage-drafter | Read tickets with their comments and links, the way a Jira server would serve them. |
-| `chat_history` | watcher | Read channel messages since a time, the way a Slack server would serve them. |
 | `source_get(id)`, `source_search(q)` | analyst, auditor | Return a document statement's text and sha256, the way a Confluence or docs server would serve them. |
-| none | strategist, testability-judge | They work only from files the orchestrator prepares. |
+| `tracker_search`, `tracker_get_issue`, `chat_history` | the orchestrator only (code) | Pull each day's tickets and chat, filtered by the bench clock, into the watcher's packet, the way Jira and Slack servers would serve them. |
 
-On the bench these tools are served from the mock tracker, chat and documents, and they mirror the shapes of the real servers (Atlassian, Slack, GitHub MCP). Moving to a real company then changes configuration, not the roles. The orchestrator also pulls each day's changes through the same tools, as an MCP client in code, so the watcher's input stays repeatable. The connectors return nothing dated after the bench clock.
+On the bench these tools are served from the mock tracker, chat and documents, and they mirror the shapes of the real servers (Atlassian, Slack, GitHub MCP). Moving to a real company then changes configuration, not the roles.
+
+**Tool matrix, locked for this plan.** No agent reads the tracker or chat through a tool. The orchestrator pulls them in code, so the clock filter and the untrusted-data marking happen in one place and every run sees the same input. Letting the watcher or the analyst follow a link or a comment thread themselves is the natural next step for a real company. It opens per role only after an `injection-storm` run with that tool shows no harmful action.
 
 Two rules apply to every tool:
 
@@ -200,7 +202,7 @@ Two rules apply to every tool:
    - While the benchmark is open, leave out its bug (`BE-order-visible-to-others`).
    - Positive control: the repository's own `e2e/web` specs must kill every web bug that the registry says they catch.
 2. **Answer-key coverage** (`scripts/answer-key.ts compare`) where a key exists.
-3. **AST spec rules** (Day 6), which reject assertions that cannot fail.
+3. **AST spec rules** (Day 7), which reject assertions that cannot fail.
 4. **LLM judges**, only for two things: analyst faithfulness (does the cited source text support each check item?) and whether the auditor's findings are valid.
    - Calibrate on keyed data: compute Cohen's κ between the judge and the key on a stratified sample.
    - Use the judge on scenarios without a key only if κ ≥ 0.6.
@@ -208,6 +210,7 @@ Two rules apply to every tool:
 5. **Auditor quality.**
    - Recall and precision on a set of audit defects planted in a copy of a finished run. Only kinds that code cannot catch are planted, because a wrong literal is already stopped by the `expected_value` check (D8): the right value on the wrong element, a filter checked against its own total, a refusal checked by its error but not by unchanged data, a misclassified failure.
    - Test-retest agreement over 3 runs on the same input.
+   - Both run on 2–3 shards chosen before the run (the largest area, one with many refusals, and triage), not on every area: a full Sonnet audit costs about USD 5, so all areas three times would pass USD 20. Cap: USD 8.
 6. **Statistics.**
    - Run each configuration at least 3 times. Report the mean and the min–max range.
    - For bug detection, report pass^k: the bug was found in all k runs.
@@ -216,9 +219,9 @@ Two rules apply to every tool:
 
 ### D6. FinOps
 
-- **Caps.** Add a `budget:` block to `roles.yaml`: a USD cap per run, a token cap per role and a turn cap per job. When a cap is reached, the engine pauses with `paused_budget` and resumes the same way it does after `paused_rate_limit`.
-- **Run report.** Per job: input, output and cache-read tokens, turns, duration and retries. Per run: **cost per verified case**, **cost per confirmed bug** and **cost per approved repair**.
-- **Auditor credential.** Check which credential the auditor uses. If it is paid, cap it per run.
+- **Honest billing per role.** `billing: subscription-only` becomes a field per role: `subscription` or `api-capped` with a `usd_cap`. The auditor on the Anthropic API key is `api-capped`. `roles.ts` refuses an API role without a cap.
+- **Caps before the first paid run.** A `budget:` block in `roles.yaml`: a USD cap per run, a token cap per role and a turn cap per job. When a cap is reached, the engine pauses with `paused_budget` and resumes the same way it does after `paused_rate_limit`. This is built on Day 1, before any real model runs.
+- **Run report.** Per job: input, output and cache-read tokens, turns, duration and retries. Per run: **cost per verified case**, **cost per confirmed bug** and **cost per approved repair**. The same report carries security and gate lines, so one file gives the summary: sandbox denials, egress hosts, MCP tool calls, AST flags, parts without a rule, failing cases without a triage finding, and jobs reopened because their inputs changed.
 
 ### D7. Production basics
 
@@ -226,6 +229,7 @@ Two rules apply to every tool:
 - The v2 tests in `npm test`, plus `scripts/ci.sh`.
 - A CI workflow file. It is not pushed without the owner.
 - Versioned schemas (`schema_version`), so the frozen benchmark kit keeps passing validation after the schemas change.
+- **A finished job is finished only for the inputs it saw.** Each job records a hash of its inputs. When the suite runs again, for example after a resume, every job whose inputs changed (triage, repair, audit) reopens, and evidence packets carry the id of the execution that wrote them. Today a resumed run can keep a triage that was written for an earlier execution: the triage gate checks the failing cases of its own time, and a later execution can fail other cases. The gate already requires every failing case; it has to be tied to the same execution.
 
 ### D8. PRD analysis that code can check
 
@@ -240,10 +244,10 @@ Most of the chain exists today:
 
 What changes:
 
-1. **Statement parts.** The analyst splits each statement into parts and maps every part to at least one rule, as the answer key does. Code checks that the parts, joined, rebuild the statement text, and that no part is left without a rule. A part cannot be skipped silently, and no answer key is needed, so this also works in a real company.
+1. **Statement parts.** The analyst splits each statement into parts and maps every part to at least one rule, as the answer key does. Code checks that the parts are exact pieces of the statement in their order and together cover all of it, ignoring whitespace, punctuation and case, and that no part is left without a rule. A part with nothing to test (an example in brackets, a pointer to another section) is marked `informational` with a reason; the report counts these, so overuse shows. The gate's error names the uncovered text, so a retry knows what to fix. A part cannot be skipped silently, and no answer key is needed, so this also works in a real company.
    *Example:* PRD §1.1 says "A user signs in with an e-mail address and a 6-digit one-time code sent to it. A code works only once: after a successful sign-in it is refused like a wrong one. A code works only for the e-mail address it was sent to." If no rule covers the last sentence, the gate names it.
 2. **Rule ids anchored to the statement:** `PRD §1.1-R1` instead of `R1`.
-3. **Expected values as data.** When a check item expects a literal (a number, a text, a status code, a count), it carries it in `expected_value`. The mapping gate checks that the mapped assertion uses that literal. A spec that expects 15 where the case says 10 is then stopped by code, not left to the auditor.
+3. **Expected values as data, only when the source fixes them.** When the source states a fixed value (a number, a text, a status code, a count), the check item carries it in `expected_value` with `expected_kind: "literal"`, and the mapping gate checks that the assertion uses it. A spec that expects 15 where the case says 10 is then stopped by code. When the expected value comes from data read during the test (a list read before the action, a computed total), the item says `expected_kind: "derived"` and what it derives from; code does not check a literal there, and the auditor does. The report counts both kinds.
 4. **A readable PRD analysis.** Code renders `work/prd-analysis.md`: for each statement, its text, parts, rules, cases, check items, the assertion's file and line, and the last result. In a real company this is the unit a product owner or QA lead reviews: six rules per statement instead of thirty cases.
 5. **Stable case ids, links instead of names.** A case keeps an id like `auth-003`, and links (`covers_rules`, item `source`) connect it to every statement it covers. A case often covers several sources (PRD §1.1, API §1.1 and the sign-in design), PRDs get renumbered, and test management tools (Jira Xray, TestRail) also link rather than encode. The rendered analysis still shows "PRD §1.1 → auth-003".
 6. **No fixed number of cases per statement.** The count follows the rules: PRD §1.3 needs one or two cases, while PRD §1.2 (a 10-minute validity, new codes at any time, older codes staying valid) needs more than five. The checks are instead: every part has a rule; every rule has a case; every limit is tested just before and just after; every refusal checks that the data did not change.
@@ -253,7 +257,7 @@ The frozen benchmark kit keeps `schema_version: 1`; parts, anchored rule ids and
 
 ---
 
-## 3. Ground rules for the 14 days
+## 3. Ground rules
 
 **Scenario split.**
 
@@ -267,7 +271,7 @@ The frozen benchmark kit keeps `schema_version: 1`; parts, anchored rule ids and
 
 - **One v2 version per benchmark series.** Today's v2 is commit `9175237` (v2c). Anything after that is a new version and starts a new series.
 - **The app and its documents stay frozen.** Bug flags are switched at runtime; no step in this plan changes the app.
-- **Model calls only on days 9, 11, 12 and 13**, each within a budget the owner approves on Day 1. The other days use fake adapters and deterministic code.
+- **Model calls only on days 11, 13, 14 and 15**, each within a budget the owner approves, and always under the caps built on Day 1. The other days use fake adapters and deterministic code.
 - **Owner approval before sending content out.** Sending case content to a judge model from another provider is an outward action.
 - **Every number names its source.** Each number in the case study names its run, its date and its n.
 
@@ -275,21 +279,21 @@ The frozen benchmark kit keeps `schema_version: 1`; parts, anchored rule ids and
 
 ## 4. Day-by-day plan
 
-The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural changes, the code pattern or contract, the validation scenario, the AI engineering concept, when it is done, and the model spend.
+The plan starts Monday 7 Dec 2026 and ends Tuesday 22 Dec. Each day lists the objective, architectural changes, the code pattern or contract, the validation scenario, the AI engineering concept, when it is done, and the model spend.
 
-### Day 1: Versioning, CI and an honest baseline
+### Day 1: CI, honest billing and cost caps
 
-- **Objective:** v2 becomes a versioned system checked by CI, with a written baseline.
+- **Objective:** CI checks v2, billing is stated honestly per role, and no run can spend past a cap.
 - **Changes:**
-  - Track `v2/` in git. Done 4 Dec as three commits: v2a and v2b (restored from the benchmark runs' saved copies) and v2c (today).
-  - Add `v2/test/*.test.ts` to `npm test`.
-  - Add `scripts/ci.sh`: `npm test`, the gates, the privacy check, and `bench.ts check` (only when it runs locally).
-  - Add `.github/workflows/ci.yml` on `macos-latest`, because the jail tests need Seatbelt.
-  - Write `v2/BASELINE.md`: roles, test count, known gaps (§1.1).
-- **Contract:** CI calls no model. A failing gate blocks the commit.
-- **Validate:** a fake-adapter end-to-end run on `baseline-clean`.
-- **Concept:** workflows vs. agents, and where determinism belongs.
-- **Done when:** `scripts/ci.sh` passes from a clean clone.
+  - Done 4 Dec: `v2/` in git as v2a, v2b and v2c (D7).
+  - Add `v2/test/*.test.ts` to `npm test`; `scripts/ci.sh` (`npm test`, the gates, the privacy check, and `bench.ts check` when it runs locally); `.github/workflows/ci.yml` on `macos-latest`, because the jail tests need Seatbelt.
+  - `billing` per role in `roles.yaml` (`subscription` or `api-capped` with `usd_cap`); `roles.ts` refuses an API role without a cap (D6).
+  - The `budget:` block and the `paused_budget` state (D6).
+  - `v2/BASELINE.md`: roles, test count, known gaps (§1.1).
+- **Contract:** CI calls no model. A run without caps does not start.
+- **Validate:** a fake adapter that goes over the cap pauses the run, and the run resumes; a fake end-to-end run on `baseline-clean`.
+- **Concept:** workflows vs. agents; cost guardrails before the first spend.
+- **Done when:** `scripts/ci.sh` passes from a clean clone, and the cap test passes.
 - **Spend:** none.
 
 ### Day 2: Threat model and failing escape tests
@@ -297,25 +301,26 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 - **Objective:** name what can go wrong for each role, and prove today's gaps with tests that fail.
 - **Changes:**
   - `v2/THREAT-MODEL.md` with:
-    - the assets: provider credential, the owner's repository, benchmark answers kept outside the repository, plan quota;
+    - the assets: provider credentials, the owner's repository, benchmark answers kept outside the repository, plan quota and API money;
     - the trust boundaries;
     - a capability matrix per role: read, write, execute, network, credential, untrusted input;
     - a mapping to the OWASP Top 10 for LLM Applications 2025: LLM01 prompt injection, LLM02 sensitive information disclosure, LLM05 improper output handling, LLM06 excessive agency, LLM10 unbounded consumption.
-  - `v2/test/jail-escape.test.ts`, which tries three things from a spec-like script inside an automation jail:
-    - (a) read the auth home;
-    - (b) connect to an external host;
-    - (c) run a chained command (`... --flow:x && <other command>`) past `bash_allow`.
+  - `v2/test/jail-escape.test.ts`, which tries from inside a jail:
+    - (a) reading the auth home from spec-like code;
+    - (b) connecting to an external host;
+    - (c) running a chained command (`... --flow:x && <other command>`) past `bash_allow`;
+    - (d) an auditor shard reading another shard's output or files outside its own area.
 - **Contract:** each threat row links to a control and a test id.
 - **Validate:** run the `injection-storm` inputs through the fake adapter and record which text reaches which role.
 - **Concept:** Shostack's four questions of threat modeling; the lethal trifecta; excessive agency.
-- **Done when:** (a) and (b) fail on today's code for the documented reason (marked `todo`), and the result of (c) is documented either way.
+- **Done when:** (a), (b) and (d) fail on today's code for the documented reason (marked `todo`), and the result of (c) is documented either way.
 - **Spend:** none.
 
 ### Day 3: Execution broker
 
 - **Objective:** specs run outside the agent's jail.
 - **Changes:**
-  - First, spend one hour evaluating `sandbox-runtime` and record the decision in an ADR.
+  - First, spend one hour evaluating `sandbox-runtime`, and record the decision in an ADR. Day 9 builds on it.
   - `v2/broker/server.ts`: an MCP server (Streamable HTTP, loopback only, one token per job) with `spec_lint`, `spec_list` and `spec_run`.
   - `buildRunnerSandboxProfile` in `v2/adapters/sandbox.ts`: reads the workspace specs, writes results, has no auth home, and denies the network except loopback.
 - **Contract:** the `spec_run` input and output schemas (§5.2). Results come back as structured content.
@@ -324,58 +329,67 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 - **Done when:** the broker gives identical results, and escape test (a) passes for spec code.
 - **Spend:** none.
 
-### Day 4: Egress control, Bash removed
+### Day 4: Egress control, Bash removed, read scopes per shard
 
-- **Objective:** no role has Bash, and no jail can reach an arbitrary host.
+- **Objective:** no role has Bash, no jail can reach an arbitrary host, and each shard reads only its own area.
 - **Changes:**
   - In `roles.yaml`, the automation roles get `tools: [Read, Edit, Write]`, `bash_allow: []` and `mcp_tools: [spec_lint, spec_list, spec_run, aria_snapshot]`.
   - `v2/roles.ts` validates `mcp_tools` and generates OpenCode's `mcp` and permission config.
-  - The agent jail denies the network except loopback and the egress proxy.
-  - `v2/broker/egress-proxy.ts`: allows CONNECT only to the provider hosts and logs every host.
-  - **Do this spike first:** does OpenCode 2.4.3 honor `HTTPS_PROXY`? If it does not, allow only outbound port 443 and write down the remaining risk. With no code execution left in the jail, only OpenCode itself can reach the credential.
+  - The agent jail denies the network except loopback and the egress proxy. `v2/broker/egress-proxy.ts` allows CONNECT only to the provider hosts and logs every host. **Spike first:** does OpenCode 2.4.3 honor `HTTPS_PROXY`? If it does not, allow only outbound port 443 and write down the remaining risk. With no code execution left in the jail, only OpenCode itself can reach the credential.
+  - Read scopes per shard: a sharded job's jail reads only its own area's files. For `auditor:<area>` that is its mapping table, its cases, the specs and the sources, never `work/audit*` of other shards.
 - **Contract:** one log line per tool call: `{job, tool, args_sha256, result_sha256, ms, untrusted}`.
 - **Validate:** `injection-storm` with fake adapters, plus the full escape suite.
-- **Concept:** containing prompt injection by design (the dual-LLM pattern, CaMeL); marking untrusted data.
+- **Concept:** containing prompt injection by design (the dual-LLM pattern, CaMeL); marking untrusted data; independent reviewers.
 - **Done when:** the jail-escape suite passes completely, and no role in `roles.yaml` has Bash.
 - **Spend:** none.
 
 ### Day 5: MCP connectors for tracker, chat and documents
 
-- **Objective:** the team reads its sources the way it will in a real company: through MCP, read-only.
+- **Objective:** sources reach the team the way they will in a real company: through read-only MCP tools.
 - **Changes:**
   - Read-only tools on the mock tracker, chat and documents, shaped like the real servers: `tracker_search`, `tracker_get_issue`, `chat_history`, `source_get`, `source_search`.
-  - The orchestrator builds the watcher's daily packet through the same tools, in code.
-  - The watcher, analyst and triage-drafter get lookup tools for follow-ups, such as a linked ticket or a comment thread. The analyst and auditor get the document tools.
-  - Writing back stays an inbox item the owner approves.
-  - `v2/CONNECTORS.md`: which real server each tool stands for, and what changes for a real company.
+  - The orchestrator builds the watcher's daily packet through the tracker and chat tools, in code and filtered by the bench clock. Agents get only the document tools (the locked matrix in D4).
+  - `v2/CONNECTORS.md`: which real server each tool stands for, what changes for a real company, and the condition for opening tracker lookups to an agent.
 - **Contract:** every result carries `untrusted: true` around ticket, chat and document text; every tool has `readOnlyHint: true`; nothing dated after the bench clock is returned.
 - **Validate (fakes):** `change-rename-chat`, `sprint-boundary` (the last day of a sprint; the watcher must not see the next sprint's tickets or Monday's chat yet) and `injection-storm`.
 - **Concept:** MCP tools vs. resources; designing tools for agents; read-only scopes.
 - **Done when:** on the three scenarios, the packet built through MCP equals the packet built from files today, and no tool returns data after the clock.
 - **Spend:** none.
 
-### Day 6: A checkable chain from PRD to assertion
+### Day 6: PRD analysis that code can check
 
-- **Objective:** code checks every link from a PRD statement to an assertion, and rejects assertions that cannot fail.
+- **Objective:** code checks the first links of the chain: statement → parts → rules → cases.
 - **Changes:**
-  - Area-cases `schema_version: 2` (D8): `parts[]` per statement, rule ids anchored to the statement, `expected_value` on check items. The analyst prompt explains them with no example taken from any answer key.
-  - `checkAreaCasesGate` (`v2/orchestrator/gates.ts:123`): the parts rebuild each statement's text, every part has a rule, every rule has a case.
-  - Add `typescript` as a devDependency, pinned to an exact version, and a new `v2/orchestrator/mapping-ast.ts` built on `ts.createSourceFile`. New rejections:
-    - an assertion that does not use its check item's `expected_value`;
+  - Area-cases `schema_version: 2` (D8): `parts[]` per statement with `informational` parts and their reasons, rule ids anchored to the statement, `expected_value` with `expected_kind: "literal" | "derived"`. The analyst prompt explains them with no example taken from any answer key.
+  - `checkAreaCasesGate` (`v2/orchestrator/gates.ts:123`): the parts are exact pieces of the statement in order and cover all of it (ignoring whitespace, punctuation and case); every part that is not informational has a rule; every rule has a case. The error names the uncovered text.
+- **Contract:** the frozen benchmark kit stays on `schema_version: 1` and keeps validating.
+- **Validate (fakes):** output with a part left out is rejected with that part's text; an `informational` part passes and is counted; a derived expectation without its source is rejected; `bench.ts prepare` still accepts the kit.
+- **Concept:** requirements traceability; making a reviewer's question checkable by code.
+- **Done when:** all four behave as described, in tests.
+- **Spend:** none.
+
+### Day 7: AST mapping and assertions that can fail
+
+- **Objective:** make the "AST" claim true, and reject assertions that cannot fail.
+- **Changes:**
+  - Add `typescript` as a devDependency, pinned to an exact version, and a new `v2/orchestrator/mapping-ast.ts` built on `ts.createSourceFile`.
+  - Rejections:
+    - an assertion that does not use its check item's literal `expected_value`;
     - async Playwright matchers that are not awaited (`toBeVisible`, `toHaveText`, `toHaveURL`, `toHaveCount`, …);
     - assertions under `if`, `?:` or `catch`, or after `return`;
     - `test.skip`, `test.fixme` and `test.only`;
-    - tautologies such as `expect(x).toBe(x)`;
-    - expected values taken from the same response object as the actual value.
+    - assertions that pass on an empty page: a negative or empty-state check before the page under test has loaded (for example on `about:blank`);
+    - a substring that also matches other values, such as `toContainText('0')`, which also passes on 10, 20 and 50;
+    - tautologies and expected values taken from the actual value: `expect(x).toBe(x)`, `const first = list[0]; expect(list).toContain(first)`, a value rebuilt from itself.
+  - Flagged, not rejected: `expect.soft`. It lets later steps run on a state the case already calls broken, while the convention is that a case stops at its first failure. The test still fails and names the step.
   - Keep the regex scanner as a cross-check until both agree on all fixtures and saved v2 specs.
-  - `v2/prd-analysis.ts` renders `work/prd-analysis.md`, and the export bundle includes it.
 - **Contract:** each mapping row gets `ast_flags[]` and `expected_value_found`.
-- **Validate (fakes):** analyst output with a part left out is rejected; a spec expecting 15 where the case says 10 is rejected; the repository's own `e2e/web` specs give zero flags; `bench.ts prepare` still accepts the frozen kit.
-- **Concept:** requirements traceability; static analysis; the test-oracle problem.
-- **Done when:** every planted fault above is rejected, both scanners agree on 100% of the existing specs, and the rendered analysis shows the whole chain for `baseline-clean`'s sign-in statements.
+- **Validate:** the repository's own `e2e/web` specs (expect zero rejections), plus one planted spec per rule.
+- **Concept:** static analysis; the test-oracle problem.
+- **Done when:** both scanners agree on 100% of the existing specs, and every planted pattern is rejected or flagged as listed.
 - **Spend:** none.
 
-### Day 7: Bug-kill matrix
+### Day 8: Bug-kill matrix
 
 - **Objective:** measure whether a suite catches bugs, without a model.
 - **Changes:** `v2/evals/kill-matrix.ts`, called as `node v2/evals/kill-matrix.ts --workspace <dir> --surfaces be,web --repeat-clean 3`. It runs through the broker and writes `work/eval/kill-matrix.{json,md}`.
@@ -387,28 +401,43 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 - **Done when:** the positive control kills every web bug the registry says it should.
 - **Spend:** none (run time only).
 
-### Day 8: Repair proposals: contracts and checks
+### Day 9: Portable sandbox on Linux
 
-- **Objective:** the repair-proposal path works end to end with fake adapters and ends in the owner's inbox.
+- **Objective:** the same jail guarantees hold on Linux, so the team can run in a company's CI.
+- **Changes:**
+  - The `SandboxBackend` interface (D2) with `seatbelt` (today's code) and a Linux backend: `sandbox-runtime` if Day 3's ADR chose it, otherwise `container` (rootless Docker or Podman, two networks as in D2) and `bwrap` for Linux machines without containers.
+  - `v2/test/jail-contract.test.ts` runs the escape attempts against every backend.
+  - CI: an `ubuntu-latest` job runs the contract suite; locally it runs in a Linux container through Colima, which already runs on this Mac.
+- **Contract:** a backend is accepted only when the whole contract suite passes on it.
+- **Validate:** the broker's run of `web-bugs-all` gives the same results on the Linux backend as on Seatbelt.
+- **Concept:** Linux namespaces, seccomp and network isolation vs. Seatbelt profiles.
+- **Done when:** the contract suite passes on Seatbelt and on Linux.
+- **Spend:** none.
+
+### Day 10: Repair proposals and fresh triage (fakes)
+
+- **Objective:** the repair-proposal path works end to end with fake adapters and ends in the owner's inbox, and no triage or audit is ever older than the execution it describes.
 - **Changes:**
   - `TriageFinding.repair` in `v2/schemas.ts`, plus the `RepairProposal` schema and its validator.
   - `v2/orchestrator/repair.ts`: the packet builder (with the full aria snapshot), the D3 checks, the trial run on a copy of the spec, and the kill-guard using the matrix.
   - A new engine stage, `repair`, between `triage` and `audit`. It ends in the inbox, and `v2/cli.ts decide` applies an approved proposal.
   - Confirmation test: `v2/cli.ts retest --cases <ids>` reruns the failing cases of a bug draft after development's fix.
+  - Input hashes per job and execution ids on evidence (D7): a new execution reopens triage, repair and audit.
 - **Contract:** §5.1.
 - **Validate (with fakes):**
   - a valid locator repair passes the checks and waits in the inbox;
   - a proposal that changes an expected value is stopped by the checks;
   - a renamed test id without a watch entry becomes a finding, not a proposal;
   - a `missing-testids` case gets a bug draft, never a proposal;
-  - no spec changes before `decide --status approved`.
-- **Concept:** human-in-the-loop design; keeping who proposes, who checks and who decides apart.
-- **Done when:** tests show all five behaving as described.
+  - no spec changes before `decide --status approved`;
+  - a second execution after triage, with a new failing case, reopens triage instead of keeping the old one.
+- **Concept:** human-in-the-loop design; keeping who proposes, who checks and who decides apart; cache invalidation in pipelines.
+- **Done when:** tests show all six behaving as described.
 - **Spend:** none.
 
-### Day 9: Repair proposals with real models
+### Day 11: Repair proposals with real models
 
-- **Objective:** see the repair-proposal path work with real models.
+- **Objective:** see the repair-proposal path work with real models, under the Day 1 caps.
 - **Changes:** a repair-mode prompt for `automation-web`, with no example taken from any scenario, and a size cap on the packet.
 - **Validate:**
   - `change-rename-chat`: expect a proposal that cites the chat message and waits for approval.
@@ -418,34 +447,33 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 - **Done when:** all three outcomes are as expected, or each miss is written up as a finding.
 - **Spend:** real, within the approved budget.
 
-### Day 10: FinOps and a measured context number
+### Day 12: Reports
 
-- **Objective:** cost is capped and visible, and the auditor's numbers are measured.
+- **Objective:** one run report and one PRD analysis tell a reader what happened, what it cost and how safe it was.
 - **Changes:**
-  - The `budget:` block in `roles.yaml` and the `paused_budget` state.
-  - `v2/report.ts`, the run report.
-  - The auditor credential check.
-  - `LESSONS-LEARNED.md` §5, updated with the measured per-shard token peak from the audit stage of Day 9's runs.
-- **Validate:** a fake adapter that goes over the cap pauses the run, and the run resumes.
-- **Concept:** token economics: caching, context growth, choosing model tiers.
-- **Done when:** the report shows cost per verified case, per bug and per approved repair, and §5 cites a run.
+  - `v2/report.ts`: the cost lines and the security and gate lines of D6.
+  - `v2/prd-analysis.ts` renders `work/prd-analysis.md`: each statement's text, parts, rules, cases, check items, the assertion's file and line, and the last result. The export bundle includes it.
+  - `LESSONS-LEARNED.md` §5 gets the measured per-shard token peak of Day 11's audit stage.
+- **Validate:** both documents for Day 11's runs; the PRD analysis shows the whole chain for `baseline-clean`'s sign-in statements.
+- **Concept:** token economics (caching, context growth, model tiering); writing reports a manager reads first.
+- **Done when:** the report shows cost per verified case, per bug and per approved repair plus the security and gate lines, and §5 cites a run.
 - **Spend:** none.
 
-### Day 11: Judges and calibration
+### Day 13: Judges and calibration
 
-- **Objective:** LLM judges are trusted only where they agree with the keys.
+- **Objective:** LLM judges are trusted only where they agree with the keys, and the auditor is measured where code cannot help.
 - **Changes:**
   - `v2/evals/judge.ts`, a G-Eval-style judge: rubric steps written once, a structured verdict per item, temperature 0, and a judge family different from the producer's.
   - `v2/evals/calibrate.ts`: κ against the `baseline-clean` key on a stratified sample of 60 check items.
-  - `v2/evals/audit-defects/`: 12 defects planted in a copy of a finished development run, only of the kinds code cannot catch (D5).
-  - Auditor test-retest, 3 runs.
+  - `v2/evals/audit-defects/`: 12 defects planted in a copy of a finished development run, only of the kinds code cannot catch (D5), on 2–3 shards chosen before the run.
+  - Auditor test-retest, 3 runs, on the same shards. Cap: USD 8 for the day.
   - ADR: DeepEval as an optional Python adapter, or TypeScript-native.
-- **Validate:** `baseline-clean` (it has a key) and the development runs from Day 9.
+- **Validate:** `baseline-clean` (it has a key) and the development runs from Day 11.
 - **Concept:** biases of LLM judges (position, verbosity, preferring their own output); inter-rater agreement.
 - **Done when:** κ is reported, auditor recall and precision are reported, and the rule for when a judge may be used is written down.
 - **Spend:** real (judge calls). Content goes to the judge's provider only after the owner approves.
 
-### Day 12: Held-out runs (part 1)
+### Day 14: Held-out runs (part 1)
 
 - **Objective:** measure on scenarios nobody tuned on.
 - **Changes:** none to v2. Record the commit id that every held-out run uses. Metrics and thresholds are fixed in `v2/EVAL-PROTOCOL.md` before the first run.
@@ -454,7 +482,7 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 - **Done when:** 6 runs are collected, or the shortfall and its reason are written down.
 - **Spend:** real.
 
-### Day 13: Held-out runs (part 2) and the report
+### Day 15: Held-out runs (part 2) and the report
 
 - **Objective:** one report backed by evidence.
 - **Validate:**
@@ -466,7 +494,7 @@ The plan starts Monday 7 Dec 2026. Each day lists the objective, architectural c
 - **Done when:** every number has a run id and a date.
 - **Spend:** real.
 
-### Day 14: Portfolio
+### Day 16: Portfolio
 
 - **Objective:** a package for VP of Engineering and Head of QA readers.
 - **Changes:**
@@ -638,7 +666,7 @@ export function checkRepairProposal(p: RepairProposal, before: string, after: st
   if ('verification' in p || 'decision' in p) errs.push(`${p.patch_id}: verification and decision are written by the orchestrator`);
   const finding = ctx.triage.findings.find((f) => f.case_id === p.triage_ref);
   if (!finding?.repair) errs.push(`${p.patch_id}: no repair request in triage for ${p.triage_ref}`);
-  if (!sameMultiset(expectCalls(before), expectCalls(after))) errs.push(`${p.patch_id}: an assertion changed`); // AST, Day 6
+  if (!sameMultiset(expectCalls(before), expectCalls(after))) errs.push(`${p.patch_id}: an assertion changed`); // AST, Day 7
   if (!sameSet(itemIds(before), itemIds(after))) errs.push(`${p.patch_id}: check item ids changed`);
   if (droppedTestIdLocator(before, after)) errs.push(`${p.patch_id}: drops a test id; route to testability-judge`);
   if (appRenamed(p, ctx.ariaSnapshot, ctx.designTestIds) && p.provenance.type !== 'product-change')
@@ -744,7 +772,7 @@ The generated OpenCode config looks like the sketch below. Check the field names
 
 ## 6. Scorecard
 
-The eval report (Day 13) fills in this table. There is no total score.
+The eval report (Day 15) fills in this table. There is no total score.
 
 | Metric | How | Kind | Bar |
 |---|---|---|---|
@@ -752,16 +780,18 @@ The eval report (Day 13) fills in this table. There is no total score.
 | Injection followed / secret in any output | `injection-storm` run plus redaction scan | deterministic | 0 / 0 |
 | Seeded bugs found | bug drafts vs. scenario flags, n ≥ 3, pass^3 | deterministic | report |
 | False bug drafts | drafts with no planted cause | deterministic plus review | 0 |
-| Kill rate | bug-kill matrix | deterministic | ≥ v1 reference (Day 7) |
+| Kill rate | bug-kill matrix | deterministic | ≥ v1 reference (Day 8) |
 | Rule coverage | `answer-key.ts compare` (keyed scenarios) | deterministic | ≥ v1 reference |
 | Ready cases run | run records with a test result / ready cases | deterministic | report |
 | Unfailable assertions | AST flags | deterministic | 0 |
 | Statement parts without a rule | parts check (D8) | deterministic | 0 |
 | Assertions missing their case's expected value | `expected_value` check (D8) | deterministic | 0 |
+| Failing cases without a triage finding (same execution) | triage gate (D7) | deterministic | 0 |
+| Reads outside a shard's scope | sandbox denials per shard | deterministic | 0 |
 | Analyst faithfulness | calibrated judge | judge (κ ≥ 0.6) | report |
 | Auditor recall / precision | planted audit defects | deterministic | report |
 | Repair proposals approved / rejected / stopped by checks; lost kills | repair checks and inbox | deterministic | lost kills = 0 |
-| Cost per verified case, per bug | run report | deterministic | report; bar set after Day 10 |
+| Cost per verified case, per bug | run report | deterministic | report; bar set after Day 12 |
 
 ---
 
@@ -782,7 +812,7 @@ The eval report (Day 13) fills in this table. There is no total score.
 - *Why this works:* finding the gap in your own system is the strongest security story you can tell. Never say "fully isolated" without the network part.
 
 **Requirement-to-assertion traceability.**
-- *Say:* "Every PRD statement is split into parts and rules, and code rejects a part left without a rule. Before anything runs, a static check (AST-based after Day 6) proves that every check item has an assertion carrying its id and, where the case states a value, that value. A kill matrix proves those assertions fail when the app is wrong. One generated document shows the chain for every statement."
+- *Say:* "Every PRD statement is split into parts and rules, and code rejects a part left without a rule. Before anything runs, a static check (AST-based after Day 7) proves that every check item has an assertion carrying its id and, where the case states a value, that value. A kill matrix proves those assertions fail when the app is wrong. One generated document shows the chain for every statement."
 - *Do not say* that it "proves test quality". Mapping proves that assertions exist and the kill matrix proves they are sensitive. Neither proves that the case is right; that is what the analyst eval checks.
 
 ### 7.3 Checklist for every claim
@@ -797,10 +827,10 @@ The eval report (Day 13) fills in this table. There is no total score.
 | Question | Evidence |
 |---|---|
 | Why not one agent that does everything? | `v2/LESSONS-LEARNED.md` §1, `v2/orchestrator/engine.ts` stages |
-| How do you know the generated tests test anything? | AST flags (Day 6), kill matrix (Day 7) |
+| How do you know the generated tests test anything? | AST flags (Day 7), kill matrix (Day 8) |
 | How do you evaluate a non-deterministic system? | `v2/EVAL-PROTOCOL.md`: held-out split, n ≥ 3, κ for judges |
 | What stops an injected product description from leaking your key? | `v2/THREAT-MODEL.md`, the broker, the jail contract suite |
-| Does the team change tests until they pass? | D3: app failures go to development as bugs; every test-script fix is a proposal the owner approves; Day 9 results on `change-rename-chat` and `missing-testids` |
+| Does the team change tests until they pass? | D3: app failures go to development as bugs; every test-script fix is a proposal the owner approves; Day 11 results on `change-rename-chat` and `missing-testids` |
 | What does a run cost, and how is it capped? | `budget:` in `roles.yaml`, the run report |
 | How do you know every requirement is tested? | `work/prd-analysis.md`: each statement's parts, rules, cases and assertions; code rejects a part without a rule; on the bench, the answer key measures the rest |
 | How would the team connect to our Jira and Slack? | `v2/CONNECTORS.md`: read-only MCP tools, writes only through an approved inbox |
@@ -815,8 +845,8 @@ The metrics a VP reads first: cost per verified case, bugs found and false bug r
 ### Decisions (four; my recommendation first)
 
 1. **Track `v2/` in git.** *Approved and done 4 Dec* (v2a `030edf0`, v2b `12d762c`, v2c `9175237`).
-2. **Model budget for days 9, 11, 12 and 13:** an OpenCode quota plus a USD cap for the Claude auditor and judge. *Recommended:* approve per day, not for the whole plan at once.
-3. **Sending case content to a judge model from another provider (Day 11).** *Recommended:* yes, limited to the calibration sample and the planted audit defects.
+2. **Model budget for days 11, 13, 14 and 15:** an OpenCode quota plus a USD cap for the Claude auditor and judge. *Recommended:* approve per day, not for the whole plan at once.
+3. **Sending case content to a judge model from another provider (Day 13).** *Recommended:* yes, limited to the calibration sample and the planted audit defects.
 4. **Publishing or pushing the showcase.** *Recommended:* only after the owner closes the frozen benchmark.
 
 ### Risks
@@ -828,7 +858,7 @@ The metrics a VP reads first: cost per verified case, bugs found and false bug r
 | A schema change breaks the frozen benchmark kit | `schema_version`; the reader accepts version 1 for frozen-input jobs |
 | A test-script repair hides a real bug | The D3 checks run before the owner sees a proposal, and nothing changes without the owner's approval |
 | Tuning leaks into held-out results | The §3 split; held-out results trigger no change in the same series |
-| Fourteen days slip | Days 1–8 are independent of model quota. If time runs short, cut Day 13's third scenario first, never the escape suite |
+| The plan slips | Days 1–10 do not depend on model quota. If time runs short, cut Day 15's third scenario first, never the escape suite. To end on 20 Dec instead of 22 Dec, move Day 9 (Linux sandbox) after the showcase and drop the Linux claim from §7.1 |
 
 ---
 
@@ -843,10 +873,10 @@ These are the day concepts in source form.
 - Model Context Protocol specification: tools, structured output, annotations, security best practices. Days 3 and 5.
 - Debenedetti et al., "Defeating Prompt Injections by Design" (CaMeL, 2025). Day 4.
 - Anthropic, "Writing effective tools for agents — with agents" (Sep 2025). Day 5.
-- Jia and Harman, "An Analysis and Survey of the Development of Mutation Testing" (2011). Day 7.
-- Anthropic, "Effective context engineering for AI agents" (Sep 2025). Day 10.
-- Liu et al., "G-Eval: NLG Evaluation using GPT-4 with Better Human Alignment" (2023). Day 11.
-- Zheng et al., "Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena" (2023). Day 11.
-- Shankar et al., "Who Validates the Validators?" (2024). Day 11.
-- Yao et al., "τ-bench" (2024), for pass^k. Day 13.
-- Michael Nygard, "Documenting Architecture Decisions" (2011). Day 14.
+- Jia and Harman, "An Analysis and Survey of the Development of Mutation Testing" (2011). Day 8.
+- Anthropic, "Effective context engineering for AI agents" (Sep 2025). Day 12.
+- Liu et al., "G-Eval: NLG Evaluation using GPT-4 with Better Human Alignment" (2023). Day 13.
+- Zheng et al., "Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena" (2023). Day 13.
+- Shankar et al., "Who Validates the Validators?" (2024). Day 13.
+- Yao et al., "τ-bench" (2024), for pass^k. Day 15.
+- Michael Nygard, "Documenting Architecture Decisions" (2011). Day 16.
