@@ -6,6 +6,7 @@ import { loadRolesManifest, type RoleReads, type RoleSpec, type RolesManifest } 
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CONTRACTS_FILE = path.join(HERE, 'CONTRACTS.md');
+export const DEFAULT_THREAT_MODEL_FILE = path.join(HERE, 'THREAT-MODEL.md');
 
 function cell(value: string): string {
   return value.replaceAll('|', '\\|').replaceAll('\n', ' ');
@@ -72,6 +73,104 @@ export function renderContractsMarkdown(manifest: RolesManifest): string {
   ].join('\n');
 }
 
+function capabilityReads(role: RoleSpec): string {
+  return formatReads(role.reads);
+}
+
+function capabilityWrites(role: RoleSpec): string {
+  return role.writes.map((write) => `\`${cell(write)}\``).join(', ');
+}
+
+function capabilityExecution(role: RoleSpec): string {
+  return role.tools.includes('Bash') ? 'Bash allowlist' : 'none';
+}
+
+// True when a role's write pattern can produce a file that another role reads.
+function pathsOverlap(write: string, read: string): boolean {
+  const normalize = (value: string) => value.replace(/<[^>]+>/g, '*');
+  const w = normalize(write);
+  const r = normalize(read);
+  if (w.endsWith('/') && r.startsWith(w)) return true;
+  if (r.endsWith('/') && w.startsWith(r)) return true;
+  return w === r;
+}
+
+function capabilityUntrustedInput(role: RoleSpec, manifest: RolesManifest): string {
+  const reads = Array.isArray(role.reads) ? role.reads : [...role.reads.area, ...role.reads.triage];
+  const labels = new Set<string>();
+  for (const read of reads) {
+    if (read.includes('inputs/watch')) labels.add('watch (tickets, chat)');
+    if (read.includes('inputs/tracker')) labels.add('tracker');
+    if (read.includes('inputs/chat')) labels.add('chat');
+    if (read.includes('inputs/docs') || read.includes('inputs/designs')) labels.add('docs/designs');
+    if (read.includes('work/evidence')) labels.add('evidence');
+    if (read.includes('missing-testids-evidence')) labels.add('app page-text');
+    if (read.includes('app-facts')) labels.add('app facts');
+    // A file another role writes can quote any untrusted text that role read.
+    for (const writer of Object.values(manifest.roles)) {
+      if (writer.id !== role.id && writer.writes.some((write) => pathsOverlap(write, read))) {
+        labels.add(`${writer.id} output`);
+      }
+    }
+  }
+  // Spec runs return app pages and API responses to the agent through Bash output.
+  if (role.tools.includes('Bash')) labels.add('app responses via spec runs');
+  return labels.size ? [...labels].sort().join(', ') : 'none';
+}
+
+function capabilityCredential(role: RoleSpec): string {
+  const billingMode = role.billing === 'api-capped' ? `api-capped (USD ${role.usd_cap})` : 'subscription';
+  return `copied opencode.db (all rows; gap: Day 4 filter) + ${billingMode}`;
+}
+
+export function renderThreatCapabilityMatrix(manifest: RolesManifest): string {
+  const rows = Object.values(manifest.roles).map(
+    (role) =>
+      `| \`${cell(role.id)}\` | ${cell(capabilityReads(role))} | ${cell(capabilityWrites(role))} | ${cell(
+        capabilityExecution(role),
+      )} | open (gap: Day 4 egress proxy) | ${cell(capabilityCredential(role))} | ${cell(
+        capabilityUntrustedInput(role, manifest),
+      )} |`,
+  );
+  return [
+    '<!-- BEGIN:CAPABILITY-MATRIX -->',
+    '| Role | Read | Write | Execute | Network | Credential | Untrusted Input |',
+    '|---|---|---|---|---|---|---|',
+    ...rows,
+    '<!-- END:CAPABILITY-MATRIX -->',
+  ].join('\n');
+}
+
+function threatMatrixBlock(text: string): string | null {
+  return text.match(/<!-- BEGIN:CAPABILITY-MATRIX -->[\s\S]*?<!-- END:CAPABILITY-MATRIX -->/)?.[0] ?? null;
+}
+
+export function checkThreatCapabilityMatrixUpToDate(
+  manifest: RolesManifest = loadRolesManifest(),
+  filePath = DEFAULT_THREAT_MODEL_FILE,
+): { ok: boolean; expected: string; actual: string | null } {
+  const expected = renderThreatCapabilityMatrix(manifest);
+  if (!fs.existsSync(filePath)) return { ok: false, expected, actual: null };
+  const actual = threatMatrixBlock(fs.readFileSync(filePath, 'utf8'));
+  return { ok: actual === expected, expected, actual };
+}
+
+function writeThreatCapabilityMatrix(
+  manifest: RolesManifest = loadRolesManifest(),
+  filePath = DEFAULT_THREAT_MODEL_FILE,
+): void {
+  const expected = renderThreatCapabilityMatrix(manifest);
+  if (!fs.existsSync(filePath)) {
+    fs.writeFileSync(filePath, `${expected}\n`);
+    return;
+  }
+  const current = fs.readFileSync(filePath, 'utf8');
+  const match = threatMatrixBlock(current);
+  if (!match) throw new Error(`missing capability matrix markers in ${filePath}`);
+  // A replacer function keeps `$&`-style sequences in the matrix literal.
+  fs.writeFileSync(filePath, current.replace(match, () => expected));
+}
+
 export function checkContractsUpToDate(
   manifest: RolesManifest = loadRolesManifest(),
   filePath = DEFAULT_CONTRACTS_FILE,
@@ -84,17 +183,26 @@ export function checkContractsUpToDate(
 function main(argv: string[]): number {
   const command = argv[0];
   if (command === '--write') {
-    fs.writeFileSync(DEFAULT_CONTRACTS_FILE, renderContractsMarkdown(loadRolesManifest()));
+    const manifest = loadRolesManifest();
+    fs.writeFileSync(DEFAULT_CONTRACTS_FILE, renderContractsMarkdown(manifest));
+    writeThreatCapabilityMatrix(manifest);
     console.log(`contracts written: ${DEFAULT_CONTRACTS_FILE}`);
     return 0;
   }
   if (command === '--check') {
-    const result = checkContractsUpToDate();
-    if (result.ok) {
+    const contracts = checkContractsUpToDate();
+    const threatModel = checkThreatCapabilityMatrixUpToDate();
+    if (contracts.ok && threatModel.ok) {
       console.log('contracts check: OK');
       return 0;
     }
-    console.error(`contracts check: OUT OF DATE (${result.actual === null ? 'missing' : 'content differs'})`);
+    const problems = [
+      !contracts.ok ? `CONTRACTS.md ${contracts.actual === null ? 'missing' : 'content differs'}` : '',
+      !threatModel.ok
+        ? `THREAT-MODEL.md matrix ${threatModel.actual === null ? 'missing' : 'content differs'}`
+        : '',
+    ].filter(Boolean);
+    console.error(`contracts check: OUT OF DATE (${problems.join('; ')})`);
     return 1;
   }
   console.error('usage: node v2/contracts.ts --write|--check');

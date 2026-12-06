@@ -1,6 +1,10 @@
-// Clean, project-independent, short prompt builders for all 8 v2 roles.
-// Every prompt references the single-source role spec and mandatory workspace
-// data files (no duplicated environment tables, no concrete project/case hints).
+// Short prompt builders for all 8 v2 roles.
+// Four lines carry this app's facts as Phase 2 target-profile work (owner decision
+// 7 Dec, roadmap section 8): tracker ticket statuses (line 60 / buildStrategistPrompt);
+// first-party and third-party items (line 94 / buildAnalystPrompt); apiSignIn and
+// apiCall from e2e/web/support.ts (line 142 / buildAutomationPrompt);
+// withPaymentMode("none"), withShippingMode("none"), withSellersMode("none"), and
+// /admin/ routes (line 164 / buildAutomationPrompt). The prompt bodies remain unchanged.
 import { resolveRoleReads, type RoleSpec } from './roles.ts';
 import type { StrategyGroup, TestCase } from './schemas.ts';
 
