@@ -11,7 +11,7 @@
     "backend": "node mock-backend/server.mjs",
     "lint:flows": "node runner/src/cli.ts lint",
     "report": "node runner/src/cli.ts report",
-    "test": "node --test \"mock-backend/test/*.test.mjs\" \"runner/test/*.test.ts\" \"control/test/*.test.ts\" \"be/test/*.test.ts\" \"integrations/payment/test/*.test.ts\" \"integrations/sellers/test/*.test.ts\" \"integrations/shipping/test/*.test.ts\" \"scripts/test/*.test.ts\" \"web/test/*.test.ts\"",
+    "test": "node --test \"mock-backend/test/*.test.mjs\" \"runner/test/*.test.ts\" \"control/test/*.test.ts\" \"be/test/*.test.ts\" \"integrations/payment/test/*.test.ts\" \"integrations/sellers/test/*.test.ts\" \"integrations/shipping/test/*.test.ts\" \"scripts/test/*.test.ts\" \"web/test/*.test.ts\" \"v2/test/*.test.ts\"",
     "demo": "./scripts/demo.sh",
     "privacy": "./scripts/privacy-check.sh"
   },
@@ -19,6 +19,8 @@
     "yaml": "^2.9.1"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1"
+    "@playwright/test": "^1.65.1",
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
   }
 }

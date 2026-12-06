@@ -2,8 +2,8 @@
 //
 // Usage:
 //   node v2/cli.ts init --scenario <name> --workspace <dir>
-//   node v2/cli.ts run --workspace <dir> [--concurrency N] [--auto-accept-strategy] [--allow-fallback]
-//   node v2/cli.ts resume --workspace <dir> [--concurrency N] [--auto-accept-strategy] [--allow-fallback]
+//   node v2/cli.ts run --workspace <dir> [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback]
+//   node v2/cli.ts resume --workspace <dir> [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback]
 //   node v2/cli.ts status --workspace <dir> [--json]
 //   node v2/cli.ts inbox --workspace <dir> [--json]
 //   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]
@@ -14,23 +14,90 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { ROOT } from '../control/lib.ts';
 import { createDefaultAdapters } from './adapters/index.ts';
 import { initWorkspace, loadWorkspaceMeta, controlDirFor } from './orchestrator/workspace.ts';
 import { loadRunState, summarizeCosts } from './orchestrator/state.ts';
 import { runPipeline } from './orchestrator/engine.ts';
+import { loadRolesManifest } from './roles.ts';
+import type { BudgetOverride } from './roles.ts';
 import { decideItem, loadInbox, renderInboxMarkdown } from './inbox.ts';
 import { exportBundle } from './export-bundle.ts';
 import { loadArmSnapshot, renderComparisonMarkdown } from './compare.ts';
 
-function parseFlags(args: string[]) {
-  const get = (name: string): string | undefined => {
-    const i = args.indexOf(`--${name}`);
-    return i >= 0 ? args[i + 1] : undefined;
+function parseFlags(args: string[], command: string) {
+  const stringFlags = new Set([
+    'scenario',
+    'workspace',
+    'concurrency',
+    'run-usd-cap',
+    'role-token-cap',
+    'job-turn-cap',
+    'role-usd-cap',
+    'id',
+    'status',
+    'by',
+    'rationale',
+    'file',
+    'out',
+    'v1',
+    'v2',
+  ]);
+  const allowedByCommand: Record<string, string[]> = {
+    init: ['scenario', 'workspace', 'help'],
+    run: [
+      'workspace',
+      'concurrency',
+      'run-usd-cap',
+      'role-token-cap',
+      'job-turn-cap',
+      'role-usd-cap',
+      'auto-accept-strategy',
+      'allow-fallback',
+      'help',
+    ],
+    resume: [
+      'workspace',
+      'concurrency',
+      'run-usd-cap',
+      'role-token-cap',
+      'job-turn-cap',
+      'role-usd-cap',
+      'auto-accept-strategy',
+      'allow-fallback',
+      'help',
+    ],
+    status: ['workspace', 'json', 'help'],
+    inbox: ['workspace', 'json', 'help'],
+    decide: ['workspace', 'id', 'status', 'by', 'rationale', 'file', 'help'],
+    export: ['workspace', 'out', 'help'],
+    score: ['workspace', 'out', 'help'],
+    compare: ['v1', 'v2', 'out', 'help'],
   };
-  const has = (name: string): boolean => args.includes(`--${name}`);
-  return { get, has };
+  const allowed = allowedByCommand[command] ?? ['help'];
+  const options = Object.fromEntries(
+    allowed.map((name) => [
+      name,
+      {
+        type: stringFlags.has(name) ? 'string' : 'boolean',
+        ...(name === 'role-usd-cap' ? { multiple: true } : {}),
+      },
+    ]),
+  ) as NonNullable<Parameters<typeof parseArgs>[0]>['options'];
+  const parsed = parseArgs({ args, options, strict: true, allowPositionals: false });
+  const get = (name: string): string | undefined => {
+    const value = parsed.values[name];
+    return typeof value === 'string' ? value : undefined;
+  };
+  const getAll = (name: string): string[] => {
+    const value = parsed.values[name];
+    if (Array.isArray(value)) return value.filter((item): item is string => typeof item === 'string');
+    return typeof value === 'string' ? [value] : [];
+  };
+  const has = (name: string): boolean => parsed.values[name] !== undefined;
+  return { get, getAll, has };
 }
 
 function usage(): void {
@@ -38,8 +105,8 @@ function usage(): void {
     [
       'usage: node v2/cli.ts <command> [options]',
       '  init    --scenario <name> --workspace <dir>',
-      '  run     --workspace <dir> [--concurrency N] [--auto-accept-strategy] [--allow-fallback]',
-      '  resume  --workspace <dir> [--concurrency N] [--auto-accept-strategy] [--allow-fallback]',
+      '  run     --workspace <dir> [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback]',
+      '  resume  --workspace <dir> [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback]',
       '  status  --workspace <dir> [--json]',
       '  inbox   --workspace <dir> [--json]',
       '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]',
@@ -52,9 +119,13 @@ function usage(): void {
 
 export async function main(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
-  const f = parseFlags(rest);
 
-  if (!cmd || cmd === '--help' || cmd === '-h' || f.has('help')) {
+  if (!cmd || cmd === '--help' || cmd === '-h') {
+    usage();
+    return 0;
+  }
+  const f = parseFlags(rest, cmd);
+  if (f.has('help')) {
     usage();
     return 0;
   }
@@ -80,6 +151,17 @@ export async function main(argv: string[]): Promise<number> {
       return 2;
     }
     const concurrency = Number(f.get('concurrency') ?? '2');
+    const roleUsdCaps: Record<string, number> = {};
+    for (const raw of f.getAll('role-usd-cap')) {
+      const equals = raw.indexOf('=');
+      if (equals <= 0 || equals === raw.length - 1) throw new Error('--role-usd-cap must use role=N');
+      roleUsdCaps[raw.slice(0, equals)] = Number(raw.slice(equals + 1));
+    }
+    const budgetOverride: BudgetOverride = {};
+    if (f.get('run-usd-cap') !== undefined) budgetOverride.run_usd_cap = Number(f.get('run-usd-cap'));
+    if (f.get('role-token-cap') !== undefined) budgetOverride.role_token_cap = Number(f.get('role-token-cap'));
+    if (f.get('job-turn-cap') !== undefined) budgetOverride.job_turn_cap = Number(f.get('job-turn-cap'));
+    if (Object.keys(roleUsdCaps).length > 0) budgetOverride.role_usd_caps = roleUsdCaps;
     const adapters = createDefaultAdapters();
     const out = await runPipeline({
       workspaceDir: ws,
@@ -87,8 +169,14 @@ export async function main(argv: string[]): Promise<number> {
       concurrency: Number.isFinite(concurrency) && concurrency >= 1 ? concurrency : 2,
       autoAcceptStrategy: f.has('auto-accept-strategy'),
       allowFallback: f.has('allow-fallback'),
+      budgetOverride: Object.keys(budgetOverride).length > 0 ? budgetOverride : undefined,
     });
     console.log(`v2 ${cmd}: status=${out.status} stage=${out.stage}`);
+    if (out.status === 'paused_budget') {
+      console.log(
+        'paused for budget; raise caps in <controlDir>/budget.json or with --run-usd-cap, --role-token-cap, --job-turn-cap, or --role-usd-cap before resuming (no roles.yaml edit needed)',
+      );
+    }
     console.log(`message: ${out.message}`);
     if (out.pendingExternalJobs?.length) {
       console.log(`pending external jobs: ${out.pendingExternalJobs.join(', ')}`);
@@ -105,16 +193,27 @@ export async function main(argv: string[]): Promise<number> {
     const meta = loadWorkspaceMeta(ws);
     const state = loadRunState(meta.controlDir);
     const costs = summarizeCosts(state);
+    const manifest = loadRolesManifest();
+    const apiCappedUsd = Object.values(state.jobs)
+      .filter((job) => job.status !== 'skipped' && manifest.roles[job.role]?.billing === 'api-capped')
+      .reduce((total, job) => total + job.usage.costUsd, 0);
     if (f.has('json')) {
-      console.log(JSON.stringify({ meta, state, costs }, null, 2));
+      console.log(JSON.stringify({ meta, state, costs, apiCappedUsd: Number(apiCappedUsd.toFixed(4)) }, null, 2));
       return 0;
     }
     console.log(`scenario: ${meta.scenario} | clock: ${meta.clock} | stage: ${state.stage}`);
     if (state.pausedReason) console.log(`paused: ${state.pausedReason}`);
+    if (state.effectiveBudget) {
+      console.log(
+        `effective budget: run=$${state.effectiveBudget.run_usd_cap} role-tokens=${state.effectiveBudget.role_token_cap} turns=${state.effectiveBudget.job_turn_cap} source=${state.effectiveBudget.source}`,
+      );
+    }
     for (const j of Object.values(state.jobs)) {
       console.log(`  - ${j.jobId.padEnd(24)} ${j.status.padEnd(18)} ${j.provider}:${j.model} attempts=${j.attempts} $${j.usage.costUsd.toFixed(3)}`);
     }
-    console.log(`total: $${costs.totalUsd.toFixed(4)} (api-equivalent), ${costs.totalTurns} turns`);
+    console.log(
+      `total: $${costs.totalUsd.toFixed(4)} (api-equivalent; api-capped $${apiCappedUsd.toFixed(4)}), ${costs.totalTurns} turns`,
+    );
     return 0;
   }
 

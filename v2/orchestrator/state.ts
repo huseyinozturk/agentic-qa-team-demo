@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AdapterUsage } from '../adapters/types.ts';
-import type { ProviderId } from '../roles.ts';
+import type { EffectiveBudget, ProviderId } from '../roles.ts';
 
 export type JobStatus =
   | 'pending'
@@ -11,6 +11,7 @@ export type JobStatus =
   | 'done'
   | 'skipped'
   | 'paused_rate_limit'
+  | 'paused_budget'
   | 'pending_external'
   | 'failed';
 
@@ -49,6 +50,7 @@ export type RunState = {
   version: 2;
   stage: PipelineStage;
   pausedReason?: string | null;
+  effectiveBudget?: EffectiveBudget;
   jobs: Record<string, JobRecord>;
   executionSummary?: {
     total: number;

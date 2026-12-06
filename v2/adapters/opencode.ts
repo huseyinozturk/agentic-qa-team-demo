@@ -261,10 +261,13 @@ export class OpenCodeAdapter implements ModelAdapter {
       if (onDisk.exists && !onDisk.error) {
         return { status: 'ok', rawOutput: resultText || rawOutput, parsed: onDisk.value, usage, toolTrace, denials, provider: 'opencode', model: req.model };
       }
+      const extractedError = (extracted as { ok: false; error: string }).error;
       return {
         status: 'error',
         rawOutput: resultText || rawOutput,
-        error: onDisk.error ? `invalid JSON at ${req.outputPath}: ${onDisk.error}` : extracted.error,
+        error: onDisk.error
+          ? `invalid JSON at ${req.outputPath}: ${onDisk.error}`
+          : extractedError,
         usage,
         toolTrace,
         denials,

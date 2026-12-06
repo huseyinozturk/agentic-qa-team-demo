@@ -9,6 +9,30 @@ import type { SchemaName } from './schemas.ts';
 
 export type ProviderId = 'opencode' | 'fake';
 export type ModelFamily = string;
+export type BillingMode = 'subscription' | 'api-capped';
+
+export type BudgetSpec = {
+  run_usd_cap: number;
+  role_token_cap: number;
+  job_turn_cap: number;
+};
+
+export type BudgetOverride = {
+  run_usd_cap?: number;
+  role_token_cap?: number;
+  job_turn_cap?: number;
+  role_usd_caps?: Record<string, number>;
+};
+
+export type EffectiveBudget = {
+  run_usd_cap: number;
+  role_token_cap: number;
+  job_turn_cap: number;
+  role_usd_caps: Record<string, number>;
+  source: 'manifest' | 'budget-file' | 'cli-override';
+};
+
+export type RoleReads = string[] | { area: string[]; triage: string[] };
 
 export const DEFAULT_OPENCODE_TIMEOUT_SECONDS = 900;
 
@@ -24,6 +48,8 @@ export type RoleSpec = {
   provider: ProviderId;
   model: string;
   model_family: ModelFamily;
+  billing: BillingMode;
+  usd_cap?: number;
   options?: Record<string, unknown>;
   fallback?: FallbackSpec;
   timeout_seconds?: number;
@@ -35,13 +61,15 @@ export type RoleSpec = {
   bash_allow: string[];
   writes: string[];
   output_schema: SchemaName;
+  reads: RoleReads;
+  gate: string;
 };
 
 export type RolesManifest = {
   version: number;
-  billing: 'subscription-only';
   defect_catalog_visible: boolean;
   opencode_timeout_seconds: number;
+  budget: BudgetSpec;
   roles: Record<string, RoleSpec>;
 };
 
@@ -76,8 +104,33 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
   }
   const m = raw as Record<string, unknown>;
   if (m.version !== 2) errors.push('manifest.version must be 2');
-  if (m.billing !== 'subscription-only') errors.push('manifest.billing must be "subscription-only" (no API keys)');
   if (m.defect_catalog_visible !== false) errors.push('manifest.defect_catalog_visible must be false');
+
+  const budgetRaw = m.budget;
+  const budget = budgetRaw && typeof budgetRaw === 'object' && !Array.isArray(budgetRaw) ? (budgetRaw as Record<string, unknown>) : null;
+  if (!budget) {
+    errors.push('manifest.budget is required');
+  }
+  const budgetValue = (name: keyof BudgetSpec, requireInteger = false): number => {
+    const value = budget?.[name];
+    if (
+      typeof value !== 'number' ||
+      !Number.isFinite(value) ||
+      value <= 0 ||
+      (requireInteger && !Number.isInteger(value))
+    ) {
+      errors.push(
+        `manifest.budget.${name} must be a positive ${requireInteger ? 'integer' : 'finite number'}`,
+      );
+      return 0;
+    }
+    return value;
+  };
+  const validatedBudget: BudgetSpec = {
+    run_usd_cap: budgetValue('run_usd_cap'),
+    role_token_cap: budgetValue('role_token_cap', true),
+    job_turn_cap: budgetValue('job_turn_cap', true),
+  };
 
   let opencodeTimeoutSeconds = DEFAULT_OPENCODE_TIMEOUT_SECONDS;
   if (m.opencode_timeout_seconds !== undefined) {
@@ -111,6 +164,21 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
     if (typeof r.model_family !== 'string' || !r.model_family.trim()) {
       errors.push(`role ${id}: model_family is required`);
     }
+    if (r.billing !== 'subscription' && r.billing !== 'api-capped') {
+      errors.push(`role ${id}: invalid billing ${String(r.billing)} (must be subscription or api-capped)`);
+    }
+    if (
+      r.usd_cap !== undefined &&
+      (typeof r.usd_cap !== 'number' || !Number.isFinite(r.usd_cap) || r.usd_cap <= 0)
+    ) {
+      errors.push(`role ${id}: usd_cap must be a positive finite number`);
+    }
+    if (r.billing === 'subscription' && r.usd_cap !== undefined) {
+      errors.push(`role ${id}: usd_cap is only allowed for api-capped roles`);
+    }
+    if (r.billing === 'api-capped' && (typeof r.usd_cap !== 'number' || !Number.isFinite(r.usd_cap) || r.usd_cap <= 0)) {
+      errors.push(`role ${id}: api-capped roles require a positive finite usd_cap`);
+    }
     if (
       r.timeout_seconds !== undefined &&
       (typeof r.timeout_seconds !== 'number' || !Number.isFinite(r.timeout_seconds) || r.timeout_seconds <= 0)
@@ -125,13 +193,55 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
     }
     if (!Array.isArray(r.tools) || r.tools.length === 0) errors.push(`role ${id}: tools must be non-empty`);
     if (!Array.isArray(r.bash_allow)) errors.push(`role ${id}: bash_allow must be an array`);
+    const rawReads = r.reads;
+    const isScopedReads =
+      rawReads !== null &&
+      typeof rawReads === 'object' &&
+      !Array.isArray(rawReads);
+    const readLists: unknown[][] = isScopedReads
+      ? [
+          (rawReads as Record<string, unknown>).area as unknown[],
+          (rawReads as Record<string, unknown>).triage as unknown[],
+        ]
+      : [rawReads as unknown[]];
+    const invalidRead = (value: unknown): boolean => {
+      if (
+        typeof value !== 'string' ||
+        !value.trim() ||
+        path.isAbsolute(value) ||
+        /^[A-Za-z]:[\\/]/.test(value)
+      ) {
+        return true;
+      }
+      const segments = value.split(/[\\/]+/);
+      return segments.some((segment) => segment === '..');
+    };
+    const scopedKeys =
+      isScopedReads && rawReads && typeof rawReads === 'object'
+        ? Object.keys(rawReads as Record<string, unknown>)
+        : [];
+    if (
+      (isScopedReads && scopedKeys.some((key) => key !== 'area' && key !== 'triage')) ||
+      (isScopedReads && readLists.some((list) => !Array.isArray(list) || list.length === 0)) ||
+      (!isScopedReads && (!Array.isArray(readLists[0]) || readLists[0].length === 0)) ||
+      readLists.some((list) => !Array.isArray(list) || list.some(invalidRead))
+    ) {
+      errors.push(`role ${id}: reads must be a non-empty array or scoped non-empty arrays of workspace-relative paths/globs`);
+    }
     if (!Array.isArray(r.writes) || r.writes.length === 0) errors.push(`role ${id}: writes must be non-empty`);
     if (typeof r.output_schema !== 'string' || !VALID_SCHEMAS.has(r.output_schema)) {
       errors.push(`role ${id}: invalid output_schema ${String(r.output_schema)}`);
     }
+    if (typeof r.gate !== 'string' || !r.gate.trim()) errors.push(`role ${id}: gate is required`);
 
     const tools = Array.isArray(r.tools) ? (r.tools as string[]) : [];
     const bashAllow = Array.isArray(r.bash_allow) ? (r.bash_allow as string[]) : [];
+    const reads: RoleReads = isScopedReads
+      ? {
+          area: (rawReads as { area: string[] }).area,
+          triage: (rawReads as { triage: string[] }).triage,
+        }
+      : (rawReads as string[]);
     const hasBash = tools.includes('Bash');
 
     // Structural security invariant: only automation roles may hold Bash.
@@ -151,6 +261,8 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
       provider: r.provider as ProviderId,
       model: String(r.model ?? ''),
       model_family: String(r.model_family ?? ''),
+      billing: r.billing as BillingMode,
+      usd_cap: typeof r.usd_cap === 'number' ? r.usd_cap : undefined,
       options: (r.options as Record<string, unknown> | undefined) ?? undefined,
       fallback: r.fallback as FallbackSpec | undefined,
       timeout_seconds: typeof r.timeout_seconds === 'number' ? Math.floor(r.timeout_seconds) : undefined,
@@ -162,6 +274,8 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
       bash_allow: bashAllow,
       writes: (r.writes as string[]) ?? [],
       output_schema: r.output_schema as SchemaName,
+      reads,
+      gate: String(r.gate ?? ''),
     };
   }
 
@@ -186,12 +300,32 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
     errors: [],
     manifest: {
       version: 2,
-      billing: 'subscription-only',
       defect_catalog_visible: false,
       opencode_timeout_seconds: opencodeTimeoutSeconds,
+      budget: validatedBudget,
       roles,
     },
   };
+}
+
+export function resolveRoleReads(
+  role: RoleSpec,
+  ctx: { area?: string; date?: string; scope?: 'area' | 'triage' } = {},
+): string[] {
+  const reads =
+    !Array.isArray(role.reads) && (ctx.scope === 'triage' || ctx.area === 'triage')
+      ? role.reads.triage
+      : !Array.isArray(role.reads) && (ctx.scope === 'area' || role.id === 'auditor')
+        ? role.reads.area
+        : Array.isArray(role.reads)
+          ? role.reads
+          : role.reads.area;
+  return reads.map((read) => {
+    let resolved = read;
+    if (ctx.date !== undefined) resolved = resolved.replaceAll('<date>', ctx.date);
+    if (ctx.area !== undefined) resolved = resolved.replaceAll('<area>', ctx.area);
+    return resolved;
+  });
 }
 
 export function loadRolesManifest(file = DEFAULT_ROLES_FILE): RolesManifest {

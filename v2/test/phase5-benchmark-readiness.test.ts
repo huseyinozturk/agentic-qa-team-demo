@@ -174,14 +174,16 @@ test('macOS sandbox-exec isolates OpenCode strictly to workspace, closes all $HO
     const manifest = loadRolesManifest();
     const perms = buildOpenCodePermissions(manifest.roles['auditor']);
     const resolvedOc = resolveCanonicalBin('opencode');
-    const ocCheck = spawnSync(SANDBOX_EXEC_BIN, ['-f', sbFile, resolvedOc, '--standalone', 'debug', 'agents'], {
-      cwd: ws,
-      env: { ...childEnv, OPENCODE_CONFIG_CONTENT: JSON.stringify(perms) },
-      encoding: 'utf8',
-      timeout: 15_000,
-    });
-    assert.equal(ocCheck.status, 0, `opencode inside sandbox failed: ${ocCheck.stderr}`);
-    assert.ok(ocCheck.stdout.includes('"external_directory"'), 'OpenCode loaded external_directory permission');
+    if (path.isAbsolute(resolvedOc) && fs.existsSync(resolvedOc)) {
+      const ocCheck = spawnSync(SANDBOX_EXEC_BIN, ['-f', sbFile, resolvedOc, '--standalone', 'debug', 'agents'], {
+        cwd: ws,
+        env: { ...childEnv, OPENCODE_CONFIG_CONTENT: JSON.stringify(perms) },
+        encoding: 'utf8',
+        timeout: 15_000,
+      });
+      assert.equal(ocCheck.status, 0, `opencode inside sandbox failed: ${ocCheck.stderr}`);
+      assert.ok(ocCheck.stdout.includes('"external_directory"'), 'OpenCode loaded external_directory permission');
+    }
   } finally {
     cleanupIsolatedOpenCodeHome(ocHome);
     fs.rmSync(base, { recursive: true, force: true });

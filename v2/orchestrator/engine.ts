@@ -7,7 +7,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { ROOT } from '../../control/lib.ts';
-import { loadRolesManifest, type ProviderId, type RoleSpec, type RolesManifest } from '../roles.ts';
+import {
+  loadRolesManifest,
+  validateRolesManifest,
+  type BudgetOverride,
+  type EffectiveBudget,
+  type ProviderId,
+  type RoleSpec,
+  type RolesManifest,
+} from '../roles.ts';
 import { EMPTY_USAGE, type AdapterRegistry, type AdapterResult, type JobRequest } from '../adapters/index.ts';
 import {
   buildWatcherPrompt,
@@ -55,6 +63,7 @@ export type EngineOptions = {
   workspaceDir: string;
   adapters: AdapterRegistry;
   manifest?: RolesManifest;
+  budgetOverride?: BudgetOverride;
   concurrency?: number;
   autoAcceptStrategy?: boolean;
   allowFallback?: boolean;
@@ -63,7 +72,7 @@ export type EngineOptions = {
 };
 
 export type EngineOutcome = {
-  status: 'completed' | 'awaiting_decision' | 'paused_rate_limit' | 'pending_external' | 'failed';
+  status: 'completed' | 'awaiting_decision' | 'paused_rate_limit' | 'paused_budget' | 'pending_external' | 'failed';
   stage: RunState['stage'];
   message: string;
   state: RunState;
@@ -74,17 +83,28 @@ export type EngineOutcome = {
 export async function runPool<T, R>(items: T[], concurrency: number, worker: (item: T) => Promise<R>): Promise<R[]> {
   const limit = Math.max(1, Math.floor(concurrency));
   const results: R[] = new Array(items.length);
+  const settled = new Set<number>();
   let cursor = 0;
+  let stopped = false;
   async function next(): Promise<void> {
     while (true) {
+      if (stopped) return;
       const idx = cursor++;
       if (idx >= items.length) return;
-      results[idx] = await worker(items[idx]);
+      const result = await worker(items[idx]);
+      results[idx] = result;
+      settled.add(idx);
+      const resultRecord = result && typeof result === 'object' ? (result as { kind?: unknown; outcome?: { kind?: unknown } }) : {};
+      const resultKind = resultRecord.kind ?? resultRecord.outcome?.kind;
+      if (resultKind === 'paused_budget' || resultKind === 'paused_rate_limit') {
+        stopped = true;
+        return;
+      }
     }
   }
   const runners = Array.from({ length: Math.min(limit, items.length) }, () => next());
   await Promise.all(runners);
-  return results;
+  return results.filter((_result, index) => settled.has(index));
 }
 
 function readJson<T>(absPath: string): T {
@@ -122,8 +142,176 @@ async function defaultPageTextCollector(workspaceDir: string, missing: MissingTe
 type JobRunOutcome =
   | { kind: 'done'; value: unknown }
   | { kind: 'paused_rate_limit'; reason: string }
+  | { kind: 'paused_budget'; reason: string }
   | { kind: 'pending_external'; requestPath: string }
   | { kind: 'failed'; reason: string };
+
+function globalBudgetReason(state: RunState, manifest: RolesManifest, effectiveBudget: EffectiveBudget): string | null {
+  const apiCappedUsd = Object.values(state.jobs)
+    .filter((job) => job.status !== 'skipped' && manifest.roles[job.role]?.billing === 'api-capped')
+    .reduce((total, job) => total + job.usage.costUsd, 0);
+  if (apiCappedUsd >= effectiveBudget.run_usd_cap) {
+    return `run USD cap reached: $${apiCappedUsd.toFixed(4)} >= $${effectiveBudget.run_usd_cap}`;
+  }
+
+  for (const [roleId, roleSpec] of Object.entries(manifest.roles)) {
+    if (roleSpec.billing !== 'api-capped') continue;
+    const roleUsdCap = effectiveBudget.role_usd_caps[roleId];
+    if (roleUsdCap === undefined) continue;
+    const roleUsd = Object.values(state.jobs)
+      .filter((job) => job.status !== 'skipped' && job.role === roleId)
+      .reduce((total, job) => total + job.usage.costUsd, 0);
+    if (roleUsd >= roleUsdCap) {
+      return `role ${roleId} USD cap reached: $${roleUsd.toFixed(4)} >= $${roleUsdCap}`;
+    }
+  }
+
+  for (const [roleId] of Object.entries(manifest.roles)) {
+    const roleTokens = Object.values(state.jobs)
+      .filter((job) => job.status !== 'skipped' && job.role === roleId)
+      .reduce(
+        (total, job) =>
+          total +
+          job.usage.inputTokens +
+          job.usage.outputTokens +
+          job.usage.cacheCreationTokens,
+        0,
+      );
+    if (roleTokens >= effectiveBudget.role_token_cap) {
+      return `role ${roleId} token cap reached: ${roleTokens} >= ${effectiveBudget.role_token_cap}`;
+    }
+  }
+
+  return null;
+}
+
+function budgetReason(
+  state: RunState,
+  manifest: RolesManifest,
+  effectiveBudget: EffectiveBudget,
+  role: RoleSpec,
+  jobId: string,
+  options: { includeJobTurnCap?: boolean } = {},
+): string | null {
+  const globalReason = globalBudgetReason(state, manifest, effectiveBudget);
+  if (globalReason) return globalReason;
+
+  const roleUsdCap = effectiveBudget.role_usd_caps[role.id];
+  if (role.billing === 'api-capped' && roleUsdCap !== undefined) {
+    const roleUsd = Object.values(state.jobs)
+      .filter((job) => job.status !== 'skipped' && job.role === role.id)
+      .reduce((total, job) => total + job.usage.costUsd, 0);
+    if (roleUsd >= roleUsdCap) {
+      return `role ${role.id} USD cap reached: $${roleUsd.toFixed(4)} >= $${roleUsdCap}`;
+    }
+  }
+
+  const roleTokens = Object.values(state.jobs)
+    .filter((job) => job.status !== 'skipped' && job.role === role.id)
+    .reduce(
+      (total, job) =>
+        total +
+        job.usage.inputTokens +
+        job.usage.outputTokens +
+        job.usage.cacheCreationTokens,
+      0,
+    );
+  if (roleTokens >= effectiveBudget.role_token_cap) {
+    return `role ${role.id} token cap reached: ${roleTokens} >= ${effectiveBudget.role_token_cap}`;
+  }
+
+  const turns = state.jobs[jobId]?.usage.turns ?? 0;
+  if (options.includeJobTurnCap !== false && turns >= effectiveBudget.job_turn_cap) {
+    return `job ${jobId} turn cap reached: ${turns} >= ${effectiveBudget.job_turn_cap}`;
+  }
+  return null;
+}
+
+const BUDGET_KEYS = new Set(['run_usd_cap', 'role_token_cap', 'job_turn_cap', 'role_usd_caps']);
+
+function validateBudgetOverride(raw: unknown, manifest: RolesManifest, source: string): BudgetOverride {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`${source} must be a JSON object`);
+  }
+  const value = raw as Record<string, unknown>;
+  const unknownKeys = Object.keys(value).filter((key) => !BUDGET_KEYS.has(key));
+  if (unknownKeys.length > 0) {
+    throw new Error(`${source} contains unknown field(s): ${unknownKeys.join(', ')}`);
+  }
+
+  const override: BudgetOverride = {};
+  const validateNumber = (key: 'run_usd_cap' | 'role_token_cap' | 'job_turn_cap', integer: boolean): void => {
+    if (value[key] === undefined) return;
+    if (
+      typeof value[key] !== 'number' ||
+      !Number.isFinite(value[key]) ||
+      value[key] <= 0 ||
+      (integer && !Number.isInteger(value[key]))
+    ) {
+      throw new Error(`${source}.${key} must be a positive ${integer ? 'integer' : 'finite number'}`);
+    }
+    override[key] = value[key];
+  };
+  validateNumber('run_usd_cap', false);
+  validateNumber('role_token_cap', true);
+  validateNumber('job_turn_cap', true);
+
+  if (value.role_usd_caps !== undefined) {
+    if (
+      !value.role_usd_caps ||
+      typeof value.role_usd_caps !== 'object' ||
+      Array.isArray(value.role_usd_caps)
+    ) {
+      throw new Error(`${source}.role_usd_caps must be an object`);
+    }
+    const roleUsdCaps: Record<string, number> = {};
+    for (const [roleId, cap] of Object.entries(value.role_usd_caps as Record<string, unknown>)) {
+      const role = manifest.roles[roleId];
+      if (!role) throw new Error(`${source}.role_usd_caps contains unknown role ${roleId}`);
+      if (role.billing !== 'api-capped') {
+        throw new Error(`${source}.role_usd_caps.${roleId} is only allowed for api-capped roles`);
+      }
+      if (typeof cap !== 'number' || !Number.isFinite(cap) || cap <= 0) {
+        throw new Error(`${source}.role_usd_caps.${roleId} must be a positive finite number`);
+      }
+      roleUsdCaps[roleId] = cap;
+    }
+    override.role_usd_caps = roleUsdCaps;
+  }
+  return override;
+}
+
+function resolveEffectiveBudget(
+  manifest: RolesManifest,
+  controlDir: string,
+  cliOverride?: BudgetOverride,
+): EffectiveBudget {
+  let fileOverride: BudgetOverride | undefined;
+  const budgetPath = path.join(controlDir, 'budget.json');
+  if (fs.existsSync(budgetPath)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(budgetPath, 'utf8'));
+    } catch (error) {
+      throw new Error(`invalid ${budgetPath}: ${(error as Error).message}`);
+    }
+    fileOverride = validateBudgetOverride(parsed, manifest, budgetPath);
+  }
+  const validatedCli = cliOverride === undefined ? undefined : validateBudgetOverride(cliOverride, manifest, 'opts.budgetOverride');
+  const roleUsdCaps = Object.fromEntries(
+    Object.entries(manifest.roles)
+      .filter(([, role]) => role.billing === 'api-capped' && role.usd_cap !== undefined)
+      .map(([roleId, role]) => [roleId, role.usd_cap as number]),
+  );
+  Object.assign(roleUsdCaps, fileOverride?.role_usd_caps, validatedCli?.role_usd_caps);
+  return {
+    run_usd_cap: validatedCli?.run_usd_cap ?? fileOverride?.run_usd_cap ?? manifest.budget.run_usd_cap,
+    role_token_cap: validatedCli?.role_token_cap ?? fileOverride?.role_token_cap ?? manifest.budget.role_token_cap,
+    job_turn_cap: validatedCli?.job_turn_cap ?? fileOverride?.job_turn_cap ?? manifest.budget.job_turn_cap,
+    role_usd_caps: roleUsdCaps,
+    source: validatedCli ? 'cli-override' : fileOverride ? 'budget-file' : 'manifest',
+  };
+}
 
 async function runJobWithGate(params: {
   jobId: string;
@@ -138,6 +326,8 @@ async function runJobWithGate(params: {
   adapters: AdapterRegistry;
   allowFallback: boolean;
   defaultTimeoutSeconds: number;
+  manifest: RolesManifest;
+  effectiveBudget: EffectiveBudget;
 }): Promise<JobRunOutcome> {
   const {
     jobId,
@@ -152,6 +342,8 @@ async function runJobWithGate(params: {
     adapters,
     allowFallback,
     defaultTimeoutSeconds,
+    manifest,
+    effectiveBudget,
   } = params;
 
   // Checkpoint hit: skip jobs already completed cleanly
@@ -198,6 +390,15 @@ async function runJobWithGate(params: {
 
   try {
     while (rec.attempts < maxAttempts) {
+      const beforeAttemptReason = budgetReason(state, manifest, effectiveBudget, role, jobId);
+      if (beforeAttemptReason) {
+        rec.status = 'paused_budget';
+        rec.lastError = beforeAttemptReason;
+        state.pausedReason = beforeAttemptReason;
+        saveRunState(meta.controlDir, state);
+        return { kind: 'paused_budget', reason: beforeAttemptReason };
+      }
+
       rec.attempts += 1;
       rec.status = 'running';
       rec.provider = provider;
@@ -238,13 +439,44 @@ async function runJobWithGate(params: {
         durationMs: rec.usage.durationMs + res.usage.durationMs,
       };
 
+      const afterUsageReason = budgetReason(state, manifest, effectiveBudget, role, jobId);
       if (res.status === 'pending_external') {
+        if (afterUsageReason) {
+          rec.attempts -= 1; // preserve attempt budget for a resume after raising the cap
+          rec.status = 'paused_budget';
+          rec.lastError = afterUsageReason;
+          state.pausedReason = afterUsageReason;
+          saveRunState(meta.controlDir, state);
+          return { kind: 'paused_budget', reason: afterUsageReason };
+        }
         // Do not burn an attempt while waiting for external T3 bridge completion
         rec.attempts -= 1;
         rec.status = 'pending_external';
         rec.externalRequestPath = res.externalRequestPath;
         saveRunState(meta.controlDir, state);
         return { kind: 'pending_external', requestPath: res.externalRequestPath ?? '' };
+      }
+
+      if (afterUsageReason && (res.status !== 'ok' || res.parsed === undefined)) {
+        const adapterErrors = res.status === 'rate_limited' ? [] : [res.error ?? 'adapter returned error without output'];
+        archiveAttempt({
+          req,
+          res,
+          gateErrors: adapterErrors,
+          outcome: res.status === 'rate_limited' ? 'rate_limited' : 'adapter_error',
+          startedAt: attemptStartedAt,
+          finishedAt: attemptFinishedAt,
+        });
+        if (adapterErrors.length > 0) {
+          priorErrors = adapterErrors;
+          rec.gateErrors = adapterErrors;
+        }
+        rec.attempts -= 1; // preserve retry budget for a resume after raising the cap
+        rec.status = 'paused_budget';
+        rec.lastError = afterUsageReason;
+        state.pausedReason = afterUsageReason;
+        saveRunState(meta.controlDir, state);
+        return { kind: 'paused_budget', reason: afterUsageReason };
       }
 
       if (res.status === 'rate_limited') {
@@ -283,6 +515,13 @@ async function runJobWithGate(params: {
         });
         rec.gateErrors = priorErrors;
         rec.lastError = priorErrors[0];
+        if (afterUsageReason) {
+          rec.attempts -= 1; // preserve retry budget for a resume after raising the cap
+          rec.status = 'paused_budget';
+          state.pausedReason = afterUsageReason;
+          saveRunState(meta.controlDir, state);
+          return { kind: 'paused_budget', reason: afterUsageReason };
+        }
         saveRunState(meta.controlDir, state);
         continue;
       }
@@ -302,6 +541,14 @@ async function runJobWithGate(params: {
         rec.lastError = undefined;
         rec.finishedAt = attemptFinishedAt;
         saveRunState(meta.controlDir, state);
+        const afterSuccessfulGateReason = budgetReason(state, manifest, effectiveBudget, role, jobId, {
+          includeJobTurnCap: false,
+        });
+        if (afterSuccessfulGateReason) {
+          state.pausedReason = afterSuccessfulGateReason;
+          saveRunState(meta.controlDir, state);
+          return { kind: 'paused_budget', reason: afterSuccessfulGateReason };
+        }
         return { kind: 'done', value: res.parsed };
       }
 
@@ -316,6 +563,14 @@ async function runJobWithGate(params: {
       });
       rec.gateErrors = g.errors;
       rec.lastError = g.errors[0];
+      if (afterUsageReason) {
+        rec.attempts -= 1; // preserve retry budget for a resume after raising the cap
+        rec.status = 'paused_budget';
+        rec.lastError = afterUsageReason;
+        state.pausedReason = afterUsageReason;
+        saveRunState(meta.controlDir, state);
+        return { kind: 'paused_budget', reason: afterUsageReason };
+      }
       saveRunState(meta.controlDir, state);
     }
 
@@ -336,8 +591,21 @@ async function runJobWithGate(params: {
 
 export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   const meta = loadWorkspaceMeta(opts.workspaceDir);
-  const manifest = opts.manifest ?? loadRolesManifest();
+  const manifestCandidate = opts.manifest ?? loadRolesManifest();
+  const manifestResult = validateRolesManifest(manifestCandidate);
+  if (!manifestResult.ok || !manifestResult.manifest) {
+    throw new Error(`invalid roles manifest:\n- ${manifestResult.errors.join('\n- ')}`);
+  }
+  const manifest = manifestResult.manifest;
+  const effectiveBudget = resolveEffectiveBudget(manifest, meta.controlDir, opts.budgetOverride);
   const state = loadRunState(meta.controlDir);
+  state.effectiveBudget = effectiveBudget;
+  const startupBudgetReason = globalBudgetReason(state, manifest, effectiveBudget);
+  if (startupBudgetReason) {
+    state.pausedReason = startupBudgetReason;
+    saveRunState(meta.controlDir, state);
+    return { status: 'paused_budget', stage: state.stage, message: startupBudgetReason, state };
+  }
   const concurrency = Math.max(1, opts.concurrency ?? 2);
   const allowFallback = opts.allowFallback ?? false;
 
@@ -390,6 +658,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       adapters: opts.adapters,
       allowFallback,
       defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+      manifest,
+      effectiveBudget,
     });
     if (wRes.kind !== 'done') {
       state.pausedReason = wRes.kind === 'pending_external' ? wRes.requestPath : wRes.reason;
@@ -416,6 +686,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     adapters: opts.adapters,
     allowFallback,
     defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+    manifest,
+    effectiveBudget,
   });
   if (sRes.kind !== 'done') {
     state.pausedReason = sRes.kind === 'pending_external' ? sRes.requestPath : sRes.reason;
@@ -486,14 +758,22 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       adapters: opts.adapters,
       allowFallback,
       defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+      manifest,
+      effectiveBudget,
     });
     return { area, jobId, outcome: r };
   });
 
   const nonDoneAnalysis = analysisOutcomes.filter((x) => x.outcome.kind !== 'done');
   if (nonDoneAnalysis.length > 0) {
+    const budgetPaused = nonDoneAnalysis.find((x) => x.outcome.kind === 'paused_budget');
     const rateLimited = nonDoneAnalysis.find((x) => x.outcome.kind === 'paused_rate_limit');
     const pendingExt = nonDoneAnalysis.filter((x) => x.outcome.kind === 'pending_external');
+    if (budgetPaused && budgetPaused.outcome.kind === 'paused_budget') {
+      state.pausedReason = budgetPaused.outcome.reason;
+      saveRunState(meta.controlDir, state);
+      return { status: 'paused_budget', stage: state.stage, message: budgetPaused.outcome.reason, state };
+    }
     if (rateLimited && rateLimited.outcome.kind === 'paused_rate_limit') {
       state.pausedReason = rateLimited.outcome.reason;
       saveRunState(meta.controlDir, state);
@@ -564,6 +844,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       adapters: opts.adapters,
       allowFallback,
       defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+      manifest,
+      effectiveBudget,
     });
     if (tRes.kind !== 'done') {
       state.pausedReason = tRes.kind === 'pending_external' ? tRes.requestPath : tRes.reason;
@@ -610,14 +892,22 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       adapters: opts.adapters,
       allowFallback,
       defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+      manifest,
+      effectiveBudget,
     });
     return { shard, jobId, outcome: r };
   });
 
   const nonDoneAuto = autoOutcomes.filter((x) => x.outcome.kind !== 'done');
   if (nonDoneAuto.length > 0) {
+    const budgetPaused = nonDoneAuto.find((x) => x.outcome.kind === 'paused_budget');
     const rateLimited = nonDoneAuto.find((x) => x.outcome.kind === 'paused_rate_limit');
     const pendingExt = nonDoneAuto.filter((x) => x.outcome.kind === 'pending_external');
+    if (budgetPaused && budgetPaused.outcome.kind === 'paused_budget') {
+      state.pausedReason = budgetPaused.outcome.reason;
+      saveRunState(meta.controlDir, state);
+      return { status: 'paused_budget', stage: state.stage, message: budgetPaused.outcome.reason, state };
+    }
     if (rateLimited && rateLimited.outcome.kind === 'paused_rate_limit') {
       state.pausedReason = rateLimited.outcome.reason;
       saveRunState(meta.controlDir, state);
@@ -694,6 +984,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       adapters: opts.adapters,
       allowFallback,
       defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+      manifest,
+      effectiveBudget,
     });
     if (trRes.kind !== 'done') {
       state.pausedReason = trRes.kind === 'pending_external' ? trRes.requestPath : trRes.reason;
@@ -747,14 +1039,22 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         adapters: opts.adapters,
         allowFallback,
         defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+        manifest,
+        effectiveBudget,
       });
       return { shard, jobId, outcome: r };
     });
 
     const nonDoneAudit = auditOutcomes.filter((x) => x.outcome.kind !== 'done');
     if (nonDoneAudit.length > 0) {
+      const budgetPaused = nonDoneAudit.find((x) => x.outcome.kind === 'paused_budget');
       const rateLimited = nonDoneAudit.find((x) => x.outcome.kind === 'paused_rate_limit');
       const pendingExt = nonDoneAudit.filter((x) => x.outcome.kind === 'pending_external');
+      if (budgetPaused && budgetPaused.outcome.kind === 'paused_budget') {
+        state.pausedReason = budgetPaused.outcome.reason;
+        saveRunState(meta.controlDir, state);
+        return { status: 'paused_budget', stage: state.stage, message: budgetPaused.outcome.reason, state };
+      }
       if (rateLimited && rateLimited.outcome.kind === 'paused_rate_limit') {
         state.pausedReason = rateLimited.outcome.reason;
         saveRunState(meta.controlDir, state);
@@ -823,7 +1123,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       jobId: 'auditor',
       role: auditorRole,
       outputPath: 'work/audit.json',
-      contextFiles: ['work/strategy.json', 'work/cases/', 'work/mapping/spec-mapping.md', 'work/triage.json'],
+      contextFiles: ['work/cases/', 'work/mapping/spec-mapping.md', 'work/triage.json'],
       buildPrompt: (errs) => buildAuditorPrompt(auditorRole, 'work/audit.json', errs),
       gate: (v) => checkAuditGate(v),
       meta,
@@ -831,6 +1131,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       adapters: opts.adapters,
       allowFallback,
       defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+      manifest,
+      effectiveBudget,
     });
     if (audRes.kind !== 'done') {
       state.pausedReason = audRes.kind === 'pending_external' ? audRes.requestPath : audRes.reason;

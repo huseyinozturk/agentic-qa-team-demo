@@ -577,17 +577,19 @@ export function validateTriageOutput(v: unknown): ValidationResult {
       if (!isNonEmptyStr(d.title)) errors.push(`drafts[${i}].title is required`);
       if (!isStrArr(d.failing_cases)) errors.push(`drafts[${i}].failing_cases must be string array`);
       if (!isStrArr(d.violated_sources)) errors.push(`drafts[${i}].violated_sources must be string array`);
+      const failingCases = isStrArr(d.failing_cases) ? d.failing_cases : [];
+      const violatedSources = isStrArr(d.violated_sources) ? d.violated_sources : [];
       if (!isNonEmptyStr(d.expected_behavior)) errors.push(`drafts[${i}].expected_behavior is required`);
       if (!isNonEmptyStr(d.observed_symptom)) errors.push(`drafts[${i}].observed_symptom is required`);
       if (!isNonEmptyStrArr(d.evidence_refs)) errors.push(`drafts[${i}].evidence_refs must be non-empty`);
       if (!isNonEmptyStr(d.body)) errors.push(`drafts[${i}].body is required`);
-      if (d.kind === 'bug' && d.failing_cases.length === 0 && !isNonEmptyStr(d.ticket_key)) {
+      if (d.kind === 'bug' && failingCases.length === 0 && !isNonEmptyStr(d.ticket_key)) {
         errors.push(`drafts[${i}] bug draft requires failing_cases or ticket_key`);
       }
       if (d.kind === 'env-note' && !isNonEmptyStr(d.service_mode)) {
         errors.push(`drafts[${i}] env-note draft requires service_mode`);
       }
-      if (d.kind === 'clarification' && !isNonEmptyStr(d.clarification_id) && d.violated_sources.length === 0) {
+      if (d.kind === 'clarification' && !isNonEmptyStr(d.clarification_id) && violatedSources.length === 0) {
         errors.push(`drafts[${i}] clarification draft requires clarification_id or violated_sources`);
       }
     }

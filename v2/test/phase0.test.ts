@@ -5,8 +5,18 @@ import {
   validateRolesManifest,
   buildOpenCodePermissions,
   DEFAULT_OPENCODE_TIMEOUT_SECONDS,
+  resolveRoleReads,
 } from '../roles.ts';
-import { buildAuditorPrompt } from '../prompts.ts';
+import {
+  buildAnalystPrompt,
+  buildAuditorPrompt,
+  buildAutomationPrompt,
+  buildStrategistPrompt,
+  buildTestabilityPrompt,
+  buildTriagePrompt,
+  buildWatcherPrompt,
+} from '../prompts.ts';
+import * as gates from '../orchestrator/gates.ts';
 import {
   validateWatchOutput,
   validateStrategyOutput,
@@ -21,9 +31,9 @@ import {
 test('roles.yaml loads cleanly and satisfies all security & cross-model invariants', () => {
   const m = loadRolesManifest();
   assert.equal(m.version, 2);
-  assert.equal(m.billing, 'subscription-only');
   assert.equal(m.defect_catalog_visible, false);
   assert.equal(m.opencode_timeout_seconds, DEFAULT_OPENCODE_TIMEOUT_SECONDS);
+  assert.deepEqual(m.budget, { run_usd_cap: 10, role_token_cap: 5000000, job_turn_cap: 250 });
   assert.equal(m.opencode_timeout_seconds, 900);
   assert.deepEqual(
     Object.keys(m.roles).sort(),
@@ -33,6 +43,8 @@ test('roles.yaml loads cleanly and satisfies all security & cross-model invarian
   // Every role runs through OpenCode; only automation roles may hold Bash
   for (const role of Object.values(m.roles)) {
     assert.equal(role.provider, 'opencode', `${role.id} must use opencode provider`);
+    assert.ok(resolveRoleReads(role).length > 0, `${role.id} must declare reads`);
+    assert.ok(role.gate.trim(), `${role.id} must declare a deterministic gate`);
     const hasBash = role.tools.includes('Bash');
     if (role.id === 'automation-api' || role.id === 'automation-web') {
       assert.equal(hasBash, true, `${role.id} should have Bash`);
@@ -50,12 +62,19 @@ test('roles.yaml loads cleanly and satisfies all security & cross-model invarian
   assert.notEqual(m.roles['auditor'].model, m.roles['strategist'].model);
 });
 
-test('validateRolesManifest rejects API billing, defect catalog visibility, unauthorized Bash, non-OpenCode provider, and same-model auditor', () => {
+test('every role gate names an exported function', () => {
+  const m = loadRolesManifest();
+  for (const role of Object.values(m.roles)) {
+    assert.equal(typeof gates[role.gate as keyof typeof gates], 'function', `${role.id} gate ${role.gate}`);
+  }
+});
+
+test('validateRolesManifest rejects invalid billing, defect catalog visibility, unauthorized Bash, non-OpenCode provider, and same-model auditor', () => {
   const m = loadRolesManifest();
   const bad = structuredClone(m) as unknown as Record<string, unknown>;
-  bad.billing = 'api';
   bad.defect_catalog_visible = true;
   const roles = bad.roles as Record<string, Record<string, unknown>>;
+  roles.watcher.billing = 'api';
   roles.watcher.tools = ['Read', 'Bash'];
   roles.watcher.bash_allow = ['ls'];
   roles.triage_bad_provider = structuredClone(roles['triage-drafter']);
@@ -64,7 +83,7 @@ test('validateRolesManifest rejects API billing, defect catalog visibility, unau
 
   const res = validateRolesManifest(bad);
   assert.equal(res.ok, false);
-  assert.ok(res.errors.some((e) => e.includes('subscription-only')));
+  assert.ok(res.errors.some((e) => e.includes('invalid billing')));
   assert.ok(res.errors.some((e) => e.includes('defect_catalog_visible')));
   assert.ok(res.errors.some((e) => e.includes('Bash tool is forbidden')));
   assert.ok(res.errors.some((e) => e.includes('invalid provider claude')));
@@ -120,6 +139,53 @@ test('buildAuditorPrompt explicitly specifies per-area mapping-table review, tri
   const triagePrompt = buildAuditorPrompt(m.roles['auditor'], 'work/audit/triage.json', [], 'triage');
   assert.ok(triagePrompt.includes('work/triage.json'));
   assert.ok(triagePrompt.includes('findings_checked'));
+});
+
+test('prompt Read lines are generated from each role reads declaration', () => {
+  const m = loadRolesManifest();
+  const role = (id: string) => m.roles[id];
+  const prompts = [
+    buildWatcherPrompt(role('watcher'), '2026-03-09', 'work/watch.json'),
+    buildStrategistPrompt(role('strategist'), 'work/strategy.json'),
+    buildAnalystPrompt(role('analyst'), 'cart', [], 'work/cases/cart.json'),
+    buildTestabilityPrompt(role('testability-judge'), 'work/missing-testids-evidence.json', 'work/testability.json'),
+    buildAutomationPrompt(role('automation-api'), 'api', 'cart', [], 'work/automation/api-cart.json'),
+    buildAutomationPrompt(role('automation-web'), 'web', 'cart', [], 'work/automation/web-cart.json'),
+    buildTriagePrompt(role('triage-drafter'), [], 'work/triage.json'),
+    buildAuditorPrompt(role('auditor'), 'work/audit/cart.json', [], 'cart'),
+    buildAuditorPrompt(role('auditor'), 'work/audit/triage.json', [], 'triage'),
+  ];
+  const contexts = [
+    { date: '2026-03-09' },
+    {},
+    { area: 'cart' },
+    {},
+    { area: 'cart' },
+    { area: 'cart' },
+    {},
+    { area: 'cart', scope: 'area' as const },
+    { area: 'triage', scope: 'triage' as const },
+  ];
+  const roles = [
+    role('watcher'),
+    role('strategist'),
+    role('analyst'),
+    role('testability-judge'),
+    role('automation-api'),
+    role('automation-web'),
+    role('triage-drafter'),
+    role('auditor'),
+    role('auditor'),
+  ];
+  for (let i = 0; i < prompts.length; i += 1) {
+    const expected = resolveRoleReads(roles[i], contexts[i])
+      .map((read) =>
+        read
+          .replace('work/mapping/<area>.md', 'work/mapping/spec-mapping.md')
+          .replace('work/cases/<area>.json', 'work/cases/'),
+      );
+    for (const read of expected) assert.ok(prompts[i].includes(read), `${roles[i].id} prompt is missing ${read}`);
+  }
 });
 
 test('schema validators accept valid payloads and reject structural bugs', () => {

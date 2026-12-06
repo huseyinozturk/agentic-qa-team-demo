@@ -8,14 +8,14 @@ same TokenMart test bench, with zero edits to v1 or locked `gates/`.
 
 | Dimension | v1 (Baseline) | v2 (Challenger) |
 |---|---|---|
-| Role topology | 5 monolithic roles (`qa-lead`, `watcher`, `analyst`, `automation-engineer`, `runner`) | Deterministic orchestrator + 7 narrow roles; `runner` execution moved to code |
+| Role topology | 5 monolithic roles (`qa-lead`, `watcher`, `analyst`, `automation-engineer`, `runner`) | Deterministic orchestrator + 8 narrow roles; `runner` execution moved to code |
 | Scoping | Single session for all 182 statements / 130+ specs | Area-sharded map-reduce (`analyst`, `automation-api`, `automation-web`) |
 | Handoff format | Free-form Markdown parsed by regex | Schema-validated JSON contracts; Markdown generated deterministically |
 | Failure handling | Single-pass waterfall; rate limit drops unfinished work | Mechanical gates + bounded retry (max 2) + atomic checkpoint/resume |
 | Environment contract | Optional skill pull + duplicated brief prose | Mandatory `env-capabilities.json` generated deterministically |
 | Verification | Same-model (`Opus 5.5`) Lead review + `lead-check` | Hard mechanical `verify-gate` + cross-model `auditor` |
 | Discovery honesty | Agents receive `inputs/defect-catalog.md` | Agents never see `defect-catalog.md` or scenario markers |
-| Billing | Subscription or API | Strictly subscription-only (`opencode`, sandboxed per role) |
+| Billing | Subscription or API | Per-role subscription or API-capped billing with run, role-token, turn, and auditor USD caps checked before and after attempts |
 
 ## Scenario Suite
 
@@ -41,6 +41,12 @@ Every run is compared across six metrics via `node v2/compare.ts`:
 6. **Efficiency & Resilience**: wall-clock duration, turns, tokens, API-equivalent USD, retry counts, and rate-limit recovery count.
 
 ## Fair-Comparison Rules
+
+- **Budget accounting is explicit:** USD caps count only non-skipped
+  `api-capped` roles, and role token caps count input, output, and cache-creation
+  tokens but exclude `cacheReadTokens`. Caps are checked before and after each
+  attempt; an in-flight attempt or already-started concurrent shard may exceed
+  a cap by up to one attempt, and execution stops before the next attempt.
 
 - **No scenario hints in the workspace:** v2 keeps scenario metadata, checkpoints, and job records in `<workspace>.control/` outside the agent working directory.
 - **No `defect-catalog.md` for agents:** bug drafts describe expected behavior (cited source), observed symptom, and failing cases. Mapping to `bugs/registry.yaml` happens strictly inside `v2/export-bundle.ts` during evaluation, never inside agent inputs.

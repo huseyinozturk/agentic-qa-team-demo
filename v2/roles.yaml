@@ -1,7 +1,10 @@
 version: 2
-billing: subscription-only
 defect_catalog_visible: false
 opencode_timeout_seconds: 900
+budget:
+  run_usd_cap: 10
+  role_token_cap: 5000000
+  job_turn_cap: 250
 
 # Single source of truth for v2b agent roles, tool allowlists, write scopes,
 # retry caps, timeout, and schema contracts. All roles run through OpenCode
@@ -13,62 +16,75 @@ roles:
     provider: opencode
     model: opencode-go/deepseek-v4.1-flash
     model_family: deepseek
+    billing: subscription
     sharded: none
     conditional: true
     wake_when: diff contains changed tickets or chat messages
     max_retries: 1
     tools: [Read]
     bash_allow: []
+    reads: [inputs/watch/<date>-data.json]
     writes: [work/watch.json]
     output_schema: watch
+    gate: checkWatchGate
 
   strategist:
     purpose: Group active product sources into business areas, choose smoke paths, and propose a test strategy for approval.
     provider: opencode
     model: opencode-go/deepseek-v4.1-flash
     model_family: deepseek
+    billing: subscription
     sharded: none
     conditional: false
     wake_when: strategy missing or inputs changed
     max_retries: 2
     tools: [Read]
     bash_allow: []
+    reads: [inputs/statement-inventory.json, inputs/tracker/all-tickets.json, inputs/docs/, inputs/designs/, inputs/source-hierarchy.md]
     writes: [work/strategy.json]
     output_schema: strategy
+    gate: checkStrategyGate
 
   analyst:
     purpose: Decompose one approved strategy area into atomic rules, write verifiable test cases with 1-to-1 check items and sources, and surface conflicts or gaps.
     provider: opencode
     model: opencode-go/deepseek-v4.1-flash
     model_family: deepseek
+    billing: subscription
     sharded: area
     conditional: false
     wake_when: after strategy approval, once per area
     max_retries: 2
     tools: [Read]
     bash_allow: []
+    reads: [inputs/docs/, inputs/designs/, inputs/tracker/all-tickets.json, inputs/source-hierarchy.md, inputs/env-capabilities.json, inputs/flows.md, work/watch.json]
     writes: [work/cases/<area>.json]
     output_schema: area-cases
+    gate: checkAreaCasesGate
 
   testability-judge:
     purpose: Decide from pre-collected page-text evidence whether a missing test id is a testability request or a missing-feature bug.
     provider: opencode
     model: opencode-go/deepseek-v4.1-flash
     model_family: deepseek
+    billing: subscription
     sharded: none
     conditional: true
     wake_when: deterministic testid check finds at least one missing id
     max_retries: 1
     tools: [Read]
     bash_allow: []
+    reads: [work/missing-testids-evidence.json, inputs/designs/, inputs/tracker/all-tickets.json]
     writes: [work/testability.json]
     output_schema: testability
+    gate: checkTestabilityGate
 
   automation-api:
     purpose: Turn ready API cases of one area into Playwright API specs with 1-to-1 item assertions, lint them, and verify each against the live stack.
     provider: opencode
     model: opencode-go/deepseek-v4.1-flash
     model_family: deepseek
+    billing: subscription
     sharded: area
     conditional: true
     wake_when: area has at least one ready API case
@@ -79,14 +95,17 @@ roles:
       - "node runner/src/cli.ts list --surface web"
       - "node runner/src/cli.ts run --surface web --flow:*"
       - "node runner/src/cli.ts lock status"
+    reads: [inputs/env-capabilities.json, app-facts/urls.json, app-facts/testids.json, e2e/web/README.md, e2e/web/support.ts, work/cases/<area>.json]
     writes: [e2e/web/, work/automation/api-<area>.json]
     output_schema: automation-area
+    gate: checkAutomationAreaGate
 
   automation-web:
     purpose: Turn ready UI cases of one area into Playwright browser specs with explicit screen-transition checks and 1-to-1 item assertions, lint them, and verify each live.
     provider: opencode
     model: opencode-go/deepseek-v4.1-flash
     model_family: deepseek
+    billing: subscription
     sharded: area
     conditional: true
     wake_when: area has at least one ready UI case
@@ -97,33 +116,44 @@ roles:
       - "node runner/src/cli.ts list --surface web"
       - "node runner/src/cli.ts run --surface web --flow:*"
       - "node runner/src/cli.ts lock status"
+    reads: [inputs/env-capabilities.json, app-facts/urls.json, app-facts/testids.json, e2e/web/README.md, e2e/web/support.ts, work/cases/<area>.json]
     writes: [e2e/web/, work/automation/web-<area>.json]
     output_schema: automation-area
+    gate: checkAutomationAreaGate
 
   triage-drafter:
     purpose: Classify live failures from pre-packaged evidence packets and draft catalog-free bug, environment-note, and clarification proposals.
     provider: opencode
     model: opencode-go/deepseek-v4.1-flash
     model_family: deepseek
+    billing: subscription
     sharded: none
     conditional: true
     wake_when: deterministic run has failures, or analyst/testability raised clarifications or missing features
     max_retries: 2
     tools: [Read]
     bash_allow: []
+    reads: [inputs/environment.json, inputs/env-capabilities.json, inputs/source-hierarchy.md, work/cases/, work/testability.json, work/evidence/]
     writes: [work/triage.json]
     output_schema: triage
+    gate: checkTriageGate
 
   auditor:
     purpose: Independently audit source fidelity, assertion strength via per-area item-to-assertion mapping tables, and triage consistency using a different model from spec producers.
     provider: opencode
     model: anthropic/claude-sonnet-5-5
     model_family: claude
+    billing: api-capped
+    usd_cap: 8
     sharded: area
     conditional: false
     wake_when: after deterministic gates pass, before owner decision inbox
     max_retries: 1
     tools: [Read]
     bash_allow: []
+    reads:
+      area: [work/mapping/<area>.md, inputs/docs/, inputs/designs/, inputs/environment.json, work/cases/<area>.json, work/testability.json, e2e/web/<specs-from-area-mapping>]
+      triage: [work/triage.json, inputs/environment.json, inputs/env-capabilities.json, work/evidence/, work/testability.json]
     writes: [work/audit/<area>.json]
     output_schema: audit
+    gate: checkAuditGate

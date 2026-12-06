@@ -1,7 +1,7 @@
 // Clean, project-independent, short prompt builders for all 8 v2 roles.
 // Every prompt references the single-source role spec and mandatory workspace
 // data files (no duplicated environment tables, no concrete project/case hints).
-import type { RoleSpec } from './roles.ts';
+import { resolveRoleReads, type RoleSpec } from './roles.ts';
 import type { StrategyGroup, TestCase } from './schemas.ts';
 
 const SECURITY_FOOTER = `Rules:
@@ -19,10 +19,14 @@ function retryBlock(priorErrors: string[]): string {
   ].join('\n');
 }
 
+function readLine(role: RoleSpec, ctx: { area?: string; date?: string; scope?: 'area' | 'triage' } = {}): string {
+  return resolveRoleReads(role, ctx).join(', ');
+}
+
 export function buildWatcherPrompt(role: RoleSpec, date: string, outputPath: string, priorErrors: string[] = []): string {
   return [
     `Role: ${role.id} — ${role.purpose}`,
-    `Read: inputs/watch/${date}-data.json`,
+    `Read: ${readLine(role, { date })}`,
     `Output JSON to: ${outputPath}`,
     '',
     'Task:',
@@ -40,7 +44,7 @@ export function buildWatcherPrompt(role: RoleSpec, date: string, outputPath: str
 export function buildStrategistPrompt(role: RoleSpec, outputPath: string, priorErrors: string[] = []): string {
   return [
     `Role: ${role.id} — ${role.purpose}`,
-    'Read: inputs/statement-inventory.json, inputs/tracker/all-tickets.json, inputs/docs/, inputs/designs/, inputs/source-hierarchy.md',
+    `Read: ${readLine(role)}`,
     `Output JSON to: ${outputPath}`,
     '',
     'Task:',
@@ -67,7 +71,7 @@ export function buildAnalystPrompt(
 ): string {
   return [
     `Role: ${role.id} (area: ${area}) — ${role.purpose}`,
-    'Read: inputs/docs/, inputs/designs/, inputs/tracker/all-tickets.json, inputs/source-hierarchy.md, inputs/env-capabilities.json, inputs/flows.md, work/watch.json (if present)',
+    `Read: ${readLine(role, { area })}`,
     `Output JSON to: ${outputPath}`,
     '',
     `Approved strategy groups for area "${area}":`,
@@ -103,9 +107,10 @@ export function buildTestabilityPrompt(
   outputPath: string,
   priorErrors: string[] = [],
 ): string {
+  const reads = readLine(role).replace('work/missing-testids-evidence.json', evidencePath);
   return [
     `Role: ${role.id} — ${role.purpose}`,
-    `Read: ${evidencePath}, inputs/designs/, inputs/tracker/all-tickets.json`,
+    `Read: ${reads}`,
     `Output JSON to: ${outputPath}`,
     '',
     'Task:',
@@ -134,7 +139,7 @@ export function buildAutomationPrompt(
       : 'These are Web UI cases: use page.getByTestId(...) ONLY with IDs from app-facts/testids.json. After every screen navigation, assert an element unique to the destination screen is visible before the next action.';
   return [
     `Role: ${role.id} (${kind} / area: ${area}) — ${role.purpose}`,
-    'Read: inputs/env-capabilities.json, app-facts/urls.json, app-facts/testids.json, e2e/web/README.md, e2e/web/support.ts',
+    `Read: ${readLine(role, { area })}`,
     `Output JSON to: ${outputPath}`,
     '',
     `Ready ${kind.toUpperCase()} cases assigned to you (${cases.length} cases — every case MUST have an entry in specs[]):`,
@@ -171,7 +176,7 @@ export function buildTriagePrompt(
 ): string {
   return [
     `Role: ${role.id} — ${role.purpose}`,
-    'Read: inputs/environment.json, inputs/env-capabilities.json, inputs/source-hierarchy.md, work/cases/, work/testability.json (if present), and the evidence packets listed below.',
+    `Read: ${readLine(role)}, and the evidence packets listed below.`,
     `Evidence packets: ${evidencePaths.length ? evidencePaths.join(', ') : '(none — draft clarifications/missing features only)'}`,
     `Output JSON to: ${outputPath}`,
     '',
@@ -223,7 +228,7 @@ export function buildAuditorPrompt(
   if (area === 'triage') {
     return [
       `Role: ${role.id} (independent cross-model auditor, scope: triage) — ${role.purpose}`,
-      'Read: work/triage.json, inputs/environment.json, inputs/env-capabilities.json, work/evidence/, work/testability.json (if present)',
+      `Read: ${readLine(role, { area: 'triage', scope: 'triage' })}`,
       `Output JSON to: ${outputPath}`,
       '',
       'Task — audit strictly triage consistency (do NOT re-audit all specs here):',
@@ -241,10 +246,14 @@ export function buildAuditorPrompt(
   const mapRef = area ? `work/mapping/${area}.md` : 'work/mapping/spec-mapping.md';
   const casesRef = area ? `work/cases/${area}.json` : 'work/cases/';
   const scopeLabel = area ? `area: ${area}` : 'all areas';
+  const areaReads = readLine(role, { area: area ?? undefined, scope: 'area' })
+    .replace('work/mapping/<area>.md', mapRef)
+    .replace('work/cases/<area>.json', casesRef)
+    .replace(mapRef, `${mapRef} (START HERE)`);
 
   return [
     `Role: ${role.id} (independent cross-model auditor, ${scopeLabel}) — ${role.purpose}`,
-    `Read: ${mapRef} (START HERE), inputs/docs/, inputs/designs/, inputs/environment.json; open ${casesRef} or referenced e2e/web/ spec/helper files ONLY when needed to verify step context, expected-value origin, or setup fidelity`,
+    `Read: ${areaReads}; open referenced e2e/web/ spec/helper files ONLY when needed to verify step context, expected-value origin, or setup fidelity`,
     `Output JSON to: ${outputPath}`,
     '',
     `Task — audit strictly ${scopeLabel} for what mechanical gates cannot judge:`,

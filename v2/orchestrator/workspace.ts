@@ -292,7 +292,7 @@ export function initWorkspace(scenarioName: string, workspaceDir: string): Works
   const services = ['payment', 'sellers', 'shipping'].map((name) => ({
     name,
     health: 'up',
-    mode: sc.integrations?.[name]?.mode ?? 'none',
+    mode: (sc.integrations?.[name] as { mode?: string } | undefined)?.mode ?? 'none',
   }));
   fs.writeFileSync(
     path.join(inputsDir, 'environment.json'),
