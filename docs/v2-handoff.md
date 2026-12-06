@@ -28,87 +28,64 @@ Chat with the owner in Turkish. Repo text, code and prompts are in English.
 3. **Every new code path is run at least once.** Green tests prove only the
    paths they reach: write a short scratch test (in the session scratchpad,
    not the repo) for each stage the tests skip, and keep it as a real test if
-   it finds a bug. Day 1 needed this: see the blocker below.
+   it finds a bug. Day 1 needed this: round 2 found a crash in the triage
+   stage, which no test reached (fixed in `cc0f404`).
 4. Generated files (`v2/CONTRACTS.md`, prompt `Read:` lines) are regenerated
    and compared, never trusted.
 5. Docs (`v2/BASELINE.md`, `v2/BENCHMARK.md`) claim only what code enforces.
 6. Commit: stage files by name (never `git add -A`), one commit per day,
    never push. Then update the day's Leantime ticket (below).
 
-## State on 6 Dec 2026
+## State on 7 Dec 2026
 
-- Branch `docs/roadmap-agentic-qa`. Last commit `e075058` (roadmap: role
-  contracts, handoffs and evidence checked by code). Nothing is pushed.
+- Branch `docs/roadmap-agentic-qa`. Nothing is pushed.
 - The 16-day plan runs 7 to 22 Dec (`docs/roadmap-agentic-qa.md` §4).
-- **Day 1 is written but not committed.** Uncommitted files:
-  `package.json`, `.github/workflows/ci.yml`, `scripts/ci.sh`,
-  `v2/roles.yaml`, `v2/roles.ts`, `v2/prompts.ts`, `v2/cli.ts`,
-  `v2/orchestrator/engine.ts`, `v2/orchestrator/state.ts`, `v2/contracts.ts`,
-  `v2/CONTRACTS.md`, `v2/BASELINE.md`, `v2/BENCHMARK.md`,
-  `v2/test/phase0.test.ts`, `v2/test/day1-ci-budget-contracts.test.ts`.
-- Day 1 went through two review rounds. Round 1 found six issues (caps far
-  below measured use, caps in a versioned file, `reads:` out of step with the
-  prompts, gate names unchecked, "enforced" overclaimed, USD counted for
-  subscription roles). All six are fixed and checked: caps 5M tokens per role
-  (cache reads excluded) and 250 turns per job; run-level overrides in
-  `<workspace>.control/budget.json` or CLI flags (outside the agent's write
-  scope), recorded in `state.effectiveBudget`; USD caps count only
-  `api-capped` roles; prompt `Read:` lines come from `resolveRoleReads()`; a
-  test checks every `gate:` name against `v2/orchestrator/gates.ts`. v2 tests
-  38/38, full `ci.sh` 473/473.
+- **Day 1 is committed** as `cc0f404` (CI, billing per role, budget caps,
+  generated role contracts). Leantime ticket 181 (Day 1) is Done. The round 2
+  blocker is fixed in that commit: the triage drafter's call passes
+  `effectiveBudget`, a fake run with one failing case and one missing test id
+  runs the triage drafter and the testability judge under the budget checks,
+  and `scripts/ci.sh` starts with `tsc --noEmit` on `v2/` (`typescript` is a
+  pinned devDependency).
+- **The roadmap was revised on 7 Dec** (see the roadmap's header) from two
+  reviews:
+  - Agent Skills. *Owner decision:* keep context pinned by the orchestrator
+    (`reads:`), deny skill discovery, and leave the four lines of
+    `v2/prompts.ts` that carry this app's facts (56, 90, 138, 160) for
+    Phase 2 (roadmap §8, decision 5).
+  - A review of the whole plan by a second reviewer model (Carbon). Its
+    findings changed Days 2, 3, 4, 7, 10 and 16 and the contracts in §5.1
+    and §5.2.
+- **Day 2 (ticket 182) is next.** Scope, from roadmap §4 Day 2:
+  1. Settle `scripts/privacy-check.sh` first. It rejects `ADR` plus a number,
+     `D` plus two digits, and URLs whose host is not on its allowlist (none
+     of the hosts the threat model would cite). Pick the convention before
+     writing the threat model.
+  2. `v2/THREAT-MODEL.md`, with the capability matrix generated from
+     `roles.yaml` and a skill-discovery row (control: `skill: 'deny'`).
+  3. A test that every role's generated OpenCode permission config sets
+     `skill`, `task` and `webfetch` to `'deny'` (true today, `v2/roles.ts:380`).
+  4. Correct the header comment of `v2/prompts.ts` (lines 1–3) so it names
+     the four target-app lines as Phase 2 work.
+  5. `v2/test/jail-escape.test.ts`, escape attempts (a) to (d).
 
-### Day 1 blocker (round 2, open)
-
-Every run that wakes the triage drafter crashes. In `v2/orchestrator/engine.ts`
-the `runJobWithGate` call for `triage-drafter` (around line 931) has no
-`effectiveBudget`, so `budgetReason` throws
-`TypeError: Cannot read properties of undefined (reading 'run_usd_cap')`. The
-watcher call (around line 617) passes `effectiveBudget` twice, so the line was
-most likely pasted into the wrong call. The other six calls are correct.
-
-Triage wakes when a test fails, a clarification is raised or a feature is
-missing, so nearly every real run hits it. The tests miss it because the only
-full fake run (`baseline-clean`, all cases pass) skips triage.
-
-Reproduce: copy the helpers of `v2/test/phase3.test.ts` (everything before the
-first `test(`), then run `runPipeline` on `baseline-clean` with
-`autoAcceptStrategy: true` and a `suiteExecutor` that returns one failing case
-(`{ caseId: 'signin-001', ok: false }`); answer the `triage-drafter` role in
-the fake adapter with `{ findings: [], drafts: [] }`.
-
-Fixes needed before the Day 1 commit:
-
-1. Pass `effectiveBudget` to the triage call; remove the duplicate in the
-   watcher call.
-2. Add a fake test with one failing case and one missing test id, so the
-   triage drafter and the testability judge both run under the budget checks.
-3. Add a type check to CI (`typescript` as a devDependency, `tsc --noEmit` in
-   `scripts/ci.sh`; start with `v2/` if older code has type errors). Node
-   strips types without checking them; `tsc` would have caught both mistakes.
-   Recommended in the same round, may slip to the start of Day 2.
-
-Notes for later days (do not block Day 1):
+Notes for later days (each is in the roadmap's day now, except the last two):
 
 - `contextFiles` in `engine.ts` is still a hand-written list per call and does
   not match `reads:` (the strategist's list lacks docs and designs). The
   adapter does not use it; it only goes into the attempt archive, so the
   archive shows wrong inputs. Day 4: derive it from `resolveRoleReads()` or
   drop it.
-- The auditor's area prompt shows the placeholder
-  `e2e/web/<specs-from-area-mapping>` as text. Render it as "the specs named
-  in `work/mapping/<area>.md`".
+- The auditor's area placeholder `e2e/web/<specs-from-area-mapping>`
+  (`v2/roles.yaml:155`): roadmap Day 4.
+- The fixed `/product/p-1003` in `defaultPageTextCollector`
+  (`v2/orchestrator/engine.ts:127`): roadmap Day 3.
+- Credential rows copied to every job (`v2/adapters/opencode-home.ts:37`):
+  roadmap Day 4.
 - `work/watch.json` and `work/testability.json` do not always exist; the old
   prompts said "(if present)" and the generated lines lost it.
 - `state.effectiveBudget` is overwritten on every resume, so a report shows
   only the last caps. Keep a dated list; Day 12's report can show it.
-
-### After the Day 1 commit
-
-1. Leantime project 8, ticket 181 (Day 1): comment on what was done and the
-   checks, then status Done.
-2. Day 2 (ticket 182): `v2/THREAT-MODEL.md` and `v2/test/jail-escape.test.ts`,
-   as in roadmap §4 Day 2. The capability matrix is generated from
-   `roles.yaml` by the Day 1 generator.
 
 ## Leantime (project 8, "Agentic QA v2 Roadmap")
 
