@@ -14,6 +14,7 @@ import {
   type StrategyOutput,
   type StrategyGroup,
   type AreaCasesOutput,
+  type StatementPart,
   type TestCase,
   type AutomationAreaOutput,
   type TriageOutput,
@@ -120,6 +121,114 @@ export function checkStrategyGate(
 
 // ------------------------------------------------------------------ 3. Area Cases Gate
 
+export type AreaCasesV2Summary = {
+  schema_version: 1 | 2;
+  statements_decomposed: number;
+  testable_parts: number;
+  informational_parts: number;
+  needs_clarification_parts: number;
+  literal_expectations: number;
+  derived_expectations: number;
+};
+
+export function summarizeAreaCasesV2(out: AreaCasesOutput): AreaCasesV2Summary {
+  const schema_version = out.schema_version === 2 ? 2 : 1;
+  const decompositions = out.statement_parts ?? [];
+  let testable_parts = 0;
+  let informational_parts = 0;
+  let needs_clarification_parts = 0;
+  for (const decomposition of decompositions) {
+    for (const part of decomposition.parts) {
+      if (part.kind === 'testable') testable_parts += 1;
+      else if (part.kind === 'informational') informational_parts += 1;
+      else if (part.kind === 'needs_clarification') needs_clarification_parts += 1;
+    }
+  }
+
+  let literal_expectations = 0;
+  let derived_expectations = 0;
+  for (const c of out.cases) {
+    for (const step of c.steps) {
+      for (const item of step.items) {
+        if (item.expected_kind === 'literal') literal_expectations += 1;
+        if (item.expected_kind === 'derived') derived_expectations += 1;
+      }
+    }
+  }
+
+  return {
+    schema_version,
+    statements_decomposed: decompositions.length,
+    testable_parts,
+    informational_parts,
+    needs_clarification_parts,
+    literal_expectations,
+    derived_expectations,
+  };
+}
+
+type StatementToken = { value: string; start: number; end: number };
+
+function tokenizeStatementText(text: string): StatementToken[] {
+  const tokens: StatementToken[] = [];
+  for (const match of text.matchAll(/[\p{L}\p{N}]+/gu)) {
+    const start = match.index ?? 0;
+    tokens.push({ value: match[0].toLowerCase(), start, end: start + match[0].length });
+  }
+  return tokens;
+}
+
+export function checkStatementPartsCoverage(
+  statementId: string,
+  statementText: string,
+  parts: StatementPart[],
+): string[] {
+  const errors: string[] = [];
+  const statementTokens = tokenizeStatementText(statementText);
+  let cursor = 0;
+
+  for (const part of parts) {
+    const partTokens = tokenizeStatementText(part.text);
+    if (partTokens.length === 0) {
+      errors.push(`statement "${statementId}": part "${part.part_id}" has no text`);
+      continue;
+    }
+
+    let matchIndex = -1;
+    for (let i = cursor; i <= statementTokens.length - partTokens.length; i += 1) {
+      let matches = true;
+      for (let j = 0; j < partTokens.length; j += 1) {
+        if (statementTokens[i + j]?.value !== partTokens[j].value) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) {
+        matchIndex = i;
+        break;
+      }
+    }
+
+    if (matchIndex < 0) {
+      errors.push(
+        `statement "${statementId}": part "${part.part_id}" does not match statement text in order: "${part.text}"`,
+      );
+      continue;
+    }
+    if (matchIndex > cursor) {
+      const uncovered = statementText.slice(statementTokens[cursor].start, statementTokens[matchIndex - 1].end);
+      errors.push(`statement "${statementId}": uncovered text left out of parts: "${uncovered}"`);
+    }
+    cursor = matchIndex + partTokens.length;
+  }
+
+  if (cursor < statementTokens.length) {
+    const uncovered = statementText.slice(statementTokens[cursor].start, statementTokens[statementTokens.length - 1].end);
+    errors.push(`statement "${statementId}": uncovered text left out of parts: "${uncovered}"`);
+  }
+  return errors;
+}
+
 export function checkAreaCasesGate(
   raw: unknown,
   areaGroups: StrategyGroup[],
@@ -139,6 +248,65 @@ export function checkAreaCasesGate(
     if (allTicketKeys.has(src)) return true;
     return false;
   };
+
+  if (out.schema_version === 2) {
+    const stmtById = new Map(inventory.map((s) => [s.id, s]));
+    const ruleById = new Map(out.rules.map((r) => [r.rule_id, r]));
+    const clarById = new Map(out.clarifications.map((c) => [c.id, c]));
+    const decompositionById = new Map((out.statement_parts ?? []).map((d) => [d.statement_id, d]));
+    const referencedGapClarifications = new Set<string>();
+
+    for (const decomposition of out.statement_parts ?? []) {
+      const statement = stmtById.get(decomposition.statement_id);
+      if (!statement) {
+        errors.push(`unknown statement ${decomposition.statement_id}`);
+        continue;
+      }
+      errors.push(...checkStatementPartsCoverage(decomposition.statement_id, statement.text, decomposition.parts));
+      for (const part of decomposition.parts) {
+        if (part.kind === 'testable') {
+          for (const rid of part.rule_ids ?? []) {
+            const rule = ruleById.get(rid);
+            if (!rule) {
+              errors.push(
+                `statement "${decomposition.statement_id}" part "${part.part_id}" references unknown rule ${rid}`,
+              );
+            } else if (rule.source !== decomposition.statement_id) {
+              errors.push(
+                `statement "${decomposition.statement_id}" part "${part.part_id}" rule ${rid} has wrong source ${rule.source}`,
+              );
+            }
+          }
+        } else if (part.kind === 'needs_clarification') {
+          const clarification = part.clarification_id ? clarById.get(part.clarification_id) : undefined;
+          if (!clarification || clarification.kind !== 'gap') {
+            errors.push(
+              `statement "${decomposition.statement_id}" part "${part.part_id}" must reference a gap clarification: ${part.clarification_id ?? '(missing)'}`,
+            );
+          } else {
+            referencedGapClarifications.add(clarification.id);
+          }
+        }
+      }
+    }
+
+    for (const clarification of out.clarifications) {
+      if (clarification.kind === 'gap' && !referencedGapClarifications.has(clarification.id)) {
+        errors.push(`gap clarification ${clarification.id} is not referenced by any needs_clarification statement part`);
+      }
+    }
+
+    for (const g of areaGroups) {
+      for (const inp of g.inputs) {
+        if (!validStmtIds.has(inp)) continue;
+        const decomposition = decompositionById.get(inp);
+        if (!decomposition) {
+          errors.push(`group "${g.id}" input "${inp}" has no statement_parts entry`);
+          continue;
+        }
+      }
+    }
+  }
 
   for (const r of out.rules) {
     if (!isValidSource(r.source)) errors.push(`rule ${r.rule_id} cites unknown source: ${r.source}`);
@@ -172,22 +340,43 @@ export function checkAreaCasesGate(
   const ruleSources = new Set(out.rules.map((r) => r.source));
   for (const g of areaGroups) {
     for (const inp of g.inputs) {
-      if (validStmtIds.has(inp) && !ruleSources.has(inp)) {
+      const decomposition = out.schema_version === 2 ? out.statement_parts?.find((d) => d.statement_id === inp) : undefined;
+      const requiresRule =
+        out.schema_version !== 2 ||
+        (decomposition?.parts.some((part) => part.kind === 'testable') ?? false);
+      if (validStmtIds.has(inp) && requiresRule && !ruleSources.has(inp)) {
         errors.push(`group "${g.id}" input "${inp}" has no atomic rule in area "${out.area}"`);
       }
     }
     if (g.test_types.includes('api')) {
       const apiCases = out.cases.filter((c) => c.group === g.id && c.type === 'api');
-      if (apiCases.length === 0) {
+      const apiInputs = g.inputs.filter((x) => /^API §\d+\.\d+$/.test(x));
+      const requiredApiInputs =
+        out.schema_version === 2
+          ? apiInputs.filter((inp) => {
+              const decomposition = out.statement_parts?.find((d) => d.statement_id === inp);
+              return !decomposition || decomposition.parts.some((part) => part.kind === 'testable');
+            })
+          : apiInputs;
+      // v2 waives the API case only when nothing in the group is testable
+      // (every statement input is informational or a gap).
+      const hasTestableGroupInput =
+        out.schema_version !== 2 ||
+        g.inputs.some((inp) => {
+          if (!validStmtIds.has(inp)) return true;
+          const decomposition = out.statement_parts?.find((d) => d.statement_id === inp);
+          return !decomposition || decomposition.parts.some((part) => part.kind === 'testable');
+        });
+      if (apiCases.length === 0 && hasTestableGroupInput) {
         errors.push(`group "${g.id}" requires test_type "api" but has no type:api case`);
-      } else {
+      } else if (apiCases.length > 0) {
         const citedInApi = new Set<string>();
         for (const c of apiCases) {
           for (const s of c.steps) {
             for (const src of s.sources) citedInApi.add(src);
           }
         }
-        for (const inp of g.inputs.filter((x) => /^API §\d+\.\d+$/.test(x))) {
+        for (const inp of requiredApiInputs) {
           if (!citedInApi.has(inp)) {
             errors.push(`group "${g.id}" API statement "${inp}" is not cited by any API case in that group`);
           }

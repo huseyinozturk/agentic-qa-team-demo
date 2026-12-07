@@ -190,11 +190,32 @@ export type AtomicRule = {
   values_or_states?: string[];
 };
 
+export type StatementPartKind = 'testable' | 'informational' | 'needs_clarification';
+
+export type StatementPart = {
+  part_id: string;
+  text: string;
+  kind: StatementPartKind;
+  rule_ids?: string[];
+  reason?: string;
+  clarification_id?: string;
+};
+
+export type StatementDecomposition = {
+  statement_id: string;
+  parts: StatementPart[];
+};
+
+export type ExpectedKind = 'literal' | 'derived';
+
 export type CaseCheckItem = {
   id: string;
   kind: 'setup' | 'expectation';
   text: string;
   source: string;
+  expected_kind?: ExpectedKind;
+  expected_value?: string | number | boolean;
+  derived_from?: string;
 };
 
 export type CaseStep = {
@@ -235,7 +256,9 @@ export type Clarification = {
 };
 
 export type AreaCasesOutput = {
+  schema_version?: 1 | 2;
   area: string;
+  statement_parts?: StatementDecomposition[];
   rules: AtomicRule[];
   cases: TestCase[];
   clarifications: Clarification[];
@@ -244,14 +267,18 @@ export type AreaCasesOutput = {
 export function validateAreaCasesOutput(v: unknown): ValidationResult {
   const errors: string[] = [];
   if (!isObj(v)) return fail(['area-cases output must be an object']);
+  const isV2 = v.schema_version === 2;
+  if (v.schema_version !== undefined && v.schema_version !== 1 && v.schema_version !== 2) {
+    errors.push('schema_version must be 1 or 2');
+  }
   if (!isNonEmptyStr(v.area) || !/^[a-z0-9][a-z0-9-]*$/.test(v.area)) {
     errors.push('area must be lowercase kebab-case');
   }
 
   const ruleIds = new Set<string>();
-  if (!Array.isArray(v.rules) || v.rules.length === 0) {
+  if (!Array.isArray(v.rules) || (!isV2 && v.rules.length === 0)) {
     errors.push('rules must be a non-empty array');
-  } else {
+  } else if (Array.isArray(v.rules)) {
     for (const [i, r] of v.rules.entries()) {
       if (!isObj(r)) {
         errors.push(`rules[${i}] must be an object`);
@@ -266,11 +293,21 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
       if (r.values_or_states !== undefined && !isStrArr(r.values_or_states)) {
         errors.push(`rules[${i}].values_or_states must be string array`);
       }
+      if (isV2 && isNonEmptyStr(r.source) && isNonEmptyStr(r.rule_id)) {
+        const anchored = /^(.+)-R([1-9]\d*)$/.exec(r.rule_id);
+        if (!anchored || anchored[1] !== r.source) {
+          errors.push(`rules[${i}].rule_id must be anchored to source ${r.source}`);
+        }
+      }
     }
   }
 
   if (!Array.isArray(v.cases) || v.cases.length === 0) {
-    errors.push('cases must be a non-empty array');
+    // v2 allows an empty cases[] only when no rule exists (every part is informational or a gap).
+    const emptyCasesAllowed = isV2 && Array.isArray(v.cases) && Array.isArray(v.rules) && v.rules.length === 0;
+    if (!emptyCasesAllowed) {
+      errors.push('cases must be a non-empty array');
+    }
   } else {
     const caseIds = new Set<string>();
     const allItemIds = new Set<string>();
@@ -295,11 +332,12 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
       if (c.status === 'blocked' && !isNonEmptyStr(c.blocked_reason)) {
         errors.push(`cases[${i}] is blocked and requires blocked_reason`);
       }
-      if (!isNonEmptyStrArr(c.covers_rules)) {
+      const allowEmptyCoversRules = isV2 && c.status === 'blocked';
+      if (!isStrArr(c.covers_rules) || (!allowEmptyCoversRules && c.covers_rules.length === 0)) {
         errors.push(`cases[${i}].covers_rules must list covered rule_ids`);
       } else {
         for (const rid of c.covers_rules) {
-          if (ruleIds.size > 0 && !ruleIds.has(rid)) {
+          if (Array.isArray(v.rules) && (ruleIds.size > 0 || isV2) && !ruleIds.has(rid)) {
             errors.push(`cases[${i}].covers_rules references unknown rule_id: ${rid}`);
           }
         }
@@ -371,6 +409,45 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
               if (!isNonEmptyStr(it.source)) {
                 errors.push(`cases[${i}].steps[${j}].items[${k}].source is required`);
               }
+              const validatesExpectedValue =
+                isV2 &&
+                (it.kind === 'expectation' ||
+                  it.expected_kind !== undefined ||
+                  it.expected_value !== undefined ||
+                  it.derived_from !== undefined);
+              if (validatesExpectedValue) {
+                if (it.expected_kind !== 'literal' && it.expected_kind !== 'derived') {
+                  errors.push(
+                    `cases[${i}].steps[${j}].items[${k}].expected_kind must be literal or derived`,
+                  );
+                } else if (it.expected_kind === 'literal') {
+                  const valueIsValid =
+                    (typeof it.expected_value === 'string' && it.expected_value.trim().length > 0) ||
+                    (typeof it.expected_value === 'number' && Number.isFinite(it.expected_value)) ||
+                    typeof it.expected_value === 'boolean';
+                  if (!valueIsValid) {
+                    errors.push(
+                      `cases[${i}].steps[${j}].items[${k}].expected_value is required for literal expectations`,
+                    );
+                  }
+                  if (it.derived_from !== undefined) {
+                    errors.push(
+                      `cases[${i}].steps[${j}].items[${k}].derived_from must not be set for literal expectations`,
+                    );
+                  }
+                } else {
+                  if (!isNonEmptyStr(it.derived_from)) {
+                    errors.push(
+                      `cases[${i}].steps[${j}].items[${k}].derived_from is required for derived expectations`,
+                    );
+                  }
+                  if (it.expected_value !== undefined) {
+                    errors.push(
+                      `cases[${i}].steps[${j}].items[${k}].expected_value must not be set for derived expectations`,
+                    );
+                  }
+                }
+              }
             }
           }
         }
@@ -384,12 +461,19 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
   if (!Array.isArray(v.clarifications)) {
     errors.push('clarifications must be an array');
   } else {
+    const clarificationIds = new Set<string>();
     for (const [i, cl] of v.clarifications.entries()) {
       if (!isObj(cl)) {
         errors.push(`clarifications[${i}] must be an object`);
         continue;
       }
-      if (!isNonEmptyStr(cl.id) || !/^C\d+$/.test(cl.id)) errors.push(`clarifications[${i}].id must match C<n>`);
+      if (!isNonEmptyStr(cl.id) || !/^C\d+$/.test(cl.id)) {
+        errors.push(`clarifications[${i}].id must match C<n>`);
+      } else if (isV2 && clarificationIds.has(cl.id)) {
+        errors.push(`duplicate clarification id: ${cl.id}`);
+      } else {
+        clarificationIds.add(cl.id);
+      }
       if (!isNonEmptyStr(cl.title)) errors.push(`clarifications[${i}].title is required`);
       if (cl.kind !== 'conflict' && cl.kind !== 'gap') errors.push(`clarifications[${i}].kind must be conflict or gap`);
       if (cl.kind === 'conflict') {
@@ -401,6 +485,100 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
       if (cl.kind === 'gap' && !isNonEmptyStr(cl.gap)) {
         errors.push(`clarifications[${i}] gap requires gap description`);
       }
+    }
+  }
+
+  if (isV2) {
+    const statementPartIds = new Set<string>();
+    const statementIds = new Set<string>();
+    let hasTestablePart = false;
+    if (!Array.isArray(v.statement_parts) || v.statement_parts.length === 0) {
+      errors.push('statement_parts must be a non-empty array for schema_version 2');
+    } else {
+      for (const [i, decomposition] of v.statement_parts.entries()) {
+        if (!isObj(decomposition)) {
+          errors.push(`statement_parts[${i}] must be an object`);
+          continue;
+        }
+        if (!isNonEmptyStr(decomposition.statement_id)) {
+          errors.push(`statement_parts[${i}].statement_id is required`);
+        } else if (statementIds.has(decomposition.statement_id)) {
+          errors.push(`duplicate statement_id: ${decomposition.statement_id}`);
+        } else {
+          statementIds.add(decomposition.statement_id);
+        }
+        if (!Array.isArray(decomposition.parts) || decomposition.parts.length === 0) {
+          errors.push(`statement_parts[${i}].parts must be a non-empty array`);
+          continue;
+        }
+        for (const [j, part] of decomposition.parts.entries()) {
+          if (!isObj(part)) {
+            errors.push(`statement_parts[${i}].parts[${j}] must be an object`);
+            continue;
+          }
+          if (!isNonEmptyStr(part.part_id)) {
+            errors.push(`statement_parts[${i}].parts[${j}].part_id is required`);
+          } else if (statementPartIds.has(part.part_id)) {
+            errors.push(`duplicate part_id: ${part.part_id}`);
+          } else {
+            statementPartIds.add(part.part_id);
+          }
+          if (!isNonEmptyStr(part.text)) errors.push(`statement_parts[${i}].parts[${j}].text is required`);
+          if (
+            part.kind !== 'testable' &&
+            part.kind !== 'informational' &&
+            part.kind !== 'needs_clarification'
+          ) {
+            errors.push(`statement_parts[${i}].parts[${j}].kind is invalid`);
+            continue;
+          }
+          if (part.kind === 'testable') {
+            hasTestablePart = true;
+            if (!isNonEmptyStrArr(part.rule_ids)) {
+              errors.push(`statement_parts[${i}].parts[${j}].rule_ids must be non-empty`);
+            }
+            if (part.reason !== undefined) {
+              errors.push(`statement_parts[${i}].parts[${j}].reason must not be set for testable parts`);
+            }
+            if (part.clarification_id !== undefined) {
+              errors.push(
+                `statement_parts[${i}].parts[${j}].clarification_id must not be set for testable parts`,
+              );
+            }
+          } else if (part.kind === 'informational') {
+            if (!isNonEmptyStr(part.reason)) {
+              errors.push(`statement_parts[${i}].parts[${j}].reason is required for informational parts`);
+            }
+            if (part.rule_ids !== undefined && (!isStrArr(part.rule_ids) || part.rule_ids.length > 0)) {
+              errors.push(`statement_parts[${i}].parts[${j}].rule_ids must be empty for informational parts`);
+            }
+            if (part.clarification_id !== undefined) {
+              errors.push(
+                `statement_parts[${i}].parts[${j}].clarification_id must not be set for informational parts`,
+              );
+            }
+          } else {
+            if (typeof part.clarification_id !== 'string' || !/^C\d+$/.test(part.clarification_id)) {
+              errors.push(
+                `statement_parts[${i}].parts[${j}].clarification_id must match C<n> for needs_clarification parts`,
+              );
+            }
+            if (part.rule_ids !== undefined && (!isStrArr(part.rule_ids) || part.rule_ids.length > 0)) {
+              errors.push(
+                `statement_parts[${i}].parts[${j}].rule_ids must be empty for needs_clarification parts`,
+              );
+            }
+            if (part.reason !== undefined && !isNonEmptyStr(part.reason)) {
+              errors.push(
+                `statement_parts[${i}].parts[${j}].reason must be a non-empty string when provided`,
+              );
+            }
+          }
+        }
+      }
+    }
+    if (hasTestablePart && (!Array.isArray(v.rules) || v.rules.length === 0)) {
+      errors.push('schema_version 2 outputs with testable parts require non-empty rules');
     }
   }
 
