@@ -316,7 +316,7 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
         errors.push(`cases[${i}] must be an object`);
         continue;
       }
-      if (!isNonEmptyStr(c.id) || !/^[a-z]+-\d{3}$/.test(c.id)) {
+      if (!isNonEmptyStr(c.id) || !/^[a-z][a-z0-9-]*-\d{3}$/.test(c.id)) {
         errors.push(`cases[${i}].id must match <area>-NNN (got ${String(c.id)})`);
       } else if (caseIds.has(c.id)) {
         errors.push(`duplicate case id: ${c.id}`);

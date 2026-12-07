@@ -18,6 +18,7 @@ import { loadChatChannels, mergeChatOverlay, flattenChannel } from '../../contro
 import { sourcesEffective } from '../../control/sources.ts';
 import { redact } from '../../scripts/redact.ts';
 import { writeFacts } from '../../scripts/app-facts.ts';
+import { PROTECTED_WEB_HARNESS_FILES } from '../adapters/sandbox.ts';
 
 export type StatementEntry = {
   id: string;
@@ -33,6 +34,7 @@ export type WorkspaceMeta = {
   workspaceDir: string;
   controlDir: string;
   trackerHashes: Record<string, string>;
+  protectedFileHashes: Record<string, string>;
   inputsFingerprint: string;
   createdAt: string;
 };
@@ -170,7 +172,7 @@ function flowsMd(): string {
   const dir = path.join(ROOT, 'e2e', 'web');
   const lines = ['# Automated flows (web)', '', 'case id | tickets | name', '--- | --- | ---'];
   if (fs.existsSync(dir)) {
-    for (const f of fs.readdirSync(dir).filter((n) => /^[a-z]+-\d{3}-.*\.spec\.ts$/.test(n)).sort()) {
+    for (const f of fs.readdirSync(dir).filter((n) => /^[a-z][a-z0-9-]*-\d{3}-.*\.spec\.ts$/.test(n)).sort()) {
       const text = fs.readFileSync(path.join(dir, f), 'utf8');
       const caseId = /^\/\/ case:\s*(.+)$/m.exec(text)?.[1]?.trim() ?? '';
       const tickets = /^\/\/ tickets:\s*(.+)$/m.exec(text)?.[1]?.replace(/[[\]]/g, '').trim() ?? '';
@@ -328,6 +330,13 @@ export function initWorkspace(scenarioName: string, workspaceDir: string): Works
     .sort()
     .map((f) => `${sha(fs.readFileSync(f))}  ${path.relative(inputsDir, f)}`);
   const inputsFingerprint = sha(fpLines.join('\n'));
+  const protectedFileHashes: Record<string, string> = {};
+  // Owner-supplied harness and lint config the agents read but must not
+  // change; runVerifyGate reports any edit or deletion.
+  for (const rel of [...PROTECTED_WEB_HARNESS_FILES, 'e2e/e2e.config.json', 'e2e/smoke-allowlist.json']) {
+    const abs = path.join(ws, rel);
+    if (fs.existsSync(abs)) protectedFileHashes[rel] = sha(fs.readFileSync(abs));
+  }
 
   const meta: WorkspaceMeta = {
     version: 2,
@@ -337,6 +346,7 @@ export function initWorkspace(scenarioName: string, workspaceDir: string): Works
     workspaceDir: ws,
     controlDir: ctrl,
     trackerHashes,
+    protectedFileHashes,
     inputsFingerprint,
     createdAt: new Date().toISOString(),
   };

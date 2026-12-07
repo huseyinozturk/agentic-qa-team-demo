@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { runSpecList, runSpecLint, runSpecRun, validateToolInput, TOOL_DEFINITIONS, isKnownTool, type BrokerJob } from './tools.ts';
+import { runSpecList, runSpecLint, runSpecRun, validateToolInput, TOOL_DEFINITIONS, isKnownTool, withWorkspaceBrokerMutex, type BrokerJob } from './tools.ts';
 import { isConnectorTool, runConnectorTool } from './connectors.ts';
 import { ROOT } from '../../control/lib.ts';
 
@@ -132,11 +132,11 @@ export class ExecutionBroker {
         const worker = path.join(ROOT, 'v2', 'broker', 'aria-worker.ts');
         const input = JSON.stringify({ as: args.as, route: args.route, new_order: args.new_order ?? false });
         const { runAriaWorker } = await import('./aria.ts');
-        value = await runAriaWorker(job, worker, input, {
+        value = await withWorkspaceBrokerMutex(job.workspaceDir, () => runAriaWorker(job, worker, input, {
           jobTmpRoot: this.opts.jobTmpRoot,
           webUrl: this.opts.webUrl,
           apiUrl: this.opts.apiUrl,
-        });
+        }));
         if ((value as { __toolError?: string }).__toolError) {
           await this.audit({ job: job.jobId, tool: name, args_sha256: sha(args), result_sha256: sha(value), ms: Date.now() - started, untrusted: true });
           json(res, 200, { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: (value as { __toolError: string }).__toolError }] } });

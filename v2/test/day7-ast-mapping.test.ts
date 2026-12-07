@@ -14,6 +14,8 @@ const repo = path.resolve('.');
 function tempWorkspace(): string {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'day7-ast-'));
   fs.mkdirSync(path.join(workspace, 'e2e', 'web'), { recursive: true });
+  fs.mkdirSync(path.join(workspace, 'app-facts'), { recursive: true });
+  fs.writeFileSync(path.join(workspace, 'app-facts', 'testids.json'), JSON.stringify({ static: ['x', 'y'], dynamic: [] }));
   return workspace;
 }
 

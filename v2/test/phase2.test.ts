@@ -191,7 +191,7 @@ test('deterministic gates enforce strategy rules, area coverage, missing testids
     fs.mkdirSync(path.join(tmp, 'e2e', 'web'), { recursive: true });
     fs.writeFileSync(
       path.join(tmp, 'e2e', 'web', 'checkout-009-timeout.spec.ts'),
-      `test('checkout timeout', async () => { expect(elapsed, 'checkout-009.1.a').toBeLessThan(4500); });\n`,
+      `// case: checkout-009\n// tickets: [none]\n// name: checkout timeout\n// tags: [regression]\ntest('checkout timeout', async () => { expect(elapsed, 'checkout-009.1.a').toBeLessThan(4500); });\n`,
     );
     const timeoutCase: TestCase = {
       id: 'checkout-009',

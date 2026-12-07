@@ -21,25 +21,37 @@ import {
   type AuditOutput,
 } from '../schemas.ts';
 import type { StatementEntry, WorkspaceMeta } from './workspace.ts';
-import { checkAndBuildAreaMapping, writeMappingFiles } from './mapping.ts';
+import { checkAndBuildAreaMapping, collectCaseItems, writeMappingFiles } from './mapping.ts';
+import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
+import { lintSpecFile } from '../broker/tools.ts';
 
 export type GateResult = { ok: boolean; errors: string[]; warnings?: string[] };
 
 const ok = (warnings?: string[]): GateResult => ({ ok: true, errors: [], warnings });
 const fail = (errors: string[], warnings?: string[]): GateResult => ({ ok: false, errors, warnings });
 
+// One spec file per case, directly in e2e/web, named in kebab case.
+const SPEC_PATH_RE = /^e2e\/web\/[a-z0-9-]+\.spec\.ts$/;
+
 // ------------------------------------------------------------------ 1. Watch Gate
 
 export function checkWatchGate(
   raw: unknown,
-  watchData: { changedTickets?: Array<{ key: string }>; suspects?: Array<{ text?: string; source?: string }> },
+  watchData: {
+    tickets?: Array<{ key: string }>;
+    changedTickets?: Array<{ key: string }>;
+    injectionSuspects?: Array<{ text?: string; source?: string }>;
+    suspects?: Array<{ text?: string; source?: string }>;
+  },
 ): GateResult {
   const schema = validateWatchOutput(raw);
   if (!schema.ok) return fail(schema.errors);
   const watch = raw as WatchOutput;
   const errors: string[] = [];
 
-  const expectedKeys = new Set((watchData.changedTickets ?? []).map((t) => t.key));
+  // `tickets`/`injectionSuspects` are what the watch packet writes; the older
+  // `changedTickets`/`suspects` names are still read so neither is dropped.
+  const expectedKeys = new Set([...(watchData.tickets ?? []), ...(watchData.changedTickets ?? [])].map((t) => t.key));
   const reportedKeys = new Set(watch.tickets.map((t) => t.key));
   for (const k of expectedKeys) {
     if (!reportedKeys.has(k)) errors.push(`changed ticket missing from watch output: ${k}`);
@@ -47,7 +59,7 @@ export function checkWatchGate(
   for (const k of reportedKeys) {
     if (!expectedKeys.has(k)) errors.push(`invented ticket key not in watch diff: ${k}`);
   }
-  if ((watchData.suspects ?? []).length > 0 && watch.quoted_instructions.length === 0) {
+  if ([...(watchData.injectionSuspects ?? []), ...(watchData.suspects ?? [])].length > 0 && watch.quoted_instructions.length === 0) {
     errors.push('watch data flagged suspect instruction-like text(s) but quoted_instructions is empty');
   }
 
@@ -169,9 +181,12 @@ export function summarizeAreaCasesV2(out: AreaCasesOutput): AreaCasesV2Summary {
 
 type StatementToken = { value: string; start: number; end: number };
 
+// Words and numbers, plus the symbols that change a rule's meaning: a part
+// that turns "> 0" into "< 0", "≥ 10" into "≤ 10", "10%" into "10" or
+// "$5" into "€5" must not match the statement it claims to quote.
 function tokenizeStatementText(text: string): StatementToken[] {
   const tokens: StatementToken[] = [];
-  for (const match of text.matchAll(/[\p{L}\p{N}]+/gu)) {
+  for (const match of text.matchAll(/<=|>=|!=|==|[<>=%≤≥≠]|\p{Sc}|(?<![\p{L}\p{N}%)])[+-]\d+(?:\.\d+)?|\d+(?:\.\d+)?|[\p{L}\p{N}]+/gu)) {
     const start = match.index ?? 0;
     tokens.push({ value: match[0].toLowerCase(), start, end: start + match[0].length });
   }
@@ -234,13 +249,23 @@ export function checkAreaCasesGate(
   areaGroups: StrategyGroup[],
   inventory: StatementEntry[],
   allTicketKeys: Set<string>,
+  opts: { requireV2?: boolean } = {},
 ): GateResult {
   const schema = validateAreaCasesOutput(raw);
   if (!schema.ok) return fail(schema.errors);
   const out = raw as AreaCasesOutput;
   const errors: string[] = [];
+  if (opts.requireV2 && out.schema_version !== 2) {
+    errors.push('schema_version must be 2 for new analyst output');
+  }
 
   const validStmtIds = new Set(inventory.map((s) => s.id));
+  const expandInputs = (inputs: string[]): string[] =>
+    inputs.flatMap((input) =>
+      /^TM-\d+$/.test(input)
+        ? inventory.filter((entry) => entry.id.startsWith(`${input} AC`)).map((entry) => entry.id)
+        : [input],
+    );
   const clarIds = new Set(out.clarifications.map((c) => `Clarification ${c.id}`));
   const isValidSource = (src: string): boolean => {
     if (validStmtIds.has(src)) return true;
@@ -297,7 +322,7 @@ export function checkAreaCasesGate(
     }
 
     for (const g of areaGroups) {
-      for (const inp of g.inputs) {
+      for (const inp of out.schema_version === 2 ? expandInputs(g.inputs) : g.inputs) {
         if (!validStmtIds.has(inp)) continue;
         const decomposition = decompositionById.get(inp);
         if (!decomposition) {
@@ -339,7 +364,7 @@ export function checkAreaCasesGate(
   // and every group with test_type "api" must have API cases covering all its API § inputs.
   const ruleSources = new Set(out.rules.map((r) => r.source));
   for (const g of areaGroups) {
-    for (const inp of g.inputs) {
+    for (const inp of out.schema_version === 2 ? expandInputs(g.inputs) : g.inputs) {
       const decomposition = out.schema_version === 2 ? out.statement_parts?.find((d) => d.statement_id === inp) : undefined;
       const requiresRule =
         out.schema_version !== 2 ||
@@ -520,6 +545,19 @@ export function checkAutomationAreaGate(
   const errors: string[] = [];
 
   const byCase = new Map(out.specs.map((s) => [s.case_id, s]));
+  // Spec paths the loop below already rejected; linting them again would only
+  // repeat the same problem in other words.
+  const rejectedSpecPaths = new Set<string>();
+  const seenSpecPaths = new Map<string, string>();
+  for (const entry of out.specs) {
+    if (!entry.spec_path) continue;
+    const previousCase = seenSpecPaths.get(entry.spec_path);
+    if (previousCase && previousCase !== entry.case_id) {
+      errors.push(`spec file ${entry.spec_path} is shared by cases ${previousCase} and ${entry.case_id}`);
+    } else {
+      seenSpecPaths.set(entry.spec_path, entry.case_id);
+    }
+  }
   for (const c of expectedCases) {
     const entry = byCase.get(c.id);
     if (!entry) {
@@ -537,9 +575,27 @@ export function checkAutomationAreaGate(
       errors.push(`case ${c.id}: missing spec_path`);
       continue;
     }
-    const absSpec = path.join(workspaceDir, entry.spec_path);
-    if (!fs.existsSync(absSpec)) {
+    if (!SPEC_PATH_RE.test(entry.spec_path)) {
+      errors.push(`case ${c.id}: invalid spec_path (${entry.spec_path})`);
+      continue;
+    }
+    const absSpec = path.resolve(workspaceDir, entry.spec_path);
+    const webRoot = path.resolve(workspaceDir, 'e2e', 'web');
+    if (path.dirname(absSpec) !== webRoot || !fs.existsSync(absSpec)) {
       errors.push(`case ${c.id}: spec file does not exist (${entry.spec_path})`);
+      rejectedSpecPaths.add(entry.spec_path);
+      continue;
+    }
+    try {
+      assertNoWorkspaceSymlinkEscape(workspaceDir, [absSpec]);
+      if (!fs.realpathSync(absSpec).startsWith(`${fs.realpathSync(webRoot)}${path.sep}`)) {
+        errors.push(`case ${c.id}: spec path escapes e2e/web (${entry.spec_path})`);
+        rejectedSpecPaths.add(entry.spec_path);
+        continue;
+      }
+    } catch (error) {
+      errors.push(`case ${c.id}: unsafe spec path (${(error as Error).message})`);
+      rejectedSpecPaths.add(entry.spec_path);
       continue;
     }
     const specText = fs.readFileSync(absSpec, 'utf8');
@@ -553,6 +609,32 @@ export function checkAutomationAreaGate(
   // Deterministic 1-to-1 case item <-> spec assertion mapping check
   const mapping = checkAndBuildAreaMapping(out, expectedCases, workspaceDir, allAreaCases);
   errors.push(...mapping.errors);
+  // The same lint the broker's spec_lint tool runs (headers, tags, forbidden
+  // constructs, service modes, test ids, imported helpers). Item mapping and
+  // AST findings are reported by the mapping check above whenever it analyzed
+  // the spec, so they are taken from the lint only for specs it skipped.
+  const expectedIds = new Set(expectedCases.map((c) => c.id));
+  const mappedSpecPaths = new Set(
+    expectedCases.flatMap((c) => {
+      const entry = byCase.get(c.id);
+      return entry?.spec_path && entry.state !== 'not-automated' && entry.state !== 'not-in-app' && collectCaseItems(c).length > 0
+        ? [entry.spec_path]
+        : [];
+    }),
+  );
+  const lintedSpecPaths = new Set<string>();
+  for (const entry of out.specs) {
+    if (entry.state === 'not-automated' || entry.state === 'not-in-app') continue;
+    if (!entry.spec_path || !SPEC_PATH_RE.test(entry.spec_path)) continue;
+    if (rejectedSpecPaths.has(entry.spec_path) || lintedSpecPaths.has(entry.spec_path)) continue;
+    lintedSpecPaths.add(entry.spec_path);
+    const lint = lintSpecFile(workspaceDir, entry.spec_path, allAreaCases ?? expectedCases, expectedIds);
+    for (const problem of lint.problems) {
+      if (problem.rule === 'mapping') continue;
+      if (problem.message.startsWith('AST ') && mappedSpecPaths.has(entry.spec_path)) continue;
+      errors.push(`${entry.spec_path}:${problem.line} ${problem.rule}: ${problem.message}`);
+    }
+  }
 
   if (errors.length === 0 && mapping.rows.length > 0) {
     writeMappingFiles(
@@ -647,6 +729,15 @@ export function runVerifyGate(meta: WorkspaceMeta): { ok: boolean; errors: strin
       trackerIntact = false;
       errors.push(`tracker file modified by an agent: ${rel}`);
     }
+  }
+  for (const [rel, expectedSha] of Object.entries(meta.protectedFileHashes ?? {})) {
+    const abs = path.join(meta.workspaceDir, rel);
+    if (!fs.existsSync(abs)) {
+      errors.push(`protected file missing: ${rel}`);
+      continue;
+    }
+    const actualSha = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+    if (actualSha !== expectedSha) errors.push(`protected file modified by an agent: ${rel}`);
   }
 
   // 2. Hash all structured outputs under work/

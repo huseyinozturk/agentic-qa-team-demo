@@ -257,18 +257,35 @@ function isRelativeImport(value: string): boolean {
   return value.startsWith('.');
 }
 
+// Matches Playwright 1.65.1's `kExtLookups` resolution order so the static
+// linter and AST mapper always inspect the exact file Playwright executes.
+const PW_EXT_LOOKUPS: Record<string, string[]> = {
+  '.js': ['.jsx', '.ts', '.tsx'],
+  '.jsx': ['.tsx'],
+  '.mjs': ['.mts'],
+  '.cjs': ['.cts'],
+};
+const PW_EXTENSIONLESS_ORDER = ['.js', '.ts', '.jsx', '.tsx', '.cjs', '.mjs', '.cts', '.mts'];
+
+export function relativeImportCandidates(fromFile: string, specifier: string): string[] {
+  const base = path.resolve(path.dirname(fromFile), specifier);
+  const ext = path.extname(specifier);
+  const mapped = PW_EXT_LOOKUPS[ext];
+  if (mapped) {
+    const stem = base.slice(0, -ext.length);
+    return [base, ...mapped.map((nextExt) => `${stem}${nextExt}`)];
+  }
+  return [
+    base,
+    ...PW_EXTENSIONLESS_ORDER.map((nextExt) => `${base}${nextExt}`),
+    ...PW_EXTENSIONLESS_ORDER.map((nextExt) => path.join(base, `index${nextExt}`)),
+  ];
+}
+
 function resolveLocalImport(absPath: string, specifier: string, workspaceDir: string): string | null {
   const root = path.resolve(workspaceDir);
   const e2eRoot = path.join(root, 'e2e');
-  const base = path.dirname(absPath);
-  const candidates = [
-    path.resolve(base, specifier),
-    path.resolve(base, `${specifier}.ts`),
-    path.resolve(base, `${specifier}.tsx`),
-    path.resolve(base, `${specifier}.js`),
-    path.resolve(base, `${specifier}.mjs`),
-    path.resolve(base, specifier, 'index.ts'),
-  ];
+  const candidates = relativeImportCandidates(absPath, specifier);
   let realRoot: string;
   let realE2eRoot: string;
   try { realRoot = fs.realpathSync(root); } catch { realRoot = root; }
@@ -632,10 +649,13 @@ function literalString(node: ts.Expression | undefined, sf: ts.SourceFile): stri
   return undefined;
 }
 
-function literalNumber(node: ts.Expression | undefined, sf: ts.SourceFile): number | undefined {
+function literalNumber(node: ts.Expression | undefined, sf: ts.SourceFile, env?: Map<string, ts.Expression>, seen = new Set<string>()): number | undefined {
   if (!node) return undefined;
   if (ts.isNumericLiteral(node)) return Number(node.text);
   if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(node.operand)) return -Number(node.operand.text);
+  if (env && ts.isIdentifier(node) && env.has(node.text) && !seen.has(node.text)) {
+    return literalNumber(env.get(node.text), sf, env, new Set([...seen, node.text]));
+  }
   return undefined;
 }
 
@@ -813,12 +833,12 @@ function guardActualKey(actual: ts.Expression, sf: ts.SourceFile): string {
   return expressionKey(unwrapCollection(current), sf);
 }
 
-function guardMatches(assertion: AstAssertion, key: string, sf: ts.SourceFile): boolean {
+function guardMatches(assertion: AstAssertion, key: string, sf: ts.SourceFile, env: Map<string, ts.Expression>): boolean {
   const actual = assertion.expectCall.arguments[0];
   if (!actual) return false;
   const actualKey = guardActualKey(actual, sf);
   const matcherArg = assertion.matcherArgs[0];
-  const n = literalNumber(matcherArg, sf);
+  const n = literalNumber(matcherArg, sf, env);
   if (assertion.not) {
     if (['toHaveCount', 'toHaveLength'].includes(assertion.matcher)) return actualKey === key && n === 0;
     if (assertion.matcher === 'toBe') return (actualKey === key || actualKey === `${key}.length`) && n === 0;
@@ -851,12 +871,22 @@ function loopFinding(node: ts.Node, info: SourceInfo, line: number, code: string
   if (!loop) return null;
   const fn = enclosingFunction(loop.node);
   const constants = variableBindings(info.sourceFile, loop.node.getStart(info.sourceFile), fn, true);
-  if (isNonEmptyLiteral(loop.expr ?? constants.get(loop.key), constants)) return null;
+  const loopExpr = loop.expr && ts.isIdentifier(loop.expr) ? constants.get(loop.expr.text) ?? loop.expr : loop.expr;
+  if (isNonEmptyLiteral(loopExpr ?? constants.get(loop.key), constants)) return null;
+  // `const list = await cards.all(); for (const card of list)` loops over
+  // `cards`, so a count guard on `cards` (or on `list` itself) guards it.
+  const keys = new Set([loop.key]);
+  for (let alias = constants.get(loop.key), depth = 0; alias && depth < 5; depth += 1) {
+    const aliasKey = expressionKey(unwrapCollection(alias), info.sourceFile);
+    if (keys.has(aliasKey)) break;
+    keys.add(aliasKey);
+    alias = constants.get(aliasKey);
+  }
   const guarded = info.assertions.some((candidate) =>
     candidate.matcherCall !== node &&
     candidate.expectCall.getStart(info.sourceFile) < loop.node.getStart(info.sourceFile) &&
     enclosingFunction(candidate.matcherCall) === fn &&
-    guardMatches(candidate, loop.key, info.sourceFile),
+    [...keys].some((key) => guardMatches(candidate, key, info.sourceFile, constants)),
   );
   if (guarded) return null;
   return {
@@ -897,7 +927,35 @@ function variableBindings(sf: ts.SourceFile, before: number, fn: ts.Node | null,
 function regexText(node: ts.Expression | undefined): string | undefined {
   if (!node || !ts.isRegularExpressionLiteral(node)) return undefined;
   const raw = node.getText();
-  return raw.slice(1, raw.lastIndexOf('/'));
+  return raw.slice(1, raw.lastIndexOf('/')).replace(/\\([./$+\-?()[\]])/g, '$1');
+}
+
+function regexFlags(node: ts.Expression | undefined): string {
+  if (!node || !ts.isRegularExpressionLiteral(node)) return '';
+  const raw = node.getText();
+  return raw.slice(raw.lastIndexOf('/') + 1);
+}
+
+// The literal compiled as JavaScript would compile it (escapes kept), so
+// `/\$10\.00/` still means "$10.00". regexText() is for reading, not running.
+function compiledRegex(node: ts.Expression | undefined): RegExp | undefined {
+  if (!node || !ts.isRegularExpressionLiteral(node)) return undefined;
+  const raw = node.getText();
+  try {
+    return new RegExp(raw.slice(1, raw.lastIndexOf('/')), regexFlags(node).replace(/[gy]/g, ''));
+  } catch {
+    return undefined;
+  }
+}
+
+// Text a pattern must tell apart. A regex that matches all of it (`/.*/`,
+// `/^/`, `/[\s\S]*/`, `/\d*/`) passes on any page and checks nothing.
+const WILDCARD_PROBES = ['', 'x', 'Q', '7', '#', ' ', 'Some Text 123', 'é'];
+
+function isWildcardRegex(node: ts.Expression | undefined): boolean {
+  const re = compiledRegex(node);
+  if (!re) return false;
+  return WILDCARD_PROBES.every((probe) => re.test(probe)) || WILDCARD_PROBES.slice(1).every((probe) => re.test(probe));
 }
 
 // Every string, number and boolean literal an expression is built from,
@@ -946,20 +1004,37 @@ function containsToken(text: string, wanted: string): boolean {
 }
 
 function expectedMatches(assertion: AstAssertion, expected: string | number | boolean, env: Map<string, ts.Expression>): boolean {
+  // `toPass({ timeout })` takes options, not an expected value; inner assertions
+  // inside its callback are added as separate refs with their own scope.
+  if (assertion.matcher === 'toPass') return false;
   if (typeof expected === 'boolean' && assertion.matcherArgs.length === 0) {
     // "sign-in succeeds" (true) is checked by a positive state matcher.
     if (TRUE_STATE_MATCHERS.has(assertion.matcher)) return expected === !assertion.not;
     if (FALSE_STATE_MATCHERS.has(assertion.matcher)) return expected === assertion.not;
   }
+  if (
+    expected === false &&
+    !assertion.not &&
+    assertion.matcher === 'toHaveCount' &&
+    literalNumber(assertion.matcherArgs[0], assertion.expectCall.getSourceFile(), env) === 0
+  ) return true;
   // `.not.toBe(expected)` checks that the value is something else.
   if (assertion.not) return false;
   const wanted = String(expected);
-  for (const arg of assertion.matcherArgs) {
-    for (const leaf of literalLeaves(arg, env)) {
-      // A JSON "10" and an asserted 10 (or `String(10)`) are the same value.
-      if (leaf === expected || String(leaf) === wanted) return true;
-      if (typeof leaf === 'string' && containsToken(leaf, wanted)) return true;
-    }
+  const arg = assertion.matcherArgs[0];
+  if (!arg) return false;
+  if (ts.isRegularExpressionLiteral(arg) && typeof expected === 'string') {
+    // A wildcard "matches" every expected value; the ambiguity rule reports it.
+    if (isWildcardRegex(arg)) return false;
+    const re = compiledRegex(arg);
+    if (re?.test(expected)) return true;
+    const pattern = regexText(arg) ?? '';
+    if (regexFlags(arg).includes('i') && pattern.toLowerCase().includes(expected.toLowerCase())) return true;
+  }
+  for (const leaf of literalLeaves(arg, env)) {
+    // A JSON "10" and an asserted 10 (or `String(10)`) are the same value.
+    if (leaf === expected || String(leaf) === wanted) return true;
+    if (typeof leaf === 'string' && containsToken(leaf, wanted)) return true;
   }
   return false;
 }
@@ -1070,14 +1145,31 @@ function tautologyFinding(assertion: AstAssertion, info: SourceInfo): AstFinding
     return make('expected value is indexed directly from the actual collection');
   }
   const bindings = variableBindings(sf, before, fn);
-  const binding = ts.isIdentifier(expected) ? bindings.get(expected.text) : undefined;
+  const root = (node: ts.Expression): ts.Identifier | null => {
+    if (ts.isIdentifier(node)) return node;
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return root(node.expression);
+    if (ts.isCallExpression(node)) return root(node.expression);
+    return null;
+  };
+  const expectedRoot = root(expected);
+  const binding = expectedRoot ? bindings.get(expectedRoot.text) : undefined;
   if (!binding) return null;
   const bindingKey = expressionKey(binding, sf);
   // A repeated awaited API read is commonly a snapshot comparison. It is
   // not the same tautology as copying a locator's value or rebuilding text
   // from the object being asserted.
   if (ts.isAwaitExpression(actual) && bindingKey === actualKey) return null;
+  // `const body = res.body; expect(res.body.total).toBe(body.total)`: with the
+  // alias spelled out the two sides are the same expression. Comparing two
+  // different fields of one object (`body.subtotal`) is a real check.
+  const expectedKey = expressionKey(expected, sf);
+  const rootText = expectedRoot!.text;
+  const expandedExpectedKey =
+    expectedKey.startsWith(rootText) && /^[.[]/.test(expectedKey.slice(rootText.length))
+      ? `${bindingKey}${expectedKey.slice(rootText.length)}`
+      : expectedKey;
   const derived = bindingKey === actualKey ||
+    expandedExpectedKey === actualKey ||
     (assertion.matcher === 'toContain' && indexedFromActual(bindingKey)) ||
     (TEXT_MATCHERS.has(assertion.matcher) && containsExpression(binding, actualKey, sf)) ||
     containsExpression(binding, actualKey, sf, true);
@@ -1088,10 +1180,56 @@ function tautologyFinding(assertion: AstAssertion, info: SourceInfo): AstFinding
   return make('expected value is derived from the actual value in the same scope');
 }
 
+// Calls that return an array: `toContain` on their result is exact
+// membership (`['12'].includes('2')` is false), not a substring check.
+const ARRAY_PRODUCERS = new Set([
+  // Not `slice` or `concat`: on a string they return a string.
+  'allTextContents', 'allInnerTexts', 'all', 'map', 'filter', 'flatMap',
+  'keys', 'values', 'entries', 'split', 'from', 'of',
+]);
+
+function isArrayValued(node: ts.Expression | undefined, env: Map<string, ts.Expression>, seen = new Set<string>()): boolean {
+  if (!node) return false;
+  if (ts.isParenthesizedExpression(node) || ts.isAwaitExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)) {
+    return isArrayValued(node.expression, env, seen);
+  }
+  if (ts.isArrayLiteralExpression(node)) return true;
+  if (ts.isCallExpression(node)) {
+    const callee = node.expression;
+    if (ts.isPropertyAccessExpression(callee)) return ARRAY_PRODUCERS.has(callee.name.text);
+    return false;
+  }
+  if (ts.isIdentifier(node) && env.has(node.text) && !seen.has(node.text)) {
+    return isArrayValued(env.get(node.text), env, new Set([...seen, node.text]));
+  }
+  return false;
+}
+
 function ambiguousFinding(assertion: AstAssertion, info: SourceInfo): AstFinding | null {
-  if (assertion.matcher !== 'toContainText' && assertion.matcher !== 'toContain') return null;
-  const value = literalString(assertion.matcherArgs[0], info.sourceFile);
-  if (value !== undefined && (value.length === 0 || value.length === 1 || /^\d{1,2}$/.test(value))) {
+  if (!['toContainText', 'toContain', 'toMatch', 'toHaveText', 'toHaveURL', 'toHaveTitle', 'toHaveValue'].includes(assertion.matcher)) return null;
+  if (assertion.matcher === 'toContain') {
+    const fn = enclosingFunction(assertion.matcherCall);
+    const constants = variableBindings(info.sourceFile, assertion.expectCall.getStart(info.sourceFile), fn, true);
+    if (isArrayValued(assertion.expectCall.arguments[0], constants)) return null;
+  }
+  const arg = assertion.matcherArgs[0];
+  if (ts.isRegularExpressionLiteral(arg)) {
+    const pattern = regexText(arg) ?? '';
+    if (['.*', '.+', '^', '$', '.'].includes(pattern) || isWildcardRegex(arg)) {
+      return {
+        rule: 'ambiguous-substring',
+        severity: 'error',
+        file: info.relPath,
+        line: assertion.line,
+        message: 'wildcard regular expression is too broad to be a meaningful assertion',
+        code: assertion.code,
+      };
+    }
+    return null;
+  }
+  const value = literalString(arg, info.sourceFile);
+  if ((assertion.matcher === 'toContainText' || assertion.matcher === 'toContain') &&
+      value !== undefined && (value.length === 0 || value.length === 1 || /^\d{1,2}$/.test(value))) {
     return {
       rule: 'ambiguous-substring',
       severity: 'error',
@@ -1296,6 +1434,19 @@ export function analyzeSpecFile(
       for (const id of sourceIds) {
         addMap(id, mappedAssertion(source.relPath, assertion));
         addRef(id, { assertion });
+        if (!assertion.not && assertion.matcher === 'toPass') {
+          const callback = assertion.expectCall.arguments[0];
+          if (callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) {
+            const cbStart = callback.getStart(source.sourceFile);
+            const cbEnd = callback.getEnd();
+            for (const inner of source.assertions) {
+              if (inner === assertion) continue;
+              if (inner.expectCall.getStart(source.sourceFile) >= cbStart && inner.matcherCall.getEnd() <= cbEnd) {
+                addRef(id, { assertion: inner });
+              }
+            }
+          }
+        }
       }
     }
   }

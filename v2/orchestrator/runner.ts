@@ -4,11 +4,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { ROOT } from '../../control/lib.ts';
 import type { TestCase } from '../schemas.ts';
 import type { StatementEntry } from './workspace.ts';
 import { ExecutionBroker } from '../broker/server.ts';
+import { runnerCommand, urlPort } from '../broker/tools.ts';
 
 export type RunRecord = {
   runId?: string;
@@ -252,28 +251,53 @@ export async function rerunFailingCases(
   );
 }
 
-// Default live web suite executor using the workspace's copied runner CLI,
-// linking node_modules temporarily and cleaning up in finally.
-export async function executeLiveWebSuite(workspaceDir: string): Promise<RunRecord[]> {
-  const nmLink = path.join(workspaceDir, 'node_modules');
-  const createdLink = !fs.existsSync(nmLink);
-  if (createdLink) fs.symlinkSync(path.join(ROOT, 'node_modules'), nmLink);
-  try {
-    const r = spawnSync('node', ['runner/src/cli.ts', 'run', '--surface', 'web', '--suite', 'regression', '--mode', 'live'], {
-      cwd: workspaceDir,
-      encoding: 'utf8',
-      timeout: 900_000,
-    });
-    const runsFile = path.join(workspaceDir, 'results', 'runs.jsonl');
-    if (!fs.existsSync(runsFile)) {
-      throw new Error(`live runner produced no runs.jsonl (exit ${r.status}): ${(r.stderr || r.stdout).slice(-400)}`);
-    }
-    return readLatestBatchRecords(runsFile);
-  } finally {
-    if (createdLink && fs.existsSync(nmLink) && fs.lstatSync(nmLink).isSymbolicLink()) {
-      fs.unlinkSync(nmLink);
-    }
+// A full regression suite runs every spec one after another (each spec may
+// take up to 180 s in webrun.ts), so it gets far more time than one flow.
+export const LIVE_SUITE_TIMEOUT_MS = 900_000;
+
+// Default live web suite executor: the workspace's copied runner CLI inside
+// the runner Seatbelt jail (allowlisted env, private temp, no host secrets).
+// Only the records this run appended count, and only a run that exited 0 in
+// time: a partial batch would otherwise read as a smaller, greener suite.
+export async function executeLiveWebSuite(
+  workspaceDir: string,
+  opts: { controlDir?: string; apiUrl?: string; webUrl?: string; timeoutMs?: number } = {},
+): Promise<RunRecord[]> {
+  const resultsDir = path.join(workspaceDir, 'results');
+  const beforeCount = readRunsLines(resultsDir).length;
+  // webrun.ts builds each spec's API_URL/WEB_URL from BE_PORT/WEB_PORT, so
+  // the ports must travel with the URLs or the URLs are silently ignored.
+  const envOverrides: Record<string, string | undefined> = {
+    API_URL: opts.apiUrl,
+    BE_PORT: urlPort(opts.apiUrl),
+    WEB_URL: opts.webUrl,
+    WEB_PORT: urlPort(opts.webUrl),
+  };
+  const result = await runnerCommand(
+    workspaceDir,
+    ['runner/src/cli.ts', 'run', '--surface', 'web', '--suite', 'regression', '--mode', 'live'],
+    envOverrides,
+    { controlDir: opts.controlDir, timeoutMs: opts.timeoutMs ?? LIVE_SUITE_TIMEOUT_MS },
+  );
+  const appended = readRunsLines(resultsDir).slice(beforeCount);
+  const tail = (result.stderr || result.stdout).trim().slice(-400);
+  if (result.timedOut || result.status !== 0) {
+    throw new Error(
+      `live runner ${result.timedOut ? 'timed out' : `exited ${result.status}`} after appending ${appended.length} record(s); ` +
+        `refusing a partial suite: ${tail}`,
+    );
   }
+  if (appended.length === 0) {
+    throw new Error(`live runner produced no new records in results/runs.jsonl (exit ${result.status}): ${tail}`);
+  }
+  const records: RunRecord[] = [];
+  for (const line of appended) {
+    try { records.push(JSON.parse(line) as RunRecord); } catch { /* ignore malformed trailing records */ }
+  }
+  if (records.length === 0) {
+    throw new Error(`live runner appended no valid records to results/runs.jsonl (exit ${result.status})`);
+  }
+  return records;
 }
 
 export function readLatestBatchRecords(runsFile: string): RunRecord[] {

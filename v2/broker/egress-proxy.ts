@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
@@ -19,6 +20,7 @@ export type EgressProxyOptions = {
   auditLog?: string;
   onEvent?: (entry: EgressAuditEntry) => void;
   port?: number;
+  authToken?: string;
 };
 
 type ParsedTarget = { host: string; port: number };
@@ -121,7 +123,23 @@ export class EgressProxy {
   }
 
   private handleConnect(request: http.IncomingMessage, client: net.Socket, head: Buffer): void {
+    // First, before any early return: a client that resets the socket after a
+    // refusal would otherwise raise an unhandled 'error' and crash the host.
+    client.on('error', () => {});
     const target = parseTarget(request.url);
+    if (this.opts.authToken !== undefined && !this.validProxyAuthorization(request.headers['proxy-authorization'])) {
+      this.audit({
+        ts: new Date().toISOString(),
+        job: this.opts.job,
+        host: target?.host ?? '<malformed>',
+        port: target?.port ?? 0,
+        allowed: false,
+        reason: 'proxy authentication required',
+      });
+      client.write('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="job"\r\n\r\n');
+      client.end();
+      return;
+    }
     const allowedPort = target ? (this.opts.allowedPorts ?? [443]).includes(target.port) : false;
     const allowedHost = target ? hostAllowed(target.host, this.opts.allowedHosts) : false;
     const reason = !target
@@ -140,7 +158,6 @@ export class EgressProxy {
       ...(reason ? { reason } : {}),
     };
     this.audit(entry);
-    client.on('error', () => {});
     if (reason || !target) {
       client.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       client.end();
@@ -167,6 +184,16 @@ export class EgressProxy {
       client.pipe(upstream);
       upstream.pipe(client);
     });
+  }
+
+  private validProxyAuthorization(value: string | string[] | undefined): boolean {
+    // The scheme name is case-insensitive (RFC 9110 section 11.1).
+    const match = typeof value === 'string' ? /^basic\s+(\S+)\s*$/i.exec(value) : null;
+    if (!match) return false;
+    const expected = Buffer.from(`job:${this.opts.authToken!}`, 'utf8');
+    let supplied: Buffer;
+    try { supplied = Buffer.from(match[1], 'base64'); } catch { return false; }
+    return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
   }
 
   private audit(entry: EgressAuditEntry): void {

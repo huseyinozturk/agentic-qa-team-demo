@@ -5,8 +5,6 @@
 // - Zero-cost skipping of conditional roles when nothing triggers them
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { ROOT } from '../../control/lib.ts';
 import {
   loadRolesManifest,
   validateRolesManifest,
@@ -66,6 +64,8 @@ import {
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
 import { writeConsolidatedMapping } from './mapping.ts';
 import { buildWatchPacketViaMcp, writeWatchPacket } from './watch-mcp.ts';
+import { runnerCommand, acquireNodeModules, releaseNodeModules } from '../broker/tools.ts';
+import { controlDirFor } from './workspace.ts';
 
 export type PageTextRouteFetcher = (
   workspaceDir: string,
@@ -86,6 +86,7 @@ export type EngineOptions = {
   caseRerunExecutor?: CaseRerunExecutor;
   maxReruns?: number;
   pageTextCollector?: PageTextCollector;
+  requireSchemaV2?: boolean;
 };
 
 export type EngineOutcome = {
@@ -154,7 +155,18 @@ const defaultRouteFetcher: PageTextRouteFetcher = async (dir, route, mode) => {
     args.push(route);
     if (mode === '--signed-in') args.push('--signed-in');
   }
-  const r = spawnSync('node', args, { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+  const controlDir = controlDirFor(dir);
+  let r: Awaited<ReturnType<typeof runnerCommand>>;
+  try {
+    // Jailed like every spec run; off macOS runnerCommand refuses instead of
+    // falling back to an unjailed process, and the judge gets no page text.
+    r = await runnerCommand(dir, args, {}, {
+      controlDir: fs.existsSync(path.join(controlDir, 'meta.json')) ? controlDir : undefined,
+      timeoutMs: 60_000,
+    });
+  } catch (error) {
+    return `page-text unavailable: ${(error as Error).message.slice(0, 200)}`;
+  }
   return r.status === 0 ? r.stdout.trim() : `page-text unavailable: ${(r.stderr || r.stdout).trim().slice(0, 200)}`;
 };
 
@@ -165,9 +177,8 @@ export async function defaultPageTextCollector(
 ): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
   const uniqueRoutes = [...new Set(missing.flatMap((m) => m.routes ?? []))].sort();
-  const nmLink = path.join(workspaceDir, 'node_modules');
-  const needsLink = fetchRoute === defaultRouteFetcher && uniqueRoutes.length > 0 && !fs.existsSync(nmLink);
-  if (needsLink) fs.symlinkSync(path.join(ROOT, 'node_modules'), nmLink);
+  const modulesLease =
+    fetchRoute === defaultRouteFetcher && uniqueRoutes.length > 0 ? acquireNodeModules(workspaceDir) : null;
   try {
     const routeText = new Map<string, string>();
     for (const route of uniqueRoutes) {
@@ -180,9 +191,7 @@ export async function defaultPageTextCollector(
         : 'no route known';
     }
   } finally {
-    if (needsLink && fs.existsSync(nmLink) && fs.lstatSync(nmLink).isSymbolicLink()) {
-      fs.unlinkSync(nmLink);
-    }
+    if (modulesLease) releaseNodeModules(modulesLease);
   }
   return out;
 }
@@ -425,16 +434,7 @@ async function runJobWithGate(params: {
 
   // For automation roles, ensure temporary node_modules link exists while running
   const needsNodeModules = role.id === 'automation-api' || role.id === 'automation-web';
-  const nmLink = path.join(meta.workspaceDir, 'node_modules');
-  let createdNm = false;
-  if (needsNodeModules && !fs.existsSync(nmLink)) {
-    try {
-      fs.symlinkSync(path.join(ROOT, 'node_modules'), nmLink);
-      createdNm = true;
-    } catch {
-      // race with parallel sibling worker is fine
-    }
-  }
+  const nodeModulesLease = needsNodeModules ? acquireNodeModules(meta.workspaceDir) : null;
 
   try {
     while (rec.attempts < maxAttempts) {
@@ -628,13 +628,7 @@ async function runJobWithGate(params: {
     saveRunState(meta.controlDir, state);
     return { kind: 'failed', reason: `job ${jobId} failed gate after ${rec.attempts} attempt(s): ${priorErrors.join('; ')}` };
   } finally {
-    if (createdNm && fs.existsSync(nmLink) && fs.lstatSync(nmLink).isSymbolicLink()) {
-      try {
-        fs.unlinkSync(nmLink);
-      } catch {
-        // ignore if another parallel worker removed it
-      }
-    }
+    if (nodeModulesLease) releaseNodeModules(nodeModulesLease);
   }
 }
 
@@ -673,7 +667,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     });
     writeWatchPacket(watchDataPath, watchPacket);
   }
-  const watchData = readJsonOpt<{ changedTickets?: Array<{ key: string }>; chat?: unknown[]; suspects?: Array<{ text?: string }> }>(watchDataPath) ?? {
+  const watchData = readJsonOpt<{
+    tickets?: Array<{ key: string }>;
+    changedTickets?: Array<{ key: string }>;
+    chat?: Array<{ messages?: unknown[] }>;
+    injectionSuspects?: Array<{ text?: string }>;
+    suspects?: Array<{ text?: string }>;
+  }>(watchDataPath) ?? {
     changedTickets: [],
     chat: [],
     suspects: [],
@@ -684,7 +684,12 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   state.pausedReason = null;
   saveRunState(meta.controlDir, state);
 
-  const hasWatchItems = (watchData.changedTickets?.length ?? 0) > 0 || (watchData.chat?.length ?? 0) > 0 || (watchData.suspects?.length ?? 0) > 0;
+  // The packet lists every chat channel even on a quiet day; only channels
+  // with messages (or an entry in an older flat shape) are watch items.
+  const hasWatchItems =
+    [...(watchData.tickets ?? []), ...(watchData.changedTickets ?? [])].length > 0 ||
+    (watchData.chat ?? []).some((c) => (Array.isArray(c?.messages) ? c.messages.length > 0 : c != null)) ||
+    [...(watchData.injectionSuspects ?? []), ...(watchData.suspects ?? [])].length > 0;
   if (!hasWatchItems) {
     state.jobs['watcher'] = {
       jobId: 'watcher',
@@ -810,7 +815,17 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       outputPath,
       contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['analyst'], { area }),
       buildPrompt: (errs) => buildAnalystPrompt(manifest.roles['analyst'], area, areaGroups, outputPath, errs),
-      gate: (v) => checkAreaCasesGate(v, areaGroups, inventory, allTicketKeys),
+      gate: (v) => checkAreaCasesGate(
+        v,
+        areaGroups,
+        inventory,
+        allTicketKeys,
+        {
+          // A real model must answer in schema v2; the fake adapter keeps
+          // replaying v1 fixtures unless a test asks for v2.
+          requireV2: opts.requireSchemaV2 ?? opts.adapters[manifest.roles['analyst'].provider]?.id !== 'fake',
+        },
+      ),
       meta,
       state,
       adapters: opts.adapters,
@@ -993,8 +1008,9 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   state.stage = 'execution';
   saveRunState(meta.controlDir, state);
 
-  const executor = opts.suiteExecutor ?? executeLiveWebSuite;
-  const records = await executor(meta.workspaceDir);
+  const records = opts.suiteExecutor
+    ? await opts.suiteExecutor(meta.workspaceDir)
+    : await executeLiveWebSuite(meta.workspaceDir, { controlDir: meta.controlDir });
   let rerunsByCase: Record<string, RerunAttempt[]> = {};
   if (records.some((record) => !record.ok) && (!opts.suiteExecutor || opts.caseRerunExecutor)) {
     // A fake suite executor is used heavily by unit tests. Do not silently

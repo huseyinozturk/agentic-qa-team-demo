@@ -292,7 +292,7 @@ test('auditor shard can create its own output when work/audit/ does not exist ye
     fs.rmSync(path.join(workspace, 'work'), { recursive: true, force: true });
     fs.symlinkSync(outside, path.join(workspace, 'work'));
     process.env.V2_TEST_NO_TEXT = '1';
-    await adapter.run({
+    const refused = await adapter.run({
       jobId: 'auditor:cart',
       role: auditor,
       area: 'cart',
@@ -305,6 +305,10 @@ test('auditor shard can create its own output when work/audit/ does not exist ye
       provider: 'opencode',
       model: auditor.model,
     });
+    // The profile refuses a granted path under the link, so the attempt fails
+    // closed instead of granting the link's target.
+    assert.equal(refused.status, 'error');
+    assert.match(refused.error ?? '', /refusing symlink inside workspace sandbox path/);
     assert.equal(fs.existsSync(path.join(outside, 'audit')), false);
   } finally {
     delete process.env.V2_TEST_NO_TEXT;

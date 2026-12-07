@@ -61,9 +61,70 @@ export type SandboxProfileOptions = {
   workspaceReadLiterals?: string[];
   workspaceWriteSubpaths?: string[];
   workspaceWriteLiterals?: string[];
+  allowedLoopbackPorts?: number[];
 };
 
+/**
+ * Check every lexical path segment before a runner or model is allowed to
+ * address it.  A symlink in the middle of an otherwise safe-looking path can
+ * turn a Seatbelt subpath grant into an escape.
+ */
+export function assertNoWorkspaceSymlinkEscape(workspaceDir: string, candidatePaths: string[]): void {
+  const lexicalRoot = path.resolve(workspaceDir);
+  let wsReal: string;
+  try { wsReal = fs.realpathSync(workspaceDir); } catch { wsReal = lexicalRoot; }
+  const inside = (root: string, target: string) => target === root || target.startsWith(`${root}${path.sep}`);
+  for (const candidate of candidatePaths) {
+    const lexical = path.resolve(candidate);
+    // A caller may spell the workspace either way (`/var/...` or its real
+    // `/private/var/...`); walk the segments from whichever root it used.
+    const root = inside(lexicalRoot, lexical) ? lexicalRoot : inside(wsReal, lexical) ? wsReal : null;
+    if (root === null) continue;
+    const relative = path.relative(root, lexical);
+    let current = root;
+    for (const segment of relative ? relative.split(path.sep) : []) {
+      current = path.join(current, segment);
+      let stat: fs.Stats;
+      try {
+        // lstat, not existsSync: a dangling link is still a link.
+        stat = fs.lstatSync(current);
+      } catch {
+        break;
+      }
+      if (stat.isSymbolicLink()) {
+        throw new Error(`refusing symlink inside workspace sandbox path: ${current}`);
+      }
+    }
+    if (fs.existsSync(lexical)) {
+      const real = fs.realpathSync(lexical);
+      if (!inside(wsReal, real)) {
+        throw new Error(`refusing workspace sandbox path outside workspace: ${lexical} -> ${real}`);
+      }
+    }
+  }
+}
+
+/**
+ * Harness files every automation role reads but none may change. The
+ * OpenCode profile denies writes to them after the e2e/web grant, the
+ * permission config denies them, the verify gate hashes them, and the spec
+ * lint does not scan them as agent-written helpers.
+ */
+export const PROTECTED_WEB_HARNESS_FILES = [
+  'e2e/web/support.ts',
+  'e2e/web/playwright.config.ts',
+  'e2e/web/README.md',
+] as const;
+
 export function buildOpenCodeSandboxProfile(opts: SandboxProfileOptions): string {
+  // canonical() below resolves links, so a granted workspace path that is a
+  // link (or sits under one) would grant its target instead. Refuse first.
+  assertNoWorkspaceSymlinkEscape(opts.workspaceDir, [
+    ...(opts.workspaceReadSubpaths ?? []),
+    ...(opts.workspaceReadLiterals ?? []),
+    ...(opts.workspaceWriteSubpaths ?? []),
+    ...(opts.workspaceWriteLiterals ?? []),
+  ]);
   const home = canonical(os.homedir());
   const ws = canonical(opts.workspaceDir);
   const ctrl = canonical(opts.controlDir);
@@ -149,9 +210,18 @@ export function buildOpenCodeSandboxProfile(opts: SandboxProfileOptions): string
     // Allow writing strictly whitelisted subpaths
     ...[...writeSubpaths].sort().map((sub) => `(allow file-write* (subpath "${escapeSb(sub)}"))`),
     ...[...writeLiterals].sort().map((literal) => `(allow file-write* (literal "${escapeSb(literal)}"))`),
-    // The model process may only reach the local egress and broker services.
+    // After the e2e/web grant: in Seatbelt the last matching rule wins, so
+    // these literals also block unlink and rename over or away from them.
+    ...PROTECTED_WEB_HARNESS_FILES.map((rel) => `(deny file-write* (literal "${escapeSb(path.join(ws, ...rel.split('/')))}"))`),
+    // The model process may only reach loopback. `allowedLoopbackPorts`
+    // narrows this to exact ports for a client that needs no other loopback
+    // peer; OpenCode cannot use it (see OpenCodeAdapter).
     '(deny network-outbound)',
-    '(allow network-outbound (remote ip "localhost:*"))',
+    ...(opts.allowedLoopbackPorts && opts.allowedLoopbackPorts.length > 0
+      ? [...new Set(opts.allowedLoopbackPorts)].sort((a, b) => a - b).map((port) =>
+          `(allow network-outbound (remote tcp "localhost:${port}"))`,
+        )
+      : ['(allow network-outbound (remote ip "localhost:*"))']),
     '(deny network-inbound)',
     '(allow network-inbound (local ip "localhost:*"))',
     '(deny network-bind)',
@@ -178,6 +248,15 @@ export type RunnerSandboxProfileOptions = {
 };
 
 export function buildRunnerSandboxProfile(opts: RunnerSandboxProfileOptions): string {
+  assertNoWorkspaceSymlinkEscape(opts.workspaceDir, [
+    path.join(opts.workspaceDir, 'results'),
+    path.join(opts.workspaceDir, '.mock-state'),
+    path.join(opts.workspaceDir, 'e2e'),
+    path.join(opts.workspaceDir, 'e2e', 'web'),
+    path.join(opts.workspaceDir, 'e2e', 'web', '.mock-state'),
+    ...(opts.writeSubpaths ?? []),
+    ...(opts.extraWriteSubpaths ?? []),
+  ]);
   const home = canonical(os.homedir());
   const ws = canonical(opts.workspaceDir);
   const jobTmp = canonical(opts.jobTmpDir);

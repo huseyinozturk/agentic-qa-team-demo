@@ -43,6 +43,9 @@ test('buildOpenCodePermissions enforces least-privilege rules for all OpenCode r
     '*': 'deny',
     'e2e/web/**': 'allow',
     'work/automation/api-cart.json': 'allow',
+    'e2e/web/support.ts': 'deny',
+    'e2e/web/playwright.config.ts': 'deny',
+    'e2e/web/README.md': 'deny',
   });
   assert.equal(autoApi.permission.bash, 'deny');
   assert.equal(autoApi.permission['qa-bench_*'], 'deny');
@@ -57,6 +60,9 @@ test('buildOpenCodePermissions enforces least-privilege rules for all OpenCode r
     '*': 'deny',
     'e2e/web/**': 'allow',
     'work/automation/web-cart.json': 'allow',
+    'e2e/web/support.ts': 'deny',
+    'e2e/web/playwright.config.ts': 'deny',
+    'e2e/web/README.md': 'deny',
   });
 
   const triage = buildOpenCodePermissions(m.roles['triage-drafter']);
@@ -441,7 +447,11 @@ test('1-to-1 case item <-> spec assertion gate rejects missing items, comment-on
     // 1. Comment-only ID (cart-001.2.b in comment) MUST be rejected as unmapped!
     fs.writeFileSync(
       path.join(ws, 'e2e', 'web', 'cart-001-check.spec.ts'),
-      `import { checkCode } from './my-helpers.ts';
+      `// case: cart-001
+// tickets: [none]
+// name: cart
+// tags: [regression]
+import { checkCode } from './my-helpers.ts';
 test('cart', async () => {
   expect(pre, 'cart-001.1.a').toBe(true);
   checkCode(res, 200, 'cart-001.2.a');
@@ -456,7 +466,11 @@ test('cart', async () => {
     // 2. Unknown item ID in spec MUST be rejected!
     fs.writeFileSync(
       path.join(ws, 'e2e', 'web', 'cart-001-check.spec.ts'),
-      `import { checkCode } from './my-helpers.ts';
+      `// case: cart-001
+// tickets: [none]
+// name: cart
+// tags: [regression]
+import { checkCode } from './my-helpers.ts';
 test('cart', async () => {
   expect(pre, 'cart-001.1.a').toBe(true);
   checkCode(res, 200, 'cart-001.2.a');
@@ -472,7 +486,11 @@ test('cart', async () => {
     // 3. Exact 1-to-1 match (direct expect + helper call) PASSES and writes work/mapping/api-cart.json
     fs.writeFileSync(
       path.join(ws, 'e2e', 'web', 'cart-001-check.spec.ts'),
-      `import { checkCode } from './my-helpers.ts';
+      `// case: cart-001
+// tickets: [none]
+// name: cart
+// tags: [regression]
+import { checkCode } from './my-helpers.ts';
 test('cart', async () => {
   expect(pre, 'cart-001.1.a').toBe(true);
   checkCode(res, 200, 'cart-001.2.a');
@@ -617,7 +635,7 @@ test('engine archives every attempt (including auditor via OpenCode), automation
         autoWebCalls += 1;
         const specPath = 'e2e/web/cart-001-fast.spec.ts';
         const ms = autoWebCalls === 1 ? 4500 : 4000;
-        fs.writeFileSync(path.join(ws, specPath), `// case: cart-001\ntest('fast', async () => { expect(t, 'cart-001.1.a').toBeLessThan(${ms}); });\n`);
+        fs.writeFileSync(path.join(ws, specPath), `// case: cart-001\n// tickets: [none]\n// name: fast\n// tags: [regression]\ntest('fast', async () => { expect(t, 'cart-001.1.a').toBeLessThan(${ms}); });\n`);
         return {
           status: 'ok' as const,
           parsed: { kind: 'web', area: 'cart', specs: [{ case_id: 'cart-001', spec_path: specPath, state: 'verified', evidence: `attempt ${autoWebCalls}`, checked_rules: ['R1'] }] },

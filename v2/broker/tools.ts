@@ -4,13 +4,15 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { ROOT } from '../../control/lib.ts';
-import { buildRunnerSandboxProfile, isSandboxExecAvailable } from '../adapters/sandbox.ts';
-import { extractCaseAssertions, collectCaseItems } from '../orchestrator/mapping.ts';
-import { analyzeSpecFile } from '../orchestrator/mapping-ast.ts';
+import { assertNoWorkspaceSymlinkEscape, buildRunnerSandboxProfile, isSandboxExecAvailable, PROTECTED_WEB_HARNESS_FILES } from '../adapters/sandbox.ts';
+import { collectCaseItems } from '../orchestrator/mapping.ts';
+import { analyzeSpecFile, relativeImportCandidates } from '../orchestrator/mapping-ast.ts';
 import type { TestCase } from '../schemas.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { PAYMENT_MODES, SHIPPING_MODES, SELLERS_MODES, webIdMatches } from '../../runner/src/weblint.ts';
 import { CONNECTOR_TOOL_DEFINITIONS } from './connectors.ts';
+
+export { assertNoWorkspaceSymlinkEscape };
 
 export type BrokerJob = {
   jobId: string;
@@ -158,11 +160,43 @@ function realFileWithin(root: string, target: string): boolean {
   }
 }
 
-function ensureNodeModules(workspaceDir: string): boolean {
+type NodeModulesLease = { workspaceDir: string; created: boolean };
+const nodeModulesLeases = new Map<string, { active: number; created: boolean }>();
+
+export function acquireNodeModules(workspaceDir: string): NodeModulesLease {
   const link = path.join(workspaceDir, 'node_modules');
-  if (fs.existsSync(link)) return false;
-  fs.symlinkSync(path.join(ROOT, 'node_modules'), link);
-  return true;
+  const key = path.resolve(workspaceDir);
+  const current = nodeModulesLeases.get(key);
+  if (current) {
+    current.active += 1;
+    return { workspaceDir: key, created: current.created };
+  }
+  // lstat, not existsSync: a dangling link must count as present, or
+  // symlinkSync below fails with EEXIST and the lease throws.
+  const present = (): boolean => {
+    try { fs.lstatSync(link); return true; } catch { return false; }
+  };
+  let created = false;
+  if (!present()) {
+    try {
+      fs.symlinkSync(path.join(ROOT, 'node_modules'), link);
+      created = true;
+    } catch {
+      if (!present()) throw new Error(`could not create workspace node_modules link: ${link}`);
+    }
+  }
+  nodeModulesLeases.set(key, { active: 1, created });
+  return { workspaceDir: key, created };
+}
+
+export function releaseNodeModules(lease: NodeModulesLease): void {
+  const current = nodeModulesLeases.get(lease.workspaceDir);
+  if (!current) return;
+  current.active -= 1;
+  if (current.active > 0) return;
+  nodeModulesLeases.delete(lease.workspaceDir);
+  const link = path.join(lease.workspaceDir, 'node_modules');
+  if (current.created && fs.existsSync(link) && fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link);
 }
 
 const RUNNER_ENV_ALLOWLIST = [
@@ -204,23 +238,31 @@ export function buildRunnerEnv(
     process.env.PLAYWRIGHT_BROWSERS_PATH ?? path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright');
   out.MOCK_RESULTS_DIR = path.join(workspaceDir, 'results');
   out.MOCK_LOCK_FILE = path.join(jobTmpDir, 'runner.lock');
-  out.PW_OUTPUT_DIR = path.join(workspaceDir, 'e2e', 'web', '.mock-state', 'playwright-output');
+  out.PW_OUTPUT_DIR = path.join(jobTmpDir, 'pw-output');
   for (const [key, value] of Object.entries(overrides)) {
     if (value !== undefined) out[key] = value;
   }
   return out;
 }
 
-async function runnerCommand(
+export async function runnerCommand(
   workspaceDir: string,
   args: string[],
   envOverrides: Record<string, string | undefined>,
-  opts: { extraRead?: string[]; extraWrite?: string[]; controlDir?: string } = {},
+  opts: { extraRead?: string[]; extraWrite?: string[]; controlDir?: string; timeoutMs?: number } = {},
 ): Promise<{ status: number | null; stdout: string; stderr: string; timedOut: boolean }> {
   if (!isSandboxExecAvailable()) {
     throw new Error('runner jail requires macOS sandbox-exec (Linux backend is planned for Day 9)');
   }
-  const madeModules = ensureNodeModules(workspaceDir);
+  assertNoWorkspaceSymlinkEscape(workspaceDir, [
+    path.join(workspaceDir, 'results'),
+    path.join(workspaceDir, '.mock-state'),
+    path.join(workspaceDir, 'e2e'),
+    path.join(workspaceDir, 'e2e', 'web'),
+    path.join(workspaceDir, 'e2e', 'web', '.mock-state'),
+    ...(opts.extraWrite ?? []),
+  ]);
+  const modulesLease = acquireNodeModules(workspaceDir);
   const jobTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-broker-run-'));
   try {
     const profile = path.join(jobTmp, 'runner.sb');
@@ -251,7 +293,7 @@ async function runnerCommand(
       const timer = setTimeout(() => {
         timedOut = true;
         child.kill('SIGKILL');
-      }, 240_000);
+      }, opts.timeoutMs ?? 240_000);
       child.once('error', (err) => {
         clearTimeout(timer);
         resolve({ status: null, stdout, stderr: `${stderr}\n${err.message}`.trim(), timedOut });
@@ -262,11 +304,26 @@ async function runnerCommand(
       });
     });
   } finally {
-    const nmLink = path.join(workspaceDir, 'node_modules');
-    if (madeModules && fs.existsSync(nmLink) && fs.lstatSync(nmLink).isSymbolicLink()) {
-      fs.unlinkSync(nmLink);
-    }
+    releaseNodeModules(modulesLease);
     fs.rmSync(jobTmp, { recursive: true, force: true });
+  }
+}
+
+const workspaceQueues = new Map<string, Promise<void>>();
+
+export async function withWorkspaceBrokerMutex<T>(workspaceDir: string, fn: () => Promise<T>): Promise<T> {
+  const key = path.resolve(workspaceDir);
+  const previous = workspaceQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => { release = resolve; });
+  const queued = previous.then(() => current);
+  workspaceQueues.set(key, queued);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (workspaceQueues.get(key) === queued) workspaceQueues.delete(key);
   }
 }
 
@@ -364,6 +421,24 @@ function lineAt(text: string, index: number): number {
   return text.slice(0, index).split('\n').length;
 }
 
+function loadWebTestIds(workspaceDir: string): { static: string[]; dynamic: string[] } {
+  let ids = { static: [] as string[], dynamic: [] as string[] };
+  const facts = path.join(workspaceDir, 'app-facts', 'testids.json');
+  const src = path.join(workspaceDir, 'web', 'src');
+  if (fs.existsSync(facts)) {
+    try { ids = JSON.parse(fs.readFileSync(facts, 'utf8')) as typeof ids; } catch { /* use empty facts */ }
+  } else if (fs.existsSync(src)) {
+    const walk = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const p = path.join(dir, entry.name);
+      return entry.isDirectory() ? walk(p) : [p];
+    });
+    for (const file of walk(src)) {
+      if (/\.(tsx?|jsx?)$/.test(file)) for (const m of fs.readFileSync(file, 'utf8').matchAll(/data-testid="([^"]+)"/g)) ids.static.push(m[1]);
+    }
+  }
+  return ids;
+}
+
 export function lintSpecFile(
   workspaceDir: string,
   relative: string,
@@ -418,13 +493,68 @@ export function lintSpecFile(
     [/\bsetShippingMode\s*\(/, 'shipping-mode', 'setShippingMode() is not allowed'],
     [/\bwithSellersMode\s*\(\s*(['"`])none\1/, 'sellers-mode', "withSellersMode('none') is not allowed"],
   ];
-  for (const [re, rule, message] of checks) {
-    const match = re.exec(text);
-    if (match) add(lineAt(text, match.index), rule, message);
+  const ids = loadWebTestIds(workspaceDir);
+  // Every text rule applies to the spec and to each local helper it imports,
+  // directly or through other helpers: a helper is agent-written code too.
+  const scanSource = (sourceText: string, sourceFile: string): void => {
+    const where = (message: string) => (sourceFile === relative ? message : `${message} (imported helper ${sourceFile})`);
+    for (const [re, rule, message] of checks) {
+      const match = re.exec(sourceText);
+      if (match) add(lineAt(sourceText, match.index), rule, where(message));
+    }
+    for (const m of sourceText.matchAll(/\b(?:withPaymentMode|setPaymentMode)\s*\(\s*(['"])([^'"]*)\1/g)) if (!(PAYMENT_MODES as readonly string[]).includes(m[2])) add(lineAt(sourceText, m.index ?? 0), 'payment-mode', where(`payment mode "${m[2]}" is invalid`));
+    for (const m of sourceText.matchAll(/\b(?:withShippingMode|setShippingMode)\s*\(\s*(['"])([^'"]*)\1/g)) if (!(SHIPPING_MODES as readonly string[]).includes(m[2])) add(lineAt(sourceText, m.index ?? 0), 'shipping-mode', where(`shipping mode "${m[2]}" is invalid`));
+    for (const m of sourceText.matchAll(/\bwithSellersMode\s*\(\s*(['"])([^'"]*)\1/g)) if (!(SELLERS_MODES as readonly string[]).includes(m[2])) add(lineAt(sourceText, m.index ?? 0), 'sellers-mode', where(`sellers mode "${m[2]}" is invalid`));
+    for (const m of sourceText.matchAll(/getByTestId\((['"`])([^'"`]+)\1\)/g)) {
+      const id = m[2].includes('${') ? m[2].slice(0, m[2].indexOf('${')) : m[2];
+      if (!webIdMatches(id, ids)) add(lineAt(sourceText, m.index ?? 0), 'testid', where(`selector "${m[2]}" is not in app facts`));
+    }
+  };
+  scanSource(text, relative);
+  // The protected harness (support.ts and friends) is owner code that may
+  // legitimately call /admin/ and set service modes; the jail and the verify
+  // gate keep it unchanged, so it is not scanned as an agent helper.
+  const protectedHarness = new Set(PROTECTED_WEB_HARNESS_FILES.map((rel) => path.resolve(workspaceDir, rel)));
+  const isFile = (candidate: string): boolean => {
+    try { return fs.statSync(candidate).isFile(); } catch { return false; }
+  };
+  const importedHelpers = new Set<string>([abs]);
+  const queue = [abs];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    let source: string;
+    try { source = fs.readFileSync(current, 'utf8'); } catch { continue; }
+    for (const match of source.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]+|\.{1,2})['"]/g)) {
+      const base = path.resolve(path.dirname(current), match[1]);
+      if (!within(e2eDir, base)) {
+        const line = current === abs ? lineAt(source, match.index ?? 0) : 1;
+        const from = current === abs ? '' : ` (in ${path.relative(workspaceDir, current).split(path.sep).join('/')})`;
+        add(line, 'file-exists', `imported helper escapes e2e/web: ${match[1]}${from}`);
+        continue;
+      }
+      const candidates = relativeImportCandidates(current, match[1]);
+      // The first candidate that is a file is what Playwright loads; a folder
+      // named like the import is not a file and falls through to index.*.
+      const helper = candidates.find(isFile);
+      if (!helper) continue;
+      if (!within(e2eDir, helper) || !realFileWithin(e2eDir, helper)) {
+        const line = current === abs ? lineAt(source, match.index ?? 0) : 1;
+        const from = current === abs ? '' : ` (in ${path.relative(workspaceDir, current).split(path.sep).join('/')})`;
+        add(line, 'file-exists', `imported helper escapes e2e/web: ${match[1]}${from}`);
+        continue;
+      }
+      if (protectedHarness.has(path.resolve(helper)) || importedHelpers.has(helper)) continue;
+      importedHelpers.add(helper);
+      queue.push(helper);
+      let helperText: string;
+      try { helperText = fs.readFileSync(helper, 'utf8'); } catch { continue; }
+      scanSource(helperText, path.relative(workspaceDir, helper).split(path.sep).join('/'));
+    }
   }
   const c = allCases.find((item) => item.id === header.caseId);
+  let ast: ReturnType<typeof analyzeSpecFile> | null = null;
   try {
-    const ast = analyzeSpecFile(abs, workspaceDir, c ? collectCaseItems(c) : [], header.caseId);
+    ast = analyzeSpecFile(abs, workspaceDir, c ? collectCaseItems(c) : [], header.caseId);
     for (const finding of ast.findings) {
       if (finding.severity !== 'error') continue;
       // Keep the historical broker rule name for forbidden modifiers so
@@ -435,37 +565,13 @@ export function lintSpecFile(
   } catch (e) {
     add(1, 'ast', `could not analyze AST assertions: ${(e as Error).message}`);
   }
-  for (const m of text.matchAll(/\b(?:withPaymentMode|setPaymentMode)\s*\(\s*(['"])([^'"]*)\1/g)) if (!(PAYMENT_MODES as readonly string[]).includes(m[2])) add(lineAt(text, m.index ?? 0), 'payment-mode', `payment mode "${m[2]}" is invalid`);
-  for (const m of text.matchAll(/\b(?:withShippingMode|setShippingMode)\s*\(\s*(['"])([^'"]*)\1/g)) if (!(SHIPPING_MODES as readonly string[]).includes(m[2])) add(lineAt(text, m.index ?? 0), 'shipping-mode', `shipping mode "${m[2]}" is invalid`);
-  for (const m of text.matchAll(/\bwithSellersMode\s*\(\s*(['"])([^'"]*)\1/g)) if (!(SELLERS_MODES as readonly string[]).includes(m[2])) add(lineAt(text, m.index ?? 0), 'sellers-mode', `sellers mode "${m[2]}" is invalid`);
-  let ids = { static: [] as string[], dynamic: [] as string[] };
-  const facts = path.join(workspaceDir, 'app-facts', 'testids.json');
-  const src = path.join(workspaceDir, 'web', 'src');
-  if (fs.existsSync(facts)) {
-    try { ids = JSON.parse(fs.readFileSync(facts, 'utf8')) as typeof ids; } catch { /* use empty facts */ }
-  } else if (fs.existsSync(src)) {
-    const walk = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-      const p = path.join(dir, entry.name);
-      return entry.isDirectory() ? walk(p) : [p];
-    });
-    for (const file of walk(src)) {
-      if (/\.(tsx?|jsx?)$/.test(file)) for (const m of fs.readFileSync(file, 'utf8').matchAll(/data-testid="([^"]+)"/g)) ids.static.push(m[1]);
+  if (c && ast) {
+    const valid = new Set(collectCaseItems(c).map((item) => item.id));
+    for (const item of collectCaseItems(c)) if (!ast.byItemId.has(item.id)) add(1, 'mapping', `missing expect assertion for ${item.id}`);
+    for (const id of ast.specAllItemIds) if (!valid.has(id)) {
+      const idx = text.indexOf(id);
+      add(idx < 0 ? 1 : lineAt(text, idx), 'mapping', `unknown check item id ${id}`);
     }
-  }
-  for (const m of text.matchAll(/getByTestId\((['"`])([^'"`]+)\1\)/g)) {
-    const id = m[2].includes('${') ? m[2].slice(0, m[2].indexOf('${')) : m[2];
-    if (!webIdMatches(id, ids)) add(lineAt(text, m.index ?? 0), 'testid', `selector "${m[2]}" is not in app facts`);
-  }
-  if (c) {
-    try {
-      const mapped = extractCaseAssertions(abs, workspaceDir, c.id);
-      const valid = new Set(collectCaseItems(c).map((item) => item.id));
-      for (const item of collectCaseItems(c)) if (!mapped.byItemId.has(item.id)) add(1, 'mapping', `missing expect assertion for ${item.id}`);
-      for (const id of mapped.specAllItemIds) if (!valid.has(id)) {
-        const idx = text.indexOf(id);
-        add(idx < 0 ? 1 : lineAt(text, idx), 'mapping', `unknown check item id ${id}`);
-      }
-    } catch (e) { add(1, 'mapping', `could not scan assertions: ${(e as Error).message}`); }
   }
   return { file: relative, ok: problems.length === 0, problems };
 }
@@ -476,7 +582,7 @@ export function runSpecLint(ctx: ToolCallContext, files: string[]): unknown {
   return { results: files.map((file) => lintSpecFile(ctx.workspaceDir, file, allCases, allowedIds)) };
 }
 
-function urlPort(rawUrl: string | undefined): string | undefined {
+export function urlPort(rawUrl: string | undefined): string | undefined {
   if (!rawUrl) return undefined;
   try {
     const parsed = new URL(rawUrl);
@@ -488,6 +594,10 @@ function urlPort(rawUrl: string | undefined): string | undefined {
 }
 
 export async function runSpecFlow(ctx: ToolCallContext, flow: string): Promise<Record<string, unknown>> {
+  return withWorkspaceBrokerMutex(ctx.workspaceDir, () => runSpecFlowUnlocked(ctx, flow));
+}
+
+async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<Record<string, unknown>> {
   const allowedIds = areaCaseIds(ctx);
   if (allowedIds !== null && !allowedIds.has(flow)) {
     throw new Error(`flow "${flow}" is outside area "${ctx.area}"`);

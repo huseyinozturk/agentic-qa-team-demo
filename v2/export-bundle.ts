@@ -15,6 +15,7 @@ import { getApprovedStrategy } from './inbox.ts';
 import { loadWorkspaceMeta } from './orchestrator/workspace.ts';
 import { loadRunState, summarizeCosts } from './orchestrator/state.ts';
 import { runVerifyGate } from './orchestrator/gates.ts';
+import { loadRolesManifest } from './roles.ts';
 import type {
   AreaCasesOutput,
   AuditOutput,
@@ -366,6 +367,7 @@ export function exportBundle(workspaceDir: string, outDir: string): ExportBundle
 
   // 9. Cost report (`cost.json` + `cost.tsv`)
   const costs = summarizeCosts(state);
+  const manifest = loadRolesManifest();
   fs.writeFileSync(path.join(bundle, 'cost.json'), JSON.stringify({ basis: 'api-equivalent', ...costs }, null, 2) + '\n');
   const tsvHeader = 'date\trole\ttask\tmodel\tmode\tin_tokens\tout_tokens\tusd\tcache_read\tcache_create\tduration_ms\tturns\tauth';
   const tsvRows = Object.values(state.jobs)
@@ -384,7 +386,7 @@ export function exportBundle(workspaceDir: string, outDir: string): ExportBundle
         j.usage.cacheCreationTokens,
         j.usage.durationMs,
         j.usage.turns,
-        'subscription',
+        manifest.roles[j.role]?.billing ?? 'subscription',
       ].join('\t'),
     );
   fs.writeFileSync(path.join(bundle, 'cost.tsv'), [tsvHeader, ...tsvRows].join('\n') + '\n');

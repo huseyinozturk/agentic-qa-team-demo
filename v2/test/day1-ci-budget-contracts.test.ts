@@ -285,7 +285,7 @@ test('budget pause checkpoints and resumes without re-running a completed job', 
 
     const first = await runPipeline({ workspaceDir: ws, adapters: registry, autoAcceptStrategy: true, suiteExecutor: cleanSuite });
     assert.equal(first.status, 'paused_budget');
-    assert.equal(first.state.jobs.watcher.status, 'done');
+    assert.equal(first.state.jobs.watcher.status, 'skipped');
     assert.equal(first.state.stage, 'audit');
     assert.equal(first.state.jobs.strategist?.status, 'done');
     assert.deepEqual(first.state.effectiveBudget, {

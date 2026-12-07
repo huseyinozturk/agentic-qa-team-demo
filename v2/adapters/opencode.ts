@@ -12,6 +12,7 @@
 // 4. Per-attempt private TMPDIR/TEMP/TMP and an environment with all
 //    `*_API_KEY` variables stripped unconditionally.
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -23,7 +24,12 @@ import {
   resolveShardWriteScope,
 } from '../roles.ts';
 import { redact } from '../../scripts/redact.ts';
-import { buildOpenCodeSandboxProfile, isSandboxExecAvailable, SANDBOX_EXEC_BIN } from './sandbox.ts';
+import {
+  assertNoWorkspaceSymlinkEscape,
+  buildOpenCodeSandboxProfile,
+  isSandboxExecAvailable,
+  SANDBOX_EXEC_BIN,
+} from './sandbox.ts';
 import {
   cleanupIsolatedOpenCodeHome,
   prepareIsolatedOpenCodeHome,
@@ -34,7 +40,6 @@ import {
   EMPTY_USAGE,
   extractJsonObject,
   isRateLimitMessage,
-  readJsonIfExists,
   type AdapterResult,
   type JobRequest,
   type ModelAdapter,
@@ -66,16 +71,23 @@ function spawnCollect(
     let timedOut = false;
     child.stdout.on('data', (d) => (stdout += String(d)));
     child.stderr.on('data', (d) => (stderr += String(d)));
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGTERM');
+      killTimer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch { /* already exited */ }
+      }, 5_000);
+      killTimer.unref();
     }, timeoutMs);
     child.on('error', (err) => {
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       resolve({ code: 127, stdout, stderr: `${stderr}\n${err.message}`, timedOut });
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       resolve({ code: code ?? 1, stdout, stderr, timedOut });
     });
   });
@@ -138,10 +150,12 @@ export class OpenCodeAdapter implements ModelAdapter {
     const jobTmpDir = fs.realpathSync(fs.mkdtempSync(path.join(hostTmp, 'v2-oc-tmp-')));
     const sbDir = fs.mkdtempSync(path.join(hostTmp, 'v2-oc-sb-'));
     const sbFile = path.join(sbDir, `${req.role.id}.sb`);
+    const egressAuthToken = crypto.randomBytes(18).toString('hex');
     const egress = createEgressProxy({
       job: req.jobId,
       allowedHosts: defaultAllowedHostsForModel(req.model),
       auditLog: path.join(req.controlDir, 'egress.jsonl'),
+      authToken: egressAuthToken,
     });
     const ownBroker = req.role.mcp_tools.length > 0 && !this.broker;
     const broker = req.role.mcp_tools.length > 0 ? this.broker ?? new ExecutionBroker({
@@ -203,26 +217,49 @@ export class OpenCodeAdapter implements ModelAdapter {
         XDG_CACHE_HOME: isolatedHome.cacheHome,
         XDG_CONFIG_HOME: isolatedHome.configHome,
         OPENCODE_CONFIG_CONTENT: JSON.stringify(perms),
-        HTTPS_PROXY: `http://127.0.0.1:${proxyAddress.port}`,
-        https_proxy: `http://127.0.0.1:${proxyAddress.port}`,
-        HTTP_PROXY: `http://127.0.0.1:${proxyAddress.port}`,
-        http_proxy: `http://127.0.0.1:${proxyAddress.port}`,
+        HTTPS_PROXY: ['http:', '', `job:${egressAuthToken}@127.0.0.1:${proxyAddress.port}`].join('/'),
+        https_proxy: ['http:', '', `job:${egressAuthToken}@127.0.0.1:${proxyAddress.port}`].join('/'),
+        HTTP_PROXY: ['http:', '', `job:${egressAuthToken}@127.0.0.1:${proxyAddress.port}`].join('/'),
+        http_proxy: ['http:', '', `job:${egressAuthToken}@127.0.0.1:${proxyAddress.port}`].join('/'),
         NO_PROXY: '127.0.0.1,localhost',
         no_proxy: '127.0.0.1,localhost',
       });
 
-      const profileText = buildOpenCodeSandboxProfile({
-        workspaceDir: req.workspaceDir,
-        controlDir: req.controlDir,
-        jobTmpDir,
-        opencodeHomeDir: isolatedHome.rootDir,
-        allowNodeModulesAndPlaywright: false,
-        extraReadSubpaths: this.extraReadSubpaths,
-        workspaceReadSubpaths: readScope.readSubpaths,
-        workspaceReadLiterals: readScope.readLiterals,
-        workspaceWriteSubpaths: writeScope.writeSubpaths,
-        workspaceWriteLiterals: writeScope.writeLiterals,
-      });
+      const absOut = path.join(req.workspaceDir, req.outputPath);
+      let profileText: string;
+      try {
+        assertNoWorkspaceSymlinkEscape(req.workspaceDir, [absOut]);
+        profileText = buildOpenCodeSandboxProfile({
+          workspaceDir: req.workspaceDir,
+          controlDir: req.controlDir,
+          jobTmpDir,
+          opencodeHomeDir: isolatedHome.rootDir,
+          allowNodeModulesAndPlaywright: false,
+          extraReadSubpaths: this.extraReadSubpaths,
+          workspaceReadSubpaths: readScope.readSubpaths,
+          workspaceReadLiterals: readScope.readLiterals,
+          workspaceWriteSubpaths: writeScope.writeSubpaths,
+          workspaceWriteLiterals: writeScope.writeLiterals,
+          // No `allowedLoopbackPorts`: `opencode --standalone run` spawns
+          // `opencode serve --stdio --port 0` and its client connects to that
+          // ephemeral loopback port, so exact-port rules fail every run with
+          // "Transport: EPERM" (checked on OpenCode 2.4.3). Loopback stays
+          // open; the egress proxy (per-job Proxy-Authorization) and the
+          // broker (per-job bearer token) authenticate their callers instead.
+        });
+      } catch (error) {
+        // A granted workspace path that is a symlink: refuse this attempt
+        // (archived like any failed attempt) instead of crashing the run.
+        return {
+          status: 'error',
+          error: `refusing to jail the attempt: ${(error as Error).message}`,
+          usage: EMPTY_USAGE('api-equivalent'),
+          toolTrace: [],
+          denials: [],
+          provider: 'opencode',
+          model: req.model,
+        };
+      }
 
       fs.writeFileSync(sbFile, profileText);
 
@@ -230,6 +267,49 @@ export class OpenCodeAdapter implements ModelAdapter {
       const variant = req.options && typeof req.options.variant === 'string' ? req.options.variant : null;
       const modelArg = variant && !req.model.includes('#') ? `${req.model}#${variant}` : req.model;
       const ocArgs = ['--standalone', 'run', '-m', modelArg, '--format', 'json', '--auto', '--archived', req.prompt];
+      const readNoFollow = (): { buf: Buffer; stat: fs.Stats } | null => {
+        let fd: number;
+        try {
+          fd = fs.openSync(absOut, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT') return null;
+          throw err;
+        }
+        try {
+          const stat = fs.fstatSync(fd);
+          const buf = fs.readFileSync(fd);
+          return { buf, stat };
+        } finally {
+          fs.closeSync(fd);
+        }
+      };
+      // A file left by an earlier attempt is accepted only if this attempt
+      // wrote it: new bytes, or the same bytes rewritten (new mtime or inode).
+      const diskStamp = (): { hash: string; mtimeMs: number; ino: number; text: string } | null => {
+        const opened = readNoFollow();
+        if (!opened) return null;
+        return {
+          hash: crypto.createHash('sha256').update(opened.buf).digest('hex'),
+          mtimeMs: opened.stat.mtimeMs,
+          ino: opened.stat.ino,
+          text: opened.buf.toString('utf8'),
+        };
+      };
+      let beforeDisk: ReturnType<typeof diskStamp>;
+      try {
+        beforeDisk = diskStamp();
+      } catch (error) {
+        return {
+          status: 'error',
+          error: `refusing to read output path: ${(error as Error).message}`,
+          usage: EMPTY_USAGE('api-equivalent'),
+          toolTrace: [],
+          denials: [],
+          provider: 'opencode',
+          model: req.model,
+        };
+      }
 
       const res = await spawnCollect(
         SANDBOX_EXEC_BIN,
@@ -321,29 +401,75 @@ export class OpenCodeAdapter implements ModelAdapter {
         };
       }
 
-      const absOut = path.join(req.workspaceDir, req.outputPath);
-      const onDisk = readJsonIfExists(absOut);
+      let afterDisk: ReturnType<typeof diskStamp>;
+      try {
+        assertNoWorkspaceSymlinkEscape(req.workspaceDir, [absOut]);
+        afterDisk = diskStamp();
+      } catch (error) {
+        return {
+          status: 'error',
+          rawOutput: resultText || rawOutput,
+          error: `refusing unsafe output path: ${(error as Error).message}`,
+          usage,
+          toolTrace,
+          denials,
+          provider: 'opencode',
+          model: req.model,
+        };
+      }
+      let onDiskValue: unknown;
+      let onDiskError: string | undefined;
+      if (afterDisk) {
+        try {
+          onDiskValue = JSON.parse(afterDisk.text);
+        } catch (err) {
+          onDiskError = (err as Error).message;
+        }
+      }
       const writtenDuringAttempt =
-        onDisk.exists && fs.existsSync(absOut) && fs.statSync(absOut).mtimeMs >= started - 50;
+        afterDisk !== null &&
+        (beforeDisk
+          ? afterDisk.hash !== beforeDisk.hash || afterDisk.mtimeMs !== beforeDisk.mtimeMs || afterDisk.ino !== beforeDisk.ino
+          : afterDisk.mtimeMs >= started - 50);
 
-      if (writtenDuringAttempt && !onDisk.error) {
-        return { status: 'ok', rawOutput: resultText || rawOutput, parsed: onDisk.value, usage, toolTrace, denials, provider: 'opencode', model: req.model };
+      if (writtenDuringAttempt && !onDiskError) {
+        return { status: 'ok', rawOutput: resultText || rawOutput, parsed: onDiskValue, usage, toolTrace, denials, provider: 'opencode', model: req.model };
       }
       const extracted = extractJsonObject(resultText);
       if (extracted.ok) {
-        fs.mkdirSync(path.dirname(absOut), { recursive: true });
-        fs.writeFileSync(absOut, JSON.stringify(extracted.value, null, 2) + '\n');
+        try {
+          assertNoWorkspaceSymlinkEscape(req.workspaceDir, [absOut]);
+          ensureWorkspaceDir(req.workspaceDir, path.dirname(absOut));
+          const fd = fs.openSync(
+            absOut,
+            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW,
+            0o644,
+          );
+          try {
+            fs.writeFileSync(fd, JSON.stringify(extracted.value, null, 2) + '\n');
+          } finally {
+            fs.closeSync(fd);
+          }
+        } catch (error) {
+          return {
+            status: 'error',
+            rawOutput: resultText || rawOutput,
+            error: `refusing unsafe output write: ${(error as Error).message}`,
+            usage,
+            toolTrace,
+            denials,
+            provider: 'opencode',
+            model: req.model,
+          };
+        }
         return { status: 'ok', rawOutput: resultText || rawOutput, parsed: extracted.value, usage, toolTrace, denials, provider: 'opencode', model: req.model };
-      }
-      if (onDisk.exists && !onDisk.error) {
-        return { status: 'ok', rawOutput: resultText || rawOutput, parsed: onDisk.value, usage, toolTrace, denials, provider: 'opencode', model: req.model };
       }
       const extractedError = (extracted as { ok: false; error: string }).error;
       return {
         status: 'error',
         rawOutput: resultText || rawOutput,
-        error: onDisk.error
-          ? `invalid JSON at ${req.outputPath}: ${onDisk.error}`
+        error: onDiskError
+          ? `invalid JSON at ${req.outputPath}: ${onDiskError}`
           : extractedError,
         usage,
         toolTrace,

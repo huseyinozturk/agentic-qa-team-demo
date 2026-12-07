@@ -509,14 +509,23 @@ export function checkAndBuildAreaMapping(
     if (!entry.spec_path) continue;
     const absSpec = path.join(workspaceDir, entry.spec_path);
     if (!fs.existsSync(absSpec)) continue;
+    // The orchestrator reads specs outside any jail: a spec that is (or sits
+    // under) a link out of e2e/web is never parsed, or its text could come
+    // back in gate errors. The automation gate reports the unsafe path.
+    try {
+      const webReal = fs.realpathSync(path.join(workspaceDir, 'e2e', 'web'));
+      if (!fs.realpathSync(absSpec).startsWith(`${webReal}${path.sep}`) || !fs.statSync(absSpec).isFile()) continue;
+    } catch {
+      continue;
+    }
 
     // If the case has structured items (always required for Analyst-authored cases),
     // enforce strict 1-to-1 item <-> assertion mapping.
     if (items.length === 0) continue;
 
     const expectedItemMap = new Map(items.map((it) => [it.id, it]));
-    const { byItemId, specAllItemIds, helperItemIds } = extractCaseAssertions(absSpec, workspaceDir, c.id);
     const ast = analyzeSpecFile(absSpec, workspaceDir, items, c.id);
+    const { byItemId, specAllItemIds, helperItemIds } = ast;
     const seenAstErrors = new Set<string>();
     for (const finding of ast.findings) {
       if (finding.severity !== 'error') continue;

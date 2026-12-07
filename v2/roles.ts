@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import type { SchemaName } from './schemas.ts';
+import { PROTECTED_WEB_HARNESS_FILES } from './adapters/sandbox.ts';
 
 export type ProviderId = 'opencode' | 'fake';
 export type ModelFamily = string;
@@ -80,6 +81,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_ROLES_FILE = path.join(HERE, 'roles.yaml');
 
 const VALID_PROVIDERS = new Set<string>(['opencode', 'fake']);
+const VALID_ROLE_TOOLS = new Set<string>(['Read', 'Write', 'Edit']);
 const VALID_SCHEMAS = new Set<string>([
   'watch',
   'strategy',
@@ -208,6 +210,11 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
       errors.push(`role ${id}: max_retries must be 0..5`);
     }
     if (!Array.isArray(r.tools) || r.tools.length === 0) errors.push(`role ${id}: tools must be non-empty`);
+    else for (const tool of r.tools) {
+      if (typeof tool !== 'string' || !VALID_ROLE_TOOLS.has(tool)) {
+        errors.push(`role ${id}: invalid tool ${String(tool)} (must be Read, Write, or Edit)`);
+      }
+    }
     if (!Array.isArray(r.bash_allow)) errors.push(`role ${id}: bash_allow must be an array`);
     if (!Array.isArray(r.mcp_tools)) errors.push(`role ${id}: mcp_tools must be an array`);
     else {
@@ -497,6 +504,11 @@ export function buildOpenCodePermissions(
     const pattern = resolved.endsWith('/') ? `${resolved}**` : resolved;
     writeRules[pattern] = 'allow';
   }
+  const allowsWebWrites = Object.keys(writeRules).some((pattern) => pattern === 'e2e/web/**' || pattern.startsWith('e2e/web/'));
+  if (allowsWebWrites) {
+    // Added after the e2e/web allow: OpenCode applies the last matching rule.
+    for (const rel of PROTECTED_WEB_HARNESS_FILES) writeRules[rel] = 'deny';
+  }
 
   const readRules: Record<string, 'allow' | 'deny'> = {
     '*': 'deny',
@@ -527,6 +539,11 @@ export function buildOpenCodePermissions(
     glob: 'allow',
     grep: 'allow',
     write: writeRules,
+    // OpenCode's write, edit and patch tools all ask for the `edit`
+    // permission (there is no separate `write` permission in OpenCode 2.4.3),
+    // so `edit` must carry the path-scoped write rules for every role, also
+    // for roles whose `tools` list only Read/Write: denying it would stop
+    // them writing their own output file.
     edit: writeRules,
     bash: 'deny',
     skill: 'deny',
