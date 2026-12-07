@@ -9,6 +9,7 @@ import { extractCaseAssertions, collectCaseItems } from '../orchestrator/mapping
 import type { TestCase } from '../schemas.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { PAYMENT_MODES, SHIPPING_MODES, SELLERS_MODES, webIdMatches } from '../../runner/src/weblint.ts';
+import { CONNECTOR_TOOL_DEFINITIONS } from './connectors.ts';
 
 export type BrokerJob = {
   jobId: string;
@@ -17,13 +18,15 @@ export type BrokerJob = {
   allowedTools: string[];
   workspaceDir: string;
   controlDir?: string;
+  scenario?: string;
+  clock?: string;
   webUrl?: string;
   apiUrl?: string;
 };
 
 export type ToolCallContext = BrokerJob;
 
-export const TOOL_DEFINITIONS = [
+const BASE_TOOL_DEFINITIONS = [
   {
     name: 'spec_list',
     title: "List the specs of this job's area",
@@ -58,6 +61,8 @@ export const TOOL_DEFINITIONS = [
   },
 ] as const;
 
+export const TOOL_DEFINITIONS = [...BASE_TOOL_DEFINITIONS, ...CONNECTOR_TOOL_DEFINITIONS] as const;
+
 export type BrokerToolName = (typeof TOOL_DEFINITIONS)[number]['name'];
 const toolNames = new Set<string>(TOOL_DEFINITIONS.map((t) => t.name));
 
@@ -70,6 +75,11 @@ export function validateToolInput(name: string, value: unknown): string[] {
     spec_lint: ['files'],
     spec_run: ['flows', 'repeat'],
     aria_snapshot: ['as', 'route', 'new_order'],
+    source_get: ['id'],
+    source_search: ['q', 'limit'],
+    tracker_search: ['q', 'status', 'sprint', 'updated_since', 'updated_until', 'limit'],
+    tracker_get_issue: ['key'],
+    chat_history: ['channel', 'since', 'until', 'limit'],
   };
   for (const key of Object.keys(v)) if (!allowed[name]?.includes(key)) errors.push(`unknown argument: ${key}`);
   if (name === 'spec_list') return errors;
@@ -90,6 +100,30 @@ export function validateToolInput(name: string, value: unknown): string[] {
     if (newOrder === true) {
       if (v.as !== 'customer' || v.route !== undefined) errors.push('new_order requires customer and forbids route');
     } else if (v.route === undefined) errors.push('route is required unless new_order is true');
+  }
+  if (name === 'source_get') {
+    if (typeof v.id !== 'string' || v.id.trim().length < 1 || v.id.length > 80) errors.push('id must be a non-empty string up to 80 characters');
+  }
+  if (name === 'source_search') {
+    if (typeof v.q !== 'string' || v.q.trim().length < 1 || v.q.length > 200) errors.push('q must be a non-empty string up to 200 characters');
+    if (v.limit !== undefined && (!Number.isInteger(v.limit) || Number(v.limit) < 1 || Number(v.limit) > 50)) errors.push('limit must be an integer from 1 to 50');
+  }
+  if (name === 'tracker_search') {
+    for (const key of ['q', 'status', 'sprint'] as const) {
+      if (v[key] !== undefined && (typeof v[key] !== 'string' || (key === 'q' ? v[key].length > 200 : v[key].length > 60))) errors.push(`${key} is too long or not a string`);
+    }
+    for (const key of ['updated_since', 'updated_until'] as const) {
+      if (v[key] !== undefined && (typeof v[key] !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(v[key]) || !Number.isFinite(Date.parse(v[key])))) errors.push(`${key} must be an ISO date`);
+    }
+    if (v.limit !== undefined && (!Number.isInteger(v.limit) || Number(v.limit) < 1 || Number(v.limit) > 200)) errors.push('limit must be an integer from 1 to 200');
+  }
+  if (name === 'tracker_get_issue' && (typeof v.key !== 'string' || !/^TM-\d+$/.test(v.key))) errors.push('key must match ^TM-\\d+$');
+  if (name === 'chat_history') {
+    if (v.channel !== undefined && (typeof v.channel !== 'string' || v.channel.length > 80)) errors.push('channel is too long or not a string');
+    for (const key of ['since', 'until'] as const) {
+      if (v[key] !== undefined && (typeof v[key] !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(v[key]) || !Number.isFinite(Date.parse(v[key])))) errors.push(`${key} must be an ISO date`);
+    }
+    if (v.limit !== undefined && (!Number.isInteger(v.limit) || Number(v.limit) < 1 || Number(v.limit) > 500)) errors.push('limit must be an integer from 1 to 500');
   }
   return errors;
 }

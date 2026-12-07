@@ -59,7 +59,7 @@ roles:
     max_retries: 2
     tools: [Read]
     bash_allow: []
-    mcp_tools: []
+    mcp_tools: [source_get, source_search]
     reads: [inputs/docs/, inputs/designs/, inputs/tracker/all-tickets.json, inputs/source-hierarchy.md, inputs/env-capabilities.json, inputs/flows.md, work/watch.json]
     writes: [work/cases/<area>.json]
     output_schema: area-cases
@@ -150,7 +150,7 @@ roles:
     max_retries: 1
     tools: [Read]
     bash_allow: []
-    mcp_tools: []
+    mcp_tools: [source_get, source_search]
     reads:
       area: [work/mapping/<area>.md, inputs/docs/, inputs/designs/, inputs/environment.json, work/cases/<area>.json, work/testability.json, e2e/web/<specs-from-area-mapping>]
       triage: [work/triage.json, inputs/environment.json, inputs/env-capabilities.json, work/evidence/, work/testability.json]

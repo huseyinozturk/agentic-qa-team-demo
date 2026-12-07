@@ -97,7 +97,13 @@ const KNOWN_MCP_TOOLS = new Set<string>([
   'aria_snapshot',
   'source_get',
   'source_search',
+  'tracker_search',
+  'tracker_get_issue',
+  'chat_history',
 ]);
+
+const ORCHESTRATOR_ONLY_MCP_TOOLS = new Set(['tracker_search', 'tracker_get_issue', 'chat_history']);
+const DOCUMENT_MCP_TOOLS = new Set(['source_get', 'source_search']);
 
 function baseModelId(model: string): string {
   return model.trim().split('#')[0].toLowerCase();
@@ -208,6 +214,12 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
       for (const tool of r.mcp_tools) {
         if (typeof tool !== 'string' || !KNOWN_MCP_TOOLS.has(tool)) {
           errors.push(`role ${id}: unknown MCP tool ${String(tool)}`);
+        }
+        if (typeof tool === 'string' && ORCHESTRATOR_ONLY_MCP_TOOLS.has(tool)) {
+          errors.push(`orchestrator-only MCP tool ${tool} cannot be granted to agent role ${id}`);
+        }
+        if (typeof tool === 'string' && DOCUMENT_MCP_TOOLS.has(tool) && id !== 'analyst' && id !== 'auditor') {
+          errors.push(`MCP tool ${tool} can only be granted to analyst or auditor (role ${id})`);
         }
       }
     }

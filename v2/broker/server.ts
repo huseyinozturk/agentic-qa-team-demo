@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { runSpecList, runSpecLint, runSpecRun, validateToolInput, TOOL_DEFINITIONS, isKnownTool, type BrokerJob } from './tools.ts';
+import { isConnectorTool, runConnectorTool } from './connectors.ts';
 import { ROOT } from '../../control/lib.ts';
 
 export type BrokerOptions = {
@@ -96,7 +97,7 @@ export class ExecutionBroker {
       return;
     }
     if (body?.method === 'tools/list') {
-      const tools = TOOL_DEFINITIONS.filter((t) => job.allowedTools.includes(t.name));
+      const tools = TOOL_DEFINITIONS.filter((t) => job.allowedTools.includes(t.name) && toolAllowedForRole(job.role, t.name));
       json(res, 200, { jsonrpc: '2.0', id, result: { tools } });
       return;
     }
@@ -110,8 +111,8 @@ export class ExecutionBroker {
       return;
     }
     let value: unknown;
-    const untrusted = name === 'spec_run' || name === 'aria_snapshot';
-    if (!job.allowedTools.includes(name)) {
+    const untrusted = isConnectorTool(name) || name === 'spec_run' || name === 'aria_snapshot';
+    if (!toolAllowedForRole(job.role, name) || !job.allowedTools.includes(name)) {
       await this.audit({ job: job.jobId, tool: name, args_sha256: sha(args), result_sha256: sha('forbidden'), ms: Date.now() - started, untrusted });
       json(res, 403, rpcError(id, -32003, 'tool is not permitted for this job role'));
       return;
@@ -123,7 +124,8 @@ export class ExecutionBroker {
       return;
     }
     try {
-      if (name === 'spec_list') value = await runSpecList(job);
+      if (isConnectorTool(name)) value = runConnectorTool(name, job, args);
+      else if (name === 'spec_list') value = await runSpecList(job);
       else if (name === 'spec_lint') value = runSpecLint(job, args.files as string[]);
       else if (name === 'spec_run') value = await runSpecRun(job, args.flows as string[], (args.repeat as number | undefined) ?? 1);
       else {
@@ -140,6 +142,11 @@ export class ExecutionBroker {
           json(res, 200, { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: (value as { __toolError: string }).__toolError }] } });
           return;
         }
+      }
+      if ((value as { __toolError?: string }).__toolError) {
+        await this.audit({ job: job.jobId, tool: name, args_sha256: sha(args), result_sha256: sha(value), ms: Date.now() - started, untrusted });
+        json(res, 200, { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: (value as { __toolError: string }).__toolError }] } });
+        return;
       }
     } catch (e) {
       value = { error: (e as Error).message };
@@ -179,6 +186,16 @@ export class ExecutionBroker {
       req.on('error', (err) => { if (!rejected) reject(err); });
     });
   }
+}
+
+function toolAllowedForRole(role: string, name: string): boolean {
+  if (name === 'tracker_search' || name === 'tracker_get_issue' || name === 'chat_history') return role === 'orchestrator';
+  if (name === 'source_get' || name === 'source_search') return role === 'analyst' || role === 'auditor';
+  if (name === 'aria_snapshot') return role === 'automation-web';
+  if (name === 'spec_list' || name === 'spec_lint' || name === 'spec_run') {
+    return role === 'automation-api' || role === 'automation-web';
+  }
+  return false;
 }
 
 export function createBrokerServer(opts: BrokerOptions = {}): ExecutionBroker { return new ExecutionBroker(opts); }

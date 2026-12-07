@@ -58,6 +58,7 @@ import {
 import { buildEvidencePackets, executeLiveWebSuite, type SuiteExecutor } from './runner.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
 import { writeConsolidatedMapping } from './mapping.ts';
+import { buildWatchPacketViaMcp, writeWatchPacket } from './watch-mcp.ts';
 
 export type PageTextRouteFetcher = (
   workspaceDir: string,
@@ -654,6 +655,15 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   );
   const allTicketKeys = new Set(trackerDoc.tickets.map((t) => t.key));
   const watchDataPath = path.join(meta.workspaceDir, 'inputs', 'watch', `${meta.date}-data.json`);
+  if (meta.scenario && meta.clock) {
+    const watchPacket = await buildWatchPacketViaMcp({
+      scenarioName: meta.scenario,
+      clockIso: meta.clock,
+      workspaceDir: meta.workspaceDir,
+      auditLog: path.join(meta.controlDir, 'broker-audit.jsonl'),
+    });
+    writeWatchPacket(watchDataPath, watchPacket);
+  }
   const watchData = readJsonOpt<{ changedTickets?: Array<{ key: string }>; chat?: unknown[]; suspects?: Array<{ text?: string }> }>(watchDataPath) ?? {
     changedTickets: [],
     chat: [],
