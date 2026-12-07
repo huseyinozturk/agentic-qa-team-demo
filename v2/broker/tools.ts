@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { ROOT } from '../../control/lib.ts';
 import { buildRunnerSandboxProfile, isSandboxExecAvailable } from '../adapters/sandbox.ts';
 import { extractCaseAssertions, collectCaseItems } from '../orchestrator/mapping.ts';
+import { analyzeSpecFile } from '../orchestrator/mapping-ast.ts';
 import type { TestCase } from '../schemas.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { PAYMENT_MODES, SHIPPING_MODES, SELLERS_MODES, webIdMatches } from '../../runner/src/weblint.ts';
@@ -406,9 +407,6 @@ export function lintSpecFile(
     add(1, 'config', 'could not read web lint configuration');
   }
   const checks: Array<[RegExp, string, string]> = [
-    [/test\.skip/, 'forbidden-construct', 'test.skip hides a failure'],
-    [/test\.fixme/, 'forbidden-construct', 'test.fixme hides a failure'],
-    [/\.only\(/, 'forbidden-construct', '.only() is not allowed'],
     [/waitForTimeout/, 'forbidden-construct', 'waitForTimeout is not allowed'],
     [/(['"`])[^'"`\n]*\/admin\//, 'forbidden-construct', '/admin/ calls are not allowed'],
     [/page\.pause/, 'forbidden-construct', 'page.pause is not allowed'],
@@ -421,6 +419,19 @@ export function lintSpecFile(
   for (const [re, rule, message] of checks) {
     const match = re.exec(text);
     if (match) add(lineAt(text, match.index), rule, message);
+  }
+  const c = allCases.find((item) => item.id === header.caseId);
+  try {
+    const ast = analyzeSpecFile(abs, workspaceDir, c ? collectCaseItems(c) : [], header.caseId);
+    for (const finding of ast.findings) {
+      if (finding.severity !== 'error') continue;
+      // Keep the historical broker rule name for forbidden modifiers so
+      // existing clients do not receive a duplicate report.
+      const rule = finding.rule === 'forbidden-test-modifier' ? 'forbidden-construct' : finding.rule;
+      add(finding.line, rule, `AST ${finding.rule}: ${finding.message}`);
+    }
+  } catch (e) {
+    add(1, 'ast', `could not analyze AST assertions: ${(e as Error).message}`);
   }
   for (const m of text.matchAll(/\b(?:withPaymentMode|setPaymentMode)\s*\(\s*(['"])([^'"]*)\1/g)) if (!(PAYMENT_MODES as readonly string[]).includes(m[2])) add(lineAt(text, m.index ?? 0), 'payment-mode', `payment mode "${m[2]}" is invalid`);
   for (const m of text.matchAll(/\b(?:withShippingMode|setShippingMode)\s*\(\s*(['"])([^'"]*)\1/g)) if (!(SHIPPING_MODES as readonly string[]).includes(m[2])) add(lineAt(text, m.index ?? 0), 'shipping-mode', `shipping mode "${m[2]}" is invalid`);
@@ -443,7 +454,6 @@ export function lintSpecFile(
     const id = m[2].includes('${') ? m[2].slice(0, m[2].indexOf('${')) : m[2];
     if (!webIdMatches(id, ids)) add(lineAt(text, m.index ?? 0), 'testid', `selector "${m[2]}" is not in app facts`);
   }
-  const c = allCases.find((item) => item.id === header.caseId);
   if (c) {
     try {
       const mapped = extractCaseAssertions(abs, workspaceDir, c.id);

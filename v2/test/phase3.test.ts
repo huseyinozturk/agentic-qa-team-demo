@@ -224,7 +224,7 @@ function standardFakeHandler(ws: string, opts: { failStratOnce?: boolean; rateLi
         const specRel = `e2e/web/${c.id}-auto.spec.ts`;
         const asserts = c.steps
           .flatMap((s) => s.items)
-          .map((it) => `  expect(true, '${it.id}').toBe(true);`)
+          .map((it) => `  expect(res.status, '${it.id}').toBe(200);`)
           .join('\n');
         fs.writeFileSync(
           path.join(ws, specRel),

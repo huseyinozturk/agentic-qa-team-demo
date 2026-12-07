@@ -145,7 +145,7 @@ function fakeRegistry(
       const specPath = `e2e/web/${caseId}-auto.spec.ts`;
       fs.writeFileSync(
         path.join(ws, specPath),
-        `// case: ${caseId}\n// tickets: [none]\n// name: day1\n// tags: [regression]\ntest('${caseId}', async () => {\n  expect(true, '${itemId}').toBe(true);\n});\n`,
+        `// case: ${caseId}\n// tickets: [none]\n// name: day1\n// tags: [regression]\ntest('${caseId}', async () => {\n  expect(res.status, '${itemId}').toBe(200);\n});\n`,
       );
       return {
         status: 'ok',
@@ -593,7 +593,7 @@ test('multi-area runPool pauses cleanly on role_token_cap and auditor api-capped
         const specPath = `e2e/web/${caseId}-auto.spec.ts`;
         fs.writeFileSync(
           path.join(ws, specPath),
-          `// case: ${caseId}\n// tickets: [none]\n// name: day1\n// tags: [regression]\ntest('${caseId}', async () => {\n  expect(true, '${caseId}.1.a').toBe(true);\n});\n`,
+          `// case: ${caseId}\n// tickets: [none]\n// name: day1\n// tags: [regression]\ntest('${caseId}', async () => {\n  expect(res.status, '${caseId}.1.a').toBe(200);\n});\n`,
         );
         return {
           status: 'ok',

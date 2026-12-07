@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AreaCasesOutput, AutomationAreaOutput, CaseCheckItem, TestCase } from '../schemas.ts';
+import { analyzeSpecFile } from './mapping-ast.ts';
 
 export const ITEM_ID_RE = /\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/g;
 
@@ -35,6 +36,8 @@ export type SpecMappingRow = {
   item_text: string;
   source: string;
   assertions: MappedAssertion[];
+  ast_flags: string[];
+  expected_value_found: boolean | null;
 };
 
 export type SpecMappingTable = {
@@ -496,6 +499,8 @@ export function checkAndBuildAreaMapping(
           item_text: it.text,
           source: it.source,
           assertions: [],
+          ast_flags: [],
+          expected_value_found: null,
         });
       }
       continue;
@@ -511,6 +516,17 @@ export function checkAndBuildAreaMapping(
 
     const expectedItemMap = new Map(items.map((it) => [it.id, it]));
     const { byItemId, specAllItemIds, helperItemIds } = extractCaseAssertions(absSpec, workspaceDir, c.id);
+    const ast = analyzeSpecFile(absSpec, workspaceDir, items, c.id);
+    const seenAstErrors = new Set<string>();
+    for (const finding of ast.findings) {
+      if (finding.severity !== 'error') continue;
+      const key = `${finding.rule}:${finding.file}:${finding.line}:${finding.item_id ?? ''}:${finding.message}`;
+      if (seenAstErrors.has(key)) continue;
+      seenAstErrors.add(key);
+      errors.push(
+        `${finding.rule} in ${finding.file}:${finding.line}${finding.item_id ? ` (${finding.item_id})` : ''}: ${finding.message}`,
+      );
+    }
 
     // 1. Every item in the case MUST have >= 1 assertion line
     for (const it of items) {
@@ -520,6 +536,9 @@ export function checkAndBuildAreaMapping(
           `case ${c.id} item ${it.id} (${it.kind}) has no assertion line in ${entry.spec_path} or its helpers`,
         );
       }
+      const astFlags = ast.findings
+        .filter((finding) => !finding.item_id || finding.item_id === it.id)
+        .map((finding) => `${finding.severity}:${finding.rule}@${finding.line} ${finding.message}`);
       rows.push({
         case_id: c.id,
         area: out.area,
@@ -531,6 +550,8 @@ export function checkAndBuildAreaMapping(
         item_text: it.text,
         source: it.source,
         assertions: matched,
+        ast_flags: astFlags,
+        expected_value_found: ast.expectedValueFound.get(it.id) ?? null,
       });
     }
 
@@ -604,8 +625,12 @@ export function writeMappingFiles(
         r.assertions.length > 0
           ? r.assertions.map((a) => `${a.file}:${a.line} \`${a.code}\``).join('; ')
           : `_(${r.state}${r.missing_need ? `: ${r.missing_need}` : ''})_`;
+      const astInfo = [
+        r.ast_flags.length > 0 ? `AST: ${r.ast_flags.join('; ')}` : '',
+        r.expected_value_found === null ? '' : `expected value: ${r.expected_value_found ? 'found' : 'missing'}`,
+      ].filter(Boolean).join(' | ');
       mdLines.push(
-        `| \`${r.item_id}\` | ${r.item_kind} | ${escCell(r.source)} | ${escCell(r.item_text)} | ${escCell(asserts)} |`,
+        `| \`${r.item_id}\` | ${r.item_kind} | ${escCell(r.source)} | ${escCell(r.item_text)} | ${escCell(`${asserts}${astInfo ? ` (${astInfo})` : ''}`)} |`,
       );
     }
     const absMd = path.join(workspaceDir, relMdPath);
@@ -659,6 +684,8 @@ export function writeConsolidatedMapping(
           item_text: it.text,
           source: it.source,
           assertions: [],
+          ast_flags: [],
+          expected_value_found: null,
         });
       }
     }

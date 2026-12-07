@@ -474,7 +474,6 @@ test('cart', async () => {
       path.join(ws, 'e2e', 'web', 'cart-001-check.spec.ts'),
       `import { checkCode } from './my-helpers.ts';
 test('cart', async () => {
-  const pre = true;
   expect(pre, 'cart-001.1.a').toBe(true);
   checkCode(res, 200, 'cart-001.2.a');
   expect(lines.length, 'cart-001.2.b').toBe(1);
