@@ -8,6 +8,8 @@
 >
 > Revised 7 Dec, after Day 1 was committed (`cc0f404`), from two reviews. First, Agent Skills: OpenCode can let a model discover instruction files on disk by itself. *Owner decision (7 Dec):* keep context pinned by the orchestrator, deny skill discovery for every role, and leave the four lines of `v2/prompts.ts` that carry this app's facts for Phase 2 (§8, decision 5). Second, a review of the whole plan by a second reviewer model (Carbon). Changed: a privacy-check pre-check and a skill-discovery threat row (Day 2); `aria_snapshot` fitted to the web app's hash routes and its one kind of sign-in, with protocol-relative routes refused (Day 3, §5.2); credentials copied per role (Day 4); loops that assert nothing on an empty list (Day 7); a separate `repair-proposer` role, one proposal file per area, hashes computed by code and an execution checkpoint (Day 10, §5.1); and the ADR on pinned context (Day 16). Still 16 days.
 >
+> Revised 7 Dec, after Day 5 was committed (`0feda15`). *Owner decision (7 Dec):* `testability-judge` gets a third verdict, `needs-flow-verification`, for a missing test id whose feature appears only after an interaction. The case runs through its flow first, and Day 10 settles the verdict from the post-flow aria snapshot. Still 16 days.
+>
 > This document contains no benchmark sample, verdict or result, and nothing from the judge's folder. The v2 builder may read it.
 
 ## Contents
@@ -459,6 +461,11 @@ The plan starts Monday 7 Dec 2026 and ends Tuesday 22 Dec. Each day lists the ob
   - Input hashes per job and execution ids on evidence (D7): a new execution reopens triage, repair and audit. A job's `input_hash` covers the files it read and the SHA-256 of its generated prompt, so a prompt change also reopens it.
   - A checkpoint for Stage 6 (`execution`, `v2/orchestrator/engine.ts:934`). Today a resume runs the whole live Playwright suite again. Record a hash of the spec files and the scenario's flags with each execution; a resume reuses the execution when both are unchanged and starts a new execution id otherwise.
   - Triage claims checked by code in `checkTriageGate` (`v2/orchestrator/gates.ts:336`, §5.1): every evidence reference resolves, whatever its prefix (today only paths under `work/`, `results/` and `inputs/` are checked); each finding cites its own case's packet from the same execution; a draft's `failing_cases` failed in that execution and its `violated_sources` are statement ids or ticket keys; a draft's `observed_quote` appears in a file it cites.
+  - A third testability verdict, `needs-flow-verification` (*owner decision, 7 Dec*). Today `testability-judge` sees only the text of a screen's first render, as a guest, signed in (`--signed-in`) or with a new order (`--order`) (`defaultPageTextCollector`, `v2/orchestrator/engine.ts:152`). It never clicks or types. A feature that appears only after an interaction (an accordion opened, a coupon applied, a shipping option chosen, a cart with items) is not in that text, so a test id that is really missing from `app-facts/testids.json` can be judged `missing-feature-bug` too early.
+    - `TestabilityDecision.verdict` in `v2/schemas.ts` gets `"needs-flow-verification"` beside `"testid-request"` and `"missing-feature-bug"`.
+    - `buildTestabilityPrompt` (`v2/prompts.ts`) returns it when the feature is not in the first-render page text and the case reaches that screen state through setup or interaction steps. `checkTestabilityGate` accepts it only for such a case: code checks that the case has a step before the one that lists the test id in `ui_testids`.
+    - The case is automated and run like any other (Stages 5 and 6). Its own steps reach the state, and the full post-flow `aria_snapshot` is stored as its evidence file in that execution (the same file the repair packet uses).
+    - After Stage 6, a second `testability-judge` pass settles each one from that snapshot: `testid-request` when the feature is rendered without its `data-testid`, a confirmed `missing-feature-bug` when it is still absent. This pass cannot return `needs-flow-verification` and must cite the snapshot from the same execution. Only settled verdicts reach triage (Stage 7) and the inbox. If the flow stops before the step that needs the test id, the snapshot cannot settle it: the case goes to triage as a failing case, and no testability verdict is drawn from it.
 - **Contract:** §5.1.
 - **Validate (with fakes):**
   - a valid locator repair passes the checks and waits in the inbox;
@@ -472,7 +479,8 @@ The plan starts Monday 7 Dec 2026 and ends Tuesday 22 Dec. Each day lists the ob
   - a resume with unchanged specs and flags does not run the suite again; a changed spec does, under a new execution id;
   - a second execution after triage, with a new failing case, reopens triage instead of keeping the old one;
   - a finding that cites another case's packet is rejected;
-  - a draft that quotes text missing from its evidence is rejected, with the quote.
+  - a draft that quotes text missing from its evidence is rejected, with the quote;
+  - a conditional UI case whose `data-testid` is missing from `app-facts/testids.json` and hidden in the first-render page text gets `needs-flow-verification` at Stage 4. With a fake post-flow `aria_snapshot` that shows the feature without its test id, it settles to `testid-request`; with one where the feature is still absent, to `missing-feature-bug`. A second pass that answers `needs-flow-verification` again is rejected.
 - **Concept:** human-in-the-loop design; keeping who proposes, who checks and who decides apart; cache invalidation in pipelines; grounding claims in evidence.
 - **Done when:** tests show every behaviour above.
 - **Spend:** none.
