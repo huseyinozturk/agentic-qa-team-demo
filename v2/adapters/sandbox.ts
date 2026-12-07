@@ -1,20 +1,20 @@
 // macOS kernel-level filesystem sandbox (Seatbelt via /usr/bin/sandbox-exec)
-// for OpenCode standalone runs.
+// for OpenCode standalone runs and the execution broker's runner jail.
 //
 // Guarantees at the OS kernel level that the child process (and anything it
-// spawns via Bash) can NEVER read or write:
+// spawns) can NEVER read or write:
 // - $HOME (including ~/.local/share/opencode, ~/.config/opencode,
 //   ~/.cache/opencode, ~/.local/state/opencode, ~/.opencode, ~/.ssh,
 //   ~/qa-workspace, ~/qa-v2-benchmark outside its own workspace)
-// - the repository (except node_modules for automation roles)
+// - the repository (node_modules only when allowNodeModulesAndPlaywright is set)
 // - the control folder (state.json, meta.json, attempts/, snapshots/, sibling runtimes)
 // - /private/tmp, /private/var/tmp, /private/var/folders, or the host TMPDIR
 //
-// ONLY these paths are accessible:
-// - workspaceDir (read/write)
+// ONLY these paths are accessible to an OpenCode job:
+// - the role's declared reads and writes inside workspaceDir (per shard)
 // - jobTmpDir (this job's own private temp dir, read/write)
-// - opencodeHomeDir (this job's own empty XDG dir with auth-only DB, read/write)
-// - for automation roles only: repo/node_modules and ~/Library/Caches/ms-playwright (read-only)
+// - opencodeHomeDir (this job's own XDG dir with the role-filtered auth DB, read/write)
+// - loopback connections only (egress proxy and broker); no UNIX sockets
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -57,6 +57,10 @@ export type SandboxProfileOptions = {
   allowNodeModulesAndPlaywright: boolean;
   extraReadSubpaths?: string[];
   extraWriteSubpaths?: string[];
+  workspaceReadSubpaths?: string[];
+  workspaceReadLiterals?: string[];
+  workspaceWriteSubpaths?: string[];
+  workspaceWriteLiterals?: string[];
 };
 
 export function buildOpenCodeSandboxProfile(opts: SandboxProfileOptions): string {
@@ -68,8 +72,24 @@ export function buildOpenCodeSandboxProfile(opts: SandboxProfileOptions): string
   const repoRoot = canonical(ROOT);
   const hostTmpDir = canonical(process.env.TMPDIR ?? os.tmpdir());
 
-  const readSubpaths = new Set<string>([ws, jobTmp, ocHome, ...(opts.extraReadSubpaths ?? []).map(canonical)]);
-  const writeSubpaths = new Set<string>([ws, jobTmp, ocHome, ...(opts.extraWriteSubpaths ?? []).map(canonical)]);
+  const narrowedReads = opts.workspaceReadSubpaths !== undefined || opts.workspaceReadLiterals !== undefined;
+  const narrowedWrites = opts.workspaceWriteSubpaths !== undefined || opts.workspaceWriteLiterals !== undefined;
+  const readSubpaths = new Set<string>([
+    ...(narrowedReads ? [] : [ws]),
+    jobTmp,
+    ocHome,
+    ...(opts.workspaceReadSubpaths ?? []).map(canonical),
+    ...(opts.extraReadSubpaths ?? []).map(canonical),
+  ]);
+  const readLiterals = new Set<string>((opts.workspaceReadLiterals ?? []).map(canonical));
+  const writeSubpaths = new Set<string>([
+    ...(narrowedWrites ? [] : [ws]),
+    jobTmp,
+    ocHome,
+    ...(opts.workspaceWriteSubpaths ?? []).map(canonical),
+    ...(opts.extraWriteSubpaths ?? []).map(canonical),
+  ]);
+  const writeLiterals = new Set<string>((opts.workspaceWriteLiterals ?? []).map(canonical));
 
   if (opts.allowNodeModulesAndPlaywright) {
     readSubpaths.add(canonical(path.join(repoRoot, 'node_modules')));
@@ -78,8 +98,13 @@ export function buildOpenCodeSandboxProfile(opts: SandboxProfileOptions): string
 
   // Metadata-only traversal along ancestors (cannot list or read sibling files)
   const metaLiterals = new Set<string>();
+  metaLiterals.add(ws);
   for (const sub of [...readSubpaths, ...writeSubpaths]) {
+    metaLiterals.add(sub);
     for (const anc of ancestorLiterals(sub)) metaLiterals.add(anc);
+  }
+  for (const literal of [...readLiterals, ...writeLiterals]) {
+    for (const anc of ancestorLiterals(literal)) metaLiterals.add(anc);
   }
 
   // Shared temporary directories denied wholesale before whitelisting jobTmp
@@ -93,6 +118,11 @@ export function buildOpenCodeSandboxProfile(opts: SandboxProfileOptions): string
   const lines: string[] = [
     '(version 1)',
     '(allow default)',
+    '(deny file-write*)',
+    '(allow file-write* (literal "/dev/null"))',
+    '(allow file-write* (literal "/dev/tty"))',
+    '(allow file-write* (literal "/dev/dtracehelper"))',
+    '(allow file-write* (subpath "/dev/fd"))',
     // Deny ALL shared temporary roots (/private/tmp, /private/var/tmp, /private/var/folders, host TMPDIR)
     ...[...deniedTempRoots].sort().flatMap((dir) => [
       `(deny file-read* (subpath "${escapeSb(dir)}"))`,
@@ -106,12 +136,26 @@ export function buildOpenCodeSandboxProfile(opts: SandboxProfileOptions): string
     `(deny file-write* (subpath "${escapeSb(repoRoot)}"))`,
     `(deny file-read* (subpath "${escapeSb(ctrl)}"))`,
     `(deny file-write* (subpath "${escapeSb(ctrl)}"))`,
-    // Allow stat/realpath traversal on ancestor components only (no listing, no reading)
+    ...(narrowedReads ? [`(deny file-read* (subpath "${escapeSb(ws)}"))`] : []),
+    ...(narrowedWrites ? [`(deny file-write* (subpath "${escapeSb(ws)}"))`] : []),
+    // Allow stat/realpath traversal on ancestor components only (no listing, no reading),
+    // plus file-read-data on the workspace root literal so uv_cwd()/process.cwd() works
+    // in Bun/OpenCode; it shows top-level entry names only, never their contents.
     ...[...metaLiterals].sort().map((lit) => `(allow file-read-metadata (literal "${escapeSb(lit)}"))`),
+    ...(narrowedReads ? [`(allow file-read-data (literal "${escapeSb(ws)}"))`] : []),
     // Allow reading strictly whitelisted subpaths (workspace, this job's own temp dir, this job's isolated OpenCode XDG dir)
     ...[...readSubpaths].sort().map((sub) => `(allow file-read* (subpath "${escapeSb(sub)}"))`),
+    ...[...readLiterals].sort().map((literal) => `(allow file-read* (literal "${escapeSb(literal)}"))`),
     // Allow writing strictly whitelisted subpaths
     ...[...writeSubpaths].sort().map((sub) => `(allow file-write* (subpath "${escapeSb(sub)}"))`),
+    ...[...writeLiterals].sort().map((literal) => `(allow file-write* (literal "${escapeSb(literal)}"))`),
+    // The model process may only reach the local egress and broker services.
+    '(deny network-outbound)',
+    '(allow network-outbound (remote ip "localhost:*"))',
+    '(deny network-inbound)',
+    '(allow network-inbound (local ip "localhost:*"))',
+    '(deny network-bind)',
+    '(allow network-bind (local ip "localhost:*"))',
   ];
 
   return lines.join('\n') + '\n';

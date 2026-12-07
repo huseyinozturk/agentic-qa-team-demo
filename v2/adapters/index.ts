@@ -8,6 +8,7 @@ export * from './sandbox.ts';
 export * from './opencode-home.ts';
 export * from './fake.ts';
 export * from './opencode.ts';
+export * from '../broker/egress-proxy.ts';
 
 export type AdapterRegistry = Record<ProviderId, ModelAdapter>;
 

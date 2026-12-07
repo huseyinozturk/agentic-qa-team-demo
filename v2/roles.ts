@@ -33,6 +33,8 @@ export type EffectiveBudget = {
 };
 
 export type RoleReads = string[] | { area: string[]; triage: string[] };
+export type CredentialFilter = { model: string; billing: BillingMode };
+export type McpConnection = { url: string; token: string; serverName?: string };
 
 export const DEFAULT_OPENCODE_TIMEOUT_SECONDS = 900;
 
@@ -59,6 +61,7 @@ export type RoleSpec = {
   max_retries: number;
   tools: string[];
   bash_allow: string[];
+  mcp_tools: string[];
   writes: string[];
   output_schema: SchemaName;
   reads: RoleReads;
@@ -87,7 +90,14 @@ const VALID_SCHEMAS = new Set<string>([
   'audit',
   'decisions',
 ]);
-const BASH_ALLOWED_ROLES = new Set<string>(['automation-api', 'automation-web']);
+const KNOWN_MCP_TOOLS = new Set<string>([
+  'spec_lint',
+  'spec_list',
+  'spec_run',
+  'aria_snapshot',
+  'source_get',
+  'source_search',
+]);
 
 function baseModelId(model: string): string {
   return model.trim().split('#')[0].toLowerCase();
@@ -193,6 +203,14 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
     }
     if (!Array.isArray(r.tools) || r.tools.length === 0) errors.push(`role ${id}: tools must be non-empty`);
     if (!Array.isArray(r.bash_allow)) errors.push(`role ${id}: bash_allow must be an array`);
+    if (!Array.isArray(r.mcp_tools)) errors.push(`role ${id}: mcp_tools must be an array`);
+    else {
+      for (const tool of r.mcp_tools) {
+        if (typeof tool !== 'string' || !KNOWN_MCP_TOOLS.has(tool)) {
+          errors.push(`role ${id}: unknown MCP tool ${String(tool)}`);
+        }
+      }
+    }
     const rawReads = r.reads;
     const isScopedReads =
       rawReads !== null &&
@@ -236,6 +254,7 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
 
     const tools = Array.isArray(r.tools) ? (r.tools as string[]) : [];
     const bashAllow = Array.isArray(r.bash_allow) ? (r.bash_allow as string[]) : [];
+    const mcpTools = Array.isArray(r.mcp_tools) ? (r.mcp_tools as string[]) : [];
     const reads: RoleReads = isScopedReads
       ? {
           area: (rawReads as { area: string[] }).area,
@@ -244,15 +263,10 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
       : (rawReads as string[]);
     const hasBash = tools.includes('Bash');
 
-    // Structural security invariant: only automation roles may hold Bash.
-    if (hasBash && !BASH_ALLOWED_ROLES.has(id)) {
-      errors.push(`role ${id}: Bash tool is forbidden for non-automation roles`);
-    }
-    if (!hasBash && bashAllow.length > 0) {
-      errors.push(`role ${id}: bash_allow must be empty when Bash is not in tools`);
-    }
-    if (hasBash && bashAllow.length === 0) {
-      errors.push(`role ${id}: Bash requires explicit bash_allow entries`);
+    if (hasBash) errors.push(`role ${id}: Bash is forbidden for all roles; use broker MCP tools`);
+    if (bashAllow.length > 0) errors.push(`role ${id}: bash_allow must be empty`);
+    if (id === 'automation-api' && mcpTools.includes('aria_snapshot')) {
+      errors.push('role automation-api: aria_snapshot is only allowed on automation-web');
     }
 
     roles[id] = {
@@ -272,6 +286,7 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
       max_retries: Number(r.max_retries ?? 0),
       tools,
       bash_allow: bashAllow,
+      mcp_tools: mcpTools,
       writes: (r.writes as string[]) ?? [],
       output_schema: r.output_schema as SchemaName,
       reads,
@@ -328,6 +343,125 @@ export function resolveRoleReads(
   });
 }
 
+export function resolveRoleWrites(
+  role: RoleSpec,
+  ctx: { area?: string; date?: string } = {},
+): string[] {
+  return role.writes.map((write) => {
+    let resolved = write;
+    if (ctx.date !== undefined) resolved = resolved.replaceAll('<date>', ctx.date);
+    if (ctx.area !== undefined) resolved = resolved.replaceAll('<area>', ctx.area);
+    return resolved;
+  });
+}
+
+function workspaceRelativePath(value: string): string {
+  return value.replaceAll('\\', '/').replace(/^\.\/+/, '');
+}
+
+function pathInside(root: string, target: string): boolean {
+  return target === root || target.startsWith(`${root}${path.sep}`);
+}
+
+function safeWorkspaceTarget(workspaceDir: string, relative: string): string | null {
+  const root = fs.realpathSync(workspaceDir);
+  const lexical = path.resolve(root, relative);
+  if (!pathInside(root, lexical)) return null;
+  try {
+    const real = fs.realpathSync(lexical);
+    return pathInside(root, real) ? real : null;
+  } catch {
+    return lexical;
+  }
+}
+
+function mappingSpecPaths(workspaceDir: string, area: string): string[] {
+  const references = new Set<string>();
+  const wsRoot = fs.realpathSync(workspaceDir);
+  for (const extension of ['md', 'json']) {
+    const rel = path.join('work', 'mapping', `${area}.${extension}`);
+    const safeFile = safeWorkspaceTarget(workspaceDir, rel);
+    if (!safeFile || !fs.existsSync(safeFile) || !fs.statSync(safeFile).isFile()) continue;
+    let text = '';
+    try {
+      text = fs.readFileSync(safeFile, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const match of text.matchAll(/e2e\/web\/([a-z0-9-]+\.spec\.ts)/g)) {
+      references.add(`e2e/web/${match[1]}`);
+    }
+  }
+  const webRoot = path.join(wsRoot, 'e2e', 'web');
+  return [...references]
+    .sort()
+    .filter((relative) => {
+      const target = safeWorkspaceTarget(workspaceDir, relative);
+      return target !== null && pathInside(webRoot, target) && fs.existsSync(target) && fs.statSync(target).isFile();
+    });
+}
+
+function expandWorkspaceTargets(
+  workspaceDir: string,
+  values: string[],
+): { subpaths: string[]; literals: string[] } {
+  const subpaths = new Set<string>();
+  const literals = new Set<string>();
+  for (const raw of values) {
+    if (raw.includes('*')) {
+      const parent = raw.slice(0, Math.max(raw.lastIndexOf('/'), 0)).replace(/\/$/, '');
+      const target = safeWorkspaceTarget(workspaceDir, parent || '.');
+      if (target) subpaths.add(target);
+      continue;
+    }
+    const isDirectory = raw.endsWith('/');
+    const relative = workspaceRelativePath(raw.replace(/\/$/, ''));
+    const target = safeWorkspaceTarget(workspaceDir, relative);
+    if (!target) continue;
+    if (isDirectory) subpaths.add(target);
+    else literals.add(target);
+  }
+  return { subpaths: [...subpaths].sort(), literals: [...literals].sort() };
+}
+
+export type ShardReadScope = {
+  readSubpaths: string[];
+  readLiterals: string[];
+  mappedSpecs: string[];
+};
+
+export function resolveShardReadScope(
+  workspaceDir: string,
+  role: RoleSpec,
+  ctx: { area?: string; date?: string; scope?: 'area' | 'triage' } = {},
+): ShardReadScope {
+  const reads = resolveRoleReads(role, ctx);
+  const regularReads = reads.filter((read) => read !== 'e2e/web/<specs-from-area-mapping>');
+  const expanded = expandWorkspaceTargets(workspaceDir, regularReads);
+  const ownWrites = expandWorkspaceTargets(workspaceDir, resolveRoleWrites(role, ctx));
+  const mappedSpecs =
+    role.id === 'auditor' && ctx.area && ctx.area !== 'triage'
+      ? mappingSpecPaths(workspaceDir, ctx.area)
+      : [];
+  const mappedTargets = mappedSpecs
+    .map((relative) => safeWorkspaceTarget(workspaceDir, relative))
+    .filter((target): target is string => target !== null);
+  return {
+    readSubpaths: [...new Set([...expanded.subpaths, ...ownWrites.subpaths])].sort(),
+    readLiterals: [...new Set([...expanded.literals, ...ownWrites.literals, ...mappedTargets])].sort(),
+    mappedSpecs,
+  };
+}
+
+export function resolveShardWriteScope(
+  workspaceDir: string,
+  role: RoleSpec,
+  ctx: { area?: string; date?: string } = {},
+): { writeSubpaths: string[]; writeLiterals: string[] } {
+  const expanded = expandWorkspaceTargets(workspaceDir, resolveRoleWrites(role, ctx));
+  return { writeSubpaths: expanded.subpaths, writeLiterals: expanded.literals };
+}
+
 export function loadRolesManifest(file = DEFAULT_ROLES_FILE): RolesManifest {
   const raw = YAML.parse(fs.readFileSync(file, 'utf8'));
   const res = validateRolesManifest(raw);
@@ -339,49 +473,71 @@ export function loadRolesManifest(file = DEFAULT_ROLES_FILE): RolesManifest {
 
 // Generates a strict OpenCode native permission config (`OPENCODE_CONFIG_CONTENT`)
 // directly from a RoleSpec.
-export function buildOpenCodePermissions(role: RoleSpec, area?: string): {
-  permission: Record<string, unknown>;
-} {
+export function buildOpenCodePermissions(
+  role: RoleSpec,
+  area?: string,
+  mcp?: McpConnection,
+  scope?: { mappedSpecs?: string[] },
+): { permission: Record<string, unknown>; mcp?: Record<string, unknown> } {
   const writeRules: Record<string, 'allow' | 'deny'> = { '*': 'deny' };
-  for (const w of role.writes) {
-    const resolved = area ? w.replaceAll('<area>', area) : w.replaceAll('<area>', '*');
+  for (const w of resolveRoleWrites(role, { area })) {
+    const resolved = w.replaceAll('<area>', '*');
     const pattern = resolved.endsWith('/') ? `${resolved}**` : resolved;
     writeRules[pattern] = 'allow';
   }
 
-  let bashRule: 'deny' | Record<string, 'allow' | 'deny'> = 'deny';
-  if (role.tools.includes('Bash')) {
-    const rules: Record<string, 'allow' | 'deny'> = { '*': 'deny' };
-    for (const cmd of role.bash_allow) {
-      // Convert `cmd:*` suffix syntax into OpenCode's glob `cmd *`
-      rules[cmd.endsWith(':*') ? `${cmd.slice(0, -2)} *` : cmd] = 'allow';
-    }
-    bashRule = rules;
-  }
-
   const readRules: Record<string, 'allow' | 'deny'> = {
-    '*': 'allow',
+    '*': 'deny',
     '*.env': 'deny',
     '*.env.*': 'deny',
     'node_modules/**': 'deny',
   };
+  for (const read of resolveRoleReads(role, { area })) {
+    if (read === 'e2e/web/<specs-from-area-mapping>') {
+      for (const spec of scope?.mappedSpecs ?? []) {
+        readRules[spec] = 'allow';
+      }
+      continue;
+    }
+    const resolved = read.replaceAll('<area>', area ?? '*').replaceAll('<date>', '*');
+    readRules[resolved.endsWith('/') ? `${resolved}**` : resolved] = 'allow';
+  }
+  for (const write of resolveRoleWrites(role, { area })) {
+    const resolved = write.replaceAll('<area>', area ?? '*');
+    readRules[resolved.endsWith('/') ? `${resolved}**` : resolved] = 'allow';
+  }
 
-  return {
-    permission: {
-      '*': 'deny',
-      external_directory: 'deny',
-      read: readRules,
-      list: 'allow',
-      glob: 'allow',
-      grep: 'allow',
-      write: writeRules,
-      edit: writeRules,
-      bash: bashRule,
-      skill: 'deny',
-      webfetch: 'deny',
-      websearch: 'deny',
-      browser: 'deny',
-      task: 'deny',
-    },
+  const permission: Record<string, unknown> = {
+    '*': 'deny',
+    external_directory: 'deny',
+    read: readRules,
+    list: 'allow',
+    glob: 'allow',
+    grep: 'allow',
+    write: writeRules,
+    edit: writeRules,
+    bash: 'deny',
+    skill: 'deny',
+    webfetch: 'deny',
+    websearch: 'deny',
+    browser: 'deny',
+    task: 'deny',
   };
+  if (role.mcp_tools.length > 0) {
+    const mcpRules: Record<string, 'allow' | 'deny'> = { 'qa-bench_*': 'deny' };
+    for (const tool of role.mcp_tools) mcpRules[`qa-bench_${tool}`] = 'allow';
+    Object.assign(permission, mcpRules);
+  }
+  const result: { permission: Record<string, unknown>; mcp?: Record<string, unknown> } = { permission };
+  if (role.mcp_tools.length > 0 && mcp) {
+    result.mcp = {
+      [mcp.serverName ?? 'qa-bench']: {
+        type: 'remote',
+        url: mcp.url,
+        headers: { Authorization: `Bearer ${mcp.token}` },
+        enabled: true,
+      },
+    };
+  }
+  return result;
 }

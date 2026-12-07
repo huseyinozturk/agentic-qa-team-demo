@@ -44,13 +44,15 @@ test('buildOpenCodePermissions enforces least-privilege rules for all OpenCode r
     'e2e/web/**': 'allow',
     'work/automation/api-cart.json': 'allow',
   });
-  const bash = autoApi.permission.bash as Record<string, string>;
-  assert.equal(bash['*'], 'deny');
-  assert.equal(bash['node runner/src/cli.ts lint --surface web'], 'allow');
-  assert.equal(bash['node runner/src/cli.ts run --surface web --flow *'], 'allow');
+  assert.equal(autoApi.permission.bash, 'deny');
+  assert.equal(autoApi.permission['qa-bench_*'], 'deny');
+  assert.equal(autoApi.permission['qa-bench_spec_lint'], 'allow');
+  assert.equal(autoApi.permission['qa-bench_spec_run'], 'allow');
 
   const autoWeb = buildOpenCodePermissions(m.roles['automation-web'], 'cart');
   assert.equal(autoWeb.permission.external_directory, 'deny');
+  assert.equal(autoWeb.permission.bash, 'deny');
+  assert.equal(autoWeb.permission['qa-bench_aria_snapshot'], 'allow');
   assert.deepEqual(autoWeb.permission.write, {
     '*': 'deny',
     'e2e/web/**': 'allow',
@@ -81,7 +83,12 @@ test('macOS sandbox-exec isolates OpenCode strictly to workspace, closes all $HO
   fs.writeFileSync(path.join(ctrl, 'secret.json'), '{"hidden":true}\n');
 
   // Prepare an isolated OpenCode XDG home under controlDir (auth-only copy, 0 sessions)
-  const ocHome = prepareIsolatedOpenCodeHome({ controlDir: ctrl, jobId: 'auditor', attempt: 1 });
+  const ocHome = prepareIsolatedOpenCodeHome({
+    controlDir: ctrl,
+    jobId: 'auditor',
+    attempt: 1,
+    sourceDbPath: path.join(base, 'missing-host.db'),
+  });
   const sbFile = path.join(base, 'readonly.sb');
   const sbAutoFile = path.join(base, 'auto.sb');
   const childEnv = {

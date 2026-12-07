@@ -23,6 +23,7 @@ roles:
     max_retries: 1
     tools: [Read]
     bash_allow: []
+    mcp_tools: []
     reads: [inputs/watch/<date>-data.json]
     writes: [work/watch.json]
     output_schema: watch
@@ -40,6 +41,7 @@ roles:
     max_retries: 2
     tools: [Read]
     bash_allow: []
+    mcp_tools: []
     reads: [inputs/statement-inventory.json, inputs/tracker/all-tickets.json, inputs/docs/, inputs/designs/, inputs/source-hierarchy.md]
     writes: [work/strategy.json]
     output_schema: strategy
@@ -57,6 +59,7 @@ roles:
     max_retries: 2
     tools: [Read]
     bash_allow: []
+    mcp_tools: []
     reads: [inputs/docs/, inputs/designs/, inputs/tracker/all-tickets.json, inputs/source-hierarchy.md, inputs/env-capabilities.json, inputs/flows.md, work/watch.json]
     writes: [work/cases/<area>.json]
     output_schema: area-cases
@@ -74,6 +77,7 @@ roles:
     max_retries: 1
     tools: [Read]
     bash_allow: []
+    mcp_tools: []
     reads: [work/missing-testids-evidence.json, inputs/designs/, inputs/tracker/all-tickets.json]
     writes: [work/testability.json]
     output_schema: testability
@@ -89,12 +93,9 @@ roles:
     conditional: true
     wake_when: area has at least one ready API case
     max_retries: 2
-    tools: [Read, Edit, Write, Bash]
-    bash_allow:
-      - "node runner/src/cli.ts lint --surface web"
-      - "node runner/src/cli.ts list --surface web"
-      - "node runner/src/cli.ts run --surface web --flow:*"
-      - "node runner/src/cli.ts lock status"
+    tools: [Read, Edit, Write]
+    bash_allow: []
+    mcp_tools: [spec_lint, spec_list, spec_run]
     reads: [inputs/env-capabilities.json, app-facts/urls.json, app-facts/testids.json, e2e/web/README.md, e2e/web/support.ts, work/cases/<area>.json]
     writes: [e2e/web/, work/automation/api-<area>.json]
     output_schema: automation-area
@@ -110,12 +111,9 @@ roles:
     conditional: true
     wake_when: area has at least one ready UI case
     max_retries: 2
-    tools: [Read, Edit, Write, Bash]
-    bash_allow:
-      - "node runner/src/cli.ts lint --surface web"
-      - "node runner/src/cli.ts list --surface web"
-      - "node runner/src/cli.ts run --surface web --flow:*"
-      - "node runner/src/cli.ts lock status"
+    tools: [Read, Edit, Write]
+    bash_allow: []
+    mcp_tools: [spec_lint, spec_list, spec_run, aria_snapshot]
     reads: [inputs/env-capabilities.json, app-facts/urls.json, app-facts/testids.json, e2e/web/README.md, e2e/web/support.ts, work/cases/<area>.json]
     writes: [e2e/web/, work/automation/web-<area>.json]
     output_schema: automation-area
@@ -133,6 +131,7 @@ roles:
     max_retries: 2
     tools: [Read]
     bash_allow: []
+    mcp_tools: []
     reads: [inputs/environment.json, inputs/env-capabilities.json, inputs/source-hierarchy.md, work/cases/, work/testability.json, work/evidence/]
     writes: [work/triage.json]
     output_schema: triage
@@ -151,6 +150,7 @@ roles:
     max_retries: 1
     tools: [Read]
     bash_allow: []
+    mcp_tools: []
     reads:
       area: [work/mapping/<area>.md, inputs/docs/, inputs/designs/, inputs/environment.json, work/cases/<area>.json, work/testability.json, e2e/web/<specs-from-area-mapping>]
       triage: [work/triage.json, inputs/environment.json, inputs/env-capabilities.json, work/evidence/, work/testability.json]

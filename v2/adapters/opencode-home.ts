@@ -2,8 +2,9 @@
 // Creates fresh empty XDG_DATA_HOME / XDG_STATE_HOME / XDG_CACHE_HOME /
 // XDG_CONFIG_HOME directories under `<controlDir>/opencode-runtime/<job>` and
 // copies ONLY authentication metadata (`migration`, `account`, `account_state`,
-// `control_account`, `credential`) from the host OpenCode SQLite DB so prior
-// sessions, messages, parts, blobs, and projects are NEVER visible to any role.
+// `control_account`, `credential`) from the source OpenCode SQLite DB, filtered
+// by provider and billing when a role is supplied, so prior sessions, messages,
+// parts, blobs, and projects are NEVER visible to any role.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 
 const AUTH_TABLES = ['migration', 'account', 'account_state', 'control_account', 'credential'] as const;
+export type CredentialFilter = { model: string; billing: 'subscription' | 'api-capped' };
 
 function safeName(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, '__');
@@ -34,12 +36,17 @@ export function defaultHostOpenCodeDbPath(): string {
 // Copies ONLY the schema DDL + auth tables from `sourceDbPath` into a brand-new
 // SQLite database at `destDbPath`. Session/message/project/event/blob tables
 // remain completely empty (0 rows).
-export function copyAuthOnlySqliteDb(sourceDbPath: string, destDbPath: string): { copiedCredentials: number } {
+export function copyAuthOnlySqliteDb(
+  sourceDbPath: string,
+  destDbPath: string,
+  filter?: CredentialFilter,
+): { copiedCredentials: number } {
   if (!fs.existsSync(sourceDbPath)) return { copiedCredentials: 0 };
 
   fs.mkdirSync(path.dirname(destDbPath), { recursive: true });
   const src = new DatabaseSync(sourceDbPath, { readOnly: true });
   let ddlRows: Array<{ sql: string }>;
+  let credentialColumn: 'integration_id' | 'provider' | null = null;
   try {
     ddlRows = src
       .prepare(
@@ -48,6 +55,13 @@ export function copyAuthOnlySqliteDb(sourceDbPath: string, destDbPath: string): 
          ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'index' THEN 2 WHEN 'trigger' THEN 3 ELSE 4 END`,
       )
       .all() as Array<{ sql: string }>;
+    if (filter) {
+      const columns = (src.prepare('PRAGMA table_info(credential)').all() as Array<{ name: string }>).map(
+        (column) => column.name,
+      );
+      if (columns.includes('integration_id')) credentialColumn = 'integration_id';
+      else if (columns.includes('provider')) credentialColumn = 'provider';
+    }
   } finally {
     src.close();
   }
@@ -67,9 +81,35 @@ export function copyAuthOnlySqliteDb(sourceDbPath: string, destDbPath: string): 
     );
     dst.exec(`ATTACH DATABASE ${JSON.stringify(sourceDbPath)} AS src;`);
     try {
-      for (const tbl of AUTH_TABLES) {
-        if (!existingTables.has(tbl)) continue;
-        dst.exec(`INSERT OR REPLACE INTO main.${tbl} SELECT * FROM src.${tbl};`);
+      const sourceTables = new Set(
+        (dst.prepare(`SELECT name FROM src.sqlite_master WHERE type='table'`).all() as Array<{ name: string }>).map(
+          (row) => row.name,
+        ),
+      );
+      // An api-capped role gets no subscription account rows.
+      const tablesToCopy = filter?.billing === 'api-capped' ? (['migration', 'credential'] as const) : AUTH_TABLES;
+      for (const tbl of tablesToCopy) {
+        if (!existingTables.has(tbl) || !sourceTables.has(tbl)) continue;
+        if (tbl === 'credential' && filter) {
+          if (!credentialColumn) continue;
+          const providerPrefix = filter.model.trim().split('/')[0].toLowerCase();
+          const allowed = [
+            ...new Set(
+              filter.billing === 'subscription'
+                ? [providerPrefix, 'opencode'].filter((p) => p !== 'anthropic')
+                : [providerPrefix],
+            ),
+          ];
+          if (allowed.length === 0) continue;
+          const placeholders = allowed.map(() => '?').join(', ');
+          dst
+            .prepare(
+              `INSERT OR REPLACE INTO main.credential SELECT * FROM src.credential WHERE LOWER(${credentialColumn}) IN (${placeholders})`,
+            )
+            .run(...allowed);
+        } else {
+          dst.exec(`INSERT OR REPLACE INTO main.${tbl} SELECT * FROM src.${tbl};`);
+        }
       }
       if (existingTables.has('credential')) {
         const row = dst.prepare(`SELECT COUNT(*) AS c FROM main.credential`).get() as { c: number };
@@ -90,6 +130,7 @@ export function prepareIsolatedOpenCodeHome(opts: {
   jobId: string;
   attempt: number;
   sourceDbPath?: string;
+  role?: CredentialFilter;
 }): IsolatedOpenCodeHome {
   const runtimeParent = path.join(opts.controlDir, 'opencode-runtime');
   fs.mkdirSync(runtimeParent, { recursive: true });
@@ -112,7 +153,7 @@ export function prepareIsolatedOpenCodeHome(opts: {
 
   const dbPath = path.join(dataHome, 'opencode', 'opencode.db');
   const srcDb = opts.sourceDbPath ?? defaultHostOpenCodeDbPath();
-  const { copiedCredentials } = copyAuthOnlySqliteDb(srcDb, dbPath);
+  const { copiedCredentials } = copyAuthOnlySqliteDb(srcDb, dbPath, opts.role);
 
   return {
     rootDir,

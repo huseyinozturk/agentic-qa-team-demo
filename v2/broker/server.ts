@@ -34,6 +34,7 @@ export class ExecutionBroker {
   readonly server: http.Server;
   private readonly tokens = new Map<string, TokenRecord>();
   private readonly opts: BrokerOptions;
+  private bound: { port: number; host: string } | null = null;
   constructor(opts: BrokerOptions = {}) {
     this.opts = opts;
     this.server = http.createServer((req, res) => void this.handle(req, res));
@@ -44,15 +45,21 @@ export class ExecutionBroker {
   }
   revokeJobToken(token: string): boolean { return this.tokens.delete(token); }
   async listen(): Promise<{ port: number; host: string }> {
+    if (this.bound) return this.bound;
     await new Promise<void>((resolve, reject) => {
       this.server.once('error', reject);
       this.server.listen(this.opts.port ?? 0, '127.0.0.1', () => resolve());
     });
     const address = this.server.address();
     if (!address || typeof address === 'string') throw new Error('broker did not bind to a TCP port');
-    return { port: address.port, host: '127.0.0.1' };
+    this.bound = { port: address.port, host: '127.0.0.1' };
+    return this.bound;
   }
-  async close(): Promise<void> { await new Promise<void>((resolve, reject) => this.server.close((e) => e ? reject(e) : resolve())); }
+  async close(): Promise<void> {
+    this.bound = null;
+    if (!this.server.listening) return;
+    await new Promise<void>((resolve, reject) => this.server.close((e) => e ? reject(e) : resolve()));
+  }
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     if (!loopbackOrigin(req.headers.origin)) { json(res, 403, { error: 'invalid origin' }); return; }
     const auth = req.headers.authorization;

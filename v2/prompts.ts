@@ -1,10 +1,10 @@
 // Short prompt builders for all 8 v2 roles.
 // Four lines carry this app's facts as Phase 2 target-profile work (owner decision
-// 7 Dec, roadmap section 8): tracker ticket statuses (line 60 / buildStrategistPrompt);
-// first-party and third-party items (line 94 / buildAnalystPrompt); apiSignIn and
-// apiCall from e2e/web/support.ts (line 142 / buildAutomationPrompt);
+// 7 Dec, roadmap section 8): tracker ticket statuses (line 66 / buildStrategistPrompt);
+// first-party and third-party items (line 100 / buildAnalystPrompt); apiSignIn and
+// apiCall from e2e/web/support.ts (line 148 / buildAutomationPrompt);
 // withPaymentMode("none"), withShippingMode("none"), withSellersMode("none"), and
-// /admin/ routes (line 164 / buildAutomationPrompt). The prompt bodies remain unchanged.
+// /admin/ routes (line 170 / buildAutomationPrompt). Those four target-app lines remain unchanged.
 import { resolveRoleReads, type RoleSpec } from './roles.ts';
 import type { StrategyGroup, TestCase } from './schemas.ts';
 
@@ -24,7 +24,13 @@ function retryBlock(priorErrors: string[]): string {
 }
 
 function readLine(role: RoleSpec, ctx: { area?: string; date?: string; scope?: 'area' | 'triage' } = {}): string {
-  return resolveRoleReads(role, ctx).join(', ');
+  return resolveRoleReads(role, ctx)
+    .map((read) =>
+      read === 'e2e/web/<specs-from-area-mapping>' && role.id === 'auditor' && ctx.area && ctx.area !== 'triage'
+        ? `the specs named in work/mapping/${ctx.area}.md`
+        : read,
+    )
+    .join(', ');
 }
 
 export function buildWatcherPrompt(role: RoleSpec, date: string, outputPath: string, priorErrors: string[] = []): string {
@@ -159,7 +165,7 @@ export function buildAutomationPrompt(
     '- Independent expected values:',
     '  * Every expected value MUST come from the case, the cited source document, or an independent calculation.',
     '  * NEVER treat the tested system response or screen under test as its own ground truth, and NEVER read a value without asserting it.',
-    '- Run `node runner/src/cli.ts lint --surface web` and `node runner/src/cli.ts run --surface web --flow <case-id> --mode live`.',
+    '- Use the qa-bench MCP tools: spec_lint for generated files, spec_list to inspect the area, and spec_run for live verification; automation-web may also use aria_snapshot before writing a UI spec.',
     '- NEVER weaken a numeric limit, time threshold, or expectation stated in the case.',
     '- NEVER neutralize an active scenario mode with withPaymentMode("none") / withShippingMode("none") / withSellersMode("none") and never call /admin/ directly.',
     '- NEVER omit a case due to budget/time/length. Only mark "not-automated" when a concrete capability in inputs/env-capabilities.json is missing, and name that technical need in missing_need.',

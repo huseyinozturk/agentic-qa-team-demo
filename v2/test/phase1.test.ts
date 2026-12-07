@@ -87,7 +87,11 @@ console.log(JSON.stringify({ type: 'step_finish', part: { cost: 0.03, tokens: { 
     );
 
     const manifest = loadRolesManifest();
-    const adapter = new OpenCodeAdapter({ bin: mockBin, extraReadSubpaths: [tmp] });
+    const adapter = new OpenCodeAdapter({
+      bin: mockBin,
+      sourceOpenCodeDbPath: path.join(tmp, 'missing-host.db'),
+      extraReadSubpaths: [tmp],
+    });
     assert.equal(adapter.defaultTimeoutMs, 900_000);
 
     // Refuses placeholder model before spawning anything

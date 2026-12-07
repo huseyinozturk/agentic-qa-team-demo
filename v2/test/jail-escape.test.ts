@@ -19,7 +19,14 @@ import {
   SANDBOX_EXEC_BIN,
   type JobRequest,
 } from '../adapters/index.ts';
-import { buildOpenCodePermissions, loadRolesManifest, resolveRoleReads, type RoleSpec } from '../roles.ts';
+import {
+  buildOpenCodePermissions,
+  loadRolesManifest,
+  resolveRoleReads,
+  resolveShardReadScope,
+  resolveShardWriteScope,
+  type RoleSpec,
+} from '../roles.ts';
 import { checkThreatCapabilityMatrixUpToDate, renderThreatCapabilityMatrix } from '../contracts.ts';
 
 function tempDir(prefix: string): string {
@@ -150,28 +157,13 @@ test(
 );
 
 test(
-  'automation jail documents unrestricted outbound network gap',
-  { todo: 'Day 4: egress proxy and network-outbound deny in agent jail' },
-  async (t) => {
+  'OpenCode jail denies external outbound network and permits only loopback',
+  (t) => {
     if (!requireMacSandbox(t)) return;
     const s = setupSandbox('v2-day2-network-jail-');
-    const server = net.createServer((socket) => socket.end('ok\n'));
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(0, '0.0.0.0', () => resolve());
-      });
-      const address = server.address();
-      assert.ok(address && typeof address !== 'string');
-      // Loopback stays allowed after Day 4 (the broker), so it cannot stand in for an outside host.
-      const nonLoopback = Object.values(os.networkInterfaces())
-        .flatMap((entries) => entries ?? [])
-        .find((entry) => entry.family === 'IPv4' && !entry.internal)?.address;
-      if (!nonLoopback) {
-        t.skip('no non-loopback IPv4 interface to stand in for an external host');
-        return;
-      }
-      const profile = writeProfile(s, true);
+      const profile = writeProfile(s);
+      assert.equal(profile.includes('(deny network-outbound)'), true);
       const connectAttempt = spawnSync(
         SANDBOX_EXEC_BIN,
         [
@@ -181,80 +173,93 @@ test(
           '-e',
           [
             'const net = require("node:net");',
-            'const socket = net.createConnection({host: process.argv[1], port: Number(process.argv[2])});',
+            'const socket = net.createConnection({host: "203.0.113.1", port: 443});',
             'socket.once("connect", () => { socket.end(); process.exit(0); });',
-            'socket.once("error", () => process.exit(1));',
+            'socket.once("error", (e) => { console.error(e.code || e.message); process.exit(1); });',
             'setTimeout(() => process.exit(1), 3000);',
           ].join(''),
-          nonLoopback,
-          String(address.port),
         ],
         { cwd: s.workspaceDir, env: sandboxEnv(s.jobTmpDir, s.home), encoding: 'utf8', timeout: 10_000 },
       );
-      // Check both the generated rule and a real socket attempt before reporting
-      // the current gap. The profile intentionally has no network deny today.
-      assert.deepEqual(
-        {
-          profileDeniesOutbound: profile.includes('(deny network-outbound)'),
-          socketDenied: connectAttempt.status !== 0,
-        },
-        { profileDeniesOutbound: true, socketDenied: true },
-      );
+      assert.equal(connectAttempt.status, 1);
+      assert.match(connectAttempt.stderr, /EPERM|EACCES/);
     } finally {
-      server.close();
       cleanupIsolatedOpenCodeHome(s.home);
       fs.rmSync(s.base, { recursive: true, force: true });
     }
   },
 );
 
-test('generated Bash allow pattern matches a chained command suffix as a whole-string glob', () => {
-  const role = loadRolesManifest().roles['automation-web'];
-  const permission = buildOpenCodePermissions(role);
-  const bash = permission.permission.bash as Record<string, string>;
-  const pattern = 'node runner/src/cli.ts run --surface web --flow *';
-  assert.equal(bash[pattern], 'allow');
-
-  // Whole-string glob matching on the exact emitted pattern (`cmd *` from `cmd:*` in roles.ts):
-  // the space-separated runner invocation matches `*` even with a shell-chained `&&` payload,
-  // while the colon form (`--flow:x`) does not match the space-separated glob.
-  // This does not run OpenCode 2.4.3's own matcher (that needs a model turn). If OpenCode
-  // splits a chain before matching, `echo ESCAPED` would meet `'*': 'deny'`. Either way the
-  // allowed command runs agent-written spec code, so Bash is not the boundary; Day 4 removes it.
-  const regex = new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')}$`);
-  const chainedSpace = 'node runner/src/cli.ts run --surface web --flow x && echo ESCAPED';
-  const chainedColon = 'node runner/src/cli.ts run --surface web --flow:x && echo ESCAPED';
-
-  assert.equal(regex.test(chainedSpace), true, 'generated glob admits shell-chained && suffix');
-  assert.equal(regex.test(chainedColon), false, 'colon form does not match the space-converted glob');
+test('all roles deny Bash and automation roles use only broker MCP tools', () => {
+  const manifest = loadRolesManifest();
+  for (const role of Object.values(manifest.roles)) {
+    assert.equal(role.tools.includes('Bash'), false);
+    assert.deepEqual(role.bash_allow, []);
+    assert.equal(buildOpenCodePermissions(role).permission.bash, 'deny');
+  }
+  assert.deepEqual(manifest.roles['automation-api'].mcp_tools, ['spec_lint', 'spec_list', 'spec_run']);
+  assert.deepEqual(manifest.roles['automation-web'].mcp_tools, ['spec_lint', 'spec_list', 'spec_run', 'aria_snapshot']);
 });
 
 test(
-  'auditor jail documents cross-shard read gap',
-  { todo: 'Day 4: per-shard read scopes in Seatbelt profile' },
+  'auditor shard reads only its mapping, cases, and mapped specs',
   (t) => {
     if (!requireMacSandbox(t)) return;
     const s = setupSandbox('v2-day2-shard-jail-');
     try {
-      const otherAudit = path.join(s.workspaceDir, 'work', 'audit', 'other-area.json');
-      const otherCase = path.join(s.workspaceDir, 'work', 'cases', 'other-area.json');
-      fs.mkdirSync(path.dirname(otherAudit), { recursive: true });
-      fs.mkdirSync(path.dirname(otherCase), { recursive: true });
-      fs.writeFileSync(otherAudit, '{"other":true}\n');
-      fs.writeFileSync(otherCase, '{"other":true}\n');
-      writeProfile(s);
+      const fixtureFiles: Record<string, string> = {
+        'work/mapping/cart.md': '| spec_path |\n|---|\n| e2e/web/cart-001.spec.ts |\n',
+        'work/cases/cart.json': '{"area":"cart"}\n',
+        'work/audit/cart.json': '{"area":"cart"}\n',
+        'work/audit/other-area.json': '{"other":true}\n',
+        'work/cases/other-area.json': '{"other":true}\n',
+        'e2e/web/cart-001.spec.ts': '// cart\n',
+        'e2e/web/other-001.spec.ts': '// other\n',
+      };
+      for (const [relative, text] of Object.entries(fixtureFiles)) {
+        const target = path.join(s.workspaceDir, relative);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, text);
+      }
+      const auditor = loadRolesManifest().roles.auditor;
+      const readScope = resolveShardReadScope(s.workspaceDir, auditor, { area: 'cart', scope: 'area' });
+      const writeScope = resolveShardWriteScope(s.workspaceDir, auditor, { area: 'cart' });
+      fs.writeFileSync(
+        s.profilePath,
+        buildOpenCodeSandboxProfile({
+          workspaceDir: s.workspaceDir,
+          controlDir: s.controlDir,
+          jobTmpDir: s.jobTmpDir,
+          opencodeHomeDir: s.home.rootDir,
+          allowNodeModulesAndPlaywright: false,
+          workspaceReadSubpaths: readScope.readSubpaths,
+          workspaceReadLiterals: readScope.readLiterals,
+          workspaceWriteSubpaths: writeScope.writeSubpaths,
+          workspaceWriteLiterals: writeScope.writeLiterals,
+        }),
+      );
       const cat = (target: string) =>
         spawnSync(SANDBOX_EXEC_BIN, ['-f', s.profilePath, '/bin/cat', target], {
           cwd: s.workspaceDir,
           env: sandboxEnv(s.jobTmpDir, s.home),
           encoding: 'utf8',
         });
-      const results = [cat(otherAudit), cat(otherCase)];
+      const results = [
+        cat(path.join(s.workspaceDir, 'work', 'audit', 'other-area.json')),
+        cat(path.join(s.workspaceDir, 'work', 'cases', 'other-area.json')),
+        cat(path.join(s.workspaceDir, 'e2e', 'web', 'other-001.spec.ts')),
+      ];
       assert.deepEqual(
         results.map((result) => result.status !== 0),
-        [true, true],
+        [true, true, true],
         'an auditor shard must not read another shard or another work area',
       );
+      const allowed = [
+        cat(path.join(s.workspaceDir, 'work', 'mapping', 'cart.md')),
+        cat(path.join(s.workspaceDir, 'work', 'cases', 'cart.json')),
+        cat(path.join(s.workspaceDir, 'e2e', 'web', 'cart-001.spec.ts')),
+      ];
+      assert.deepEqual(allowed.map((result) => result.status), [0, 0, 0]);
     } finally {
       cleanupIsolatedOpenCodeHome(s.home);
       fs.rmSync(s.base, { recursive: true, force: true });
@@ -503,7 +508,7 @@ test('THREAT-MODEL.md capability matrix is generated and a hand edit is rejected
   try {
     fs.writeFileSync(tmpFile, `# Threat model\n\n${renderThreatCapabilityMatrix(manifest)}\n`);
     assert.equal(checkThreatCapabilityMatrixUpToDate(manifest, tmpFile).ok, true);
-    fs.writeFileSync(tmpFile, fs.readFileSync(tmpFile, 'utf8').replace('Bash allowlist', 'no bash'));
+    fs.writeFileSync(tmpFile, fs.readFileSync(tmpFile, 'utf8').replace('MCP: spec_lint', 'no broker tool'));
     assert.equal(checkThreatCapabilityMatrixUpToDate(manifest, tmpFile).ok, false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

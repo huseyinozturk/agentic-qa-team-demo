@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadRolesManifest, type RoleReads, type RoleSpec, type RolesManifest } from './roles.ts';
+import { defaultAllowedHostsForModel } from './broker/egress-proxy.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CONTRACTS_FILE = path.join(HERE, 'CONTRACTS.md');
@@ -17,8 +18,10 @@ function billing(role: RoleSpec): string {
 }
 
 function channel(role: RoleSpec): string {
-  const tools = role.tools.map((tool) => (tool === 'Bash' ? 'Bash allowlist' : tool));
-  return `orchestrator files (${tools.join(', ')})`;
+  const files = role.tools.join(', ');
+  return role.mcp_tools.length
+    ? `orchestrator files (${files}) + MCP (qa-bench: ${role.mcp_tools.join(', ')})`
+    : `orchestrator files (${files})`;
 }
 
 function deliveryEvidence(role: RoleSpec): string {
@@ -82,7 +85,7 @@ function capabilityWrites(role: RoleSpec): string {
 }
 
 function capabilityExecution(role: RoleSpec): string {
-  return role.tools.includes('Bash') ? 'Bash allowlist' : 'none';
+  return role.mcp_tools.length ? `MCP: ${role.mcp_tools.join(', ')}` : 'none';
 }
 
 // True when a role's write pattern can produce a file that another role reads.
@@ -113,14 +116,15 @@ function capabilityUntrustedInput(role: RoleSpec, manifest: RolesManifest): stri
       }
     }
   }
-  // Spec runs return app pages and API responses to the agent through Bash output.
-  if (role.tools.includes('Bash')) labels.add('app responses via spec runs');
+  if (role.mcp_tools.includes('spec_run') || role.mcp_tools.includes('aria_snapshot')) {
+    labels.add('app responses via broker');
+  }
   return labels.size ? [...labels].sort().join(', ') : 'none';
 }
 
 function capabilityCredential(role: RoleSpec): string {
-  const billingMode = role.billing === 'api-capped' ? `api-capped (USD ${role.usd_cap})` : 'subscription';
-  return `copied opencode.db (all rows; gap: Day 4 filter) + ${billingMode}`;
+  const provider = role.model.trim().split('/')[0] || 'unknown';
+  return `filtered opencode.db (${role.billing}/${provider})`;
 }
 
 export function renderThreatCapabilityMatrix(manifest: RolesManifest): string {
@@ -128,7 +132,9 @@ export function renderThreatCapabilityMatrix(manifest: RolesManifest): string {
     (role) =>
       `| \`${cell(role.id)}\` | ${cell(capabilityReads(role))} | ${cell(capabilityWrites(role))} | ${cell(
         capabilityExecution(role),
-      )} | open (gap: Day 4 egress proxy) | ${cell(capabilityCredential(role))} | ${cell(
+      )} | ${cell(`loopback + egress proxy (${defaultAllowedHostsForModel(role.model).join(', ')})`)} | ${cell(
+        capabilityCredential(role),
+      )} | ${cell(
         capabilityUntrustedInput(role, manifest),
       )} |`,
   );

@@ -7,6 +7,7 @@ export type JobRequest = {
   jobId: string;
   role: RoleSpec;
   area?: string;
+  date?: string;
   attempt: number;
   workspaceDir: string;
   controlDir: string;

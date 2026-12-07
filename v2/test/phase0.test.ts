@@ -40,19 +40,13 @@ test('roles.yaml loads cleanly and satisfies all security & cross-model invarian
     ['analyst', 'auditor', 'automation-api', 'automation-web', 'strategist', 'testability-judge', 'triage-drafter', 'watcher'],
   );
 
-  // Every role runs through OpenCode; only automation roles may hold Bash
+  // Every role runs through OpenCode without shell execution.
   for (const role of Object.values(m.roles)) {
     assert.equal(role.provider, 'opencode', `${role.id} must use opencode provider`);
     assert.ok(resolveRoleReads(role).length > 0, `${role.id} must declare reads`);
     assert.ok(role.gate.trim(), `${role.id} must declare a deterministic gate`);
-    const hasBash = role.tools.includes('Bash');
-    if (role.id === 'automation-api' || role.id === 'automation-web') {
-      assert.equal(hasBash, true, `${role.id} should have Bash`);
-      assert.ok(role.bash_allow.length > 0);
-    } else {
-      assert.equal(hasBash, false, `${role.id} must NOT have Bash`);
-      assert.equal(role.bash_allow.length, 0);
-    }
+    assert.equal(role.tools.includes('Bash'), false, `${role.id} must not have Bash`);
+    assert.deepEqual(role.bash_allow, []);
   }
 
   // Auditor uses a different model from spec writers and upstream producers
@@ -85,7 +79,7 @@ test('validateRolesManifest rejects invalid billing, defect catalog visibility, 
   assert.equal(res.ok, false);
   assert.ok(res.errors.some((e) => e.includes('invalid billing')));
   assert.ok(res.errors.some((e) => e.includes('defect_catalog_visible')));
-  assert.ok(res.errors.some((e) => e.includes('Bash tool is forbidden')));
+  assert.ok(res.errors.some((e) => e.includes('Bash is forbidden for all roles')));
   assert.ok(res.errors.some((e) => e.includes('invalid provider claude')));
   assert.ok(res.errors.some((e) => e.includes('cross-model invariant')));
 });
@@ -104,16 +98,18 @@ test('buildOpenCodePermissions generates area-scoped permissions with Bash denie
     'e2e/web/**': 'allow',
     'work/automation/web-cart.json': 'allow',
   });
-  const bash = webPerm.permission.bash as Record<string, string>;
-  assert.equal(bash['*'], 'deny');
-  assert.equal(bash['node runner/src/cli.ts lint --surface web'], 'allow');
+  assert.equal(webPerm.permission.bash, 'deny');
+  assert.equal(webPerm.permission['qa-bench_spec_lint'], 'allow');
 
-  const auditorPerm = buildOpenCodePermissions(m.roles['auditor'], 'cart');
+  const auditorPerm = buildOpenCodePermissions(m.roles['auditor'], 'cart', undefined, {
+    mappedSpecs: ['e2e/web/cart-001.spec.ts'],
+  });
   assert.equal(auditorPerm.permission.bash, 'deny');
   assert.deepEqual(auditorPerm.permission.write, { '*': 'deny', 'work/audit/cart.json': 'allow' });
   const auditorRead = auditorPerm.permission.read as Record<string, string>;
-  assert.equal(auditorRead['*'], 'allow');
-  assert.equal(auditorRead['e2e/web/**'], undefined, 'auditor may read e2e/web specs and helpers when checking expected values/setup');
+  assert.equal(auditorRead['*'], 'deny');
+  assert.equal(auditorRead['e2e/web/*.spec.ts'], undefined);
+  assert.equal(auditorRead['e2e/web/cart-001.spec.ts'], 'allow');
 });
 
 test('buildAuditorPrompt explicitly specifies per-area mapping-table review, triage scope, and all required disagreement fields and allowed enum values', () => {
@@ -180,9 +176,11 @@ test('prompt Read lines are generated from each role reads declaration', () => {
   for (let i = 0; i < prompts.length; i += 1) {
     const expected = resolveRoleReads(roles[i], contexts[i])
       .map((read) =>
-        read
-          .replace('work/mapping/<area>.md', 'work/mapping/spec-mapping.md')
-          .replace('work/cases/<area>.json', 'work/cases/'),
+        read === 'e2e/web/<specs-from-area-mapping>' && contexts[i].area === 'cart'
+          ? 'the specs named in work/mapping/cart.md'
+          : read
+            .replace('work/mapping/<area>.md', 'work/mapping/spec-mapping.md')
+            .replace('work/cases/<area>.json', 'work/cases/'),
       );
     for (const read of expected) assert.ok(prompts[i].includes(read), `${roles[i].id} prompt is missing ${read}`);
   }

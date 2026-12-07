@@ -1,7 +1,7 @@
-// Subscription-only OpenCode CLI adapter (`opencode --standalone run --format json`).
+// OpenCode CLI adapter (`opencode --standalone run --format json`).
 // Defense-in-depth workspace isolation:
 // 1. Native OpenCode permissions (`OPENCODE_CONFIG_CONTENT`) generated directly
-//    from v2/roles.yaml (`tools`, `bash_allow`, `writes`, `external_directory: deny`).
+//    from v2/roles.yaml (`tools`, `mcp_tools`, `writes`, `external_directory: deny`).
 // 2. Per-job isolated OpenCode XDG directories (`XDG_DATA_HOME`, `XDG_STATE_HOME`,
 //    `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`) under `<controlDir>/opencode-runtime/`
 //    seeded with ONLY auth tables (ZERO prior sessions/messages/projects) and
@@ -9,13 +9,19 @@
 // 3. macOS kernel-level Seatbelt sandbox (`sandbox-exec`) denying all of $HOME
 //    (including ~/.local/share/opencode and all home OpenCode dirs), repo,
 //    controlDir, /private/tmp, /private/var/tmp, /private/var/folders, and host TMPDIR.
-// 4. Per-attempt private TMPDIR/TEMP/TMP and subscription-only env with all
+// 4. Per-attempt private TMPDIR/TEMP/TMP and an environment with all
 //    `*_API_KEY` variables stripped unconditionally.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { buildOpenCodePermissions, DEFAULT_OPENCODE_TIMEOUT_SECONDS, isPlaceholderModel } from '../roles.ts';
+import {
+  buildOpenCodePermissions,
+  DEFAULT_OPENCODE_TIMEOUT_SECONDS,
+  isPlaceholderModel,
+  resolveShardReadScope,
+  resolveShardWriteScope,
+} from '../roles.ts';
 import { redact } from '../../scripts/redact.ts';
 import { buildOpenCodeSandboxProfile, isSandboxExecAvailable, SANDBOX_EXEC_BIN } from './sandbox.ts';
 import {
@@ -33,6 +39,8 @@ import {
   type JobRequest,
   type ModelAdapter,
 } from './types.ts';
+import { createEgressProxy, defaultAllowedHostsForModel, type EgressProxy } from '../broker/egress-proxy.ts';
+import { ExecutionBroker } from '../broker/server.ts';
 
 export const DEFAULT_OPENCODE_TIMEOUT_MS = DEFAULT_OPENCODE_TIMEOUT_SECONDS * 1000;
 
@@ -41,6 +49,7 @@ export type OpenCodeAdapterOptions = {
   timeoutMs?: number;
   sourceOpenCodeDbPath?: string;
   extraReadSubpaths?: string[];
+  broker?: ExecutionBroker;
 };
 
 function spawnCollect(
@@ -72,18 +81,32 @@ function spawnCollect(
   });
 }
 
+// Creates a declared write folder on the host, only when its nearest existing
+// ancestor resolves inside the workspace.
+function ensureWorkspaceDir(workspaceDir: string, dir: string): void {
+  if (fs.existsSync(dir)) return;
+  const root = fs.realpathSync(workspaceDir);
+  let existing = path.dirname(dir);
+  while (!fs.existsSync(existing) && path.dirname(existing) !== existing) existing = path.dirname(existing);
+  const real = fs.realpathSync(existing);
+  if (real !== root && !real.startsWith(`${root}${path.sep}`)) return;
+  fs.mkdirSync(dir, { recursive: true });
+}
+
 export class OpenCodeAdapter implements ModelAdapter {
   readonly id = 'opencode' as const;
   private readonly bin: string;
   readonly defaultTimeoutMs: number;
   private readonly sourceOpenCodeDbPath?: string;
   private readonly extraReadSubpaths: string[];
+  private readonly broker?: ExecutionBroker;
 
   constructor(opts: OpenCodeAdapterOptions = {}) {
     this.bin = opts.bin ?? process.env.V2_OPENCODE_BIN ?? 'opencode';
     this.defaultTimeoutMs = opts.timeoutMs ?? DEFAULT_OPENCODE_TIMEOUT_MS;
     this.sourceOpenCodeDbPath = opts.sourceOpenCodeDbPath;
     this.extraReadSubpaths = opts.extraReadSubpaths ?? [];
+    this.broker = opts.broker;
   }
 
   async run(req: JobRequest): Promise<AdapterResult> {
@@ -115,38 +138,92 @@ export class OpenCodeAdapter implements ModelAdapter {
     const jobTmpDir = fs.realpathSync(fs.mkdtempSync(path.join(hostTmp, 'v2-oc-tmp-')));
     const sbDir = fs.mkdtempSync(path.join(hostTmp, 'v2-oc-sb-'));
     const sbFile = path.join(sbDir, `${req.role.id}.sb`);
-    const isolatedHome = prepareIsolatedOpenCodeHome({
-      controlDir: req.controlDir,
-      jobId: req.jobId,
-      attempt: req.attempt,
-      sourceDbPath: this.sourceOpenCodeDbPath,
+    const egress = createEgressProxy({
+      job: req.jobId,
+      allowedHosts: defaultAllowedHostsForModel(req.model),
+      auditLog: path.join(req.controlDir, 'egress.jsonl'),
     });
-
-    const perms = buildOpenCodePermissions(req.role, req.area);
-    const env = cleanSubscriptionEnv(process.env, {
-      QA_ROLE: req.role.id,
-      QA_V2_JOB: req.jobId,
-      TMPDIR: jobTmpDir,
-      TEMP: jobTmpDir,
-      TMP: jobTmpDir,
-      XDG_DATA_HOME: isolatedHome.dataHome,
-      XDG_STATE_HOME: isolatedHome.stateHome,
-      XDG_CACHE_HOME: isolatedHome.cacheHome,
-      XDG_CONFIG_HOME: isolatedHome.configHome,
-      OPENCODE_CONFIG_CONTENT: JSON.stringify(perms),
-    });
-
-    const allowAutomationDeps = req.role.id === 'automation-api' || req.role.id === 'automation-web';
-    const profileText = buildOpenCodeSandboxProfile({
-      workspaceDir: req.workspaceDir,
-      controlDir: req.controlDir,
-      jobTmpDir,
-      opencodeHomeDir: isolatedHome.rootDir,
-      allowNodeModulesAndPlaywright: allowAutomationDeps,
-      extraReadSubpaths: this.extraReadSubpaths,
-    });
+    const ownBroker = req.role.mcp_tools.length > 0 && !this.broker;
+    const broker = req.role.mcp_tools.length > 0 ? this.broker ?? new ExecutionBroker({
+      auditLog: path.join(req.controlDir, 'broker-audit.jsonl'),
+    }) : null;
+    let brokerToken: string | undefined;
+    let isolatedHome: ReturnType<typeof prepareIsolatedOpenCodeHome> | undefined;
 
     try {
+      const proxyAddress = await egress.listen();
+      let brokerAddress: { port: number; host: string } | undefined;
+      if (broker) {
+        brokerAddress = await broker.listen();
+        brokerToken = broker.registerJobToken({
+          jobId: req.jobId,
+          role: req.role.id,
+          area: req.area,
+          allowedTools: req.role.mcp_tools,
+          workspaceDir: req.workspaceDir,
+          controlDir: req.controlDir,
+        });
+      }
+
+      isolatedHome = prepareIsolatedOpenCodeHome({
+        controlDir: req.controlDir,
+        jobId: req.jobId,
+        attempt: req.attempt,
+        sourceDbPath: this.sourceOpenCodeDbPath,
+        role: { model: req.model, billing: req.role.billing },
+      });
+
+      const readScope = resolveShardReadScope(req.workspaceDir, req.role, {
+        area: req.area,
+        scope: req.area === 'triage' ? 'triage' : 'area',
+        date: req.date,
+      });
+      const writeScope = resolveShardWriteScope(req.workspaceDir, req.role, { area: req.area, date: req.date });
+      // A single-file write target is granted on the file only, so the jailed role
+      // cannot create a missing parent folder (nothing else creates work/audit/).
+      for (const dir of [...writeScope.writeSubpaths, ...writeScope.writeLiterals.map((file) => path.dirname(file))]) {
+        ensureWorkspaceDir(req.workspaceDir, dir);
+      }
+      const perms = buildOpenCodePermissions(
+        req.role,
+        req.area,
+        brokerAddress && brokerToken
+          ? { url: ['http:', '', `${brokerAddress.host}:${brokerAddress.port}`].join('/'), token: brokerToken }
+          : undefined,
+        { mappedSpecs: readScope.mappedSpecs },
+      );
+      const env = cleanSubscriptionEnv(process.env, {
+        QA_ROLE: req.role.id,
+        QA_V2_JOB: req.jobId,
+        TMPDIR: jobTmpDir,
+        TEMP: jobTmpDir,
+        TMP: jobTmpDir,
+        XDG_DATA_HOME: isolatedHome.dataHome,
+        XDG_STATE_HOME: isolatedHome.stateHome,
+        XDG_CACHE_HOME: isolatedHome.cacheHome,
+        XDG_CONFIG_HOME: isolatedHome.configHome,
+        OPENCODE_CONFIG_CONTENT: JSON.stringify(perms),
+        HTTPS_PROXY: `http://127.0.0.1:${proxyAddress.port}`,
+        https_proxy: `http://127.0.0.1:${proxyAddress.port}`,
+        HTTP_PROXY: `http://127.0.0.1:${proxyAddress.port}`,
+        http_proxy: `http://127.0.0.1:${proxyAddress.port}`,
+        NO_PROXY: '127.0.0.1,localhost',
+        no_proxy: '127.0.0.1,localhost',
+      });
+
+      const profileText = buildOpenCodeSandboxProfile({
+        workspaceDir: req.workspaceDir,
+        controlDir: req.controlDir,
+        jobTmpDir,
+        opencodeHomeDir: isolatedHome.rootDir,
+        allowNodeModulesAndPlaywright: false,
+        extraReadSubpaths: this.extraReadSubpaths,
+        workspaceReadSubpaths: readScope.readSubpaths,
+        workspaceReadLiterals: readScope.readLiterals,
+        workspaceWriteSubpaths: writeScope.writeSubpaths,
+        workspaceWriteLiterals: writeScope.writeLiterals,
+      });
+
       fs.writeFileSync(sbFile, profileText);
 
       const resolvedBin = resolveCanonicalBin(this.bin);
@@ -275,9 +352,12 @@ export class OpenCodeAdapter implements ModelAdapter {
         model: req.model,
       };
     } finally {
+      if (broker && brokerToken) broker.revokeJobToken(brokerToken);
+      if (ownBroker && broker) await broker.close();
+      await egress.close();
       fs.rmSync(sbDir, { recursive: true, force: true });
       fs.rmSync(jobTmpDir, { recursive: true, force: true });
-      cleanupIsolatedOpenCodeHome(isolatedHome);
+      if (isolatedHome) cleanupIsolatedOpenCodeHome(isolatedHome);
     }
   }
 }

@@ -15,6 +15,8 @@ import {
   type ProviderId,
   type RoleSpec,
   type RolesManifest,
+  resolveRoleReads,
+  resolveShardReadScope,
 } from '../roles.ts';
 import { EMPTY_USAGE, type AdapterRegistry, type AdapterResult, type JobRequest } from '../adapters/index.ts';
 import {
@@ -119,6 +121,17 @@ function readJson<T>(absPath: string): T {
 function readJsonOpt<T>(absPath: string): T | null {
   if (!fs.existsSync(absPath)) return null;
   return JSON.parse(fs.readFileSync(absPath, 'utf8')) as T;
+}
+
+function declaredContextFiles(
+  workspaceDir: string,
+  role: RoleSpec,
+  ctx: { area?: string; date?: string; scope?: 'area' | 'triage' } = {},
+): string[] {
+  const reads = resolveRoleReads(role, ctx);
+  if (role.id !== 'auditor' || !ctx.area || ctx.area === 'triage') return reads;
+  const mapped = resolveShardReadScope(workspaceDir, role, ctx).mappedSpecs;
+  return reads.flatMap((read) => (read === 'e2e/web/<specs-from-area-mapping>' ? mapped : [read]));
 }
 
 const routeMode = (route: string): '--signed-in' | '--order' | null =>
@@ -435,6 +448,7 @@ async function runJobWithGate(params: {
         jobId,
         role,
         area,
+        date: meta.date,
         attempt: rec.attempts,
         workspaceDir: meta.workspaceDir,
         controlDir: meta.controlDir,
@@ -675,7 +689,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       jobId: 'watcher',
       role: manifest.roles['watcher'],
       outputPath: 'work/watch.json',
-      contextFiles: [`inputs/watch/${meta.date}-data.json`],
+      contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['watcher'], { date: meta.date }),
       buildPrompt: (errs) => buildWatcherPrompt(manifest.roles['watcher'], meta.date, 'work/watch.json', errs),
       gate: (v) => checkWatchGate(v, watchData),
       meta,
@@ -703,7 +717,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     jobId: 'strategist',
     role: manifest.roles['strategist'],
     outputPath: 'work/strategy.json',
-    contextFiles: ['inputs/statement-inventory.json', 'inputs/tracker/all-tickets.json', 'inputs/source-hierarchy.md'],
+    contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['strategist']),
     buildPrompt: (errs) => buildStrategistPrompt(manifest.roles['strategist'], 'work/strategy.json', errs),
     gate: (v) => checkStrategyGate(v, inventory, trackerDoc.tickets, trackerDoc.active_sprints ?? []),
     meta,
@@ -775,7 +789,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       role: manifest.roles['analyst'],
       area,
       outputPath,
-      contextFiles: ['inputs/docs/', 'inputs/designs/', 'inputs/tracker/all-tickets.json', 'inputs/env-capabilities.json'],
+      contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['analyst'], { area }),
       buildPrompt: (errs) => buildAnalystPrompt(manifest.roles['analyst'], area, areaGroups, outputPath, errs),
       gate: (v) => checkAreaCasesGate(v, areaGroups, inventory, allTicketKeys),
       meta,
@@ -861,7 +875,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       jobId: 'testability-judge',
       role: manifest.roles['testability-judge'],
       outputPath: 'work/testability.json',
-      contextFiles: [evRel, 'inputs/designs/', 'inputs/tracker/all-tickets.json'],
+      contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['testability-judge']),
       buildPrompt: (errs) => buildTestabilityPrompt(manifest.roles['testability-judge'], evRel, 'work/testability.json', errs),
       gate: (v) => checkTestabilityGate(v, missingIds),
       meta,
@@ -909,7 +923,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       role,
       area: shard.area,
       outputPath,
-      contextFiles: ['inputs/env-capabilities.json', 'app-facts/testids.json', 'e2e/web/README.md', 'e2e/web/support.ts'],
+      contextFiles: declaredContextFiles(meta.workspaceDir, role, { area: shard.area }),
       buildPrompt: (errs) => buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, outputPath, errs),
       gate: (v) => checkAutomationAreaGate(v, shard.cases, meta.workspaceDir, shard.allAreaCases),
       meta,
@@ -1001,7 +1015,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       jobId: 'triage-drafter',
       role: manifest.roles['triage-drafter'],
       outputPath: 'work/triage.json',
-      contextFiles: ['inputs/environment.json', 'inputs/env-capabilities.json', ...evidencePaths],
+      contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['triage-drafter']),
       buildPrompt: (errs) => buildTriagePrompt(manifest.roles['triage-drafter'], evidencePaths, 'work/triage.json', errs),
       gate: (v) => checkTriageGate(v, execRes.failingCases, meta.workspaceDir),
       meta,
@@ -1044,9 +1058,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       const isTriage = shard === 'triage';
       const jobId = `auditor:${shard}`;
       const outputPath = `work/audit/${shard}.json`;
-      const contextFiles = isTriage
-        ? ['work/triage.json', 'inputs/environment.json', 'inputs/env-capabilities.json', 'work/evidence/']
-        : [`work/mapping/${shard}.md`, `work/cases/${shard}.json`, 'inputs/docs/', 'inputs/designs/'];
+      const contextFiles = declaredContextFiles(meta.workspaceDir, auditorRole, {
+        area: shard,
+        scope: isTriage ? 'triage' : 'area',
+      });
       const r = await runJobWithGate({
         jobId,
         role: auditorRole,
@@ -1148,7 +1163,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       jobId: 'auditor',
       role: auditorRole,
       outputPath: 'work/audit.json',
-      contextFiles: ['work/cases/', 'work/mapping/spec-mapping.md', 'work/triage.json'],
+      contextFiles: declaredContextFiles(meta.workspaceDir, auditorRole),
       buildPrompt: (errs) => buildAuditorPrompt(auditorRole, 'work/audit.json', errs),
       gate: (v) => checkAuditGate(v),
       meta,
