@@ -204,7 +204,48 @@ export function checkAreaCasesGate(
 export type MissingTestIdRef = {
   test_id: string;
   cases: string[];
+  routes?: string[];
 };
+
+const KNOWN_BARE_APP_ROUTE_RE =
+  /^\/(?:signin|cart|checkout|product\/[A-Za-z0-9_-]+|order\/[A-Za-z0-9_-]+)(?:\?[A-Za-z0-9_=&.-]+)?$/;
+const VALID_APP_ROUTE_RE = /^\/([A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*)?$/;
+
+export function extractAppRoutes(value: string): string[] {
+  const routes = new Set<string>();
+  const re = /(?:^|[\s("'`])(#?\/[A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*|#\/)/g;
+  for (const match of value.matchAll(re)) {
+    const raw = match[1].replace(/[.,;:!?]+$/, '');
+    if (raw.startsWith('//') || /^(?:https?:)?\/\//i.test(raw)) continue;
+    const isHash = raw.startsWith('#');
+    const route = isHash ? raw.slice(1) : raw;
+    if (!VALID_APP_ROUTE_RE.test(route) || /^\/(?:otp|admin|api|orders)(?:\/|$)/.test(route)) continue;
+    if (!isHash) {
+      if (!KNOWN_BARE_APP_ROUTE_RE.test(route)) continue;
+      // Ignore HTTP verb + API path references such as "POST /checkout" or "GET /cart".
+      const prefix = value.slice(Math.max(0, (match.index ?? 0) - 12), (match.index ?? 0) + 1);
+      if (/\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s*$/i.test(prefix)) continue;
+    }
+    routes.add(route === '' ? '/' : route);
+  }
+  return [...routes].sort();
+}
+
+export function extractCaseAppRoutes(c: TestCase): string[] {
+  const routes = new Set<string>();
+  const values = [c.title];
+  for (const s of c.steps) {
+    values.push(s.action, s.expected ?? '');
+    if (s.route) {
+      const cleaned = s.route.trim().replace(/^#/, '');
+      if (VALID_APP_ROUTE_RE.test(cleaned) && !/^\/(?:otp|admin|api|orders)(?:\/|$)/.test(cleaned)) {
+        routes.add(cleaned === '' ? '/' : cleaned);
+      }
+    }
+  }
+  for (const r of extractAppRoutes(values.join('\n'))) routes.add(r);
+  return [...routes].sort();
+}
 
 export function collectMissingTestIds(
   allCases: TestCase[],
@@ -222,15 +263,16 @@ export function collectMissingTestIds(
     return false;
   };
 
-  const missingMap = new Map<string, Set<string>>();
+  const missingMap = new Map<string, { cases: Set<string>; routes: Set<string> }>();
   for (const c of allCases) {
     if (c.status !== 'ready' || c.type === 'api') continue;
     for (const s of c.steps) {
       for (const tid of s.ui_testids ?? []) {
         if (!isPresent(tid)) {
-          const set = missingMap.get(tid) ?? new Set<string>();
-          set.add(c.id);
-          missingMap.set(tid, set);
+          const entry = missingMap.get(tid) ?? { cases: new Set<string>(), routes: new Set<string>() };
+          entry.cases.add(c.id);
+          for (const route of extractCaseAppRoutes(c)) entry.routes.add(route);
+          missingMap.set(tid, entry);
         }
       }
     }
@@ -238,7 +280,11 @@ export function collectMissingTestIds(
 
   return [...missingMap.entries()]
     .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([test_id, cases]) => ({ test_id, cases: [...cases].sort() }));
+    .map(([test_id, entry]) => ({
+      test_id,
+      cases: [...entry.cases].sort(),
+      ...(entry.routes.size ? { routes: [...entry.routes].sort() } : {}),
+    }));
 }
 
 export function checkTestabilityGate(raw: unknown, missingIds: MissingTestIdRef[]): GateResult {

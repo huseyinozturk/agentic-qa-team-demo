@@ -57,6 +57,11 @@ import { buildEvidencePackets, executeLiveWebSuite, type SuiteExecutor } from '.
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
 import { writeConsolidatedMapping } from './mapping.ts';
 
+export type PageTextRouteFetcher = (
+  workspaceDir: string,
+  route: string,
+  mode: '--signed-in' | '--order' | null,
+) => Promise<string>;
 export type PageTextCollector = (workspaceDir: string, missing: MissingTestIdRef[]) => Promise<Record<string, string>>;
 
 export type EngineOptions = {
@@ -116,23 +121,43 @@ function readJsonOpt<T>(absPath: string): T | null {
   return JSON.parse(fs.readFileSync(absPath, 'utf8')) as T;
 }
 
-// Default deterministic page-text collector for missing testIDs (runs once per route)
-async function defaultPageTextCollector(workspaceDir: string, missing: MissingTestIdRef[]): Promise<Record<string, string>> {
+const routeMode = (route: string): '--signed-in' | '--order' | null =>
+  /^\/(?:cart|checkout)(?:\/|$)/.test(route) ? '--signed-in' : /^\/order(?:\/|$)/.test(route) ? '--order' : null;
+
+const defaultRouteFetcher: PageTextRouteFetcher = async (dir, route, mode) => {
+  const args = ['runner/src/cli.ts', 'page-text'];
+  if (mode === '--order') args.push('--order');
+  else {
+    args.push(route);
+    if (mode === '--signed-in') args.push('--signed-in');
+  }
+  const r = spawnSync('node', args, { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+  return r.status === 0 ? r.stdout.trim() : `page-text unavailable: ${(r.stderr || r.stdout).trim().slice(0, 200)}`;
+};
+
+export async function defaultPageTextCollector(
+  workspaceDir: string,
+  missing: MissingTestIdRef[],
+  fetchRoute: PageTextRouteFetcher = defaultRouteFetcher,
+): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
+  const uniqueRoutes = [...new Set(missing.flatMap((m) => m.routes ?? []))].sort();
   const nmLink = path.join(workspaceDir, 'node_modules');
-  const createdLink = !fs.existsSync(nmLink);
-  if (createdLink) fs.symlinkSync(path.join(ROOT, 'node_modules'), nmLink);
+  const needsLink = fetchRoute === defaultRouteFetcher && uniqueRoutes.length > 0 && !fs.existsSync(nmLink);
+  if (needsLink) fs.symlinkSync(path.join(ROOT, 'node_modules'), nmLink);
   try {
+    const routeText = new Map<string, string>();
+    for (const route of uniqueRoutes) {
+      routeText.set(route, await fetchRoute(workspaceDir, route, routeMode(route)));
+    }
     for (const m of missing) {
-      const r = spawnSync('node', ['runner/src/cli.ts', 'page-text', '/product/p-1003'], {
-        cwd: workspaceDir,
-        encoding: 'utf8',
-        timeout: 60_000,
-      });
-      out[m.test_id] = r.status === 0 ? r.stdout.trim() : `page-text unavailable: ${(r.stderr || r.stdout).trim().slice(0, 200)}`;
+      const routes = [...new Set(m.routes ?? [])];
+      out[m.test_id] = routes.length
+        ? routes.map((route) => `== route ${route}\n${routeText.get(route) ?? ''}`).join('\n\n')
+        : 'no route known';
     }
   } finally {
-    if (createdLink && fs.existsSync(nmLink) && fs.lstatSync(nmLink).isSymbolicLink()) {
+    if (needsLink && fs.existsSync(nmLink) && fs.lstatSync(nmLink).isSymbolicLink()) {
       fs.unlinkSync(nmLink);
     }
   }

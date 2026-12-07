@@ -117,6 +117,86 @@ export function buildOpenCodeSandboxProfile(opts: SandboxProfileOptions): string
   return lines.join('\n') + '\n';
 }
 
+/**
+ * The broker's child process has a deliberately different contract from the
+ * OpenCode process.  It gets no isolated OpenCode home at all: specs are
+ * untrusted code and must not be able to use credentials belonging to the
+ * job that launched the broker.
+ */
+export type RunnerSandboxProfileOptions = {
+  workspaceDir: string;
+  jobTmpDir: string;
+  repoRoot?: string;
+  controlDir?: string;
+  extraReadSubpaths?: string[];
+  extraWriteSubpaths?: string[];
+  writeSubpaths?: string[];
+};
+
+export function buildRunnerSandboxProfile(opts: RunnerSandboxProfileOptions): string {
+  const home = canonical(os.homedir());
+  const ws = canonical(opts.workspaceDir);
+  const jobTmp = canonical(opts.jobTmpDir);
+  const repoRoot = canonical(opts.repoRoot ?? ROOT);
+  const control = opts.controlDir ? canonical(opts.controlDir) : null;
+  const hostTmpDir = canonical(process.env.TMPDIR ?? os.tmpdir());
+  const writes = [
+    jobTmp,
+    path.join(ws, 'results'),
+    path.join(ws, '.mock-state'),
+    path.join(ws, 'e2e', 'web', '.mock-state'),
+    ...(opts.writeSubpaths ?? []),
+    ...(opts.extraWriteSubpaths ?? []),
+  ].map(canonical);
+  const reads = new Set<string>([
+    ws,
+    jobTmp,
+    canonical(path.join(repoRoot, 'node_modules')),
+    canonical(path.join(repoRoot, 'runner')),
+    canonical(path.join(home, 'Library', 'Caches', 'ms-playwright')),
+    ...(opts.extraReadSubpaths ?? []).map(canonical),
+    ...writes,
+  ]);
+  const deniedTemps = new Set(['/private/tmp', '/private/var/tmp', '/private/var/folders', hostTmpDir]);
+  const meta = new Set<string>();
+  for (const p of [...reads, ...writes]) for (const a of ancestorLiterals(p)) meta.add(a);
+
+  const lines = [
+    '(version 1)',
+    '(allow default)',
+    // Default-deny ALL file writes everywhere on the host, then allow only
+    // essential device nodes and this job's explicit write subpaths.
+    '(deny file-write*)',
+    '(allow file-write* (literal "/dev/null"))',
+    '(allow file-write* (literal "/dev/tty"))',
+    '(allow file-write* (literal "/dev/dtracehelper"))',
+    '(allow file-write* (subpath "/dev/fd"))',
+    ...[...deniedTemps].sort().flatMap((dir) => [
+      `(deny file-read* (subpath "${escapeSb(dir)}"))`,
+    ]),
+    `(deny file-read* (subpath "${escapeSb(home)}"))`,
+    `(deny file-read* (subpath "${escapeSb(repoRoot)}"))`,
+    ...(control
+      ? [
+          `(deny file-read* (subpath "${escapeSb(control)}"))`,
+        ]
+      : []),
+    ...[...meta].sort().map((p) => `(allow file-read-metadata (literal "${escapeSb(p)}"))`),
+    ...[...reads].sort().map((p) => `(allow file-read* (subpath "${escapeSb(p)}"))`),
+    ...[...writes].sort().map((p) => `(allow file-write* (subpath "${escapeSb(p)}"))`),
+    // The browser and the local stack on loopback are the only network peers.
+    // Outbound host UNIX sockets stay denied so jailed specs cannot reach
+    // host daemons such as ~/.colima/default/docker.sock.
+    '(deny network-outbound)',
+    '(allow network-outbound (remote ip "localhost:*"))',
+    '(deny network-inbound)',
+    '(allow network-inbound (local ip "localhost:*"))',
+    '(deny network-bind)',
+    '(allow network-bind (local ip "localhost:*"))',
+  ];
+  return lines.join('\n') + '\n';
+}
+
 export function isSandboxExecAvailable(): boolean {
   return process.platform === 'darwin' && fs.existsSync(SANDBOX_EXEC_BIN);
 }

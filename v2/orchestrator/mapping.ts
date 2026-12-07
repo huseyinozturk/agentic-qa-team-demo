@@ -241,8 +241,11 @@ function scanTypeScriptFile(absPath: string, workspaceDir: string): FileAssertio
     allItemIdsInCode.add(m[1]);
   }
 
-  // Find local relative imports inside the same directory tree
+  // Find local relative imports strictly inside the workspace tree
   const localImports: string[] = [];
+  const wsRoot = path.resolve(workspaceDir);
+  let wsReal = wsRoot;
+  try { wsReal = fs.realpathSync(wsRoot); } catch { /* keep the lexical root */ }
   const importRe = /\b(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
   for (const m of stripped.matchAll(importRe)) {
     const spec = m[1];
@@ -255,7 +258,11 @@ function scanTypeScriptFile(absPath: string, workspaceDir: string): FileAssertio
       path.resolve(baseDir, spec, 'index.ts'),
     ];
     for (const c of candidates) {
+      if (c !== wsRoot && !c.startsWith(`${wsRoot}${path.sep}`)) continue;
       if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+        // A symlink inside the workspace must not lead the scan to a host file.
+        const real = fs.realpathSync(c);
+        if (real !== wsReal && !real.startsWith(`${wsReal}${path.sep}`)) continue;
         localImports.push(c);
         break;
       }

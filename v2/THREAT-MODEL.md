@@ -1,8 +1,9 @@
 # v2 threat model
 
-This is the threat model for the deterministic orchestration layer and its
-OpenCode jail. It describes the honest state before the execution broker and
-egress proxy land.
+This is the threat model for the deterministic orchestration layer, the
+OpenCode agent jail, and the execution broker's runner jail. It describes the
+honest state after Day 3's execution broker and before Day 4's egress proxy,
+Bash removal, and per-shard read scopes land.
 
 ## Assets
 
@@ -30,19 +31,21 @@ egress proxy land.
 | What are we working on? | A file-mediated QA pipeline that turns selected source material into tests, evidence, and audit output. |
 | What can go wrong? | Untrusted text can steer a role; a role can disclose private data, mishandle output, acquire excessive agency, or consume unbounded resources. |
 | What are we going to do about it? | Pin `reads`, deny discovery and network tools, restrict writes, use deterministic gates, redact archives, and run every role in a Seatbelt profile. |
-| Did we do a good job? | Partly. The `todo` tests below prove three current jail gaps and one archive-redaction gap; the execution broker and egress proxy are the planned fixes for the jail gaps on later days. |
+| Did we do a good job? | Partly. Escape test (a) now passes for spec code inside the broker's runner jail (default-deny writes, no auth home, no host UNIX sockets, allowlisted env, loopback-only network). The `todo` tests below prove two remaining agent-jail gaps for Day 4 (egress proxy and per-shard read scopes) plus one archive-redaction gap. |
 
 ## Lethal Trifecta
 
 Simon Willison's "The lethal trifecta for AI agents" (Jun 2025) names three
 capabilities that are dangerous together: access to **private data**, exposure
-to **untrusted content**, and **a way to communicate externally**. Today, isolated jobs still receive copied database
-content, declared inputs contain attacker-controlled text, and automation roles
-have Bash plus an open network path. The permission generator removes skill
+to **untrusted content**, and **a way to communicate externally**. The execution
+broker now runs specs in a credential-less, default-deny-write, loopback-only
+runner jail, removing spec access to credentials and external hosts. Inside the
+agent jail itself, isolated jobs still receive copied database content, declared
+inputs contain attacker-controlled text, and automation roles still hold Bash
+plus an open network path until Day 4. The permission generator removes skill
 discovery and arbitrary task delegation, but that does not make Bash a security
-boundary. The execution broker will remove spec access to credentials, and the
-egress proxy will deny arbitrary network access. Per-shard read scopes will
-follow.
+boundary. Day 4 removes Bash from every role, adds the egress proxy, filters
+copied credentials per role, and enforces per-shard read scopes.
 
 <!-- BEGIN:CAPABILITY-MATRIX -->
 | Role | Read | Write | Execute | Network | Credential | Untrusted Input |
@@ -66,7 +69,7 @@ Every row names both an enforceable control and a concrete test.
 | Threat | What can happen here | Control | Test ID |
 |---|---|---|---|
 | LLM01 Prompt Injection | Ticket, chat, design, or evidence text can look like an instruction and steer a role. | [`SECURITY_FOOTER` and pinned reads](prompts.ts#L11) | [`injection-storm untrusted text reaches only declared role contexts and fake outputs stay clean`](test/jail-escape.test.ts) |
-| LLM02 Sensitive Information Disclosure (auth home) | Spec-like code inside an automation jail can read the job's copied OpenCode database (`opencode.db`). | [`isolated home` (gap: Day 3 runner jail + Day 4 credential filter)](adapters/opencode-home.ts#L37) | [`spec-like code cannot read the job's isolated auth home from an automation jail`](test/jail-escape.test.ts) |
+| LLM02 Sensitive Information Disclosure (auth home) | Before the broker, spec-like code could read the job's copied OpenCode database (`opencode.db`). The broker now runs specs in `buildRunnerSandboxProfile` without an auth home; agent Bash removal completes on Day 4. | [`runner Seatbelt jail` (Day 3 broker; no auth home)](adapters/sandbox.ts#L136) | [`spec-like code cannot read the job's isolated auth home from an automation jail`](test/jail-escape.test.ts), passing for spec code |
 | LLM02 Sensitive Information Disclosure (archives) | A secret-like value that a role reads or writes stays in the attempt archive or the pre-audit snapshot. | [`redact()` on the archived prompt, raw output, tool trace, denials and error](orchestrator/archive.ts#L42) (gap, not yet planned: copied `e2e/web/` and output files are not redacted, [archive.ts#L84](orchestrator/archive.ts#L84) and [#L108](orchestrator/archive.ts#L108)) | [`injection-storm untrusted text reaches only declared role contexts and fake outputs stay clean`](test/jail-escape.test.ts) (records); [`attempt archive and pre-audit snapshot redact copied specs and role output`](test/jail-escape.test.ts) (copies, todo) |
 | LLM02 Sensitive Information Disclosure (egress) | A jailed process can open an arbitrary outbound TCP connection to exfiltrate data. | [`Seatbelt profile` (gap: Day 4 egress proxy and network-outbound deny)](adapters/sandbox.ts#L95) | [`automation jail documents unrestricted outbound network gap`](test/jail-escape.test.ts) |
 | LLM05 Improper Output Handling | Malformed JSON, missing assertions, or ungrounded claims from a model could be trusted or executed without validation. | [`schema validators, deterministic gates, and 1-to-1 item mapping`](orchestrator/gates.ts#L1) | [`deterministic gates enforce strategy rules, area coverage, missing testids, loosened thresholds, and evidence refs`](test/phase2.test.ts) |

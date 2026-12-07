@@ -206,6 +206,7 @@ export type CaseStep = {
   is_refusal?: boolean;
   unchanged_checks?: string[];
   ui_testids?: string[];
+  route?: string;
 };
 
 export type TestCase = {
@@ -331,6 +332,9 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
           }
           if (s.ui_testids !== undefined && !isStrArr(s.ui_testids)) {
             errors.push(`cases[${i}].steps[${j}].ui_testids must be string array`);
+          }
+          if (s.route !== undefined && typeof s.route !== 'string') {
+            errors.push(`cases[${i}].steps[${j}].route must be a string`);
           }
           if (!Array.isArray(s.items) || s.items.length === 0) {
             errors.push(`cases[${i}].steps[${j}].items must be a non-empty array`);

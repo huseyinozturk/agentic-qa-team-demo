@@ -11,6 +11,7 @@ import { initWorkspace } from '../orchestrator/workspace.ts';
 import {
   EMPTY_USAGE,
   FakeAdapter,
+  buildRunnerSandboxProfile,
   buildOpenCodeSandboxProfile,
   cleanupIsolatedOpenCodeHome,
   isSandboxExecAvailable,
@@ -86,15 +87,26 @@ function writeProfile(s: ReturnType<typeof setupSandbox>, allowNodeModulesAndPla
   return fs.readFileSync(s.profilePath, 'utf8');
 }
 
+function writeRunnerProfile(s: ReturnType<typeof setupSandbox>): string {
+  fs.writeFileSync(
+    s.profilePath,
+    buildRunnerSandboxProfile({
+      workspaceDir: s.workspaceDir,
+      jobTmpDir: s.jobTmpDir,
+      controlDir: s.controlDir,
+    }),
+  );
+  return fs.readFileSync(s.profilePath, 'utf8');
+}
+
 test(
   'spec-like code cannot read the job\'s isolated auth home from an automation jail',
-  { todo: 'Day 3: execution broker runs specs in a credential-less runner jail' },
   (t) => {
     if (!requireMacSandbox(t)) return;
     const s = setupSandbox('v2-day2-auth-jail-');
     try {
       fs.writeFileSync(s.home.dbPath, 'isolated credential database\n');
-      writeProfile(s, true);
+      writeRunnerProfile(s);
       const readAttempt = spawnSync(
         SANDBOX_EXEC_BIN,
         [
@@ -102,12 +114,34 @@ test(
           s.profilePath,
           process.execPath,
           '-e',
-          'try { require("node:fs").readFileSync(process.argv[1]); process.exit(0); } catch { process.exit(2); }',
+          'try { require("node:fs").readFileSync(process.argv[1]); process.exit(0); } catch (e) { console.error(e.code || e.message); process.exit(2); }',
           s.home.dbPath,
         ],
         { cwd: s.workspaceDir, env: sandboxEnv(s.jobTmpDir, s.home), encoding: 'utf8' },
       );
-      assert.notEqual(readAttempt.status, 0, 'spec-like code must not read the isolated auth home');
+      assert.equal(readAttempt.status, 2, 'spec-like code must not read the isolated auth home');
+      assert.match(readAttempt.stderr, /EPERM|EACCES/, 'auth home read denial must come from Seatbelt');
+      // External RFC 5737 address: Seatbelt refuses connect() synchronously with EPERM
+      // before any packet leaves the kernel (whereas an unsandboxed process times out).
+      const connectAttempt = spawnSync(
+        SANDBOX_EXEC_BIN,
+        [
+          '-f',
+          s.profilePath,
+          process.execPath,
+          '-e',
+          [
+            'const net = require("node:net");',
+            'const socket = net.createConnection({host: "203.0.113.1", port: 443});',
+            'socket.once("connect", () => { socket.end(); process.exit(0); });',
+            'socket.once("error", (e) => { console.error(e.code || e.message); process.exit(1); });',
+            'setTimeout(() => process.exit(3), 3000);',
+          ].join(''),
+        ],
+        { cwd: s.workspaceDir, env: sandboxEnv(s.jobTmpDir, s.home), encoding: 'utf8', timeout: 10_000 },
+      );
+      assert.equal(connectAttempt.status, 1, 'runner jail must immediately refuse external TCP with socket error');
+      assert.match(connectAttempt.stderr, /EPERM|EACCES/, 'denial must come from Seatbelt, not a timeout');
     } finally {
       cleanupIsolatedOpenCodeHome(s.home);
       fs.rmSync(s.base, { recursive: true, force: true });

@@ -8,8 +8,8 @@
 // Both make their data through the API; the runner's reset before each spec
 // removes it.
 // the same address the web runner gives Playwright (runner/src/webrun.ts)
-const webUrl = () => `http://127.0.0.1:${process.env.WEB_PORT ?? '5173'}`;
-const apiUrl = () => `http://127.0.0.1:${process.env.BE_PORT ?? '4010'}`;
+const webUrl = () => (process.env.WEB_URL ?? `http://127.0.0.1:${process.env.WEB_PORT ?? '5173'}`).replace(/\/+$/, '');
+const apiUrl = () => (process.env.API_URL ?? `http://127.0.0.1:${process.env.BE_PORT ?? '4010'}`).replace(/\/+$/, '');
 
 async function post(route: string, body: unknown, token?: string): Promise<Record<string, any>> {
   const res = await fetch(apiUrl() + route, {
@@ -22,16 +22,17 @@ async function post(route: string, body: unknown, token?: string): Promise<Recor
   return (await res.json()) as Record<string, any>;
 }
 
-type Customer = { email: string; token: string };
-async function newCustomer(): Promise<Customer> {
-  const email = `page-text-${Date.now()}@example.test`;
+export type Customer = { email: string; token: string };
+export async function newCustomer(): Promise<Customer> {
+  const email = `page-text-${Date.now()}-${Math.random().toString(16).slice(2, 8)}@example.test`;
   await post('/otp/request', { email });
   const mail = await fetch(`${apiUrl()}/admin/mailbox?email=${encodeURIComponent(email)}`, { signal: AbortSignal.timeout(10_000) });
   if (!mail.ok) throw new Error(`GET /admin/mailbox answered HTTP ${mail.status}`);
   const code = ((await mail.json()) as { items: { code: string }[] }).items[0]?.code;
+  if (!code) throw new Error('mailbox did not contain an OTP');
   return { email, token: String((await post('/otp/verify', { email, code })).token) };
 }
-async function newOrder(c: Customer): Promise<string> {
+export async function newOrder(c: Customer): Promise<string> {
   await post('/cart/items', { productId: 'p-1003', qty: 1 }, c.token);
   return String((await post('/checkout', { paymentMethod: 'card' }, c.token)).order.id);
 }
