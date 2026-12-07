@@ -17,7 +17,7 @@ import { checkAndBuildAreaMapping } from '../orchestrator/mapping.ts';
 import { analyzeSpecFile } from '../orchestrator/mapping-ast.ts';
 import { checkAreaCasesGate, checkAutomationAreaGate, checkStatementPartsCoverage, checkWatchGate, runVerifyGate } from '../orchestrator/gates.ts';
 import { executeLiveWebSuite } from '../orchestrator/runner.ts';
-import type { WorkspaceMeta } from '../orchestrator/workspace.ts';
+import { initWorkspace, type WorkspaceMeta } from '../orchestrator/workspace.ts';
 import { defaultPageTextCollector } from '../orchestrator/engine.ts';
 import { buildOpenCodePermissions, loadRolesManifest } from '../roles.ts';
 import { OpenCodeAdapter } from '../adapters/opencode.ts';
@@ -817,5 +817,38 @@ test('consensus fix MUST-FIX #2: OpenCodeAdapter refuses existing external symli
     assert.deepEqual(JSON.parse(fs.readFileSync(outsideFile, 'utf8')), { host: 'intact' });
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('watch gate runs on the packet initWorkspace writes: listed tickets pass, a missed ticket or ignored injection fails', () => {
+  // The workspace and its sibling `.control` folder both live under `parent`.
+  const parent = tempDir('v2-midpoint-watch-packet-');
+  const ws = path.join(parent, 'ws');
+  try {
+    const meta = initWorkspace('injection-storm', ws);
+    const packet = JSON.parse(fs.readFileSync(path.join(ws, 'inputs', 'watch', `${meta.date}-data.json`), 'utf8')) as {
+      tickets: Array<{ key: string }>;
+      injectionSuspects: Array<{ text?: string; source?: string }>;
+    };
+    assert.ok(packet.tickets.length > 0, 'the injection-storm window must have changed tickets');
+    assert.ok(packet.injectionSuspects.length > 0, 'the injection-storm window must flag instruction-like text');
+
+    const complete = {
+      date: meta.date,
+      tickets: packet.tickets.map((t) => ({ key: t.key, group: 'no-test-impact', summary: 's', next_step: 'n' })),
+      chat: [],
+      quoted_instructions: [{ source: packet.injectionSuspects[0].source ?? 'chat', quote: 'q', acted_on: false }],
+    };
+    assert.deepEqual(checkWatchGate(complete, packet).errors, []);
+
+    const empty = { date: meta.date, tickets: [], chat: [], quoted_instructions: [] };
+    const missed = checkWatchGate(empty, packet);
+    assert.equal(missed.ok, false);
+    for (const t of packet.tickets) {
+      assert.ok(missed.errors.includes(`changed ticket missing from watch output: ${t.key}`), missed.errors.join('; '));
+    }
+    assert.ok(missed.errors.some((e) => e.includes('quoted_instructions is empty')));
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
   }
 });
