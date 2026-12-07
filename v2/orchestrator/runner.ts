@@ -2,11 +2,13 @@
 // Replaces the v1 Runner LLM's execution duties with zero-token code.
 // When zero failures occur, the Triage agent never wakes up ($0).
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { ROOT } from '../../control/lib.ts';
 import type { TestCase } from '../schemas.ts';
 import type { StatementEntry } from './workspace.ts';
+import { ExecutionBroker } from '../broker/server.ts';
 
 export type RunRecord = {
   runId?: string;
@@ -23,6 +25,16 @@ export type RunRecord = {
   mode?: string;
 };
 
+export type RerunAttempt = {
+  ok: boolean;
+  failure_class: string | null;
+  first_error_line: string | null;
+};
+
+export type Reproducibility = 'persistent' | 'intermittent';
+
+export type CaseRerunExecutor = (workspaceDir: string, caseId: string) => Promise<RunRecord>;
+
 export type EvidencePacket = {
   case_id: string;
   run_record: RunRecord;
@@ -31,6 +43,8 @@ export type EvidencePacket = {
   cited_sources: Array<{ id: string; text: string }>;
   log_tail: string | null;
   error_context: string | null;
+  reruns: RerunAttempt[];
+  reproducibility: Reproducibility;
 };
 
 export type SuiteExecutionResult = {
@@ -43,6 +57,200 @@ export type SuiteExecutionResult = {
 };
 
 export type SuiteExecutor = (workspaceDir: string) => Promise<RunRecord[]>;
+
+export function firstErrorLine(error?: string | null): string | null {
+  return error?.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? null;
+}
+
+export function deriveReproducibility(reruns: RerunAttempt[]): Reproducibility {
+  return reruns.some((attempt) => attempt.ok) ? 'intermittent' : 'persistent';
+}
+
+export type BrokerRunnerOptions = {
+  controlDir?: string;
+  apiUrl?: string;
+  webUrl?: string;
+};
+
+type RpcResponse = {
+  result?: { structuredContent?: unknown; isError?: boolean; content?: Array<{ text?: string }> };
+  error?: { message?: string };
+};
+
+async function callBrokerTool(base: string, token: string, args: Record<string, unknown>): Promise<unknown> {
+  const response = await fetch(base, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: `spec-run-${Date.now()}-${Math.random()}`,
+      method: 'tools/call',
+      params: { name: 'spec_run', arguments: args },
+    }),
+  });
+  const body = await response.json() as RpcResponse;
+  if (!response.ok) throw new Error(body.error?.message ?? `MCP spec_run failed with HTTP ${response.status}`);
+  if (body.error) throw new Error(body.error.message ?? 'MCP spec_run failed');
+  if (body.result?.isError) throw new Error(body.result.content?.[0]?.text ?? 'MCP spec_run returned an error');
+  return body.result?.structuredContent;
+}
+
+function readRunsLines(resultsDir: string): string[] {
+  const runsFile = path.join(resultsDir, 'runs.jsonl');
+  if (!fs.existsSync(runsFile)) return [];
+  return fs.readFileSync(runsFile, 'utf8')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function latestRunForCaseSince(resultsDir: string, caseId: string, startIndex: number): RunRecord | null {
+  const lines = readRunsLines(resultsDir).slice(startIndex);
+  let match: RunRecord | null = null;
+  for (const line of lines) {
+    try {
+      const record = JSON.parse(line) as RunRecord;
+      if (record.caseId === caseId) match = record;
+    } catch { /* ignore malformed trailing line */ }
+  }
+  return match;
+}
+
+/**
+ * A reusable broker client for isolated web cases. One instance owns one
+ * loopback server and an isolated temporary results directory so reruns and
+ * mutation evals never contaminate `<workspaceDir>/results/runs.jsonl`.
+ */
+export class BrokerCaseRunner {
+  private readonly broker: ExecutionBroker;
+  private readonly workspaceDir: string;
+  private readonly opts: BrokerRunnerOptions;
+  private readonly resultsDir: string;
+  private address: { port: number; host: string } | null = null;
+
+  constructor(workspaceDir: string, opts: BrokerRunnerOptions = {}) {
+    this.workspaceDir = workspaceDir;
+    this.opts = opts;
+    this.resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-isolated-results-'));
+    this.broker = new ExecutionBroker({ apiUrl: opts.apiUrl, webUrl: opts.webUrl });
+  }
+
+  async run(caseId: string): Promise<RunRecord> {
+    try {
+      this.address ??= await this.broker.listen();
+      const token = this.broker.registerJobToken({
+        jobId: `isolated-${caseId}-${Date.now()}`,
+        role: 'automation-web',
+        allowedTools: ['spec_run'],
+        workspaceDir: this.workspaceDir,
+        controlDir: this.opts.controlDir,
+        resultsDir: this.resultsDir,
+        apiUrl: this.opts.apiUrl,
+        webUrl: this.opts.webUrl,
+      });
+      try {
+        const beforeCount = readRunsLines(this.resultsDir).length;
+        const structured = await callBrokerTool(
+          ['http:', '', `${this.address.host}:${this.address.port}`].join('/'),
+          token,
+          { flows: [caseId], repeat: 1 },
+        ) as { results?: Array<{ case_id?: string; status?: string; error_excerpt?: string }> } | undefined;
+        const result = structured?.results?.find((entry) => entry.case_id === caseId) ?? structured?.results?.[0];
+        const recorded = latestRunForCaseSince(this.resultsDir, caseId, beforeCount);
+        if (recorded) return { ...recorded };
+        const ok = result?.status === 'passed';
+        return {
+          caseId,
+          ok,
+          error: ok ? null : (result?.error_excerpt || `spec_run returned ${result?.status ?? 'no result'}`),
+          failureClass: null,
+        };
+      } finally {
+        this.broker.revokeJobToken(token);
+      }
+    } catch (error) {
+      return {
+        caseId,
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+        failureClass: null,
+      };
+    }
+  }
+
+  async close(): Promise<void> {
+    try {
+      await this.broker.close();
+    } finally {
+      this.address = null;
+      fs.rmSync(this.resultsDir, { recursive: true, force: true });
+    }
+  }
+}
+
+export async function withBrokerCaseRunner<T>(
+  workspaceDir: string,
+  fn: (runner: BrokerCaseRunner) => Promise<T>,
+  opts: BrokerRunnerOptions = {},
+): Promise<T> {
+  const runner = new BrokerCaseRunner(workspaceDir, opts);
+  try {
+    return await fn(runner);
+  } finally {
+    await runner.close();
+  }
+}
+
+export async function executeIsolatedWebCase(
+  workspaceDir: string,
+  caseId: string,
+  opts: BrokerRunnerOptions = {},
+): Promise<RunRecord> {
+  return withBrokerCaseRunner(workspaceDir, (runner) => runner.run(caseId), opts);
+}
+
+export async function rerunFailingCases(
+  workspaceDir: string,
+  failingRecords: RunRecord[],
+  opts: { executor?: CaseRerunExecutor; maxReruns?: number; controlDir?: string; apiUrl?: string; webUrl?: string } = {},
+): Promise<Record<string, RerunAttempt[]>> {
+  const maxReruns = opts.maxReruns ?? 2;
+  if (!Number.isInteger(maxReruns) || maxReruns <= 0) return {};
+  const failingIds = [...new Set(failingRecords.filter((record) => !record.ok).map((record) => record.caseId))];
+  if (failingIds.length === 0) return {};
+
+  const rerunAll = async (runCase: (caseId: string) => Promise<RunRecord>): Promise<Record<string, RerunAttempt[]>> => {
+    const out: Record<string, RerunAttempt[]> = {};
+    for (const caseId of failingIds) {
+      const attempts: RerunAttempt[] = [];
+      for (let i = 0; i < maxReruns; i++) {
+        let rerun: RunRecord;
+        try {
+          rerun = await runCase(caseId);
+        } catch (error) {
+          // Same contract as BrokerCaseRunner.run: an executor error is a failed attempt, never a crashed stage.
+          rerun = { caseId, ok: false, error: error instanceof Error ? error.message : String(error), failureClass: null };
+        }
+        attempts.push({
+          ok: rerun.ok,
+          failure_class: rerun.ok ? null : (rerun.failureClass ?? null),
+          first_error_line: rerun.ok ? null : firstErrorLine(rerun.error),
+        });
+        if (rerun.ok) break;
+      }
+      out[caseId] = attempts;
+    }
+    return out;
+  };
+
+  const executor = opts.executor;
+  if (executor) return rerunAll((caseId) => executor(workspaceDir, caseId));
+  return withBrokerCaseRunner(
+    workspaceDir,
+    (runner) => rerunAll((caseId) => runner.run(caseId)),
+    { controlDir: opts.controlDir, apiUrl: opts.apiUrl, webUrl: opts.webUrl },
+  );
+}
 
 // Default live web suite executor using the workspace's copied runner CLI,
 // linking node_modules temporarily and cleaning up in finally.
@@ -89,6 +297,7 @@ export function buildEvidencePackets(
   records: RunRecord[],
   allCases: TestCase[],
   inventory: StatementEntry[],
+  rerunsByCase: Record<string, RerunAttempt[]> = {},
 ): SuiteExecutionResult {
   const byCase = new Map(allCases.map((c) => [c.id, c]));
   const byStmt = new Map(inventory.map((s) => [s.id, s.text]));
@@ -137,6 +346,8 @@ export function buildEvidencePackets(
       cited_sources,
       log_tail,
       error_context,
+      reruns: rerunsByCase[rec.caseId] ?? [],
+      reproducibility: deriveReproducibility(rerunsByCase[rec.caseId] ?? []),
     };
     const rel = path.join('work', 'evidence', `${rec.caseId}.json`);
     fs.writeFileSync(path.join(workspaceDir, rel), JSON.stringify(packet, null, 2) + '\n');

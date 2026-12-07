@@ -19,6 +19,7 @@ export type BrokerJob = {
   allowedTools: string[];
   workspaceDir: string;
   controlDir?: string;
+  resultsDir?: string;
   scenario?: string;
   clock?: string;
   webUrl?: string;
@@ -214,7 +215,7 @@ async function runnerCommand(
   workspaceDir: string,
   args: string[],
   envOverrides: Record<string, string | undefined>,
-  opts: { extraRead?: string[]; controlDir?: string } = {},
+  opts: { extraRead?: string[]; extraWrite?: string[]; controlDir?: string } = {},
 ): Promise<{ status: number | null; stdout: string; stderr: string; timedOut: boolean }> {
   if (!isSandboxExecAvailable()) {
     throw new Error('runner jail requires macOS sandbox-exec (Linux backend is planned for Day 9)');
@@ -232,6 +233,7 @@ async function runnerCommand(
         jobTmpDir: jobTmp,
         controlDir: opts.controlDir,
         extraReadSubpaths: opts.extraRead,
+        extraWriteSubpaths: opts.extraWrite,
       }),
     );
     const command = ['/usr/bin/sandbox-exec', '-f', profile, process.execPath, ...args];
@@ -474,6 +476,17 @@ export function runSpecLint(ctx: ToolCallContext, files: string[]): unknown {
   return { results: files.map((file) => lintSpecFile(ctx.workspaceDir, file, allCases, allowedIds)) };
 }
 
+function urlPort(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) return undefined;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.port) return parsed.port;
+    return parsed.protocol === 'https:' ? '443' : '80';
+  } catch {
+    return undefined;
+  }
+}
+
 export async function runSpecFlow(ctx: ToolCallContext, flow: string): Promise<Record<string, unknown>> {
   const allowedIds = areaCaseIds(ctx);
   if (allowedIds !== null && !allowedIds.has(flow)) {
@@ -482,14 +495,34 @@ export async function runSpecFlow(ctx: ToolCallContext, flow: string): Promise<R
   const exists = specFiles(ctx.workspaceDir).some((file) => parseSpecHeader(fs.readFileSync(file, 'utf8')).caseId === flow);
   if (!exists) return { case_id: flow, status: 'no-test', duration_ms: 0, failed_item_id: null, error_excerpt: '', evidence_refs: [] };
   const started = Date.now();
-  const results = path.join(ctx.workspaceDir, 'results');
+  const isolatedResults = ctx.resultsDir ? path.resolve(ctx.resultsDir) : null;
+  const results = isolatedResults ?? path.join(ctx.workspaceDir, 'results');
+  const envOverrides: Record<string, string | undefined> = {};
+  const extraWrite: string[] = [];
+  if (ctx.apiUrl) {
+    envOverrides.API_URL = ctx.apiUrl;
+    const bePort = urlPort(ctx.apiUrl);
+    if (bePort) envOverrides.BE_PORT = bePort;
+  }
+  if (ctx.webUrl) {
+    envOverrides.WEB_URL = ctx.webUrl;
+    const webPort = urlPort(ctx.webUrl);
+    if (webPort) envOverrides.WEB_PORT = webPort;
+  }
+  if (isolatedResults) {
+    const pwOutDir = path.join(isolatedResults, 'pw-output');
+    fs.mkdirSync(pwOutDir, { recursive: true });
+    envOverrides.MOCK_RESULTS_DIR = isolatedResults;
+    envOverrides.PW_OUTPUT_DIR = pwOutDir;
+    extraWrite.push(isolatedResults);
+  }
   const walk = (dir: string): string[] => !fs.existsSync(dir) ? [] : fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]);
   const before = new Set(walk(results));
   const res = await runnerCommand(
     ctx.workspaceDir,
     [path.join('runner', 'src', 'cli.ts'), 'run', '--surface', 'web', '--flow', flow, '--mode', 'live'],
-    {},
-    { controlDir: ctx.controlDir },
+    envOverrides,
+    { controlDir: ctx.controlDir, extraWrite: extraWrite.length ? extraWrite : undefined },
   );
   const output = `${res.stdout}\n${res.stderr}`;
   const failed = /\bFAIL\s+/.test(output) || res.status !== 0;
@@ -497,7 +530,8 @@ export async function runSpecFlow(ctx: ToolCallContext, flow: string): Promise<R
   const id = output.match(/\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/)?.[1] ?? null;
   const evidenceRefs: string[] = [];
   if (fs.existsSync(results)) {
-    for (const p of walk(results)) if (!before.has(p) && (path.basename(p) === 'playwright.log' || path.basename(p) === 'error-context.md')) evidenceRefs.push(path.relative(ctx.workspaceDir, p).split(path.sep).join('/'));
+    const baseForRefs = isolatedResults ?? ctx.workspaceDir;
+    for (const p of walk(results)) if (!before.has(p) && (path.basename(p) === 'playwright.log' || path.basename(p) === 'error-context.md')) evidenceRefs.push(path.relative(baseForRefs, p).split(path.sep).join('/'));
   }
   return { case_id: flow, status, duration_ms: Date.now() - started, failed_item_id: failed ? id : null, error_excerpt: failed ? output.trim().slice(-1500) : '', evidence_refs: [...new Set(evidenceRefs)].sort() };
 }

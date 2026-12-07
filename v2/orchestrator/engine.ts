@@ -55,7 +55,14 @@ import {
   type MissingTestIdRef,
   type TrackerTicket,
 } from './gates.ts';
-import { buildEvidencePackets, executeLiveWebSuite, type SuiteExecutor } from './runner.ts';
+import {
+  buildEvidencePackets,
+  executeLiveWebSuite,
+  rerunFailingCases,
+  type CaseRerunExecutor,
+  type RerunAttempt,
+  type SuiteExecutor,
+} from './runner.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
 import { writeConsolidatedMapping } from './mapping.ts';
 import { buildWatchPacketViaMcp, writeWatchPacket } from './watch-mcp.ts';
@@ -76,6 +83,8 @@ export type EngineOptions = {
   autoAcceptStrategy?: boolean;
   allowFallback?: boolean;
   suiteExecutor?: SuiteExecutor;
+  caseRerunExecutor?: CaseRerunExecutor;
+  maxReruns?: number;
   pageTextCollector?: PageTextCollector;
 };
 
@@ -986,7 +995,17 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
 
   const executor = opts.suiteExecutor ?? executeLiveWebSuite;
   const records = await executor(meta.workspaceDir);
-  const execRes = buildEvidencePackets(meta.workspaceDir, records, allCases, inventory);
+  let rerunsByCase: Record<string, RerunAttempt[]> = {};
+  if (records.some((record) => !record.ok) && (!opts.suiteExecutor || opts.caseRerunExecutor)) {
+    // A fake suite executor is used heavily by unit tests. Do not silently
+    // turn those tests into live browser runs; callers can opt in explicitly.
+    rerunsByCase = await rerunFailingCases(meta.workspaceDir, records, {
+      executor: opts.caseRerunExecutor,
+      maxReruns: opts.maxReruns,
+      controlDir: meta.controlDir,
+    });
+  }
+  const execRes = buildEvidencePackets(meta.workspaceDir, records, allCases, inventory, rerunsByCase);
   state.executionSummary = {
     total: execRes.total,
     passed: execRes.passed,
