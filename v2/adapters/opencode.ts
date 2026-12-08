@@ -166,7 +166,7 @@ export class OpenCodeAdapter implements ModelAdapter {
         brokerAddress && brokerToken
           ? { url: ['http:', '', `${brokerAddress.host}:${brokerAddress.port}`].join('/'), token: brokerToken }
           : undefined,
-        { mappedSpecs: readScope.mappedSpecs },
+        { mappedSpecs: readScope.mappedSpecs, mappedHelpers: readScope.mappedHelpers },
       );
       const env = cleanSubscriptionEnv(process.env, {
         QA_ROLE: req.role.id,

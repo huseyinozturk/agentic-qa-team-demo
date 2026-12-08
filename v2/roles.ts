@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import type { SchemaName } from './schemas.ts';
 import { PROTECTED_WEB_HARNESS_FILES } from './adapters/sandbox.ts';
+import { relativeImportCandidates } from './orchestrator/mapping-ast.ts';
+import { resolveRegularFile } from './orchestrator/safe-fs.ts';
 
 export type ProviderId = 'opencode' | 'fake';
 export type ModelFamily = string;
@@ -448,6 +450,7 @@ export type ShardReadScope = {
   readSubpaths: string[];
   readLiterals: string[];
   mappedSpecs: string[];
+  mappedHelpers: string[];
 };
 
 export function resolveShardReadScope(
@@ -463,13 +466,18 @@ export function resolveShardReadScope(
     role.id === 'auditor' && ctx.area && ctx.area !== 'triage'
       ? mappingSpecPaths(workspaceDir, ctx.area)
       : [];
-  const mappedTargets = mappedSpecs
+  // buildAuditorPrompt lets the area auditor open helper files imported by a
+  // mapped spec. They are granted one by one, strictly inside e2e/web, so the
+  // read scope never widens to another area's specs.
+  const mappedHelpers = mappingHelperPaths(workspaceDir, mappedSpecs);
+  const mappedTargets = [...mappedSpecs, ...mappedHelpers]
     .map((relative) => safeWorkspaceTarget(workspaceDir, relative))
     .filter((target): target is string => target !== null);
   return {
     readSubpaths: [...new Set([...expanded.subpaths, ...ownWrites.subpaths])].sort(),
     readLiterals: [...new Set([...expanded.literals, ...ownWrites.literals, ...mappedTargets])].sort(),
     mappedSpecs,
+    mappedHelpers,
   };
 }
 
@@ -501,7 +509,7 @@ export function buildOpenCodePermissions(
   role: RoleSpec,
   area?: string,
   mcp?: McpConnection,
-  scope?: { mappedSpecs?: string[] },
+  scope?: { mappedSpecs?: string[]; mappedHelpers?: string[] },
 ): { permission: Record<string, unknown>; mcp?: Record<string, unknown> } {
   const writeRules: Record<string, 'allow' | 'deny'> = { '*': 'deny' };
   for (const w of resolveRoleWrites(role, { area })) {
@@ -523,7 +531,7 @@ export function buildOpenCodePermissions(
   };
   for (const read of resolveRoleReads(role, { area })) {
     if (read === 'e2e/web/<specs-from-area-mapping>') {
-      for (const spec of scope?.mappedSpecs ?? []) {
+      for (const spec of [...(scope?.mappedSpecs ?? []), ...(scope?.mappedHelpers ?? [])]) {
         readRules[spec] = 'allow';
       }
       continue;
@@ -574,4 +582,88 @@ export function buildOpenCodePermissions(
     };
   }
   return result;
+}
+
+const RELATIVE_IMPORT_RE =
+  /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]+|\.{1,2})['"]/g;
+
+/**
+ * The e2e/web files an area auditor shard can read, and so may cite in a
+ * `spec:` target: the specs its own mapping names, the helpers they import
+ * (`mappingHelperPaths`), and the role's fixed e2e/web reads such as
+ * `e2e/web/support.ts`. checkAuditGate uses this list, so the gate accepts
+ * exactly what the shard's jail lets it open, and nothing from another area.
+ */
+export function auditorAreaWebFiles(
+  workspaceDir: string,
+  area: string,
+  role: RoleSpec = loadRolesManifest().roles.auditor,
+): string[] {
+  const specs = mappingSpecPaths(workspaceDir, area);
+  const fixed = resolveRoleReads(role, { area, scope: 'area' }).filter(
+    (read) => read.startsWith('e2e/web/') && !read.endsWith('/') && !read.includes('<'),
+  );
+  return [...new Set([...specs, ...mappingHelperPaths(workspaceDir, specs), ...fixed])].sort();
+}
+
+const SPEC_FILE_RE = /\.spec\.[cm]?[jt]sx?$/;
+
+/**
+ * The workspace-confined helper files that the given specs import, directly or
+ * through other helpers. This mirrors `buildAuditorPrompt` ("open referenced
+ * spec/helper files") without granting `e2e/web/` as a whole:
+ * - only strict regular files inside `e2e/web/` are granted; a symlink in any
+ *   segment (the file or a folder on its path) is refused, never followed;
+ * - another spec file is never a helper, so an import (or a link) cannot open
+ *   another area's spec;
+ * - each import grants the first candidate that exists and is not a folder,
+ *   the file Playwright's resolver loads (`relativeImportCandidates`); when
+ *   that candidate is refused, nothing is granted for the import;
+ * - an import cycle ends, since every file is read at most once.
+ */
+export function mappingHelperPaths(workspaceDir: string, specPaths: string[]): string[] {
+  if (specPaths.length === 0) return [];
+  let wsRoot: string;
+  try {
+    wsRoot = fs.realpathSync(workspaceDir);
+  } catch {
+    return [];
+  }
+  const webRoot = path.join(wsRoot, 'e2e', 'web');
+  const specs = new Set(specPaths);
+  const helpers = new Set<string>();
+  const seen = new Set<string>();
+  const queue = specPaths
+    .map((relative) => resolveRegularFile(wsRoot, relative))
+    .filter((target): target is string => target !== null);
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (seen.has(current)) continue;
+    seen.add(current);
+    let text: string;
+    try {
+      text = fs.readFileSync(current, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const match of text.matchAll(RELATIVE_IMPORT_RE)) {
+      for (const candidate of relativeImportCandidates(current, match[1])) {
+        let stat: fs.Stats;
+        try {
+          stat = fs.lstatSync(candidate);
+        } catch {
+          continue; // missing: Playwright tries the next candidate too
+        }
+        if (stat.isDirectory()) continue; // falls through to <dir>/index.*
+        const relative = path.relative(wsRoot, candidate).split(path.sep).join('/');
+        const target = pathInside(webRoot, candidate) ? resolveRegularFile(wsRoot, relative) : null;
+        if (target && !SPEC_FILE_RE.test(relative) && !specs.has(relative) && !helpers.has(relative)) {
+          helpers.add(relative);
+          queue.push(target);
+        }
+        break; // the first existing candidate is what Playwright loads
+      }
+    }
+  }
+  return [...helpers].sort();
 }

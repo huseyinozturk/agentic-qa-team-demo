@@ -60,12 +60,26 @@ test('the Team tab saves a model and the lock, and the Apps tab shows the web li
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(String(e)));
   await page.goto(base);
+  // the initial refreshAll() re-reads /api/team after the first render and
+  // would re-enable the API option if it landed between the check and the
+  // assertions: let the startup fetch chain settle first.
+  await page.waitForLoadState('networkidle');
 
   // --- the Team tab: change a model and the lock, save, see the answer
   await page.locator('[data-testid="ui-tab-team"]').click();
   await page.locator('[data-testid="ui-team"]').waitFor({ timeout: 30_000 });
   await page.selectOption('[data-testid="ui-team-model-watcher"]', 'haiku');
   await page.locator('[data-testid="ui-team-lock-api"]').check();
+  // the DOM update follows the click asynchronously: wait for both selects
+  await page.waitForFunction(
+    () => {
+      const team = document.querySelector('[data-testid="ui-team-auth"] option[value=api]') as HTMLOptionElement | null;
+      const run = document.querySelector('[data-testid="ui-run-auth"] option[value=api]') as HTMLOptionElement | null;
+      return team?.disabled === true && run?.disabled === true;
+    },
+    undefined,
+    { timeout: 10_000 },
+  );
   // while ticked, the API option of both auth selects is disabled
   assert.equal(await page.locator('[data-testid="ui-team-auth"] option[value=api]').isDisabled(), true, 'the API option is disabled while the lock is on');
   assert.equal(await page.locator('[data-testid="ui-run-auth"] option[value=api]').isDisabled(), true, 'the run panel follows the lock');

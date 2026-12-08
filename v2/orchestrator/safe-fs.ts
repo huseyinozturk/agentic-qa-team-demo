@@ -149,6 +149,54 @@ export function listDirectories(root: string, relativeDir: string): Array<{ name
   return out;
 }
 
+/**
+ * Every regular file below `relativeDir`, recursively. A symlink in any
+ * segment (including a directory link) is skipped, and every real path must
+ * stay inside the canonical root. Sorted by workspace-relative path.
+ */
+export function walkRegularFiles(
+  root: string,
+  relativeDir: string,
+  accept: (name: string) => boolean = () => true,
+): Array<{ relative: string; abs: string }> {
+  const lexicalRoot = path.resolve(root);
+  const safe = safeDirectory(root, relativeDir);
+  if (!safe) return [];
+  const out: Array<{ relative: string; abs: string }> = [];
+  const visit = (dir: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isSymbolicLink()) continue;
+      const abs = path.join(dir, entry.name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(abs);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) continue;
+      if (stat.isDirectory()) {
+        visit(abs);
+        continue;
+      }
+      if (!stat.isFile() || !accept(entry.name)) continue;
+      try {
+        if (!inside(safe.canonicalRoot, fs.realpathSync(abs))) continue;
+      } catch {
+        continue;
+      }
+      out.push({ relative: path.relative(lexicalRoot, abs).split(path.sep).join('/'), abs });
+    }
+  };
+  visit(safe.dir);
+  return out.sort((a, b) => a.relative.localeCompare(b.relative));
+}
+
 export function readJsonLines(root: string, relative: string): Array<Record<string, unknown>> {
   const text = readRegularFile(root, relative);
   if (!text) return [];

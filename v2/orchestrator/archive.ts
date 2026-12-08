@@ -5,19 +5,75 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { redact } from '../../scripts/redact.ts';
 import type { AdapterResult, JobRequest } from '../adapters/types.ts';
+import { resolveRegularFile, walkRegularFiles } from './safe-fs.ts';
 
 function safeName(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, '__');
 }
 
-function copyDirRecursive(src: string, dest: string): void {
-  if (!fs.existsSync(src)) return;
-  fs.mkdirSync(dest, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    const s = path.join(src, entry.name);
-    const d = path.join(dest, entry.name);
-    if (entry.isDirectory()) copyDirRecursive(s, d);
-    else if (entry.isFile()) fs.copyFileSync(s, d);
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Redact one file's bytes. Valid UTF-8 (NUL bytes and a BOM included) is
+ * redacted as text. Anything else (a PNG, a Latin-1 log, a binary blob) is
+ * scanned byte for byte as Latin-1, so an ASCII secret embedded in it is still
+ * replaced. When nothing matches, the original bytes are kept exactly.
+ */
+export function redactFileBytes(buffer: Buffer): Buffer {
+  let encoding: 'utf8' | 'latin1' = 'utf8';
+  try {
+    STRICT_UTF8.decode(buffer);
+  } catch {
+    encoding = 'latin1';
+  }
+  const result = redact(buffer.toString(encoding));
+  return Object.keys(result.hits).length === 0 ? buffer : Buffer.from(result.text, encoding);
+}
+
+// Read one workspace file for the archive. O_NOFOLLOW refuses a symlink that
+// replaced the file after the walk checked it, O_NONBLOCK keeps a FIFO from
+// blocking the open, and fstat proves the opened handle is a regular file. A
+// file that vanished (another area's job may be rewriting e2e/web) is skipped.
+function readArchivableFile(abs: string): Buffer | null {
+  let fd: number;
+  try {
+    fd = fs.openSync(abs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch {
+    return null;
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) return null;
+    return fs.readFileSync(fd);
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// Copy one workspace file (given by its workspace-relative path) into the
+// archive. safe-fs refuses a symlink in ANY segment below the workspace, not
+// only the last one, so `work/automation -> /host/dir` cannot make the archive
+// copy a host file. Every copy goes through redactFileBytes().
+function copyWorkspaceFile(workspaceDir: string, relative: string, dest: string): void {
+  const abs = resolveRegularFile(workspaceDir, relative);
+  if (!abs) return;
+  const buffer = readArchivableFile(abs);
+  if (buffer === null) return;
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.writeFileSync(dest, redactFileBytes(buffer));
+}
+
+// Copy every regular file below a workspace folder. A symlinked folder (the
+// root itself, an ancestor such as `e2e`, or any nested one) is never entered.
+function copyWorkspaceDir(workspaceDir: string, relativeDir: string, dest: string): void {
+  const base = path.resolve(workspaceDir, relativeDir);
+  for (const file of walkRegularFiles(workspaceDir, relativeDir)) {
+    const buffer = readArchivableFile(file.abs);
+    if (buffer === null) continue;
+    const target = path.join(dest, path.relative(base, file.abs));
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, redactFileBytes(buffer));
   }
 }
 
@@ -70,7 +126,7 @@ export function archiveAttempt(input: AttemptArchiveInput): string {
     outcome,
     adapterStatus: res.status,
     error: res.error ? redact(res.error).text : null,
-    gateErrors,
+    gateErrors: gateErrors.map((e) => redact(e).text),
     usage: res.usage,
     toolCallCount: redactedTools.length,
     denialCount: redactedDenials.length,
@@ -83,17 +139,10 @@ export function archiveAttempt(input: AttemptArchiveInput): string {
 
   // 6. For automation jobs: snapshot e2e/web/ and the job's output file BEFORE any retry
   if (req.role.id === 'automation-api' || req.role.id === 'automation-web') {
-    copyDirRecursive(path.join(req.workspaceDir, 'e2e', 'web'), path.join(dir, 'e2e-web'));
-    const absOut = path.join(req.workspaceDir, req.outputPath);
-    if (fs.existsSync(absOut)) {
-      fs.copyFileSync(absOut, path.join(dir, 'output.json'));
-    }
-  } else {
-    const absOut = path.join(req.workspaceDir, req.outputPath);
-    if (fs.existsSync(absOut)) {
-      fs.copyFileSync(absOut, path.join(dir, 'output.json'));
-    }
+    copyWorkspaceDir(req.workspaceDir, 'e2e/web', path.join(dir, 'e2e-web'));
   }
+  // The role's own output file is agent-written too: redact it like the specs.
+  copyWorkspaceFile(req.workspaceDir, req.outputPath, path.join(dir, 'output.json'));
 
   return dir;
 }
@@ -105,8 +154,8 @@ export function snapshotPreAudit(workspaceDir: string, controlDir: string): stri
   const marker = path.join(snapDir, 'snapshot-meta.json');
   if (fs.existsSync(marker)) return snapDir;
   fs.mkdirSync(snapDir, { recursive: true });
-  copyDirRecursive(path.join(workspaceDir, 'e2e', 'web'), path.join(snapDir, 'e2e-web'));
-  copyDirRecursive(path.join(workspaceDir, 'work'), path.join(snapDir, 'work'));
+  copyWorkspaceDir(workspaceDir, 'e2e/web', path.join(snapDir, 'e2e-web'));
+  copyWorkspaceDir(workspaceDir, 'work', path.join(snapDir, 'work'));
   fs.writeFileSync(
     marker,
     JSON.stringify({ capturedAt: new Date().toISOString(), workspaceDir }, null, 2) + '\n',

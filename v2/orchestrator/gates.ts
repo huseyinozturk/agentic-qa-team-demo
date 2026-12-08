@@ -27,7 +27,7 @@ import { checkAndBuildAreaMapping, collectCaseItems, hasStepBeforeTestId, readMa
 import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
 import { lintSpecFile } from '../broker/tools.ts';
 import { listRegularFiles, readRegularFile } from './safe-fs.ts';
-import { mappingSpecPaths } from '../roles.ts';
+import { auditorAreaWebFiles } from '../roles.ts';
 export { checkRepairProposal } from './repair.ts';
 
 export type GateResult = { ok: boolean; errors: string[]; warnings?: string[] };
@@ -1066,12 +1066,13 @@ export function checkAuditGate(raw: unknown, opts: AuditGateOptions = {}): GateR
       if (scope === 'area' && row.area !== opts.area) continue;
       mappingRowsByItem.set(`${row.case_id}\u0000${row.item_id}`, row);
     }
-    // The spec files an area shard may cite are exactly the ones its jail lets
-    // it read: the e2e/web specs its own mapping names (resolveShardReadScope).
+    // The e2e/web files an area shard may cite are exactly the ones its jail
+    // lets it read (resolveShardReadScope): the specs its own mapping names,
+    // the helpers they import, and e2e/web/support.ts.
     let areaSpecs: Set<string> | null = null;
     if (scope === 'area' && opts.area) {
       try {
-        areaSpecs = new Set(mappingSpecPaths(root, opts.area));
+        areaSpecs = new Set(auditorAreaWebFiles(root, opts.area));
       } catch {
         areaSpecs = new Set();
       }
@@ -1217,7 +1218,7 @@ export function checkAuditGate(raw: unknown, opts: AuditGateOptions = {}): GateR
             continue;
           }
           if (!areaSpecs.has(parsed.file)) {
-            errors.push(`auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} is not a mapped spec file of area ${opts.area}`);
+            errors.push(`auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} is not a mapped spec file of area ${opts.area}, a helper it imports, or e2e/web/support.ts`);
             continue;
           }
         }

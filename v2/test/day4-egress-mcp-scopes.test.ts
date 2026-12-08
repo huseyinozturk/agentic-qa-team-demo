@@ -6,8 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  auditorAreaWebFiles,
   buildOpenCodePermissions,
   loadRolesManifest,
+  mappingHelperPaths,
   resolveShardReadScope,
   validateRolesManifest,
 } from '../roles.ts';
@@ -208,9 +210,20 @@ test('auditor prompt and shard scope use only mapped specs and reject escaping s
     path.join(workspace, 'work', 'mapping', 'cart.md'),
     'e2e/web/cart-001.spec.ts\n e2e/web/escape-001.spec.ts\n e2e/web/missing-001.spec.ts\n',
   );
-  fs.writeFileSync(path.join(workspace, 'e2e', 'web', 'cart-001.spec.ts'), 'cart\n');
+  fs.writeFileSync(path.join(workspace, 'e2e', 'web', 'support.ts'), 'export const support = true;\n');
+  // The mapped spec imports a local helper, and that helper imports support.ts.
+  fs.writeFileSync(
+    path.join(workspace, 'e2e', 'web', 'cart-helper.ts'),
+    "import { support } from './support';\nexport const cartHelper = support;\n",
+  );
+  fs.writeFileSync(
+    path.join(workspace, 'e2e', 'web', 'cart-001.spec.ts'),
+    "import { cartHelper } from './cart-helper';\nimport { escape } from './escape-helper';\ncartHelper; escape;\n",
+  );
   fs.writeFileSync(path.join(base, 'outside.spec.ts'), 'outside\n');
   fs.symlinkSync(path.join(base, 'outside.spec.ts'), path.join(workspace, 'e2e', 'web', 'escape-001.spec.ts'));
+  fs.writeFileSync(path.join(base, 'outside-helper.ts'), 'export const escape = "host";\n');
+  fs.symlinkSync(path.join(base, 'outside-helper.ts'), path.join(workspace, 'e2e', 'web', 'escape-helper.ts'));
   // A symlinked mapping file pointing outside the workspace must be ignored.
   fs.writeFileSync(path.join(base, 'outside-mapping.md'), 'e2e/web/cart-001.spec.ts\n');
   fs.symlinkSync(path.join(base, 'outside-mapping.md'), path.join(workspace, 'work', 'mapping', 'escaped-area.md'));
@@ -218,20 +231,103 @@ test('auditor prompt and shard scope use only mapped specs and reject escaping s
   const auditor = loadRolesManifest().roles.auditor;
   const scope = resolveShardReadScope(workspace, auditor, { area: 'cart', scope: 'area' });
   assert.deepEqual(scope.mappedSpecs, ['e2e/web/cart-001.spec.ts']);
+  // The helper closure follows only workspace-confined imports.
+  assert.deepEqual(scope.mappedHelpers, ['e2e/web/cart-helper.ts', 'e2e/web/support.ts']);
   assert.equal(scope.readLiterals.some((file) => file.endsWith('escape-001.spec.ts')), false);
+  assert.equal(scope.readLiterals.some((file) => file.endsWith('escape-helper.ts')), false);
   assert.equal(scope.readLiterals.some((file) => file.endsWith('missing-001.spec.ts')), false);
+  assert.equal(scope.readLiterals.some((file) => file.endsWith('support.ts')), true);
   const escapedScope = resolveShardReadScope(workspace, auditor, { area: 'escaped-area', scope: 'area' });
   assert.deepEqual(escapedScope.mappedSpecs, []);
+  assert.deepEqual(escapedScope.mappedHelpers, []);
 
   // Auditor permissions without mappedSpecs must not widen read access to all specs.
   const withoutMapped = buildOpenCodePermissions(auditor, 'cart');
   assert.equal((withoutMapped.permission.read as Record<string, string>)['e2e/web/*.spec.ts'], undefined);
-  const withMapped = buildOpenCodePermissions(auditor, 'cart', undefined, { mappedSpecs: scope.mappedSpecs });
-  assert.equal((withMapped.permission.read as Record<string, string>)['e2e/web/cart-001.spec.ts'], 'allow');
+  const withMapped = buildOpenCodePermissions(auditor, 'cart', undefined, {
+    mappedSpecs: scope.mappedSpecs,
+    mappedHelpers: scope.mappedHelpers,
+  });
+  const readRules = withMapped.permission.read as Record<string, string>;
+  assert.equal(readRules['e2e/web/cart-001.spec.ts'], 'allow');
+  assert.equal(readRules['e2e/web/cart-helper.ts'], 'allow');
+  assert.equal(readRules['e2e/web/support.ts'], 'allow');
+  assert.equal(readRules['e2e/web/escape-helper.ts'], undefined);
+  assert.equal(readRules['e2e/web/*.spec.ts'], undefined);
 
   const prompt = buildAuditorPrompt(auditor, 'work/audit/cart.json', [], 'cart');
   assert.equal(prompt.includes('the specs named in work/mapping/cart.md'), true);
+  assert.equal(prompt.includes('e2e/web/support.ts'), true);
+  assert.equal(prompt.includes('open referenced e2e/web/ spec/helper files'), true);
   fs.rmSync(base, { recursive: true, force: true });
+});
+
+test('auditor helper grants end import cycles, never open another spec, and refuse links in any segment', () => {
+  const base = fs.realpathSync(tempDir('v2-helpers-'));
+  try {
+    const workspace = path.join(base, 'workspace');
+    const web = path.join(workspace, 'e2e', 'web');
+    const put = (rel: string, text: string): void => {
+      fs.mkdirSync(path.dirname(path.join(workspace, rel)), { recursive: true });
+      fs.writeFileSync(path.join(workspace, rel), text);
+    };
+    fs.mkdirSync(path.join(workspace, 'work', 'mapping'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, 'work', 'mapping', 'cart.md'), 'e2e/web/cart-001.spec.ts\n');
+    put('e2e/web/support.ts', 'export const support = 1;\n');
+    put(
+      'e2e/web/cart-001.spec.ts',
+      [
+        "import { a } from './cycle-a';",
+        "import { other } from './checkout-001.spec';",
+        "import { linked } from './linked-helper';",
+        "import { viaDir } from './linked-dir/inner';",
+        "import { idx } from './pages';",
+        "import { js } from './plain.js';",
+        "import { gone } from './missing-helper';",
+        '',
+      ].join('\n'),
+    );
+    // cycle-a -> cycle-b -> cycle-a must end.
+    put('e2e/web/cycle-a.ts', "import { b } from './cycle-b';\nexport const a = 1;\n");
+    put('e2e/web/cycle-b.ts', "import { a } from './cycle-a';\nimport { support } from './support';\nexport const b = 1;\n");
+    // Another area's spec, and a helper that only it imports.
+    put('e2e/web/checkout-001.spec.ts', "import { secret } from './checkout-only';\n");
+    put('e2e/web/checkout-only.ts', 'export const secret = 1;\n');
+    // A link inside e2e/web to another spec, and a linked folder.
+    fs.symlinkSync(path.join(web, 'checkout-001.spec.ts'), path.join(web, 'linked-helper.ts'));
+    fs.mkdirSync(path.join(base, 'outside-dir'), { recursive: true });
+    fs.writeFileSync(path.join(base, 'outside-dir', 'inner.ts'), 'export const viaDir = "host";\n');
+    fs.symlinkSync(path.join(base, 'outside-dir'), path.join(web, 'linked-dir'));
+    // A folder import resolves to its index file, and './plain.js' loads
+    // plain.ts when no plain.js exists (Playwright's kExtLookups).
+    put('e2e/web/pages/index.ts', 'export const idx = 1;\n');
+    put('e2e/web/plain.ts', 'export const js = 1;\n');
+
+    const helpers = mappingHelperPaths(workspace, ['e2e/web/cart-001.spec.ts']);
+    assert.deepEqual(helpers, [
+      'e2e/web/cycle-a.ts',
+      'e2e/web/cycle-b.ts',
+      'e2e/web/pages/index.ts',
+      'e2e/web/plain.ts',
+      'e2e/web/support.ts',
+    ]);
+    const auditor = loadRolesManifest().roles.auditor;
+    const scope = resolveShardReadScope(workspace, auditor, { area: 'cart', scope: 'area' });
+    for (const denied of ['checkout-001.spec.ts', 'checkout-only.ts', 'linked-helper.ts', 'inner.ts']) {
+      assert.equal(scope.readLiterals.some((file) => file.endsWith(`${path.sep}${denied}`)), false, `${denied} must stay unreadable`);
+    }
+    const rules = buildOpenCodePermissions(auditor, 'cart', undefined, scope).permission.read as Record<string, string>;
+    assert.equal(rules['e2e/web/checkout-001.spec.ts'], undefined);
+    assert.equal(rules['e2e/web/cycle-b.ts'], 'allow');
+    // What the gate lets the shard cite is exactly what its jail lets it read.
+    assert.deepEqual(auditorAreaWebFiles(workspace, 'cart'), ['e2e/web/cart-001.spec.ts', ...helpers]);
+
+    // Roles with no mapped spec never touch the workspace, even a missing one.
+    assert.deepEqual(mappingHelperPaths(path.join(base, 'no-such-workspace'), []), []);
+    assert.deepEqual(mappingHelperPaths(path.join(base, 'no-such-workspace'), ['e2e/web/cart-001.spec.ts']), []);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });
 
 test('auditor shard can create its own output when work/audit/ does not exist yet', async (t) => {

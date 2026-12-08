@@ -1598,3 +1598,36 @@ test('engine: checkAuditGate tool-trace warnings persist on the job and reach th
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('area checkAuditGate accepts spec: targets in the helpers and support file its jail reads, and nothing else', () => {
+  const ws = auditWorkspace();
+  const root = path.dirname(ws);
+  try {
+    const area = { scope: 'area' as const, area: 'cart', workspaceDir: ws };
+    const check = (target: string, quote: string) =>
+      checkAuditGate(auditOutput([{ id: 'H1', severity: 'low', category: 'spec-fidelity', target_ref: target, evidence_quote: quote, reason: 'r', suggested_fix: 'f' }]), area);
+    // The mapped spec imports a helper (and, wrongly, another area's spec).
+    const specFile = path.join(ws, 'e2e', 'web', 'cart-001.spec.ts');
+    const lines = fs.readFileSync(specFile, 'utf8').split('\n');
+    lines[1] = "import { openCart } from './cart-helper';";
+    lines[2] = "import { signIn } from './auth-001.spec';";
+    write(specFile, lines.join('\n'));
+    write(path.join(ws, 'e2e', 'web', 'cart-helper.ts'), "export async function openCart(page) {\n  await page.goto('/cart?coupon=preset');\n}\n");
+    write(path.join(ws, 'e2e', 'web', 'support.ts'), "export const SUPPORT_HARNESS_LINE = 'owner harness';\n");
+
+    assert.equal(check('spec:e2e/web/cart-helper.ts:2', "await page.goto('/cart?coupon=preset');").ok, true, 'a helper the mapped spec imports');
+    assert.equal(check('spec:e2e/web/support.ts:1', "SUPPORT_HARNESS_LINE = 'owner harness'").ok, true, 'the fixed support read');
+    for (const [target, quote] of [
+      ['spec:e2e/web/helpers.ts:1', 'export const helperLine'],
+      ['spec:e2e/web/auth-001.spec.ts:1', "expect(1, 'signin-001.1.a')"],
+    ]) {
+      const result = check(target, quote);
+      assert.equal(result.ok, false, `${target} is outside the cart shard's jail`);
+      assert.ok(result.errors.join('; ').includes('not a mapped spec file of area cart'), result.errors.join('; '));
+    }
+    // Grounding still applies inside the allowed files.
+    assert.equal(check('spec:e2e/web/cart-helper.ts:2', 'a sentence that is not in the helper').ok, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

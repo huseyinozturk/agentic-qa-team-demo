@@ -7,6 +7,7 @@ import { assertNoWorkspaceSymlinkEscape, PROTECTED_WEB_HARNESS_FILES } from '../
 import { runSandboxedCommand, selectSandboxBackend, type JailSpec } from '../adapters/sandbox-backend.ts';
 import { collectCaseItems, hasStepBeforeTestId } from '../orchestrator/mapping.ts';
 import { analyzeSpecFile, relativeImportCandidates } from '../orchestrator/mapping-ast.ts';
+import { listRegularFiles, readJsonFile, readRegularFile, resolveRegularFile, walkRegularFiles } from '../orchestrator/safe-fs.ts';
 import type { TestCase } from '../schemas.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { PAYMENT_MODES, SHIPPING_MODES, SELLERS_MODES, webIdMatches } from '../../runner/src/weblint.ts';
@@ -380,26 +381,63 @@ export async function withWorkspaceBrokerMutex<T>(workspaceDir: string, fn: () =
   }
 }
 
+// Specs are agent-written: list them through safe-fs so a symlinked e2e/web
+// folder or a symlinked spec file is never read by the broker.
 function specFiles(workspaceDir: string): string[] {
-  const dir = path.join(workspaceDir, 'e2e', 'web');
-  if (!fs.existsSync(dir)) return [];
-  return fs
-    .readdirSync(dir)
-    .filter((f) => /^[a-z0-9-]+\.spec\.ts$/.test(f) && realFileWithin(dir, path.join(dir, f)))
-    .sort()
-    .map((f) => path.join(dir, f));
+  return listRegularFiles(workspaceDir, 'e2e/web', '.spec.ts')
+    .filter((entry) => /^[a-z0-9-]+\.spec\.ts$/.test(entry.name))
+    .map((entry) => entry.abs);
+}
+
+// Host-side walk of the runner's results folder. A symlinked folder or file
+// planted by spec code is skipped, never followed to a host path.
+function walkRegularTree(dir: string): string[] {
+  let root: fs.Stats;
+  try {
+    root = fs.lstatSync(dir);
+  } catch {
+    return [];
+  }
+  if (!root.isDirectory() || root.isSymbolicLink()) return [];
+  const out: string[] = [];
+  const visit = (current: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const abs = path.join(current, entry.name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(abs);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) continue;
+      if (stat.isDirectory()) visit(abs);
+      else if (stat.isFile()) out.push(abs);
+    }
+  };
+  visit(dir);
+  return out;
 }
 
 function casesFor(ctx: ToolCallContext): TestCase[] {
-  const dir = path.join(ctx.workspaceDir, 'work', 'cases');
-  const files = ctx.area ? [path.join(dir, `${ctx.area}.json`)] : fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => path.join(dir, f)) : [];
+  // Case files are agent output: read only strict regular files inside
+  // work/cases. A symlinked file or a symlinked directory is ignored, and a
+  // symlink planted in any path segment is refused by safe-fs.
+  const files = ctx.area
+    ? [{ relative: `work/cases/${ctx.area}.json` }]
+    : listRegularFiles(ctx.workspaceDir, 'work/cases', '.json').map((entry) => ({
+        relative: `work/cases/${entry.name}`,
+      }));
   const out: TestCase[] = [];
   for (const file of files) {
-    if (!fs.existsSync(file)) continue;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { cases?: TestCase[] };
-      if (Array.isArray(parsed.cases)) out.push(...parsed.cases);
-    } catch { /* malformed case data is handled as no mapping */ }
+    const parsed = readJsonFile<{ cases?: TestCase[] }>(ctx.workspaceDir, file.relative);
+    if (parsed && Array.isArray(parsed.cases)) out.push(...parsed.cases);
   }
   return out;
 }
@@ -476,17 +514,22 @@ function lineAt(text: string, index: number): number {
 
 function loadWebTestIds(workspaceDir: string): { static: string[]; dynamic: string[] } {
   let ids = { static: [] as string[], dynamic: [] as string[] };
-  const facts = path.join(workspaceDir, 'app-facts', 'testids.json');
-  const src = path.join(workspaceDir, 'web', 'src');
-  if (fs.existsSync(facts)) {
-    try { ids = JSON.parse(fs.readFileSync(facts, 'utf8')) as typeof ids; } catch { /* use empty facts */ }
-  } else if (fs.existsSync(src)) {
-    const walk = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-      const p = path.join(dir, entry.name);
-      return entry.isDirectory() ? walk(p) : [p];
-    });
-    for (const file of walk(src)) {
-      if (/\.(tsx?|jsx?)$/.test(file)) for (const m of fs.readFileSync(file, 'utf8').matchAll(/data-testid="([^"]+)"/g)) ids.static.push(m[1]);
+  // app-facts/testids.json is orchestrator output, but it sits in an
+  // agent-writable workspace: a symlink there must not make the broker read a
+  // host file. A refused or malformed file falls back to the source scan.
+  const facts = readJsonFile<{ static?: unknown; dynamic?: unknown }>(workspaceDir, 'app-facts/testids.json');
+  if (facts) {
+    ids = {
+      static: Array.isArray(facts.static) ? facts.static.filter((id): id is string => typeof id === 'string') : [],
+      dynamic: Array.isArray(facts.dynamic) ? facts.dynamic.filter((id): id is string => typeof id === 'string') : [],
+    };
+  } else {
+    // The source scan skips symlinked files and directories at every level, so
+    // a link inside web/src cannot pull in a host file either.
+    for (const file of walkRegularFiles(workspaceDir, 'web/src', (name) => /\.(tsx?|jsx?)$/.test(name))) {
+      let text: string;
+      try { text = fs.readFileSync(file.abs, 'utf8'); } catch { continue; }
+      for (const m of text.matchAll(/data-testid="([^"]+)"/g)) ids.static.push(m[1]);
     }
   }
   return ids;
@@ -502,7 +545,10 @@ export function lintSpecFile(
   const add = (line: number, rule: string, message: string) => problems.push({ line, rule, message });
   const abs = path.resolve(workspaceDir, relative);
   const e2eDir = path.join(workspaceDir, 'e2e', 'web');
-  if (!within(e2eDir, abs) || !realFileWithin(e2eDir, abs)) {
+  // realFileWithin alone would accept a symlinked e2e/web (or e2e) folder,
+  // since both sides resolve to the same host folder: safe-fs refuses a link
+  // in any segment below the workspace.
+  if (!within(e2eDir, abs) || !realFileWithin(e2eDir, abs) || !resolveRegularFile(workspaceDir, relative)) {
     add(1, 'file-exists', 'spec file does not exist inside e2e/web');
     return { file: relative, ok: false, problems };
   }
@@ -525,12 +571,14 @@ export function lintSpecFile(
   if (!header.name) add(3, 'name', 'name must not be empty');
   if (!header.tags.length) add(4, 'tags', 'tags must not be empty');
   try {
-    const configPath = path.join(workspaceDir, 'e2e', 'e2e.config.json');
-    const config = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, 'utf8')) as { allowedTags?: unknown[] } : {};
+    // Both config files sit in the agent-writable workspace. Read them as
+    // strict regular files: a planted symlink is ignored, never followed.
+    const configText = readRegularFile(workspaceDir, 'e2e/e2e.config.json');
+    const config = (configText ? JSON.parse(configText) : {}) as { allowedTags?: unknown[] };
     for (const tag of header.tags) if (Array.isArray(config.allowedTags) && !config.allowedTags.includes(tag)) add(4, 'tag', `tag "${tag}" is not allowed`);
-    const allowPath = path.join(workspaceDir, 'e2e', 'smoke-allowlist.json');
-    if (fs.existsSync(allowPath)) {
-      const allow = JSON.parse(fs.readFileSync(allowPath, 'utf8')) as { smoke?: unknown[]; critical?: unknown[] };
+    const allowText = readRegularFile(workspaceDir, 'e2e/smoke-allowlist.json');
+    if (allowText) {
+      const allow = JSON.parse(allowText) as { smoke?: unknown[]; critical?: unknown[] };
       for (const tag of header.tags) if ((tag === 'smoke' || tag === 'critical') && !allow[tag]?.includes(header.caseId)) add(4, 'tag-allowlist', `tag "${tag}" needs the owner allowlist`);
     }
   } catch {
@@ -554,10 +602,10 @@ export function lintSpecFile(
   // orchestrator writes the judge's pre-flow answer back before Stage 5 runs.
   const flowVerifiedIds = new Set<string>();
   const headerCase = allCases.find((c) => c.id === header.caseId);
-  const testabilityPath = path.join(workspaceDir, 'work', 'testability.json');
-  if (fs.existsSync(testabilityPath)) {
+  const testabilityText = readRegularFile(workspaceDir, 'work/testability.json');
+  if (testabilityText) {
     try {
-      const testability = JSON.parse(fs.readFileSync(testabilityPath, 'utf8')) as {
+      const testability = JSON.parse(testabilityText) as {
         decisions?: Array<{ test_id?: unknown; blocks_cases?: unknown; verdict?: unknown }>;
       };
       for (const decision of testability.decisions ?? []) {
@@ -679,8 +727,14 @@ async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<
   const exists = specFiles(ctx.workspaceDir).some((file) => parseSpecHeader(fs.readFileSync(file, 'utf8')).caseId === flow);
   if (!exists) return { case_id: flow, status: 'no-test', duration_ms: 0, failed_item_id: null, error_excerpt: '', evidence_refs: [] };
   const started = Date.now();
-  const isolatedResults = ctx.resultsDir ? path.resolve(ctx.resultsDir) : null;
-  const results = isolatedResults ?? path.join(ctx.workspaceDir, 'results');
+  // The agent's own runs never land in the workspace's cumulative
+  // results/runs.jsonl (the report and export bundle read it), and their
+  // evidence is never taken from a folder that earlier spec code could have
+  // seeded. When the orchestrator does not hand us a private resultsDir, use a
+  // fresh temp folder for this call only.
+  const explicitResults = ctx.resultsDir ? path.resolve(ctx.resultsDir) : null;
+  const ownResults = explicitResults === null;
+  const results = explicitResults ?? fs.mkdtempSync(path.join(os.tmpdir(), 'qa-broker-results-'));
   const envOverrides: Record<string, string | undefined> = {};
   const extraWrite: string[] = [];
   if (ctx.apiUrl) {
@@ -693,31 +747,40 @@ async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<
     const webPort = urlPort(ctx.webUrl);
     if (webPort) envOverrides.WEB_PORT = webPort;
   }
-  if (isolatedResults) {
-    const pwOutDir = path.join(isolatedResults, 'pw-output');
+  try {
+    fs.mkdirSync(results, { recursive: true });
+    const pwOutDir = path.join(results, 'pw-output');
     fs.mkdirSync(pwOutDir, { recursive: true });
-    envOverrides.MOCK_RESULTS_DIR = isolatedResults;
+    envOverrides.MOCK_RESULTS_DIR = results;
     envOverrides.PW_OUTPUT_DIR = pwOutDir;
-    extraWrite.push(isolatedResults);
+    extraWrite.push(results);
+    const before = new Set(walkRegularTree(results));
+    // Both paths run the workspace's copy of the runner, exactly like
+    // BrokerCaseRunner and executeLiveWebSuite. It must be that copy: the
+    // runner takes its ROOT from its own file and spawns `npx playwright` with
+    // cwd ROOT, and the runner jail denies the repository root (the repo copy
+    // fails every spec with EPERM uv_cwd). No role and no runner jail can write
+    // <workspace>/runner (see the write-scope test in cleanup-hardening).
+    const res = await runnerCommand(
+      ctx.workspaceDir,
+      [path.join('runner', 'src', 'cli.ts'), 'run', '--surface', 'web', '--flow', flow, '--mode', 'live'],
+      envOverrides,
+      { controlDir: ctx.controlDir, extraWrite },
+    );
+    const output = `${res.stdout}\n${res.stderr}`;
+    const failed = /\bFAIL\s+/.test(output) || res.status !== 0;
+    const status = res.timedOut ? 'timedOut' : failed ? 'failed' : /\bPASS\s+/.test(output) ? 'passed' : 'failed';
+    const id = output.match(/\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/)?.[1] ?? null;
+    const evidenceRefs: string[] = [];
+    for (const p of walkRegularTree(results)) {
+      if (!before.has(p) && (path.basename(p) === 'playwright.log' || path.basename(p) === 'error-context.md')) {
+        evidenceRefs.push(path.relative(results, p).split(path.sep).join('/'));
+      }
+    }
+    return { case_id: flow, status, duration_ms: Date.now() - started, failed_item_id: failed ? id : null, error_excerpt: failed ? output.trim().slice(-1500) : '', evidence_refs: [...new Set(evidenceRefs)].sort() };
+  } finally {
+    if (ownResults) fs.rmSync(results, { recursive: true, force: true });
   }
-  const walk = (dir: string): string[] => !fs.existsSync(dir) ? [] : fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]);
-  const before = new Set(walk(results));
-  const res = await runnerCommand(
-    ctx.workspaceDir,
-    [path.join('runner', 'src', 'cli.ts'), 'run', '--surface', 'web', '--flow', flow, '--mode', 'live'],
-    envOverrides,
-    { controlDir: ctx.controlDir, extraWrite: extraWrite.length ? extraWrite : undefined },
-  );
-  const output = `${res.stdout}\n${res.stderr}`;
-  const failed = /\bFAIL\s+/.test(output) || res.status !== 0;
-  const status = res.timedOut ? 'timedOut' : failed ? 'failed' : /\bPASS\s+/.test(output) ? 'passed' : 'failed';
-  const id = output.match(/\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/)?.[1] ?? null;
-  const evidenceRefs: string[] = [];
-  if (fs.existsSync(results)) {
-    const baseForRefs = isolatedResults ?? ctx.workspaceDir;
-    for (const p of walk(results)) if (!before.has(p) && (path.basename(p) === 'playwright.log' || path.basename(p) === 'error-context.md')) evidenceRefs.push(path.relative(baseForRefs, p).split(path.sep).join('/'));
-  }
-  return { case_id: flow, status, duration_ms: Date.now() - started, failed_item_id: failed ? id : null, error_excerpt: failed ? output.trim().slice(-1500) : '', evidence_refs: [...new Set(evidenceRefs)].sort() };
 }
 
 export async function runSpecRun(ctx: ToolCallContext, flows: string[], repeat: number): Promise<unknown> {

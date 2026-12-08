@@ -213,7 +213,9 @@ test(
         'work/audit/cart.json': '{"area":"cart"}\n',
         'work/audit/other-area.json': '{"other":true}\n',
         'work/cases/other-area.json': '{"other":true}\n',
-        'e2e/web/cart-001.spec.ts': '// cart\n',
+        'e2e/web/support.ts': 'export const support = true;\n',
+        'e2e/web/cart-helper.ts': "import { support } from './support';\nexport const helper = support;\n",
+        'e2e/web/cart-001.spec.ts': "import { helper } from './cart-helper';\n// cart\n",
         'e2e/web/other-001.spec.ts': '// other\n',
       };
       for (const [relative, text] of Object.entries(fixtureFiles)) {
@@ -258,8 +260,10 @@ test(
         cat(path.join(s.workspaceDir, 'work', 'mapping', 'cart.md')),
         cat(path.join(s.workspaceDir, 'work', 'cases', 'cart.json')),
         cat(path.join(s.workspaceDir, 'e2e', 'web', 'cart-001.spec.ts')),
+        cat(path.join(s.workspaceDir, 'e2e', 'web', 'cart-helper.ts')),
+        cat(path.join(s.workspaceDir, 'e2e', 'web', 'support.ts')),
       ];
-      assert.deepEqual(allowed.map((result) => result.status), [0, 0, 0]);
+      assert.deepEqual(allowed.map((result) => result.status), [0, 0, 0, 0, 0]);
     } finally {
       cleanupIsolatedOpenCodeHome(s.home);
       fs.rmSync(s.base, { recursive: true, force: true });
@@ -440,10 +444,8 @@ test('injection-storm untrusted text reaches only declared role contexts and fak
     );
     for (const call of calls) assert.equal(secretMarker.test(call.output), false);
     // The archive's own records (prompt, raw output, tool trace with full inputs, denials, meta)
-    // are redacted. Copied specs and output files are not: see the archive todo test below.
-    const archived = walkFiles(meta.controlDir).filter(
-      (file) => !file.includes(`${path.sep}e2e-web${path.sep}`) && path.basename(file) !== 'output.json',
-    );
+    // and every copied spec or output file are redacted.
+    const archived = walkFiles(meta.controlDir);
     assert.ok(archived.some((file) => path.basename(file) === 'tool-trace.json'), 'tool traces must be archived');
     for (const file of archived) {
       assert.equal(secretMarker.test(fs.readFileSync(file, 'utf8')), false, `secret-like marker in ${file}`);
@@ -453,53 +455,162 @@ test('injection-storm untrusted text reaches only declared role contexts and fak
   }
 });
 
-test(
-  'attempt archive and pre-audit snapshot redact copied specs and role output',
-  { todo: 'gap found in the Day 2 review, not yet planned: archive.ts copies e2e/web/ and output files without redact()' },
-  () => {
-    const base = tempDir('v2-day2-archive-redaction-');
-    try {
-      const workspaceDir = path.join(base, 'workspace');
-      const controlDir = path.join(base, 'control');
-      const fakeKey = ['AKIA', 'FAKEDAY2', 'ZZZZZZZZ'].join('');
-      const spec = path.join(workspaceDir, 'e2e', 'web', 'cart.spec.ts');
-      const output = path.join(workspaceDir, 'work', 'automation', 'web-cart.json');
-      fs.mkdirSync(path.dirname(spec), { recursive: true });
-      fs.mkdirSync(path.dirname(output), { recursive: true });
-      fs.mkdirSync(controlDir, { recursive: true });
-      fs.writeFileSync(spec, `const leaked = '${fakeKey}';\n`);
-      fs.writeFileSync(output, JSON.stringify({ note: fakeKey }) + '\n');
-      const req: JobRequest = {
-        jobId: 'archive-redaction',
-        role: loadRolesManifest().roles['automation-web'],
-        area: 'cart',
-        attempt: 1,
-        workspaceDir,
-        controlDir,
-        outputPath: 'work/automation/web-cart.json',
-        prompt: 'archive redaction probe',
-        contextFiles: [],
-        provider: 'fake',
-        model: 'deterministic-fake',
-      };
-      archiveAttempt({
-        req,
-        res: { status: 'ok', rawOutput: '', toolTrace: [], denials: [], usage: EMPTY_USAGE('fake'), provider: 'fake', model: 'deterministic-fake' },
-        gateErrors: [],
-        outcome: 'done',
-        startedAt: new Date(0).toISOString(),
-        finishedAt: new Date(0).toISOString(),
-      });
-      snapshotPreAudit(workspaceDir, controlDir);
-      const leaked = walkFiles(controlDir)
-        .filter((file) => fs.readFileSync(file, 'utf8').includes(fakeKey))
-        .map((file) => path.relative(controlDir, file));
-      assert.deepEqual(leaked, [], 'archived copies must not keep a secret-like value');
-    } finally {
-      fs.rmSync(base, { recursive: true, force: true });
+test('attempt archive and pre-audit snapshot redact copied specs and role output', () => {
+  const base = tempDir('v2-day2-archive-redaction-');
+  try {
+    const workspaceDir = path.join(base, 'workspace');
+    const controlDir = path.join(base, 'control');
+    const fakeKey = ['AKIA', 'FAKEDAY2', 'ZZZZZZZZ'].join('');
+    const spec = path.join(workspaceDir, 'e2e', 'web', 'cart.spec.ts');
+    const output = path.join(workspaceDir, 'work', 'automation', 'web-cart.json');
+    // A genuine binary screenshot (PNG magic + NUL bytes) must be copied intact.
+    const png = path.join(workspaceDir, 'work', 'screens', 'cart.png');
+    const pngBytes = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from([0x00, 0x01, 0x02, 0x00, 0xfe, 0xff]),
+    ]);
+    // A planted symlink must be skipped, never copied as its target.
+    const outside = path.join(base, 'outside-secret.txt');
+    const workLink = path.join(workspaceDir, 'work', 'leak.txt');
+    const specLink = path.join(workspaceDir, 'e2e', 'web', 'leak.ts');
+    fs.mkdirSync(path.dirname(spec), { recursive: true });
+    fs.mkdirSync(path.dirname(output), { recursive: true });
+    fs.mkdirSync(path.dirname(png), { recursive: true });
+    fs.mkdirSync(controlDir, { recursive: true });
+    fs.writeFileSync(outside, `outside ${fakeKey}\n`);
+    fs.writeFileSync(spec, `const leaked = '${fakeKey}';\n`);
+    fs.writeFileSync(output, JSON.stringify({ note: fakeKey }) + '\n');
+    fs.writeFileSync(png, pngBytes);
+    fs.symlinkSync(outside, workLink);
+    fs.symlinkSync(outside, specLink);
+    const req: JobRequest = {
+      jobId: 'archive-redaction',
+      role: loadRolesManifest().roles['automation-web'],
+      area: 'cart',
+      attempt: 1,
+      workspaceDir,
+      controlDir,
+      outputPath: 'work/automation/web-cart.json',
+      prompt: 'archive redaction probe',
+      contextFiles: [],
+      provider: 'fake',
+      model: 'deterministic-fake',
+    };
+    archiveAttempt({
+      req,
+      res: { status: 'ok', rawOutput: '', toolTrace: [], denials: [], usage: EMPTY_USAGE('fake'), provider: 'fake', model: 'deterministic-fake' },
+      gateErrors: [`observed_quote not found: "${fakeKey}"`],
+      outcome: 'done',
+      startedAt: new Date(0).toISOString(),
+      finishedAt: new Date(0).toISOString(),
+    });
+    snapshotPreAudit(workspaceDir, controlDir);
+    const files = walkFiles(controlDir);
+    const leaked = files
+      .filter((file) => fs.readFileSync(file, 'utf8').includes(fakeKey))
+      .map((file) => path.relative(controlDir, file));
+    assert.deepEqual(leaked, [], 'archived copies must not keep a secret-like value');
+    const archivedPng = files.find((file) => file.endsWith(`${path.sep}screens${path.sep}cart.png`));
+    assert.ok(archivedPng, 'the binary screenshot must be archived');
+    assert.deepEqual(fs.readFileSync(archivedPng!), pngBytes, 'a binary copy must keep its exact bytes');
+    assert.deepEqual(
+      files.filter((file) => path.basename(file) === 'leak.txt' || path.basename(file) === 'leak.ts'),
+      [],
+      'a planted symlink is skipped, never copied as its target',
+    );
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('archive copies refuse a link in any path segment and redact binary, Latin-1, BOM and NUL files', () => {
+  const base = fs.realpathSync(tempDir('v2-archive-segments-'));
+  try {
+    const fakeKey = ['AKIA', 'FAKESEGMENT', 'ZZZZZZZZ'].join('');
+    const workspaceDir = path.join(base, 'workspace');
+    const controlDir = path.join(base, 'control');
+    const outside = path.join(base, 'outside');
+    const write = (file: string, data: string | Buffer): void => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, data);
+    };
+    // Host folders reached only through a linked folder: never copied.
+    write(path.join(outside, 'out', 'web-cart.json'), '{"note":"HOST-OUTPUT-MARKER"}\n');
+    write(path.join(outside, 'e2e', 'web', 'host.spec.ts'), '// HOST-E2E-MARKER\n');
+    write(path.join(outside, 'nested', 'deep.txt'), 'HOST-NESTED-MARKER\n');
+    fs.mkdirSync(path.join(workspaceDir, 'work'), { recursive: true });
+    fs.mkdirSync(controlDir, { recursive: true });
+    fs.symlinkSync(path.join(outside, 'out'), path.join(workspaceDir, 'work', 'automation'));
+    fs.symlinkSync(path.join(outside, 'e2e'), path.join(workspaceDir, 'e2e'));
+    fs.mkdirSync(path.join(workspaceDir, 'work', 'nested'), { recursive: true });
+    fs.symlinkSync(path.join(outside, 'nested'), path.join(workspaceDir, 'work', 'nested', 'linked'));
+
+    // Workspace files in every encoding an agent or a runner can leave behind.
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0xfe, 0xff])]);
+    const blobHead = Buffer.from([0x00, 0xff, 0x10, 0x80]);
+    write(path.join(workspaceDir, 'work', 'screens', 'cart.png'), png);
+    write(path.join(workspaceDir, 'work', 'blob.bin'), Buffer.concat([blobHead, Buffer.from(` ${fakeKey} `), Buffer.from([0x00, 0xc3])]));
+    write(path.join(workspaceDir, 'work', 'latin1.log'), Buffer.from('café token=LATIN1SECRET99\n', 'latin1'));
+    write(path.join(workspaceDir, 'work', 'bom.json'), `﻿{"note":"${fakeKey}"}\n`);
+    write(path.join(workspaceDir, 'work', 'nul.ts'), `const a = 1;\u0000 const k = '${fakeKey}';\n`);
+    write(path.join(workspaceDir, 'work', 'empty.txt'), '');
+    const fifo = spawnSync('mkfifo', [path.join(workspaceDir, 'work', 'pipe')]);
+
+    const req: JobRequest = {
+      jobId: 'archive-segments',
+      role: loadRolesManifest().roles['automation-web'],
+      area: 'cart',
+      attempt: 1,
+      workspaceDir,
+      controlDir,
+      outputPath: 'work/automation/web-cart.json',
+      prompt: 'archive segment probe',
+      contextFiles: [],
+      provider: 'fake',
+      model: 'deterministic-fake',
+    };
+    const attemptDir = archiveAttempt({
+      req,
+      res: { status: 'ok', rawOutput: '', toolTrace: [], denials: [], usage: EMPTY_USAGE('fake'), provider: 'fake', model: 'deterministic-fake' },
+      gateErrors: [],
+      outcome: 'done',
+      startedAt: new Date(0).toISOString(),
+      finishedAt: new Date(0).toISOString(),
+    });
+    const snapDir = snapshotPreAudit(workspaceDir, controlDir);
+
+    assert.equal(fs.existsSync(path.join(attemptDir, 'output.json')), false, 'an output file under a linked folder is not copied');
+    const files = walkFiles(controlDir);
+    for (const file of files) {
+      const text = fs.readFileSync(file).toString('latin1');
+      assert.doesNotMatch(text, /HOST-(OUTPUT|E2E|NESTED)-MARKER/, `host file copied into ${path.relative(controlDir, file)}`);
+      assert.equal(text.includes(fakeKey), false, `secret-like value in ${path.relative(controlDir, file)}`);
+      assert.equal(text.includes('LATIN1SECRET99'), false, `secret-like value in ${path.relative(controlDir, file)}`);
     }
-  },
-);
+    assert.deepEqual(files.filter((file) => file.includes(`${path.sep}e2e-web${path.sep}`)), [], 'a linked e2e folder is never entered');
+    const snap = (rel: string): Buffer => fs.readFileSync(path.join(snapDir, 'work', rel));
+    assert.deepEqual(snap('screens/cart.png'), png, 'a genuine binary keeps its exact bytes');
+    const blob = snap('blob.bin');
+    assert.deepEqual(blob.subarray(0, blobHead.length), blobHead, 'a binary file keeps its bytes around the redaction');
+    assert.ok(blob.toString('latin1').includes('[REDACTED:vendor-prefix]'));
+    assert.deepEqual(snap('latin1.log'), Buffer.from('café token=[REDACTED:key-value]\n', 'latin1'), 'Latin-1 text is redacted without mangling its other bytes');
+    assert.deepEqual(snap('bom.json').subarray(0, 3), Buffer.from([0xef, 0xbb, 0xbf]), 'a UTF-8 BOM is kept');
+    assert.ok(snap('bom.json').toString('utf8').includes('[REDACTED:vendor-prefix]'));
+    assert.ok(snap('nul.ts').toString('utf8').startsWith('const a = 1;\u0000 const k = '), 'a NUL in a text file is kept');
+    assert.equal(snap('empty.txt').length, 0, 'an empty file is copied empty');
+    if (fifo.status === 0) assert.equal(fs.existsSync(path.join(snapDir, 'work', 'pipe')), false, 'a FIFO is skipped, never opened');
+
+    // A linked work folder itself is never entered either.
+    const ws2 = path.join(base, 'workspace-2');
+    const control2 = path.join(base, 'control-2');
+    fs.mkdirSync(ws2, { recursive: true });
+    fs.symlinkSync(path.join(outside, 'nested'), path.join(ws2, 'work'));
+    const snap2 = snapshotPreAudit(ws2, control2);
+    assert.deepEqual(walkFiles(snap2).map((file) => path.basename(file)), ['snapshot-meta.json']);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
 
 test('THREAT-MODEL.md capability matrix is generated and a hand edit is rejected', () => {
   const manifest = loadRolesManifest();
