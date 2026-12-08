@@ -16,3 +16,31 @@ jobs:
       - run: npm ci
       - run: npx playwright install chromium
       - run: ./scripts/ci.sh
+
+  linux-jail-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Install bubblewrap and allow unprivileged user namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor;
+          # bwrap then fails with "loopback: Failed RTM_NEWADDR: Operation not permitted".
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-all --die-with-parent --ro-bind / / true
+      - run: docker pull node:24-slim
+      - run: npx tsc -p v2/tsconfig.json --noEmit
+      # Both Linux backends must run the whole contract suite here: a missing
+      # backend fails the job instead of skipping.
+      - run: node --test v2/test/jail-contract.test.ts
+        env:
+          QA_RUN_LINUX_CONTRACT: '1'
+          QA_REQUIRE_SANDBOX_BACKENDS: bwrap,container

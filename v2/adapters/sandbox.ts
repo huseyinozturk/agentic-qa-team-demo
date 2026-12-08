@@ -62,6 +62,8 @@ export type SandboxProfileOptions = {
   workspaceWriteSubpaths?: string[];
   workspaceWriteLiterals?: string[];
   allowedLoopbackPorts?: number[];
+  /** false denies loopback too (a jail with no network at all); default true. */
+  allowLoopback?: boolean;
 };
 
 /**
@@ -217,15 +219,17 @@ export function buildOpenCodeSandboxProfile(opts: SandboxProfileOptions): string
     // narrows this to exact ports for a client that needs no other loopback
     // peer; OpenCode cannot use it (see OpenCodeAdapter).
     '(deny network-outbound)',
-    ...(opts.allowedLoopbackPorts && opts.allowedLoopbackPorts.length > 0
-      ? [...new Set(opts.allowedLoopbackPorts)].sort((a, b) => a - b).map((port) =>
-          `(allow network-outbound (remote tcp "localhost:${port}"))`,
-        )
-      : ['(allow network-outbound (remote ip "localhost:*"))']),
+    ...(opts.allowLoopback === false
+      ? []
+      : opts.allowedLoopbackPorts && opts.allowedLoopbackPorts.length > 0
+        ? [...new Set(opts.allowedLoopbackPorts)].sort((a, b) => a - b).map((port) =>
+            `(allow network-outbound (remote tcp "localhost:${port}"))`,
+          )
+        : ['(allow network-outbound (remote ip "localhost:*"))']),
     '(deny network-inbound)',
-    '(allow network-inbound (local ip "localhost:*"))',
+    ...(opts.allowLoopback === false ? [] : ['(allow network-inbound (local ip "localhost:*"))']),
     '(deny network-bind)',
-    '(allow network-bind (local ip "localhost:*"))',
+    ...(opts.allowLoopback === false ? [] : ['(allow network-bind (local ip "localhost:*"))']),
   ];
 
   return lines.join('\n') + '\n';
@@ -245,6 +249,9 @@ export type RunnerSandboxProfileOptions = {
   extraReadSubpaths?: string[];
   extraWriteSubpaths?: string[];
   writeSubpaths?: string[];
+  denyWriteLiterals?: string[];
+  /** false denies loopback too (a jail with no network at all); default true. */
+  allowLoopback?: boolean;
 };
 
 export function buildRunnerSandboxProfile(opts: RunnerSandboxProfileOptions): string {
@@ -271,6 +278,9 @@ export function buildRunnerSandboxProfile(opts: RunnerSandboxProfileOptions): st
     ...(opts.writeSubpaths ?? []),
     ...(opts.extraWriteSubpaths ?? []),
   ].map(canonical);
+  const deniedWrites = (opts.denyWriteLiterals ?? PROTECTED_WEB_HARNESS_FILES.map((rel) =>
+    path.join(opts.workspaceDir, ...rel.split('/')),
+  )).map(canonical);
   const reads = new Set<string>([
     ws,
     jobTmp,
@@ -307,15 +317,16 @@ export function buildRunnerSandboxProfile(opts: RunnerSandboxProfileOptions): st
     ...[...meta].sort().map((p) => `(allow file-read-metadata (literal "${escapeSb(p)}"))`),
     ...[...reads].sort().map((p) => `(allow file-read* (subpath "${escapeSb(p)}"))`),
     ...[...writes].sort().map((p) => `(allow file-write* (subpath "${escapeSb(p)}"))`),
+    ...deniedWrites.map((p) => `(deny file-write* (literal "${escapeSb(p)}"))`),
     // The browser and the local stack on loopback are the only network peers.
     // Outbound host UNIX sockets stay denied so jailed specs cannot reach
     // host daemons such as ~/.colima/default/docker.sock.
     '(deny network-outbound)',
-    '(allow network-outbound (remote ip "localhost:*"))',
+    ...(opts.allowLoopback === false ? [] : ['(allow network-outbound (remote ip "localhost:*"))']),
     '(deny network-inbound)',
-    '(allow network-inbound (local ip "localhost:*"))',
+    ...(opts.allowLoopback === false ? [] : ['(allow network-inbound (local ip "localhost:*"))']),
     '(deny network-bind)',
-    '(allow network-bind (local ip "localhost:*"))',
+    ...(opts.allowLoopback === false ? [] : ['(allow network-bind (local ip "localhost:*"))']),
   ];
   return lines.join('\n') + '\n';
 }

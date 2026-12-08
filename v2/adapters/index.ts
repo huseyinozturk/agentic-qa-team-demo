@@ -5,6 +5,8 @@ import { OpenCodeAdapter, type OpenCodeAdapterOptions } from './opencode.ts';
 
 export * from './types.ts';
 export * from './sandbox.ts';
+export * from './sandbox-backend.ts';
+export * from './jail-contract.ts';
 export * from './opencode-home.ts';
 export * from './fake.ts';
 export * from './opencode.ts';

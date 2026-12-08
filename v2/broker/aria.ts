@@ -1,9 +1,8 @@
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
-import { buildRunnerSandboxProfile, isSandboxExecAvailable } from '../adapters/sandbox.ts';
-import { buildRunnerEnv, type BrokerJob } from './tools.ts';
+import { runSandboxedCommand, selectSandboxBackend } from '../adapters/sandbox-backend.ts';
+import { buildRunnerEnv, runnerJailSpec, type BrokerJob } from './tools.ts';
 
 export type AriaWorkerOptions = {
   jobTmpRoot?: string;
@@ -11,66 +10,32 @@ export type AriaWorkerOptions = {
   apiUrl?: string;
 };
 
-function runAsyncProcess(
-  command: string,
-  args: string[],
-  opts: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number },
-): Promise<{ status: number | null; stdout: string; stderr: string; timedOut: boolean }> {
-  return new Promise((resolve) => {
-    const child = spawn(command, args, { cwd: opts.cwd, env: opts.env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    child.stdout.on('data', (chunk) => { stdout += String(chunk); });
-    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGKILL');
-    }, opts.timeoutMs);
-    child.once('error', (err) => {
-      clearTimeout(timer);
-      resolve({ status: null, stdout, stderr: `${stderr}\n${err.message}`.trim(), timedOut });
-    });
-    child.once('close', (code) => {
-      clearTimeout(timer);
-      resolve({ status: code, stdout, stderr, timedOut });
-    });
-  });
-}
-
 export async function runAriaWorker(
   job: BrokerJob,
   worker: string,
   input: string,
   opts: AriaWorkerOptions = {},
 ): Promise<unknown> {
-  if (!isSandboxExecAvailable()) {
-    return { __toolError: 'runner jail requires macOS sandbox-exec (Linux backend is planned for Day 9)' };
-  }
   const root = fs.mkdtempSync(path.join(opts.jobTmpRoot ?? os.tmpdir(), 'qa-broker-aria-'));
   try {
-    const profile = path.join(root, 'runner.sb');
-    fs.writeFileSync(
-      profile,
-      buildRunnerSandboxProfile({
-        workspaceDir: job.workspaceDir,
-        jobTmpDir: root,
-        controlDir: job.controlDir,
-        extraReadSubpaths: [worker],
-      }),
-    );
-    const command = ['/usr/bin/sandbox-exec', '-f', profile, process.execPath, worker];
-    const webUrl = opts.webUrl ?? job.webUrl;
-    const apiUrl = opts.apiUrl ?? job.apiUrl;
-    const res = await runAsyncProcess(command[0], command.slice(1), {
-      cwd: job.workspaceDir,
-      env: buildRunnerEnv(job.workspaceDir, root, {
-        WEB_URL: webUrl,
-        API_URL: apiUrl,
-        ARIA_INPUT: input,
-      }),
-      timeoutMs: 120_000,
+    let backend;
+    try {
+      backend = selectSandboxBackend();
+    } catch (error) {
+      return { __toolError: error instanceof Error ? error.message : String(error) };
+    }
+    const workerEnv = buildRunnerEnv(job.workspaceDir, root, {
+      WEB_URL: opts.webUrl ?? job.webUrl,
+      API_URL: opts.apiUrl ?? job.apiUrl,
+      ARIA_INPUT: input,
     });
+    // The worker imports the runner's page helpers and Playwright from the
+    // repository, so it gets the same jail as a spec run plus its own file.
+    const jail = runnerJailSpec(job.workspaceDir, root, workerEnv, {
+      controlDir: job.controlDir,
+      extraRead: [worker],
+    });
+    const res = await runSandboxedCommand(backend, jail, process.execPath, [worker], workerEnv, { timeoutMs: 120_000 });
     let parsed: any;
     try {
       parsed = JSON.parse(res.stdout.trim().split('\n').at(-1) ?? '{}');

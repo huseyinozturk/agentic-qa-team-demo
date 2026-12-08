@@ -6,16 +6,16 @@
 //    `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`) under `<controlDir>/opencode-runtime/`
 //    seeded with ONLY auth tables (ZERO prior sessions/messages/projects) and
 //    removed in `finally` after the attempt ends.
-// 3. macOS kernel-level Seatbelt sandbox (`sandbox-exec`) denying all of $HOME
+// 3. A kernel-level jail from `selectSandboxBackend()` (sandbox-backend.ts):
+//    Seatbelt on macOS, a container or bwrap on Linux. It denies all of $HOME
 //    (including ~/.local/share/opencode and all home OpenCode dirs), repo,
-//    controlDir, /private/tmp, /private/var/tmp, /private/var/folders, and host TMPDIR.
+//    controlDir, the shared temp roots, and host TMPDIR.
 // 4. Per-attempt private TMPDIR/TEMP/TMP and an environment with all
 //    `*_API_KEY` variables stripped unconditionally.
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import {
   buildOpenCodePermissions,
   DEFAULT_OPENCODE_TIMEOUT_SECONDS,
@@ -24,12 +24,9 @@ import {
   resolveShardWriteScope,
 } from '../roles.ts';
 import { redact } from '../../scripts/redact.ts';
-import {
-  assertNoWorkspaceSymlinkEscape,
-  buildOpenCodeSandboxProfile,
-  isSandboxExecAvailable,
-  SANDBOX_EXEC_BIN,
-} from './sandbox.ts';
+import { ROOT } from '../../control/lib.ts';
+import { assertNoWorkspaceSymlinkEscape } from './sandbox.ts';
+import { runSandboxedCommand, selectSandboxBackend, type JailSpec } from './sandbox-backend.ts';
 import {
   cleanupIsolatedOpenCodeHome,
   prepareIsolatedOpenCodeHome,
@@ -56,42 +53,6 @@ export type OpenCodeAdapterOptions = {
   extraReadSubpaths?: string[];
   broker?: ExecutionBroker;
 };
-
-function spawnCollect(
-  bin: string,
-  args: string[],
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  timeoutMs: number,
-): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
-  return new Promise((resolve) => {
-    const child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    child.stdout.on('data', (d) => (stdout += String(d)));
-    child.stderr.on('data', (d) => (stderr += String(d)));
-    let killTimer: ReturnType<typeof setTimeout> | null = null;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-      killTimer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch { /* already exited */ }
-      }, 5_000);
-      killTimer.unref();
-    }, timeoutMs);
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-      resolve({ code: 127, stdout, stderr: `${stderr}\n${err.message}`, timedOut });
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-      resolve({ code: code ?? 1, stdout, stderr, timedOut });
-    });
-  });
-}
 
 // Creates a declared write folder on the host, only when its nearest existing
 // ancestor resolves inside the workspace.
@@ -134,10 +95,13 @@ export class OpenCodeAdapter implements ModelAdapter {
         model: req.model,
       };
     }
-    if (!isSandboxExecAvailable()) {
+    let backend;
+    try {
+      backend = selectSandboxBackend();
+    } catch (error) {
       return {
         status: 'error',
-        error: 'macOS sandbox-exec is unavailable; refusing to run OpenCode without kernel filesystem isolation',
+        error: error instanceof Error ? error.message : String(error),
         usage: EMPTY_USAGE('api-equivalent'),
         toolTrace: [],
         denials: [],
@@ -148,8 +112,6 @@ export class OpenCodeAdapter implements ModelAdapter {
 
     const hostTmp = os.tmpdir();
     const jobTmpDir = fs.realpathSync(fs.mkdtempSync(path.join(hostTmp, 'v2-oc-tmp-')));
-    const sbDir = fs.mkdtempSync(path.join(hostTmp, 'v2-oc-sb-'));
-    const sbFile = path.join(sbDir, `${req.role.id}.sb`);
     const egressAuthToken = crypto.randomBytes(18).toString('hex');
     const egress = createEgressProxy({
       job: req.jobId,
@@ -226,27 +188,8 @@ export class OpenCodeAdapter implements ModelAdapter {
       });
 
       const absOut = path.join(req.workspaceDir, req.outputPath);
-      let profileText: string;
       try {
         assertNoWorkspaceSymlinkEscape(req.workspaceDir, [absOut]);
-        profileText = buildOpenCodeSandboxProfile({
-          workspaceDir: req.workspaceDir,
-          controlDir: req.controlDir,
-          jobTmpDir,
-          opencodeHomeDir: isolatedHome.rootDir,
-          allowNodeModulesAndPlaywright: false,
-          extraReadSubpaths: this.extraReadSubpaths,
-          workspaceReadSubpaths: readScope.readSubpaths,
-          workspaceReadLiterals: readScope.readLiterals,
-          workspaceWriteSubpaths: writeScope.writeSubpaths,
-          workspaceWriteLiterals: writeScope.writeLiterals,
-          // No `allowedLoopbackPorts`: `opencode --standalone run` spawns
-          // `opencode serve --stdio --port 0` and its client connects to that
-          // ephemeral loopback port, so exact-port rules fail every run with
-          // "Transport: EPERM" (checked on OpenCode 2.4.3). Loopback stays
-          // open; the egress proxy (per-job Proxy-Authorization) and the
-          // broker (per-job bearer token) authenticate their callers instead.
-        });
       } catch (error) {
         // A granted workspace path that is a symlink: refuse this attempt
         // (archived like any failed attempt) instead of crashing the run.
@@ -260,8 +203,6 @@ export class OpenCodeAdapter implements ModelAdapter {
           model: req.model,
         };
       }
-
-      fs.writeFileSync(sbFile, profileText);
 
       const resolvedBin = resolveCanonicalBin(this.bin);
       const variant = req.options && typeof req.options.variant === 'string' ? req.options.variant : null;
@@ -311,13 +252,37 @@ export class OpenCodeAdapter implements ModelAdapter {
         };
       }
 
-      const res = await spawnCollect(
-        SANDBOX_EXEC_BIN,
-        ['-f', sbFile, resolvedBin, ...ocArgs],
-        req.workspaceDir,
-        env,
-        req.timeoutMs ?? this.defaultTimeoutMs,
-      );
+      const jail: JailSpec = {
+        kind: 'agent',
+        workspaceDir: req.workspaceDir,
+        controlDir: req.controlDir,
+        jobTmpDir,
+        opencodeHomeDir: isolatedHome.rootDir,
+        allowNodeModulesAndPlaywright: false,
+        repoRoot: ROOT,
+        // Workspace scope and host paths stay apart: only the first is
+        // narrowed and symlink-checked as workspace reads.
+        readSubpaths: readScope.readSubpaths,
+        readLiterals: readScope.readLiterals,
+        extraReadSubpaths: this.extraReadSubpaths,
+        writeSubpaths: writeScope.writeSubpaths,
+        writeLiterals: writeScope.writeLiterals,
+        networkMode: 'loopback',
+        // The Linux backends bridge exactly these host ports. Seatbelt keeps
+        // all of loopback open (no exactLoopbackPorts): `opencode --standalone
+        // run` spawns `opencode serve --stdio --port 0` and its client connects
+        // to that ephemeral loopback port, so exact-port rules fail every run
+        // with "Transport: EPERM" (checked on OpenCode 2.4.3). The egress proxy
+        // (per-job Proxy-Authorization) and the broker (per-job bearer token)
+        // authenticate their callers instead.
+        allowedLoopbackPorts: brokerAddress ? [brokerAddress.port] : [],
+        egressProxy: { host: '127.0.0.1', port: proxyAddress.port, authToken: egressAuthToken },
+        cwd: req.workspaceDir,
+      };
+      const res = await runSandboxedCommand(backend, jail, resolvedBin, ocArgs, env, {
+        timeoutMs: req.timeoutMs ?? this.defaultTimeoutMs,
+        graceMs: 5_000,
+      });
       const durationMs = Date.now() - started;
 
       const toolTrace: { tool: string; input: string }[] = [];
@@ -388,11 +353,11 @@ export class OpenCodeAdapter implements ModelAdapter {
           model: req.model,
         };
       }
-      if (res.code !== 0 || errorMsg) {
+      if (res.status !== 0 || errorMsg) {
         return {
           status: 'error',
           rawOutput,
-          error: errorMsg || combinedErr || `opencode exited with code ${res.code}`,
+          error: errorMsg || combinedErr || `opencode exited with code ${res.status}`,
           usage,
           toolTrace,
           denials,
@@ -481,7 +446,6 @@ export class OpenCodeAdapter implements ModelAdapter {
       if (broker && brokerToken) broker.revokeJobToken(brokerToken);
       if (ownBroker && broker) await broker.close();
       await egress.close();
-      fs.rmSync(sbDir, { recursive: true, force: true });
       fs.rmSync(jobTmpDir, { recursive: true, force: true });
       if (isolatedHome) cleanupIsolatedOpenCodeHome(isolatedHome);
     }

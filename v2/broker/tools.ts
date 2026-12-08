@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { ROOT } from '../../control/lib.ts';
-import { assertNoWorkspaceSymlinkEscape, buildRunnerSandboxProfile, isSandboxExecAvailable, PROTECTED_WEB_HARNESS_FILES } from '../adapters/sandbox.ts';
+import { assertNoWorkspaceSymlinkEscape, PROTECTED_WEB_HARNESS_FILES } from '../adapters/sandbox.ts';
+import { runSandboxedCommand, selectSandboxBackend, type JailSpec } from '../adapters/sandbox-backend.ts';
 import { collectCaseItems } from '../orchestrator/mapping.ts';
 import { analyzeSpecFile, relativeImportCandidates } from '../orchestrator/mapping-ast.ts';
 import type { TestCase } from '../schemas.ts';
@@ -216,6 +216,85 @@ const RUNNER_ENV_ALLOWLIST = [
   'CI',
 ] as const;
 
+// Playwright's own default cache folder for this platform.
+function defaultPlaywrightBrowsersPath(): string {
+  return process.platform === 'darwin'
+    ? path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright')
+    : path.join(os.homedir(), '.cache', 'ms-playwright');
+}
+
+// The stack's ports and the runner's defaults (runner/src/webrun.ts).
+const RUNNER_STACK_PORTS: Array<[string, string]> = [
+  ['WEB_PORT', '5173'],
+  ['BE_PORT', '4010'],
+  ['PAYMENT_PORT', '4021'],
+  ['SELLERS_PORT', '4022'],
+  ['SHIPPING_PORT', '4023'],
+];
+
+/**
+ * Host loopback ports the runner jail may reach: the local stack's ports from
+ * the jail's environment. The Linux backends bridge exactly these; Seatbelt
+ * allows every loopback port.
+ */
+export function runnerLoopbackPorts(env: NodeJS.ProcessEnv): number[] {
+  const ports = new Set<number>();
+  const add = (value: string | undefined): void => {
+    const port = Number(value);
+    if (Number.isInteger(port) && port > 0 && port < 65_536) ports.add(port);
+  };
+  for (const [key, fallback] of RUNNER_STACK_PORTS) add(env[key] ?? fallback);
+  for (const key of ['WEB_URL', 'API_URL']) {
+    const value = env[key];
+    if (!value) continue;
+    try {
+      const url = new URL(value);
+      if (['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) add(url.port || (url.protocol === 'https:' ? '443' : '80'));
+    } catch { /* not a URL */ }
+  }
+  return [...ports].sort((a, b) => a - b);
+}
+
+/**
+ * The runner jail for spec code: no credentials, the workspace read-only
+ * except runner output, the runner's code and browsers, loopback to the
+ * stack only.
+ */
+export function runnerJailSpec(
+  workspaceDir: string,
+  jobTmpDir: string,
+  env: NodeJS.ProcessEnv,
+  opts: { controlDir?: string; extraRead?: string[]; extraWrite?: string[] } = {},
+): JailSpec {
+  return {
+    kind: 'runner',
+    workspaceDir,
+    controlDir: opts.controlDir,
+    jobTmpDir,
+    repoRoot: ROOT,
+    readSubpaths: [workspaceDir],
+    extraReadSubpaths: [...new Set([
+      path.join(ROOT, 'runner'),
+      path.join(ROOT, 'node_modules'),
+      // '0' (browsers inside node_modules) is not a folder to mount.
+      ...(env.PLAYWRIGHT_BROWSERS_PATH && path.isAbsolute(env.PLAYWRIGHT_BROWSERS_PATH) ? [env.PLAYWRIGHT_BROWSERS_PATH] : []),
+      path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright'),
+      path.join(os.homedir(), '.cache', 'ms-playwright'),
+      ...(opts.extraRead ?? []),
+    ])],
+    writeSubpaths: [
+      path.join(workspaceDir, 'results'),
+      path.join(workspaceDir, '.mock-state'),
+      path.join(workspaceDir, 'e2e', 'web', '.mock-state'),
+      ...(opts.extraWrite ?? []),
+    ],
+    denyWriteLiterals: PROTECTED_WEB_HARNESS_FILES.map((rel) => path.join(workspaceDir, ...rel.split('/'))),
+    allowedLoopbackPorts: runnerLoopbackPorts(env),
+    networkMode: 'loopback',
+    cwd: workspaceDir,
+  };
+}
+
 /**
  * Builds the runner jail's environment strictly from an explicit allowlist so
  * host secrets (e.g. *_API_KEY, *_TOKEN) never cross into untrusted spec code.
@@ -234,8 +313,15 @@ export function buildRunnerEnv(
   out.TMPDIR = jobTmpDir;
   out.TEMP = jobTmpDir;
   out.TMP = jobTmpDir;
-  out.PLAYWRIGHT_BROWSERS_PATH =
-    process.env.PLAYWRIGHT_BROWSERS_PATH ?? path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright');
+  // The jail's HOME is the job temp folder, so Playwright's own default would
+  // miss the host's browsers: point it at the host cache, but only when that
+  // folder exists. A set value is kept as is ('0' means browsers inside
+  // node_modules, and an image such as Playwright's brings its own path).
+  if (process.env.PLAYWRIGHT_BROWSERS_PATH !== undefined) {
+    out.PLAYWRIGHT_BROWSERS_PATH = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  } else if (fs.existsSync(defaultPlaywrightBrowsersPath())) {
+    out.PLAYWRIGHT_BROWSERS_PATH = defaultPlaywrightBrowsersPath();
+  }
   out.MOCK_RESULTS_DIR = path.join(workspaceDir, 'results');
   out.MOCK_LOCK_FILE = path.join(jobTmpDir, 'runner.lock');
   out.PW_OUTPUT_DIR = path.join(jobTmpDir, 'pw-output');
@@ -251,9 +337,6 @@ export async function runnerCommand(
   envOverrides: Record<string, string | undefined>,
   opts: { extraRead?: string[]; extraWrite?: string[]; controlDir?: string; timeoutMs?: number } = {},
 ): Promise<{ status: number | null; stdout: string; stderr: string; timedOut: boolean }> {
-  if (!isSandboxExecAvailable()) {
-    throw new Error('runner jail requires macOS sandbox-exec (Linux backend is planned for Day 9)');
-  }
   assertNoWorkspaceSymlinkEscape(workspaceDir, [
     path.join(workspaceDir, 'results'),
     path.join(workspaceDir, '.mock-state'),
@@ -265,43 +348,13 @@ export async function runnerCommand(
   const modulesLease = acquireNodeModules(workspaceDir);
   const jobTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-broker-run-'));
   try {
-    const profile = path.join(jobTmp, 'runner.sb');
     fs.mkdirSync(path.join(workspaceDir, 'results'), { recursive: true });
     fs.mkdirSync(path.join(workspaceDir, 'e2e', 'web', '.mock-state'), { recursive: true });
-    fs.writeFileSync(
-      profile,
-      buildRunnerSandboxProfile({
-        workspaceDir,
-        jobTmpDir: jobTmp,
-        controlDir: opts.controlDir,
-        extraReadSubpaths: opts.extraRead,
-        extraWriteSubpaths: opts.extraWrite,
-      }),
-    );
-    const command = ['/usr/bin/sandbox-exec', '-f', profile, process.execPath, ...args];
-    return await new Promise((resolve) => {
-      const child = spawn(command[0], command.slice(1), {
-        cwd: workspaceDir,
-        env: buildRunnerEnv(workspaceDir, jobTmp, envOverrides),
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      let stdout = '';
-      let stderr = '';
-      let timedOut = false;
-      child.stdout.on('data', (chunk) => { stdout += String(chunk); });
-      child.stderr.on('data', (chunk) => { stderr += String(chunk); });
-      const timer = setTimeout(() => {
-        timedOut = true;
-        child.kill('SIGKILL');
-      }, opts.timeoutMs ?? 240_000);
-      child.once('error', (err) => {
-        clearTimeout(timer);
-        resolve({ status: null, stdout, stderr: `${stderr}\n${err.message}`.trim(), timedOut });
-      });
-      child.once('close', (code) => {
-        clearTimeout(timer);
-        resolve({ status: code, stdout, stderr, timedOut });
-      });
+    const backend = selectSandboxBackend();
+    const env = buildRunnerEnv(workspaceDir, jobTmp, envOverrides);
+    const job = runnerJailSpec(workspaceDir, jobTmp, env, opts);
+    return await runSandboxedCommand(backend, job, process.execPath, args, env, {
+      timeoutMs: opts.timeoutMs ?? 240_000,
     });
   } finally {
     releaseNodeModules(modulesLease);

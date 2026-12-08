@@ -158,8 +158,8 @@ const defaultRouteFetcher: PageTextRouteFetcher = async (dir, route, mode) => {
   const controlDir = controlDirFor(dir);
   let r: Awaited<ReturnType<typeof runnerCommand>>;
   try {
-    // Jailed like every spec run; off macOS runnerCommand refuses instead of
-    // falling back to an unjailed process, and the judge gets no page text.
+    // Jailed like every spec run; with no usable jail backend runnerCommand
+    // refuses instead of running unjailed, and the judge gets no page text.
     r = await runnerCommand(dir, args, {}, {
       controlDir: fs.existsSync(path.join(controlDir, 'meta.json')) ? controlDir : undefined,
       timeoutMs: 60_000,
