@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AreaCasesOutput, AutomationAreaOutput, CaseCheckItem, TestCase } from '../schemas.ts';
 import { analyzeSpecFile } from './mapping-ast.ts';
+import { listRegularFiles, readJsonFile } from './safe-fs.ts';
 
 export const ITEM_ID_RE = /\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/g;
 
@@ -724,4 +725,41 @@ export function writeConsolidatedMapping(
     allRows,
     'work/mapping/spec-mapping.md',
   );
+}
+
+/**
+ * Every mapping row of a workspace, once per check item, read without
+ * following a symlink. Stage 8 writes the consolidated
+ * `work/mapping/spec-mapping.json` (the union of the per-area tables) right
+ * before the audit, so it wins whenever it exists. Before Stage 8 only the
+ * automation gate's `<kind>-<area>.json` tables exist; they are merged and
+ * deduplicated by case and item. File names are never parsed for an area:
+ * an area may itself be named `web-...` or `api-...`.
+ */
+export function readMappingRows(workspaceDir: string): SpecMappingRow[] {
+  const isTable = (value: unknown): value is SpecMappingTable =>
+    Boolean(value) && typeof value === 'object' && Array.isArray((value as { rows?: unknown }).rows);
+  const consolidated = readJsonFile<unknown>(workspaceDir, 'work/mapping/spec-mapping.json');
+  const tables: SpecMappingTable[] = [];
+  if (isTable(consolidated)) {
+    tables.push(consolidated);
+  } else {
+    for (const file of listRegularFiles(workspaceDir, 'work/mapping', '.json')) {
+      if (file.name === 'spec-mapping.json') continue;
+      const table = readJsonFile<unknown>(workspaceDir, `work/mapping/${file.name}`);
+      if (isTable(table)) tables.push(table);
+    }
+  }
+  const seen = new Set<string>();
+  const rows: SpecMappingRow[] = [];
+  for (const table of tables) {
+    for (const row of table.rows) {
+      if (!row || typeof row !== 'object' || typeof row.case_id !== 'string' || typeof row.item_id !== 'string') continue;
+      const key = `${row.case_id}\u0000${row.item_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push(row);
+    }
+  }
+  return rows;
 }

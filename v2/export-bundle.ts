@@ -16,6 +16,8 @@ import { loadWorkspaceMeta } from './orchestrator/workspace.ts';
 import { jobHasRun, loadRunState, summarizeCosts } from './orchestrator/state.ts';
 import { runVerifyGate } from './orchestrator/gates.ts';
 import { loadRolesManifest } from './roles.ts';
+import { buildRunReport, renderRunReportMarkdown } from './report.ts';
+import { buildPrdAnalysis, renderPrdAnalysisMarkdown } from './prd-analysis.ts';
 import type {
   AreaCasesOutput,
   AuditOutput,
@@ -391,6 +393,12 @@ export function exportBundle(workspaceDir: string, outDir: string): ExportBundle
       ].join('\t'),
     );
   fs.writeFileSync(path.join(bundle, 'cost.tsv'), [tsvHeader, ...tsvRows].join('\n') + '\n');
+
+  // 10. Reader documents: the run report and the PRD analysis (D6/D8). They
+  // are rendered from the same workspace the bundle exports, so they include
+  // the bundle's state even for a workspace made before these files existed.
+  fs.writeFileSync(path.join(bundle, 'run-report.md'), renderRunReportMarkdown(buildRunReport(ws)));
+  fs.writeFileSync(path.join(bundle, 'prd-analysis.md'), renderPrdAnalysisMarkdown(buildPrdAnalysis(ws)));
 
   return { bundleDir: bundle, scenario: meta.scenario, trackerTampered, catalogMappings };
 }

@@ -654,7 +654,19 @@ test('engine archives every attempt (including auditor via OpenCode), automation
               auditor_model: req.model,
               verdict: 'flag',
               checks_performed: { cases_checked: 1, specs_checked: 1, findings_checked: 0 },
-              disagreements: [],
+              disagreements: [
+                {
+                  id: 'A1',
+                  severity: 'medium',
+                  category: 'spec-fidelity',
+                  // Deliberately not a check item of cart-001: the grounded gate
+                  // must reject this attempt before the retry succeeds.
+                  target_ref: 'item:cart-001.1.b',
+                  evidence_quote: 'visible under 4 seconds',
+                  reason: 'bad',
+                  suggested_fix: 'none',
+                },
+              ],
               summary: 'bad',
             },
             ...meta,

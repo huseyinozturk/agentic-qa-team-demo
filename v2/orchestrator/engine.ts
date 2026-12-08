@@ -82,6 +82,8 @@ import { collectCaseItems, hasStepBeforeTestId, writeConsolidatedMapping } from 
 import { buildWatchPacketViaMcp, writeWatchPacket } from './watch-mcp.ts';
 import { runnerCommand, acquireNodeModules, releaseNodeModules } from '../broker/tools.ts';
 import { controlDirFor } from './workspace.ts';
+import { writePrdAnalysis } from '../prd-analysis.ts';
+import { writeRunReport } from '../report.ts';
 
 export type PageTextRouteFetcher = (
   workspaceDir: string,
@@ -494,6 +496,12 @@ function markJobSkipped(
     usage: existing?.usage ?? EMPTY_USAGE('api-equivalent'),
     gateErrors: [],
     finishedAt: new Date().toISOString(),
+    inputHash: existing?.inputHash,
+    executionId: existing?.executionId,
+    reopenCount: existing?.reopenCount,
+    lastReopenReason: existing?.lastReopenReason,
+    priorRetries: existing?.priorRetries,
+    gateWarnings: [],
   };
 }
 
@@ -504,7 +512,7 @@ async function runJobWithGate(params: {
   outputPath: string;
   contextFiles: string[];
   buildPrompt: (priorErrors: string[]) => string;
-  gate: (value: unknown) => GateResult;
+  gate: (value: unknown, res?: AdapterResult) => GateResult;
   meta: WorkspaceMeta;
   state: RunState;
   adapters: AdapterRegistry;
@@ -550,9 +558,24 @@ async function runJobWithGate(params: {
   // Reopen a finished or skipped job (or a failed one whose inputs changed)
   // with a fresh attempt budget; usage stays accumulated for the budget caps.
   if (existing && (existing.status === 'done' || existing.status === 'skipped' || (existing.status === 'failed' && existing.inputHash !== currentInputHash))) {
+    const inputChanged = existing.inputHash !== currentInputHash;
+    const executionChanged = executionId !== undefined && existing.executionId !== executionId;
+    // D6 counts a finished job that reopens because its inputs or its
+    // execution changed. A job skipped from the start never finished; one that
+    // ran and was later skipped keeps its input hash and counts. A failed job
+    // never finished, and a finished one rerun only because its output file
+    // is gone saw no new input: neither is a reopen.
+    const finished = existing.status === 'done' || (existing.status === 'skipped' && existing.inputHash !== undefined);
+    if (finished && (inputChanged || executionChanged)) {
+      existing.reopenCount = (existing.reopenCount ?? 0) + 1;
+      existing.lastReopenReason = inputChanged ? 'input-hash' : 'execution-id';
+    }
     existing.status = 'pending';
+    // The report counts retries across reopens: keep this cycle's before the reset.
+    existing.priorRetries = (existing.priorRetries ?? 0) + Math.max(0, existing.attempts - 1);
     existing.attempts = 0;
     existing.gateErrors = [];
+    existing.gateWarnings = [];
     existing.lastError = undefined;
     existing.startedAt = undefined;
     existing.finishedAt = undefined;
@@ -725,7 +748,9 @@ async function runJobWithGate(params: {
         continue;
       }
 
-      const g = gate(res.parsed);
+      const g = gate(res.parsed, res);
+      // Only the latest attempt's warnings describe the output the job keeps.
+      rec.gateWarnings = g.warnings ? [...g.warnings] : [];
       if (g.ok) {
         archiveAttempt({
           req,
@@ -1637,10 +1662,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         outputPath,
         contextFiles,
         buildPrompt: (errs) => buildAuditorPrompt(auditorRole, outputPath, errs, shard),
-        gate: (v) =>
+        gate: (v, res) =>
           checkAuditGate(v, {
             scope: isTriage ? 'triage' : 'area',
             expectedFindings: isTriage ? triageOut.findings.length + triageOut.drafts.length : 0,
+            workspaceDir: meta.workspaceDir,
+            area: isTriage ? undefined : shard,
+            toolTrace: res?.toolTrace,
           }),
         meta,
         state,
@@ -1736,7 +1764,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       outputPath: 'work/audit.json',
       contextFiles: declaredContextFiles(meta.workspaceDir, auditorRole),
       buildPrompt: (errs) => buildAuditorPrompt(auditorRole, 'work/audit.json', errs),
-      gate: (v) => checkAuditGate(v),
+      gate: (v, res) => checkAuditGate(v, { scope: 'all', workspaceDir: meta.workspaceDir, toolTrace: res?.toolTrace }),
       meta,
       state,
       adapters: opts.adapters,
@@ -1763,6 +1791,18 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   // ------------------------------------------------------------------ Stage 9: Hard Verify-Gate + Findings Inbox
   state.stage = 'verify';
   saveRunState(meta.controlDir, state);
+
+  // Both reader documents are written before the hard stamp so the stamp
+  // describes the same work directory the owner receives. A write that would
+  // follow a planted link is refused and stops the run, like any gate.
+  try {
+    writePrdAnalysis(meta.workspaceDir);
+    writeRunReport(meta.workspaceDir);
+  } catch (error) {
+    state.pausedReason = `report write failed: ${error instanceof Error ? error.message : String(error)}`;
+    saveRunState(meta.controlDir, state);
+    return { status: 'failed', stage: state.stage, message: state.pausedReason, state };
+  }
 
   const verify = runVerifyGate(meta);
   if (!verify.ok) {

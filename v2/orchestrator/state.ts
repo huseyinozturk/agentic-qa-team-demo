@@ -32,6 +32,14 @@ export type JobRecord = {
   finishedAt?: string;
   inputHash?: string;
   executionId?: string;
+  /** How many times a finished job reopened because its inputs or execution changed. */
+  reopenCount?: number;
+  /** Why the last reopen happened, for the run report. */
+  lastReopenReason?: string;
+  /** Retries spent before the last reopen reset `attempts`, for the run report. */
+  priorRetries?: number;
+  /** Warnings the gate returned on the job's latest attempt (pass or fail), for the run report. */
+  gateWarnings?: string[];
 };
 
 export type PipelineStage =

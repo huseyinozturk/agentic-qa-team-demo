@@ -9,6 +9,8 @@
 //   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]
 //   node v2/cli.ts export --workspace <dir> --out <bundle-dir>
 //   node v2/cli.ts score --workspace <dir> [--out <bundle-dir>]
+//   node v2/cli.ts report --workspace <dir> [--out <file.md>] [--json]
+//   node v2/cli.ts prd-analysis --workspace <dir> [--out <file.md>] [--json]
 //   node v2/cli.ts compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]
 import fs from 'node:fs';
 import os from 'node:os';
@@ -33,6 +35,8 @@ import type { AreaCasesOutput, AutomationAreaOutput, RepairProposal } from './sc
 import type { StatementEntry } from './orchestrator/workspace.ts';
 import { exportBundle } from './export-bundle.ts';
 import { loadArmSnapshot, renderComparisonMarkdown } from './compare.ts';
+import { writeRunReport } from './report.ts';
+import { writePrdAnalysis } from './prd-analysis.ts';
 
 function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
@@ -83,6 +87,8 @@ function parseFlags(args: string[], command: string) {
     retest: ['workspace', 'cases', 'help'],
     export: ['workspace', 'out', 'help'],
     score: ['workspace', 'out', 'help'],
+    report: ['workspace', 'out', 'json', 'help'],
+    'prd-analysis': ['workspace', 'out', 'json', 'help'],
     compare: ['v1', 'v2', 'out', 'help'],
   };
   const allowed = allowedByCommand[command] ?? ['help'];
@@ -122,6 +128,8 @@ function usage(): void {
       '  retest  --workspace <dir> --cases <case-id,...>',
       '  export  --workspace <dir> --out <bundle-dir>',
       '  score   --workspace <dir> [--out <bundle-dir>]',
+      '  report  --workspace <dir> [--out <file.md>] [--json]',
+      '  prd-analysis --workspace <dir> [--out <file.md>] [--json]',
       '  compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]',
     ].join('\n'),
   );
@@ -319,6 +327,37 @@ export async function main(argv: string[]): Promise<number> {
     }
   }
 
+  if (cmd === 'report' || cmd === 'prd-analysis') {
+    const ws = f.get('workspace');
+    if (!ws) {
+      usage();
+      return 2;
+    }
+    if (!fs.existsSync(ws) || !fs.statSync(ws).isDirectory()) {
+      console.error(`workspace not found: ${ws}`);
+      return 2;
+    }
+    const out = f.get('out');
+    if (cmd === 'report') {
+      const written = writeRunReport(ws, out);
+      if (f.has('json')) {
+        console.log(JSON.stringify(written.report, null, 2));
+      } else if (!out) {
+        console.log(`run report written: ${written.outPath}`);
+      }
+    } else {
+      const written = writePrdAnalysis(ws, out);
+      if (f.has('json')) {
+        console.log(JSON.stringify(written.analysis, null, 2));
+      } else if (!out) {
+        console.log(`PRD analysis written: ${written.outPath}`);
+      }
+    }
+    // --json keeps stdout parseable: only the JSON document goes there.
+    if (out && !f.has('json')) console.log(`written: ${path.resolve(out)}`);
+    return 0;
+  }
+
   if (cmd === 'compare') {
     const v1 = f.get('v1');
     const v2 = f.get('v2');
@@ -495,10 +534,18 @@ export function reopenRepairTransition(
   const affected = new Set(['triage-drafter', `repair-proposer:${area}`, `auditor:${area}`, 'auditor:triage', 'auditor', 'testability-judge:post-flow']);
   for (const [jobId, job] of Object.entries(state.jobs)) {
     if (!affected.has(jobId) || job.status === 'skipped') continue;
+    // Only a finished job reopens: a second approval before the resume finds
+    // it pending already and must not count the same reopen twice.
+    if (job.status === 'done') {
+      job.reopenCount = (job.reopenCount ?? 0) + 1;
+      job.lastReopenReason = 'repair-approved';
+    }
     job.status = 'pending';
+    job.priorRetries = (job.priorRetries ?? 0) + Math.max(0, job.attempts - 1);
     job.attempts = 0;
     job.inputHash = undefined;
     job.gateErrors = [];
+    job.gateWarnings = [];
     job.lastError = undefined;
     job.finishedAt = undefined;
   }

@@ -243,6 +243,8 @@ function standardFakeHandler(ws: string, opts: { failStratOnce?: boolean; rateLi
     }
 
     if (req.role.id === 'auditor') {
+      const targetRef = req.area === 'cart' ? 'case:cart-001' : 'case:signin-001';
+      const evidenceQuote = req.area === 'cart' ? 'Add item UI' : 'Sign in UI';
       return {
         status: 'ok' as const,
         parsed: opts.flagAudit
@@ -255,7 +257,8 @@ function standardFakeHandler(ws: string, opts: { failStratOnce?: boolean; rateLi
                   id: 'A1',
                   severity: 'medium',
                   category: 'spec-fidelity',
-                  target_ref: 'cart-001',
+                  target_ref: targetRef,
+                  evidence_quote: evidenceQuote,
                   reason: 'Spec does not assert line quantity',
                   suggested_fix: 'Assert cart line quantity equals 1',
                 },

@@ -871,6 +871,8 @@ export type AuditDisagreement = {
   severity: 'high' | 'medium' | 'low';
   category: 'source-fidelity' | 'spec-fidelity' | 'triage-consistency' | 'coverage-gap';
   target_ref: string;
+  /** Text copied verbatim from the target, so a gate can find it again. */
+  evidence_quote?: string;
   reason: string;
   suggested_fix: string;
 };
@@ -920,6 +922,9 @@ export function validateAuditOutput(v: unknown): ValidationResult {
         errors.push(`disagreements[${i}].category invalid (allowed: source-fidelity, spec-fidelity, triage-consistency, coverage-gap)`);
       }
       if (!isNonEmptyStr(d.target_ref)) errors.push(`disagreements[${i}].target_ref is required`);
+      if (d.evidence_quote !== undefined && (!isNonEmptyStr(d.evidence_quote) || !d.evidence_quote.trim())) {
+        errors.push(`disagreements[${i}].evidence_quote must be a non-empty string when present`);
+      }
       if (!isNonEmptyStr(d.reason)) errors.push(`disagreements[${i}].reason is required`);
       if (!isNonEmptyStr(d.suggested_fix)) errors.push(`disagreements[${i}].suggested_fix is required`);
     }

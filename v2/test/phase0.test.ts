@@ -370,6 +370,46 @@ test('schema validators accept valid payloads and reject structural bugs', () =>
   assert.equal(
     validateAuditOutput({
       auditor_model: 'gemini-4-neon',
+      verdict: 'flag',
+      checks_performed: { cases_checked: 1, specs_checked: 1, findings_checked: 0 },
+      disagreements: [
+        {
+          id: 'A1',
+          severity: 'low',
+          category: 'spec-fidelity',
+          target_ref: 'case:cart-001',
+          evidence_quote: 'item shown in cart',
+          reason: 'Illustrative schema fixture.',
+          suggested_fix: 'None.',
+        },
+      ],
+      summary: 'Flagged',
+    }).ok,
+    true,
+  );
+  assert.equal(
+    validateAuditOutput({
+      auditor_model: 'gemini-4-neon',
+      verdict: 'flag',
+      checks_performed: { cases_checked: 1, specs_checked: 1, findings_checked: 0 },
+      disagreements: [
+        {
+          id: 'A1',
+          severity: 'low',
+          category: 'spec-fidelity',
+          target_ref: 'case:cart-001',
+          evidence_quote: '   ',
+          reason: 'Illustrative schema fixture.',
+          suggested_fix: 'None.',
+        },
+      ],
+      summary: 'Flagged',
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateAuditOutput({
+      auditor_model: 'gemini-4-neon',
       verdict: 'agree',
       checks_performed: { cases_checked: 10, specs_checked: 10, findings_checked: 1 },
       disagreements: [],

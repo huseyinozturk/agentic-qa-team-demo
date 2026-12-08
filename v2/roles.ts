@@ -395,7 +395,7 @@ function safeWorkspaceTarget(workspaceDir: string, relative: string): string | n
   }
 }
 
-function mappingSpecPaths(workspaceDir: string, area: string): string[] {
+export function mappingSpecPaths(workspaceDir: string, area: string): string[] {
   const references = new Set<string>();
   const wsRoot = fs.realpathSync(workspaceDir);
   for (const extension of ['md', 'json']) {

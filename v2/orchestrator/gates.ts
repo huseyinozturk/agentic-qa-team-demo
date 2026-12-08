@@ -20,11 +20,14 @@ import {
   type TriageOutput,
   type TestabilityOutput,
   type AuditOutput,
+  type CaseCheckItem,
 } from '../schemas.ts';
 import type { StatementEntry, WorkspaceMeta } from './workspace.ts';
-import { checkAndBuildAreaMapping, collectCaseItems, hasStepBeforeTestId, writeMappingFiles } from './mapping.ts';
+import { checkAndBuildAreaMapping, collectCaseItems, hasStepBeforeTestId, readMappingRows, writeMappingFiles, type SpecMappingRow } from './mapping.ts';
 import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
 import { lintSpecFile } from '../broker/tools.ts';
+import { listRegularFiles, readRegularFile } from './safe-fs.ts';
+import { mappingSpecPaths } from '../roles.ts';
 export { checkRepairProposal } from './repair.ts';
 
 export type GateResult = { ok: boolean; errors: string[]; warnings?: string[] };
@@ -933,22 +936,350 @@ export function checkTriageGate(
   return errors.length ? fail(errors) : ok();
 }
 
-export function checkAuditGate(
-  raw: unknown,
-  opts: { scope?: 'area' | 'triage' | 'all'; expectedFindings?: number } = {},
-): GateResult {
+export type AuditGateOptions = {
+  scope?: 'area' | 'triage' | 'all';
+  expectedFindings?: number;
+  /** Grounded mode: resolve typed target_refs and verify evidence_quote. */
+  workspaceDir?: string;
+  /** The shard's area when scope is 'area'. */
+  area?: string;
+  /** Defaults to Boolean(workspaceDir). */
+  grounded?: boolean;
+  /** Adapter tool calls, used only to cross-check the auditor's self-reported counts. */
+  toolTrace?: Array<{ tool: string; input?: unknown }>;
+};
+
+type ParsedAuditTarget =
+  | { kind: 'case'; caseId: string }
+  | { kind: 'item'; caseId: string; itemId: string }
+  | { kind: 'spec'; file: string; line: number }
+  | { kind: 'finding'; ref: string };
+
+// The auditor reads only Playwright files under e2e/web/ (roles.yaml
+// `auditor.reads`), so a spec target is that canonical relative spelling:
+// no `./`, `//`, `..`, backslash or absolute path.
+const AUDIT_SPEC_FILE_RE = /^e2e\/web\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.(?:[cm]?[jt]sx?)$/;
+/** A quote must carry at least this many letters or digits, so `"."` or `"("` cannot ground a claim. */
+const MIN_QUOTE_WORD_CHARS = 4;
+
+export function parseAuditTarget(ref: string): ParsedAuditTarget | null {
+  const caseMatch = /^case:([a-z][a-z0-9-]*-\d{3})$/.exec(ref);
+  if (caseMatch) return { kind: 'case', caseId: caseMatch[1] };
+  const itemMatch = /^item:(([a-z][a-z0-9-]*-\d{3})\.\d+\.[a-z]+)$/.exec(ref);
+  if (itemMatch) return { kind: 'item', caseId: itemMatch[2], itemId: itemMatch[1] };
+  // finding:<case id> names a triage finding (or the drafts for that failing
+  // case); finding:<draft id> names a draft that has no failing case, such as
+  // a clarification or an env note.
+  const findingMatch = /^finding:([A-Za-z0-9][A-Za-z0-9._-]*)$/.exec(ref);
+  if (findingMatch) return { kind: 'finding', ref: findingMatch[1] };
+  const specMatch = /^spec:(.+):(\d+)$/.exec(ref);
+  if (specMatch) {
+    const file = specMatch[1];
+    const line = Number(specMatch[2]);
+    if (!AUDIT_SPEC_FILE_RE.test(file) || !Number.isSafeInteger(line) || line < 1) return null;
+    return { kind: 'spec', file, line };
+  }
+  return null;
+}
+
+function auditTargetFiles(toolTrace: Array<{ tool: string; input?: unknown }>): string[] {
+  const files = new Set<string>();
+  for (const call of toolTrace) {
+    if (typeof call.tool !== 'string' || call.tool.toLowerCase() !== 'read') continue;
+    let input: unknown = call.input;
+    if (typeof input === 'string') {
+      const trimmed = input.trim();
+      if (trimmed.startsWith('{')) {
+        try { input = JSON.parse(trimmed); } catch { input = trimmed; }
+      } else {
+        input = trimmed;
+      }
+    }
+    if (typeof input === 'string') {
+      if (input) files.add(input.replace(/^file:\/\//, ''));
+      continue;
+    }
+    if (input && typeof input === 'object' && !Array.isArray(input)) {
+      for (const key of ['filePath', 'file_path', 'path', 'file', 'filename']) {
+        const value = (input as Record<string, unknown>)[key];
+        if (typeof value === 'string' && value) files.add(value);
+      }
+    }
+  }
+  return [...files];
+}
+
+/** A file's text and, for JSON, every string value in it, so a quote needs no JSON escaping. */
+function quoteHaystacks(file: string, text: string): string[] {
+  if (!file.endsWith('.json')) return [text];
+  try {
+    return [text, ...jsonStrings(JSON.parse(text))];
+  } catch {
+    return [text];
+  }
+}
+
+export function checkAuditGate(raw: unknown, opts: AuditGateOptions = {}): GateResult {
   const schema = validateAuditOutput(raw);
   if (!schema.ok) return fail(schema.errors);
   const audit = raw as AuditOutput;
   const errors: string[] = [];
-  if (opts.scope === 'triage') {
+  const warnings: string[] = [];
+  const scope = opts.scope ?? 'all';
+  if (scope === 'triage') {
     if ((opts.expectedFindings ?? 0) > 0 && audit.checks_performed.findings_checked === 0) {
       errors.push('triage auditor checked zero findings/drafts');
     }
   } else if (audit.checks_performed.cases_checked === 0 && audit.checks_performed.specs_checked === 0) {
     errors.push('auditor checked zero cases and zero specs');
   }
-  return errors.length ? fail(errors) : ok();
+
+  const grounded = opts.grounded ?? Boolean(opts.workspaceDir);
+  if (grounded && !opts.workspaceDir) {
+    errors.push('grounded audit gate requires a workspaceDir');
+  }
+  if (grounded && opts.workspaceDir) {
+    const root = path.resolve(opts.workspaceDir);
+    // Every read refuses a symlink anywhere in the path, a special file and a
+    // file outside the workspace (safe-fs, the same rule as the sandbox).
+    const readText = (relative: string): string | null => readRegularFile(root, relative);
+
+    const caseById = new Map<string, { caseDef: TestCase; area: string }>();
+    for (const file of listRegularFiles(root, 'work/cases', '.json')) {
+      const text = readText(`work/cases/${file.name}`);
+      if (text === null) continue;
+      try {
+        const parsed = JSON.parse(text) as AreaCasesOutput;
+        const area = typeof parsed.area === 'string' && parsed.area ? parsed.area : file.name.replace(/\.json$/, '');
+        for (const caseDef of Array.isArray(parsed.cases) ? parsed.cases : []) {
+          if (caseDef && typeof caseDef.id === 'string') caseById.set(caseDef.id, { caseDef, area });
+        }
+      } catch {
+        // A malformed area output is reported by its own gate.
+      }
+    }
+
+    // Stage 8 writes the consolidated table right before the audit; an area
+    // shard's rows are its own `area` rows, never a guess from a file name.
+    const mappingRowsByItem = new Map<string, SpecMappingRow>();
+    for (const row of readMappingRows(root)) {
+      if (scope === 'area' && row.area !== opts.area) continue;
+      mappingRowsByItem.set(`${row.case_id}\u0000${row.item_id}`, row);
+    }
+    // The spec files an area shard may cite are exactly the ones its jail lets
+    // it read: the e2e/web specs its own mapping names (resolveShardReadScope).
+    let areaSpecs: Set<string> | null = null;
+    if (scope === 'area' && opts.area) {
+      try {
+        areaSpecs = new Set(mappingSpecPaths(root, opts.area));
+      } catch {
+        areaSpecs = new Set();
+      }
+    }
+
+    const statementTexts = new Map<string, string>();
+    const inventoryText = readText('inputs/statement-inventory.json');
+    if (inventoryText !== null) {
+      try {
+        const parsed = JSON.parse(inventoryText) as { statements?: Array<{ id?: unknown; text?: unknown }> };
+        for (const statement of Array.isArray(parsed.statements) ? parsed.statements : []) {
+          if (typeof statement?.id === 'string' && typeof statement.text === 'string') statementTexts.set(statement.id, statement.text);
+        }
+      } catch {
+        // A malformed inventory is a strategy-gate problem, not an audit crash.
+      }
+    }
+    const citedTexts = (ids: unknown[]): string[] =>
+      [...new Set(ids)].flatMap((id) => {
+        const text = typeof id === 'string' ? statementTexts.get(id) : undefined;
+        return text === undefined ? [] : [text];
+      });
+
+    const triageText = readText('work/triage.json');
+    let triageFindings: Array<Record<string, unknown>> = [];
+    let triageDrafts: Array<Record<string, unknown>> = [];
+    if (triageText !== null) {
+      try {
+        const parsed = JSON.parse(triageText) as { findings?: unknown; drafts?: unknown };
+        if (Array.isArray(parsed.findings)) triageFindings = parsed.findings.filter((f): f is Record<string, unknown> => Boolean(f) && typeof f === 'object');
+        if (Array.isArray(parsed.drafts)) triageDrafts = parsed.drafts.filter((d): d is Record<string, unknown> => Boolean(d) && typeof d === 'object');
+      } catch {
+        // Triage's own gate reports malformed output.
+      }
+    }
+    // The evidence a triage auditor reads: a cited file directly under
+    // work/evidence/ (packet, aria snapshot), never triage's or the audit's own output.
+    const evidenceTexts = (refs: unknown): string[] => {
+      const out: string[] = [];
+      for (const ref of Array.isArray(refs) ? refs : []) {
+        if (typeof ref !== 'string') continue;
+        // The triage gate accepts `./work/...` or `work//evidence/...`; use the canonical spelling.
+        const rel = path.posix.normalize(ref.replaceAll('\\', '/').replace(/#.*$/, '').replace(/:\d+(?:-\d+)?$/, ''));
+        if (!/^work\/evidence\/[^/]+$/.test(rel)) continue;
+        const text = readText(rel);
+        if (text !== null) out.push(...quoteHaystacks(rel, text));
+      }
+      return out;
+    };
+    const caseEvidence = (caseId: string): string[] =>
+      evidenceTexts([`work/evidence/${caseId}.json`, `work/evidence/${caseId}.aria-snapshot.md`]);
+
+    for (const disagreement of audit.disagreements) {
+      const quote = typeof disagreement.evidence_quote === 'string' ? disagreement.evidence_quote : '';
+      if (!quote.trim()) {
+        errors.push(`auditor disagreement ${disagreement.id}: evidence_quote is required in grounded mode for target ${disagreement.target_ref}`);
+        continue;
+      }
+      const needle = normalizeQuoteText(quote);
+      if ((needle.match(/[\p{L}\p{N}]/gu) ?? []).length < MIN_QUOTE_WORD_CHARS) {
+        errors.push(
+          `auditor disagreement ${disagreement.id}: evidence_quote "${quote}" is too short to find again; copy at least a few words from ${disagreement.target_ref}`,
+        );
+        continue;
+      }
+      const parsed = parseAuditTarget(disagreement.target_ref);
+      if (!parsed) {
+        errors.push(
+          `auditor disagreement ${disagreement.id}: target_ref must be typed (case:<case id>, item:<case>.<step>.<letter>, spec:e2e/web/<file>:<line>, finding:<case id or draft id>), got "${disagreement.target_ref}"`,
+        );
+        continue;
+      }
+      if (scope === 'area' && parsed.kind === 'finding') {
+        errors.push(`auditor disagreement ${disagreement.id}: finding:${parsed.ref} is not an area target; use case:, item:, or spec: (finding: belongs to the triage audit)`);
+        continue;
+      }
+      if (scope === 'triage' && parsed.kind !== 'finding') {
+        errors.push(`auditor disagreement ${disagreement.id}: a triage audit must target finding:<case id or draft id>, got "${disagreement.target_ref}"`);
+        continue;
+      }
+
+      const haystacks: string[] = [];
+      if (parsed.kind === 'case' || parsed.kind === 'item') {
+        const entry = caseById.get(parsed.caseId);
+        if (!entry) {
+          errors.push(`auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} does not resolve to a case in work/cases/`);
+          continue;
+        }
+        if (scope === 'area') {
+          if (!opts.area) {
+            errors.push(`auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} needs area scope to name its shard`);
+            continue;
+          }
+          if (entry.area !== opts.area) {
+            errors.push(`auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} is outside area ${opts.area}`);
+            continue;
+          }
+        }
+        const steps = Array.isArray(entry.caseDef.steps) ? entry.caseDef.steps : [];
+        if (parsed.kind === 'case') {
+          const sources = steps.flatMap((step) => [
+            ...(Array.isArray(step?.sources) ? step.sources : []),
+            ...(Array.isArray(step?.items) ? step.items.map((item) => item?.source) : []),
+          ]);
+          haystacks.push(...jsonStrings(entry.caseDef), ...citedTexts(sources));
+        } else {
+          let foundItem: CaseCheckItem | null = null;
+          let foundStep: TestCase['steps'][number] | null = null;
+          for (const step of steps) {
+            const item = (Array.isArray(step?.items) ? step.items : []).find((candidate) => candidate?.id === parsed.itemId);
+            if (item) {
+              foundItem = item;
+              foundStep = step;
+              break;
+            }
+          }
+          if (!foundItem || !foundStep) {
+            errors.push(`auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} does not resolve to a check item in case ${parsed.caseId}`);
+            continue;
+          }
+          // The item, its step's own action and expectation (never a sibling
+          // item), the statements it cites, and its mapped assertion lines.
+          haystacks.push(...jsonStrings(foundItem));
+          if (foundItem.expected_value !== undefined) haystacks.push(String(foundItem.expected_value));
+          for (const value of [foundStep.action, foundStep.expected]) if (typeof value === 'string') haystacks.push(value);
+          haystacks.push(...citedTexts([foundItem.source, ...(Array.isArray(foundStep.sources) ? foundStep.sources : [])]));
+          const mappingRow = mappingRowsByItem.get(`${parsed.caseId}\u0000${parsed.itemId}`);
+          if (mappingRow) {
+            haystacks.push(...jsonStrings(mappingRow));
+            for (const assertion of Array.isArray(mappingRow.assertions) ? mappingRow.assertions : []) {
+              if (typeof assertion?.file !== 'string' || !AUDIT_SPEC_FILE_RE.test(assertion.file)) continue;
+              const fileText = readText(assertion.file);
+              if (fileText === null) continue;
+              const lines = fileText.split('\n');
+              if (Number.isInteger(assertion.line) && assertion.line >= 1 && assertion.line <= lines.length) haystacks.push(lines[assertion.line - 1]);
+            }
+          }
+        }
+      } else if (parsed.kind === 'spec') {
+        if (scope === 'area') {
+          if (!areaSpecs) {
+            errors.push(`auditor disagreement ${disagreement.id}: spec targets need area scope to name their shard`);
+            continue;
+          }
+          if (!areaSpecs.has(parsed.file)) {
+            errors.push(`auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} is not a mapped spec file of area ${opts.area}`);
+            continue;
+          }
+        }
+        const text = readText(parsed.file);
+        if (text === null) {
+          errors.push(`auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} does not resolve to a regular file inside the workspace`);
+          continue;
+        }
+        const lines = text.split('\n');
+        if (parsed.line > lines.length) {
+          errors.push(`auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} line ${parsed.line} is outside the file (${lines.length} lines)`);
+          continue;
+        }
+        const start = Math.max(1, parsed.line - 5);
+        const end = Math.min(lines.length, parsed.line + 5);
+        haystacks.push(lines.slice(start - 1, end).join('\n'));
+      } else {
+        const finding = triageFindings.find((candidate) => candidate.case_id === parsed.ref);
+        const draftsForCase = triageDrafts.filter(
+          (candidate) => Array.isArray(candidate.failing_cases) && (candidate.failing_cases as unknown[]).includes(parsed.ref),
+        );
+        const draftById = triageDrafts.find((candidate) => candidate.id === parsed.ref);
+        if (!finding && draftsForCase.length === 0 && !draftById) {
+          errors.push(`auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} does not resolve to a triage finding, a draft, or a draft for that case`);
+          continue;
+        }
+        if (finding) {
+          haystacks.push(...jsonStrings(finding), ...evidenceTexts(finding.evidence_refs), ...caseEvidence(parsed.ref));
+        }
+        for (const draft of draftsForCase) haystacks.push(...jsonStrings(draft), ...evidenceTexts(draft.evidence_refs));
+        if (draftsForCase.length > 0 && !finding) haystacks.push(...caseEvidence(parsed.ref));
+        if (draftById) {
+          haystacks.push(...jsonStrings(draftById), ...evidenceTexts(draftById.evidence_refs));
+          for (const caseId of Array.isArray(draftById.failing_cases) ? draftById.failing_cases : []) {
+            if (typeof caseId === 'string' && /^[a-z][a-z0-9-]*-\d{3}$/.test(caseId)) haystacks.push(...caseEvidence(caseId));
+          }
+        }
+      }
+
+      const found = haystacks.some((haystack) => normalizeQuoteText(haystack).includes(needle));
+      if (!found) {
+        errors.push(
+          `auditor disagreement ${disagreement.id}: evidence_quote not found in target ${disagreement.target_ref}: "${quote}"`,
+        );
+      }
+    }
+
+    const toolTrace = opts.toolTrace ?? [];
+    if (toolTrace.length > 0) {
+      const files = auditTargetFiles(toolTrace);
+      const specRead = files.some((file) => /(?:^|\/)e2e\//.test(file) || /(?:^|\/)work\/mapping\//.test(file));
+      const triageRead = files.some((file) => /(?:^|\/)work\/triage\.json$/.test(file) || /(?:^|\/)work\/evidence\//.test(file));
+      if (audit.checks_performed.specs_checked > 0 && !specRead) {
+        warnings.push(`checks_performed.specs_checked is ${audit.checks_performed.specs_checked} but the tool trace shows no spec or mapping read`);
+      }
+      if (audit.checks_performed.findings_checked > 0 && !triageRead) {
+        warnings.push(`checks_performed.findings_checked is ${audit.checks_performed.findings_checked} but the tool trace shows no triage or evidence read`);
+      }
+    }
+  }
+
+  return errors.length ? fail(errors, warnings) : ok(warnings);
 }
 
 // ------------------------------------------------------------------ 7. Verify-Gate (Hard Stamp)
@@ -988,7 +1319,7 @@ export function runVerifyGate(meta: WorkspaceMeta): { ok: boolean; errors: strin
     if (actualSha !== expectedSha) errors.push(`protected file modified by an agent: ${rel}`);
   }
 
-  // 2. Hash all structured outputs under work/
+  // 2. Hash every work artifact: structured JSON outputs and rendered reports
   const artifactHashes: Record<string, string> = {};
   const workDir = path.join(meta.workspaceDir, 'work');
   const walkJson = (dir: string) => {
@@ -996,7 +1327,7 @@ export function runVerifyGate(meta: WorkspaceMeta): { ok: boolean; errors: strin
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) walkJson(p);
-      else if (e.name.endsWith('.json')) {
+      else if (e.isFile() && (e.name.endsWith('.json') || e.name.endsWith('.md'))) {
         artifactHashes[path.relative(meta.workspaceDir, p)] = crypto
           .createHash('sha256')
           .update(fs.readFileSync(p))

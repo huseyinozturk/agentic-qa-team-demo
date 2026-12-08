@@ -1,0 +1,548 @@
+// PRD traceability analysis (Day 12): the readable chain from a requirement
+// to an assertion, for a product owner or QA lead. Every value comes from
+// orchestrator-owned inputs and work files; a partial workspace renders a
+// smaller analysis instead of failing.
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  AreaCasesOutput,
+  CaseCheckItem,
+  StatementPart,
+  TestCase,
+  TestabilityOutput,
+} from './schemas.ts';
+import { controlDirFor, type StatementEntry } from './orchestrator/workspace.ts';
+import { readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
+import type { RunState } from './orchestrator/state.ts';
+import { latestCaseOutcomes } from './report.ts';
+import {
+  listRegularFiles,
+  readJsonFile,
+  writeRegularFile,
+} from './orchestrator/safe-fs.ts';
+
+export type PrdLastResult = 'passed' | 'failed' | 'blocked' | 'not run';
+
+export type PrdAnalysisPart = {
+  part_id: string;
+  kind: StatementPart['kind'];
+  text: string;
+  reason: string | null;
+  clarification_id: string | null;
+  rule_ids: string[];
+  area: string;
+};
+
+export type PrdAnalysisRule = {
+  rule_id: string;
+  description: string;
+  area: string;
+  source: string;
+  condition: string;
+  expected: string;
+};
+
+export type PrdAnalysisAssertion = {
+  file: string;
+  line: number;
+  code: string;
+  helper_assertions: string[];
+};
+
+export type PrdAnalysisItem = {
+  item_id: string;
+  kind: CaseCheckItem['kind'];
+  text: string;
+  source: string;
+  expected_value: string | number | boolean | null;
+  expected_kind: CaseCheckItem['expected_kind'] | null;
+  derived_from: string | null;
+  case_id: string;
+  step: number;
+  assertion_file: string | null;
+  assertion_line: number | null;
+  assertions: PrdAnalysisAssertion[];
+  ast_flags: string[];
+  last_result: PrdLastResult;
+  reproducibility: string | null;
+};
+
+export type PrdAnalysisCase = {
+  case_id: string;
+  title: string;
+  type: TestCase['type'];
+  suite: TestCase['suite'];
+  status: TestCase['status'];
+  area: string;
+  rule_ids: string[];
+  last_result: PrdLastResult;
+  reproducibility: string | null;
+  blocked_reason: string | null;
+  testability_verdict: string | null;
+};
+
+export type PrdStatementAnalysis = {
+  id: string;
+  source: string;
+  text: string;
+  parts: PrdAnalysisPart[];
+  rules: PrdAnalysisRule[];
+  cases: PrdAnalysisCase[];
+  check_items: PrdAnalysisItem[];
+  last_result: PrdLastResult;
+  covered: boolean;
+  uncovered_parts: string[];
+};
+
+export type PrdAnalysisSummary = {
+  total_statements: number;
+  covered_statements: number;
+  statements_with_informational_parts: number;
+  statements_with_clarification_parts: number;
+  statements_with_uncovered_parts: number;
+  total_rules: number;
+  total_cases: number;
+  total_check_items: number;
+  mapped_assertions: number;
+  literal_expectations: number;
+  derived_expectations: number;
+  passing_cases: number;
+  failing_cases: number;
+  blocked_cases: number;
+  not_run_cases: number;
+};
+
+export type PrdAnalysis = {
+  statements: PrdStatementAnalysis[];
+  summary: PrdAnalysisSummary;
+  testability: {
+    decisions: number;
+    testid_requests: number;
+    missing_feature_bugs: number;
+    blocked_cases: number;
+  };
+};
+
+type AreaBundle = {
+  area: string;
+  output: AreaCasesOutput;
+};
+
+type CaseOutcome = {
+  result: Exclude<PrdLastResult, 'not run'> | 'not run';
+  reproducibility: string | null;
+};
+
+function arr<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : [];
+}
+
+/** Mapping rows by case and item id; one row per item (see readMappingRows). */
+function mappingRowsByItem(workspaceDir: string): Map<string, SpecMappingRow> {
+  const byItem = new Map<string, SpecMappingRow>();
+  for (const row of readMappingRows(workspaceDir)) byItem.set(`${row.case_id}\u0000${row.item_id}`, row);
+  return byItem;
+}
+
+function areaBundles(workspaceDir: string): AreaBundle[] {
+  const bundles: AreaBundle[] = [];
+  for (const file of listRegularFiles(workspaceDir, 'work/cases', '.json')) {
+    const output = readJsonFile<AreaCasesOutput>(workspaceDir, `work/cases/${file.name}`);
+    if (!output || typeof output !== 'object') continue;
+    const area = typeof output.area === 'string' && output.area ? output.area : file.name.replace(/\.json$/, '');
+    bundles.push({ area, output: { ...output, area } });
+  }
+  return bundles;
+}
+
+function caseOutcome(
+  workspaceDir: string,
+  caseDef: TestCase,
+  outcomes: Map<string, 'passed' | 'failed'>,
+  blocked: boolean,
+): CaseOutcome {
+  if (caseDef.status === 'blocked') return { result: 'blocked', reproducibility: null };
+  const outcome = outcomes.get(caseDef.id);
+  if (outcome === 'passed') return { result: 'passed', reproducibility: null };
+  if (outcome === 'failed') {
+    const packet = readJsonFile<{ reproducibility?: unknown }>(workspaceDir, `work/evidence/${caseDef.id}.json`);
+    return { result: 'failed', reproducibility: typeof packet?.reproducibility === 'string' ? packet.reproducibility : null };
+  }
+  if (blocked) return { result: 'blocked', reproducibility: null };
+  return { result: 'not run', reproducibility: null };
+}
+
+function statementLastResult(cases: PrdAnalysisCase[]): PrdLastResult {
+  if (cases.length === 0) return 'not run';
+  if (cases.some((c) => c.last_result === 'failed')) return 'failed';
+  if (cases.some((c) => c.last_result === 'blocked')) return 'blocked';
+  if (cases.every((c) => c.last_result === 'passed')) return 'passed';
+  return 'not run';
+}
+
+function partHasRulesInArea(part: StatementPart, areaRules: Map<string, unknown>): boolean {
+  const ids = part.rule_ids ?? [];
+  return ids.length > 0 && ids.every((id) => areaRules.has(id));
+}
+
+export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
+  const inventory = arr<StatementEntry>(readJsonFile<{ statements?: StatementEntry[] }>(workspaceDir, 'inputs/statement-inventory.json')?.statements);
+  const statementIds = new Set(inventory.map((statement) => statement.id));
+  const bundles = areaBundles(workspaceDir);
+  const testability = readJsonFile<TestabilityOutput>(workspaceDir, 'work/testability.json') ?? { decisions: [] };
+  const state = readJsonFile<RunState>(controlDirFor(workspaceDir), 'state.json') ?? ({ jobs: {} } as unknown as RunState);
+  const outcomes = latestCaseOutcomes(workspaceDir, state);
+  const mappingByItem = mappingRowsByItem(workspaceDir);
+  // A check item belongs to the statement it cites. Only an item whose own
+  // source is not a statement (a clarification or a ticket key) falls back to
+  // the statements its step cites, so a step citing two statements does not
+  // list every item under both.
+  const itemStatements = (item: CaseCheckItem, step: TestCase['steps'][number]): string[] =>
+    statementIds.has(item.source) ? [item.source] : arr<string>(step.sources).filter((source) => statementIds.has(source));
+
+  const blockedByTestability = new Map<string, string>();
+  for (const decision of arr<TestabilityOutput['decisions'][number]>(testability.decisions)) {
+    if (decision.verdict !== 'testid-request' && decision.verdict !== 'missing-feature-bug') continue;
+    for (const caseId of arr<string>(decision.blocks_cases)) blockedByTestability.set(caseId, decision.verdict);
+  }
+
+  const rules: PrdAnalysisRule[] = [];
+  const caseArea = new Map<string, string>();
+  const caseRuleIds = new Map<string, string[]>();
+  const caseById = new Map<string, TestCase>();
+  for (const bundle of bundles) {
+    for (const rule of arr<AreaCasesOutput['rules'][number]>(bundle.output.rules)) {
+      rules.push({
+        rule_id: rule.rule_id,
+        description: `${rule.condition} => ${rule.expected}`,
+        area: bundle.area,
+        source: rule.source,
+        condition: rule.condition,
+        expected: rule.expected,
+      });
+    }
+    for (const caseDef of arr<TestCase>(bundle.output.cases)) {
+      caseArea.set(caseDef.id, bundle.area);
+      caseById.set(caseDef.id, caseDef);
+      caseRuleIds.set(caseDef.id, arr<string>(caseDef.covers_rules));
+    }
+  }
+
+  const uniqueCases = new Map<string, PrdAnalysisCase>();
+  const uniqueItems = new Map<string, PrdAnalysisItem>();
+
+  const statements: PrdStatementAnalysis[] = inventory.map((statement) => {
+    const statementRules = rules.filter((rule) => rule.source === statement.id);
+    // A rule id is unique only inside its area (every analyst starts at R1),
+    // so a case covers this statement's rule only within the same area.
+    const statementRuleKeys = new Set(statementRules.map((rule) => `${rule.area}\u0000${rule.rule_id}`));
+    const coveringCaseIds = new Set<string>();
+    for (const bundle of bundles) {
+      for (const caseDef of arr<TestCase>(bundle.output.cases)) {
+        const cited = arr<string>(caseDef.covers_rules).some((id) => statementRuleKeys.has(`${bundle.area}\u0000${id}`));
+        const citesStatement = arr<TestCase['steps'][number]>(caseDef.steps).some(
+          (step) => arr<string>(step.sources).includes(statement.id) || arr<CaseCheckItem>(step.items).some((item) => item?.source === statement.id),
+        );
+        if (cited || citesStatement) coveringCaseIds.add(caseDef.id);
+      }
+    }
+
+    // Parts come from the v2 decomposition; a v1 area has no parts and is
+    // covered through its rules and cases alone.
+    const parts: PrdAnalysisPart[] = [];
+    for (const bundle of bundles) {
+      for (const decomposition of arr<AreaCasesOutput['statement_parts'][number]>(bundle.output.statement_parts)) {
+        if (decomposition.statement_id !== statement.id) continue;
+        for (const part of arr<StatementPart>(decomposition.parts)) {
+          parts.push({
+            part_id: part.part_id,
+            kind: part.kind,
+            text: part.text,
+            reason: part.reason ?? null,
+            clarification_id: part.clarification_id ?? null,
+            rule_ids: arr<string>(part.rule_ids),
+            area: bundle.area,
+          });
+        }
+      }
+    }
+
+    const uncoveredParts: string[] = [];
+    if (parts.length > 0) {
+      for (const bundle of bundles) {
+        const areaRules = new Map(arr<AreaCasesOutput['rules'][number]>(bundle.output.rules).map((rule) => [rule.rule_id, rule]));
+        for (const part of parts.filter((candidate) => candidate.area === bundle.area)) {
+          if (part.kind !== 'testable') continue;
+          if (!partHasRulesInArea(part, areaRules)) {
+            uncoveredParts.push(part.text);
+          }
+        }
+      }
+    }
+
+    const cases: PrdAnalysisCase[] = [];
+    const items: PrdAnalysisItem[] = [];
+    for (const caseId of [...coveringCaseIds].sort()) {
+      const caseDef = caseById.get(caseId)!;
+      const area = caseArea.get(caseId) ?? '';
+      const testabilityVerdict = blockedByTestability.get(caseId) ?? null;
+      const outcome = caseOutcome(workspaceDir, caseDef, outcomes, testabilityVerdict !== null);
+      const caseRow: PrdAnalysisCase = {
+        case_id: caseId,
+        title: caseDef.title,
+        type: caseDef.type,
+        suite: caseDef.suite,
+        status: caseDef.status,
+        area,
+        rule_ids: caseRuleIds.get(caseId) ?? [],
+        last_result: outcome.result,
+        reproducibility: outcome.reproducibility,
+        blocked_reason: caseDef.blocked_reason ?? null,
+        testability_verdict: testabilityVerdict,
+      };
+      cases.push(caseRow);
+      uniqueCases.set(caseId, caseRow);
+
+      for (const [stepIndex, step] of arr<TestCase['steps'][number]>(caseDef.steps).entries()) {
+        for (const item of arr<CaseCheckItem>(step.items)) {
+          if (!item || typeof item.id !== 'string') continue;
+          if (!itemStatements(item, step).includes(statement.id)) continue;
+          const mappingRow = mappingByItem.get(`${caseId}\u0000${item.id}`);
+          const assertions = arr<SpecMappingRow['assertions'][number]>(mappingRow?.assertions).map((assertion) => ({
+            file: assertion.file,
+            line: assertion.line,
+            code: assertion.code,
+            helper_assertions: arr<string>(assertion.helper_assertions),
+          }));
+          const itemRow: PrdAnalysisItem = {
+            item_id: item.id,
+            kind: item.kind,
+            text: item.text,
+            source: item.source,
+            expected_value: item.expected_value ?? null,
+            expected_kind: item.expected_kind ?? null,
+            derived_from: item.derived_from ?? null,
+            case_id: caseId,
+            step: stepIndex + 1,
+            assertion_file: assertions[0]?.file ?? mappingRow?.spec_path ?? null,
+            assertion_line: assertions[0]?.line ?? null,
+            assertions,
+            ast_flags: arr<string>(mappingRow?.ast_flags),
+            last_result: outcome.result,
+            reproducibility: outcome.reproducibility,
+          };
+          items.push(itemRow);
+          uniqueItems.set(`${caseId}\u0000${item.id}`, itemRow);
+        }
+      }
+    }
+
+    const everyRuleHasCase = statementRules.every((rule) =>
+      [...coveringCaseIds].some(
+        (caseId) => caseArea.get(caseId) === rule.area && (caseRuleIds.get(caseId) ?? []).includes(rule.rule_id),
+      ),
+    );
+    const covered = parts.length > 0
+      ? uncoveredParts.length === 0 && everyRuleHasCase
+      : statementRules.length > 0 && everyRuleHasCase;
+
+    return {
+      id: statement.id,
+      source: statement.file,
+      text: statement.text,
+      parts,
+      rules: statementRules,
+      cases,
+      check_items: items,
+      last_result: statementLastResult(cases),
+      covered,
+      uncovered_parts: uncoveredParts,
+    };
+  });
+
+  const summary: PrdAnalysisSummary = {
+    total_statements: statements.length,
+    covered_statements: statements.filter((statement) => statement.covered).length,
+    statements_with_informational_parts: statements.filter((statement) =>
+      statement.parts.some((part) => part.kind === 'informational'),
+    ).length,
+    statements_with_clarification_parts: statements.filter((statement) =>
+      statement.parts.some((part) => part.kind === 'needs_clarification'),
+    ).length,
+    statements_with_uncovered_parts: statements.filter((statement) => statement.uncovered_parts.length > 0).length,
+    total_rules: rules.length,
+    total_cases: uniqueCases.size,
+    total_check_items: uniqueItems.size,
+    mapped_assertions: [...uniqueItems.values()].filter((item) => item.assertion_file !== null && item.assertion_line !== null).length,
+    literal_expectations: [...uniqueItems.values()].filter((item) => item.expected_kind === 'literal').length,
+    derived_expectations: [...uniqueItems.values()].filter((item) => item.expected_kind === 'derived').length,
+    passing_cases: [...uniqueCases.values()].filter((c) => c.last_result === 'passed').length,
+    failing_cases: [...uniqueCases.values()].filter((c) => c.last_result === 'failed').length,
+    blocked_cases: [...uniqueCases.values()].filter((c) => c.last_result === 'blocked').length,
+    not_run_cases: [...uniqueCases.values()].filter((c) => c.last_result === 'not run').length,
+  };
+
+  const decisions = arr<TestabilityOutput['decisions'][number]>(testability.decisions);
+  return {
+    statements,
+    summary,
+    testability: {
+      decisions: decisions.length,
+      testid_requests: decisions.filter((decision) => decision.verdict === 'testid-request').length,
+      missing_feature_bugs: decisions.filter((decision) => decision.verdict === 'missing-feature-bug').length,
+      blocked_cases: blockedByTestability.size,
+    },
+  };
+}
+
+function cell(value: unknown): string {
+  return String(value ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replaceAll('|', '\\|');
+}
+
+function expectedText(item: PrdAnalysisItem): string {
+  if (item.expected_kind === null && item.expected_value === null) return '-';
+  const kind = item.expected_kind ?? 'unset';
+  const value = item.expected_value === null ? '' : ` = ${String(item.expected_value)}`;
+  const derived = item.derived_from ? ` (from ${item.derived_from})` : '';
+  return `${kind}${value}${derived}`;
+}
+
+function assertionText(item: PrdAnalysisItem): string {
+  if (!item.assertion_file || item.assertion_line === null) return 'not mapped';
+  return `${item.assertion_file}:${item.assertion_line}`;
+}
+
+function resultText(result: PrdLastResult, reproducibility: string | null): string {
+  return reproducibility ? `${result} (${reproducibility})` : result;
+}
+
+export function renderPrdAnalysisMarkdown(analysis: PrdAnalysis): string {
+  const lines: string[] = ['# PRD traceability analysis', ''];
+  const s = analysis.summary;
+  lines.push('## Summary');
+  lines.push('');
+  lines.push('| Metric | Count |');
+  lines.push('| --- | --- |');
+  lines.push(`| Statements | ${s.total_statements} |`);
+  lines.push(`| Covered statements | ${s.covered_statements} |`);
+  lines.push(`| Statements with informational parts | ${s.statements_with_informational_parts} |`);
+  lines.push(`| Statements with clarification parts | ${s.statements_with_clarification_parts} |`);
+  lines.push(`| Statements with uncovered parts | ${s.statements_with_uncovered_parts} |`);
+  lines.push(`| Rules | ${s.total_rules} |`);
+  lines.push(`| Cases | ${s.total_cases} |`);
+  lines.push(`| Check items | ${s.total_check_items} |`);
+  lines.push(`| Mapped assertions | ${s.mapped_assertions} |`);
+  lines.push(`| Literal expectations | ${s.literal_expectations} |`);
+  lines.push(`| Derived expectations | ${s.derived_expectations} |`);
+  lines.push(`| Passing cases | ${s.passing_cases} |`);
+  lines.push(`| Failing cases | ${s.failing_cases} |`);
+  lines.push(`| Blocked cases | ${s.blocked_cases} |`);
+  lines.push(`| Not-run cases | ${s.not_run_cases} |`);
+  lines.push(
+    `| Testability decisions / test id requests / missing features | ${analysis.testability.decisions} / ${analysis.testability.testid_requests} / ${analysis.testability.missing_feature_bugs} |`,
+  );
+  lines.push('');
+
+  for (const statement of analysis.statements) {
+    lines.push(`## ${cell(statement.id)}`);
+    lines.push('');
+    lines.push(`Source: \`${cell(statement.source)}\``);
+    lines.push('');
+    lines.push(`> ${cell(statement.text)}`);
+    lines.push('');
+    lines.push(
+      `Covered: **${statement.covered ? 'yes' : 'no'}** | Last result: **${resultText(statement.last_result, null)}** | Rules: ${statement.rules.length} | Cases: ${statement.cases.length} | Check items: ${statement.check_items.length}`,
+    );
+    if (statement.uncovered_parts.length > 0) {
+      lines.push('');
+      lines.push(`Uncovered parts: ${statement.uncovered_parts.map((part) => `"${cell(part)}"`).join(', ')}`);
+    }
+    lines.push('');
+
+    lines.push('### Parts');
+    lines.push('');
+    if (statement.parts.length === 0) {
+      lines.push('_No statement parts (schema v1 output)._');
+    } else {
+      lines.push('| Part | Kind | Text | Reason / clarification | Rules |');
+      lines.push('| --- | --- | --- | --- | --- |');
+      for (const part of statement.parts) {
+        const note = part.kind === 'informational'
+          ? part.reason ?? ''
+          : part.kind === 'needs_clarification'
+            ? part.clarification_id ?? ''
+            : '';
+        lines.push(
+          `| ${cell(part.part_id)} | ${cell(part.kind)} | ${cell(part.text)} | ${cell(note)} | ${cell(part.rule_ids.join(', ') || '-')} |`,
+        );
+      }
+    }
+    lines.push('');
+
+    lines.push('### Rules');
+    lines.push('');
+    if (statement.rules.length === 0) {
+      lines.push('_No atomic rule references this statement._');
+    } else {
+      lines.push('| Rule | Area | Description |');
+      lines.push('| --- | --- | --- |');
+      for (const rule of statement.rules) {
+        lines.push(`| ${cell(rule.rule_id)} | ${cell(rule.area)} | ${cell(rule.description)} |`);
+      }
+    }
+    lines.push('');
+
+    lines.push('### Cases');
+    lines.push('');
+    if (statement.cases.length === 0) {
+      lines.push('_No case covers this statement._');
+    } else {
+      lines.push('| Case | Title | Type | Suite | Status | Last result |');
+      lines.push('| --- | --- | --- | --- | --- | --- |');
+      for (const testCase of statement.cases) {
+        lines.push(
+          `| ${cell(testCase.case_id)} | ${cell(testCase.title)} | ${cell(testCase.type)} | ${cell(testCase.suite)} | ${cell(testCase.status)} | ${cell(
+            resultText(testCase.last_result, testCase.reproducibility),
+          )}${testCase.testability_verdict ? ` [${cell(testCase.testability_verdict)}]` : ''} |`,
+        );
+      }
+    }
+    lines.push('');
+
+    lines.push('### Check items and assertions');
+    lines.push('');
+    if (statement.check_items.length === 0) {
+      lines.push('_No check item cites this statement._');
+    } else {
+      lines.push('| Item | Kind | Text | Expected | Assertion | AST flags | Last result |');
+      lines.push('| --- | --- | --- | --- | --- | --- | --- |');
+      for (const item of statement.check_items) {
+        lines.push(
+          `| ${cell(item.item_id)} | ${cell(item.kind)} | ${cell(item.text)} | ${cell(expectedText(item))} | ${cell(
+            assertionText(item),
+          )} | ${cell(item.ast_flags.join('; ') || '-')} | ${cell(resultText(item.last_result, item.reproducibility))} |`,
+        );
+      }
+    }
+    lines.push('');
+  }
+
+  return lines.join('\n');
+}
+
+export function writePrdAnalysis(workspaceDir: string, outPath?: string): { analysis: PrdAnalysis; outPath: string } {
+  const analysis = buildPrdAnalysis(workspaceDir);
+  const markdown = renderPrdAnalysisMarkdown(analysis);
+  const target = outPath
+    ? path.resolve(outPath)
+    : path.join(path.resolve(workspaceDir), 'work', 'prd-analysis.md');
+  if (!outPath) {
+    writeRegularFile(workspaceDir, 'work/prd-analysis.md', markdown);
+  } else {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, markdown);
+  }
+  return { analysis, outPath: target };
+}

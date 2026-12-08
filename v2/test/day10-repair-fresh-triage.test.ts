@@ -1517,9 +1517,9 @@ test('the spec hash covers every script helper type; rejecting a repair updates 
 test('runPipeline: a resume after an approved repair supersedes stale items, skips unneeded jobs, refreshes the snapshot and keeps spent usage', async () => {
   const locators = { 'signin-001': 'email-input', 'cart-001': 'pay-button' };
   const cart = cartCase('cart-001', 'go-to-checkout-button');
-  const flag = (id: string): AuditOutput => ({
+  const flag = (id: string, targetRef: string, evidenceQuote: string): AuditOutput => ({
     auditor_model: 'fake-auditor', verdict: 'flag', checks_performed: { cases_checked: 1, specs_checked: 1, findings_checked: 1 },
-    disagreements: [{ id, severity: 'low', category: 'triage-consistency', target_ref: 'work/triage.json', reason: 'check it', suggested_fix: 'look again' }],
+    disagreements: [{ id, severity: 'low', category: 'triage-consistency', target_ref: targetRef, evidence_quote: evidenceQuote, reason: 'check it', suggested_fix: 'look again' }],
     summary: 'flagged',
   });
   const agree: AuditOutput = { auditor_model: 'fake-auditor', verdict: 'agree', checks_performed: { cases_checked: 1, specs_checked: 1, findings_checked: 1 }, disagreements: [], summary: 'ok' };
@@ -1533,7 +1533,11 @@ test('runPipeline: a resume after an approved repair supersedes stale items, ski
     triage: (_req, failing) => selectorFindings(failing, locators),
     repair: (req, packets) => proposalsFor(req.area!, packets, 'pay-button', () => 'go-to-checkout-button'),
     // The cart shard flags its first audit only; the triage shard flags every audit.
-    audit: (req, n) => (req.jobId === 'auditor:triage' ? flag('flag-triage') : req.jobId === 'auditor:cart' && n === 1 ? flag('flag-cart') : agree),
+    audit: (req, n) => (req.jobId === 'auditor:triage'
+      ? flag('flag-triage', 'finding:cart-001', 'the locator is not on the page')
+      : req.jobId === 'auditor:cart' && n === 1
+        ? flag('flag-cart', 'case:cart-001', 'total visible')
+        : agree),
     usage: () => ({ costUsd: 0.01, inputTokens: 100, outputTokens: 10 }),
   });
   try {

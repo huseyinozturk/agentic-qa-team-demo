@@ -1,0 +1,727 @@
+// Run report (Day 12): one file that answers what a run cost, what it found,
+// and how safe it was (roadmap D6). It reads only regular files that stay
+// inside the workspace or the sibling control directory, and it never fails a
+// fresh or partial workspace: a missing optional file is an empty section.
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadRolesManifest, type RolesManifest } from './roles.ts';
+import { controlDirFor } from './orchestrator/workspace.ts';
+import { jobHasRun, type JobRecord, type RunState } from './orchestrator/state.ts';
+import type { AreaCasesOutput, RepairProposalsOutput, TriageOutput } from './schemas.ts';
+import { readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
+import { isKnownTool } from './broker/tools.ts';
+import {
+  listDirectories,
+  listRegularFiles,
+  readJsonFile,
+  readJsonLines,
+  writeRegularFile,
+} from './orchestrator/safe-fs.ts';
+
+export type RunReportJobRow = {
+  jobId: string;
+  role: string;
+  area: string | null;
+  provider: string;
+  model: string;
+  billing: string;
+  status: JobRecord['status'];
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  turns: number;
+  durationMs: number;
+  retries: number;
+  reopenedCount: number;
+  reopenReason: string | null;
+  costUsd: number;
+};
+
+export type RunReportTotals = {
+  totalUsd: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCacheReadTokens: number;
+  totalTurns: number;
+  totalDurationMs: number;
+};
+
+export type RunReportUnitCost = {
+  metric: string;
+  usd: number | null;
+  denominator: number;
+  basis: string;
+};
+
+export type RunReport = {
+  jobs: RunReportJobRow[];
+  totals: RunReportTotals;
+  verifiedCases: number;
+  /** Bug drafts the owner approved (or approved with edits) in the Decision Inbox. */
+  confirmedBugs: number;
+  /** Bug drafts in the current work/triage.json, decided or not. */
+  bugDrafts: number;
+  approvedRepairs: number;
+  unitCosts: {
+    costPerVerifiedCase: RunReportUnitCost;
+    costPerConfirmedBug: RunReportUnitCost;
+    costPerBugDraft: RunReportUnitCost;
+    costPerApprovedRepair: RunReportUnitCost;
+  };
+  /**
+   * The largest auditor shard: input + output + cache-read + cache-write
+   * tokens of its largest single attempt (from the attempt archive), or of the
+   * whole job when no attempt was archived. Job totals add up retries and
+   * reopened runs, so they are only the fallback.
+   */
+  auditorPeakShardTokens: { tokens: number; shard: string; jobId: string; basis: 'largest-attempt' | 'job-total' } | null;
+  security: {
+    sandboxDenials: number;
+    egressHosts: {
+      total: number;
+      byHost: Record<string, { allow: number; deny: number }>;
+    };
+    mcpToolCalls: {
+      total: number;
+      byTool: Record<string, number>;
+      source: 'broker-audit' | 'attempt-tool-trace' | 'none';
+    };
+    astFlags: {
+      total: number;
+      byFlag: Record<string, number>;
+    };
+    partsWithoutRule: {
+      informational: number;
+      needsClarification: number;
+      uncovered: number;
+      testable: number;
+    };
+    failingCasesWithoutTriage: {
+      count: number;
+      cases: string[];
+      /** The execution whose failing cases are checked, and the one triage last ran for. */
+      currentExecutionId: string | null;
+      triageExecutionId: string | null;
+    };
+    reopenedJobs: {
+      count: number;
+      jobs: Array<{ jobId: string; count: number; reason: string | null }>;
+    };
+    gateRejectionsBeforeRetries: {
+      total: number;
+      triage: number;
+      audit: number;
+      byJob: Record<string, number>;
+    };
+    /** Warnings each gate returned on its job's latest attempt (e.g. audit counts the tool trace does not back). */
+    gateWarnings: {
+      total: number;
+      jobs: Array<{ jobId: string; warnings: string[] }>;
+    };
+  };
+};
+
+function emptyState(): RunState {
+  return { version: 2, stage: 'init', pausedReason: null, jobs: {}, updatedAt: '' };
+}
+
+function jobsOf(state: RunState): JobRecord[] {
+  return state && state.jobs && typeof state.jobs === 'object' ? Object.values(state.jobs) : [];
+}
+
+function loadState(workspaceDir: string): RunState {
+  const controlDir = controlDirFor(workspaceDir);
+  return readJsonFile<RunState>(controlDir, 'state.json') ?? emptyState();
+}
+
+function asNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+/**
+ * The result of every case in its latest execution. The execution summary is
+ * authoritative; `results/runs.jsonl` is the runner's cumulative log (older
+ * executions and confirmation retests included) and is read only for a state
+ * written before per-case outcomes existed.
+ */
+export function latestCaseOutcomes(workspaceDir: string, state: RunState): Map<string, 'passed' | 'failed'> {
+  const outcomes = new Map<string, 'passed' | 'failed'>();
+  const caseOutcomes = state.executionSummary?.caseOutcomes;
+  if (caseOutcomes && typeof caseOutcomes === 'object') {
+    for (const [caseId, outcome] of Object.entries(caseOutcomes)) {
+      if (outcome === 'passed' || outcome === 'failed') outcomes.set(caseId, outcome);
+    }
+    return outcomes;
+  }
+  for (const record of readJsonLines(workspaceDir, 'results/runs.jsonl')) {
+    const caseId = typeof record.caseId === 'string' ? record.caseId : typeof record.case_id === 'string' ? record.case_id : null;
+    if (!caseId) continue;
+    const passed = record.ok === true || record.status === 'passed';
+    outcomes.set(caseId, passed ? 'passed' : 'failed');
+  }
+  return outcomes;
+}
+
+function mappingRowsByCase(rows: SpecMappingRow[]): Map<string, SpecMappingRow[]> {
+  const byCase = new Map<string, SpecMappingRow[]>();
+  for (const row of rows) {
+    const list = byCase.get(row.case_id) ?? [];
+    list.push(row);
+    byCase.set(row.case_id, list);
+  }
+  return byCase;
+}
+
+function isCleanMapping(rows: SpecMappingRow[] | undefined): boolean {
+  if (!rows || rows.length === 0) return false;
+  return rows.every(
+    (row) =>
+      Array.isArray(row.assertions) &&
+      row.assertions.length > 0 &&
+      row.expected_value_found !== false &&
+      Array.isArray(row.ast_flags) &&
+      !row.ast_flags.some((flag) => /^error:/i.test(flag)),
+  );
+}
+
+function verifiedCaseCount(state: RunState, workspaceDir: string, rows: SpecMappingRow[]): number {
+  const outcomes = latestCaseOutcomes(workspaceDir, state);
+  const rowsByCase = mappingRowsByCase(rows);
+  let count = 0;
+  for (const [caseId, outcome] of outcomes) {
+    if (outcome !== 'passed') continue;
+    if (isCleanMapping(rowsByCase.get(caseId))) count += 1;
+  }
+  return count;
+}
+
+function bugDraftCount(workspaceDir: string): number {
+  const triage = readJsonFile<TriageOutput>(workspaceDir, 'work/triage.json');
+  const drafts = Array.isArray(triage?.drafts) ? triage.drafts : [];
+  return drafts.filter((draft) => draft && draft.kind === 'bug').length;
+}
+
+function confirmedBugCount(workspaceDir: string): number {
+  // The engine raises each triage draft as `dec-draft-<id>` with the draft's
+  // kind; the owner's approval (as is, or edited) is what confirms a bug.
+  const decisions = readJsonFile<{ items?: Array<{ id?: unknown; kind?: unknown; status?: unknown }> }>(
+    controlDirFor(workspaceDir),
+    'decisions.json',
+  );
+  const confirmed = new Set<string>();
+  for (const item of Array.isArray(decisions?.items) ? decisions.items : []) {
+    if (!item || item.kind !== 'bug' || typeof item.id !== 'string') continue;
+    if (item.status === 'approved' || item.status === 'edited') confirmed.add(item.id);
+  }
+  return confirmed.size;
+}
+
+function approvedRepairCount(state: RunState, workspaceDir: string): number {
+  // One patch id is one repair, whichever record (proposal file, inbox item
+  // or run state) says it was approved.
+  const patchIds = new Set<string>();
+  for (const file of listRegularFiles(workspaceDir, 'work/repair-proposals', '.json')) {
+    const parsed = readJsonFile<RepairProposalsOutput>(workspaceDir, `work/repair-proposals/${file.name}`);
+    for (const patch of Array.isArray(parsed?.patches) ? parsed.patches : []) {
+      if (patch && patch.decision === 'approved' && typeof patch.patch_id === 'string' && patch.patch_id) patchIds.add(patch.patch_id);
+    }
+  }
+  const decisions = readJsonFile<{ items?: Array<{ kind?: string; status?: string; payload?: { patch_id?: string; decision?: string } }> }>(
+    controlDirFor(workspaceDir),
+    'decisions.json',
+  );
+  for (const item of Array.isArray(decisions?.items) ? decisions.items : []) {
+    if (!item || item.kind !== 'repair-proposal') continue;
+    const approved = item.status === 'approved' || item.payload?.decision === 'approved';
+    if (approved && typeof item.payload?.patch_id === 'string' && item.payload.patch_id) patchIds.add(item.payload.patch_id);
+  }
+  const proposals = state.repairProposals && typeof state.repairProposals === 'object'
+    ? Object.values(state.repairProposals)
+    : [];
+  for (const proposal of proposals) {
+    if (proposal && proposal.decision === 'approved' && typeof proposal.patch_id === 'string') patchIds.add(proposal.patch_id);
+  }
+  return patchIds.size;
+}
+
+function unitCost(metric: string, totalUsd: number, denominator: number, basis: string): RunReportUnitCost {
+  return {
+    metric,
+    usd: denominator > 0 ? Number((totalUsd / denominator).toFixed(4)) : null,
+    denominator,
+    basis,
+  };
+}
+
+type AttemptEntry = { jobId: string; meta: Record<string, unknown> | null; relDir: string };
+
+function attemptEntries(controlDir: string): AttemptEntry[] {
+  const out: AttemptEntry[] = [];
+  for (const jobDir of listDirectories(controlDir, 'attempts')) {
+    for (const attemptDir of listDirectories(controlDir, `attempts/${jobDir.name}`)) {
+      const relDir = `attempts/${jobDir.name}/${attemptDir.name}`;
+      const meta = readJsonFile<Record<string, unknown>>(controlDir, `${relDir}/meta.json`);
+      // The archive names its folder with a file-safe job id; meta keeps the real one.
+      const jobId = typeof meta?.jobId === 'string' && meta.jobId ? meta.jobId : jobDir.name;
+      out.push({ jobId, meta, relDir });
+    }
+  }
+  return out;
+}
+
+function usageTokens(value: unknown): number {
+  if (!value || typeof value !== 'object') return 0;
+  const usage = value as Record<string, unknown>;
+  return asNumber(usage.inputTokens) + asNumber(usage.outputTokens) + asNumber(usage.cacheReadTokens) + asNumber(usage.cacheCreationTokens);
+}
+
+function auditorPeak(state: RunState, attempts: AttemptEntry[]): RunReport['auditorPeakShardTokens'] {
+  const largestAttempt = new Map<string, number>();
+  for (const entry of attempts) {
+    if (!entry.jobId.startsWith('auditor:') || !entry.meta || !entry.meta.usage) continue;
+    largestAttempt.set(entry.jobId, Math.max(largestAttempt.get(entry.jobId) ?? 0, usageTokens(entry.meta.usage)));
+  }
+  let best: NonNullable<RunReport['auditorPeakShardTokens']> | null = null;
+  for (const job of jobsOf(state)) {
+    if (typeof job.jobId !== 'string' || !job.jobId.startsWith('auditor:')) continue;
+    if (!job.usage || !jobHasRun(job)) continue;
+    const fromAttempt = largestAttempt.get(job.jobId);
+    const tokens = fromAttempt ?? usageTokens(job.usage);
+    // A shard that never spent a token did not run; it is not a peak.
+    if (tokens <= 0) continue;
+    if (!best || tokens > best.tokens) {
+      best = {
+        tokens,
+        shard: job.area ?? job.jobId.slice('auditor:'.length),
+        jobId: job.jobId,
+        basis: fromAttempt !== undefined ? 'largest-attempt' : 'job-total',
+      };
+    }
+  }
+  return best;
+}
+
+function sandboxDenials(controlDir: string, attempts: AttemptEntry[]): number {
+  let total = 0;
+  for (const entry of attempts) {
+    const denials = readJsonFile<unknown[]>(controlDir, `${entry.relDir}/denials.json`);
+    if (Array.isArray(denials)) total += denials.length;
+  }
+  return total;
+}
+
+function egressSummary(controlDir: string): RunReport['security']['egressHosts'] {
+  const byHost: Record<string, { allow: number; deny: number }> = {};
+  let total = 0;
+  for (const entry of readJsonLines(controlDir, 'egress.jsonl')) {
+    const host = typeof entry.host === 'string' && entry.host ? entry.host : '<unknown>';
+    const allowed = entry.allowed === true || entry.decision === 'allow';
+    const bucket = byHost[host] ?? { allow: 0, deny: 0 };
+    if (allowed) bucket.allow += 1;
+    else bucket.deny += 1;
+    byHost[host] = bucket;
+    total += 1;
+  }
+  return { total, byHost };
+}
+
+// OpenCode names a broker tool `<mcp server>_<tool>` (`qa-bench_source_get`);
+// the broker's own log uses the bare tool name.
+const MCP_SERVER_PREFIX = /^qa-bench_/;
+
+function mcpToolSummary(controlDir: string, attempts: AttemptEntry[]): RunReport['security']['mcpToolCalls'] {
+  const byTool: Record<string, number> = {};
+  let total = 0;
+  for (const entry of readJsonLines(controlDir, 'broker-audit.jsonl')) {
+    if (typeof entry.tool !== 'string' || !entry.tool) continue;
+    byTool[entry.tool] = (byTool[entry.tool] ?? 0) + 1;
+    total += 1;
+  }
+  if (total > 0) return { total, byTool, source: 'broker-audit' };
+  // Older runs archived broker calls only in the per-attempt tool traces. Count
+  // the broker's own tool names there, never `read`, so both sources never mix.
+  for (const entry of attempts) {
+    const trace = readJsonFile<Array<{ tool?: unknown }>>(controlDir, `${entry.relDir}/tool-trace.json`);
+    for (const call of Array.isArray(trace) ? trace : []) {
+      if (!call || typeof call.tool !== 'string') continue;
+      const tool = call.tool.replace(MCP_SERVER_PREFIX, '');
+      if (!isKnownTool(tool)) continue;
+      byTool[tool] = (byTool[tool] ?? 0) + 1;
+      total += 1;
+    }
+  }
+  return { total, byTool, source: total > 0 ? 'attempt-tool-trace' : 'none' };
+}
+
+/**
+ * The kind of an AST flag, without its line and message. Mapping rows write
+ * `error:tautology@9 assertion cannot fail`; repair proposals write
+ * `flag:soft-assertion:12: message` and `error:analysis: message`. All three
+ * collapse to `<severity>:<rule>`.
+ */
+function flagKind(flag: string): string {
+  const match = /^([a-z]+:[^@:\s]+)/i.exec(flag);
+  return match ? match[1] : flag;
+}
+
+function astFlagSummary(workspaceDir: string, rows: SpecMappingRow[]): RunReport['security']['astFlags'] {
+  const byFlag: Record<string, number> = {};
+  const seen = new Set<string>();
+  const add = (scope: string, flag: string): void => {
+    // A finding of a whole spec (no item id) is copied onto every row of that
+    // spec; it is one finding, counted once.
+    const key = `${scope}\u0000${flag}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const kind = flagKind(flag);
+    byFlag[kind] = (byFlag[kind] ?? 0) + 1;
+  };
+  for (const row of rows) {
+    if (!Array.isArray(row.ast_flags)) continue;
+    for (const flag of row.ast_flags) {
+      if (typeof flag === 'string') add(`spec:${row.spec_path ?? row.case_id}`, flag);
+    }
+  }
+  for (const file of listRegularFiles(workspaceDir, 'work/repair-proposals', '.json')) {
+    const parsed = readJsonFile<RepairProposalsOutput>(workspaceDir, `work/repair-proposals/${file.name}`);
+    for (const patch of Array.isArray(parsed?.patches) ? parsed.patches : []) {
+      const flags = patch?.verification?.mapping?.ast_flags;
+      if (!Array.isArray(flags)) continue;
+      for (const flag of flags) {
+        if (typeof flag === 'string') add(`repair:${patch.patch_id}`, flag);
+      }
+    }
+  }
+  return { total: seen.size, byFlag };
+}
+
+function partsWithoutRule(workspaceDir: string): RunReport['security']['partsWithoutRule'] {
+  const out = { informational: 0, needsClarification: 0, uncovered: 0, testable: 0 };
+  for (const file of listRegularFiles(workspaceDir, 'work/cases', '.json')) {
+    const area = readJsonFile<AreaCasesOutput>(workspaceDir, `work/cases/${file.name}`);
+    if (!area || !Array.isArray(area.statement_parts)) continue;
+    const ruleIds = new Set((Array.isArray(area.rules) ? area.rules : []).map((rule) => rule.rule_id));
+    for (const decomposition of area.statement_parts) {
+      if (!decomposition || !Array.isArray(decomposition.parts)) continue;
+      for (const part of decomposition.parts) {
+        if (!part) continue;
+        if (part.kind === 'informational') out.informational += 1;
+        else if (part.kind === 'needs_clarification') out.needsClarification += 1;
+        else {
+          out.testable += 1;
+          const ids = Array.isArray(part.rule_ids) ? part.rule_ids : [];
+          if (ids.length === 0 || ids.some((id) => !ruleIds.has(id))) out.uncovered += 1;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function canonicalEvidenceRef(workspaceDir: string, ref: string): string | null {
+  let clean = ref.replaceAll('\\', '/').replace(/#.*$/, '');
+  const line = /:(\d+(?:-\d+)?)$/.exec(clean);
+  if (line) clean = clean.slice(0, line.index);
+  if (!clean || path.isAbsolute(clean) || clean.split('/').includes('..')) return null;
+  const abs = path.resolve(workspaceDir, clean);
+  const root = path.resolve(workspaceDir);
+  if (!abs.startsWith(`${root}${path.sep}`)) return null;
+  return path.relative(root, abs).replaceAll(path.sep, '/');
+}
+
+function failingCasesWithoutSameExecutionTriage(
+  workspaceDir: string,
+  state: RunState,
+): RunReport['security']['failingCasesWithoutTriage'] {
+  const summary = state.executionSummary;
+  const currentExecutionId = typeof summary?.executionId === 'string' ? summary.executionId : null;
+  const triageJob = state.jobs?.['triage-drafter'];
+  const triageExecutionId = typeof triageJob?.executionId === 'string' ? triageJob.executionId : null;
+  const failing = Array.isArray(summary?.failingCases) ? [...summary.failingCases] : [];
+  if (failing.length === 0) return { count: 0, cases: [], currentExecutionId, triageExecutionId };
+  // A packet is rewritten for every execution, so a stale work/triage.json
+  // still cites a current packet. Triage counts only when its own job finished
+  // for the newest execution (D7): a resumed run with a reopened or older
+  // triage has no finding for this execution yet.
+  const triageCurrent = triageJob?.status === 'done' && currentExecutionId !== null && triageExecutionId === currentExecutionId;
+  const triage = triageCurrent ? readJsonFile<TriageOutput>(workspaceDir, 'work/triage.json') : null;
+  const findings = Array.isArray(triage?.findings) ? triage.findings : [];
+  const missing: string[] = [];
+  for (const caseId of failing) {
+    const expectedExecution = summary?.caseExecutions?.[caseId] ?? currentExecutionId;
+    const finding = findings.find((candidate) => candidate && candidate.case_id === caseId);
+    const packetRel = `work/evidence/${caseId}.json`;
+    const citesPacket = Array.isArray(finding?.evidence_refs)
+      && finding.evidence_refs.some((ref) => typeof ref === 'string' && canonicalEvidenceRef(workspaceDir, ref) === packetRel);
+    const packet = readJsonFile<{ execution_id?: unknown }>(workspaceDir, packetRel);
+    const sameExecution = packet?.execution_id !== undefined && packet.execution_id === expectedExecution;
+    if (!finding || !citesPacket || !sameExecution) missing.push(caseId);
+  }
+  return { count: missing.length, cases: missing, currentExecutionId, triageExecutionId };
+}
+
+function reopenedJobs(state: RunState): RunReport['security']['reopenedJobs'] {
+  const jobs = jobsOf(state)
+    .filter((job) => typeof job.jobId === 'string' && (job.reopenCount ?? 0) > 0)
+    .sort((a, b) => a.jobId.localeCompare(b.jobId))
+    .map((job) => ({ jobId: job.jobId, count: job.reopenCount ?? 0, reason: job.lastReopenReason ?? null }));
+  return { count: jobs.length, jobs };
+}
+
+function gateRejections(attempts: AttemptEntry[]): RunReport['security']['gateRejectionsBeforeRetries'] {
+  const byJob: Record<string, number> = {};
+  let triage = 0;
+  let audit = 0;
+  for (const entry of attempts) {
+    // Only a gate's own rejection counts: adapter errors, rate limits and
+    // budget pauses are archived with other outcomes.
+    if (entry.meta?.outcome !== 'gate_rejected') continue;
+    const role = typeof entry.meta?.role === 'string' ? entry.meta.role : null;
+    if (role !== 'triage-drafter' && role !== 'auditor') continue;
+    const jobId = entry.jobId;
+    byJob[jobId] = (byJob[jobId] ?? 0) + 1;
+    if (role === 'triage-drafter') triage += 1;
+    else audit += 1;
+  }
+  return { total: triage + audit, triage, audit, byJob };
+}
+
+function gateWarnings(state: RunState): RunReport['security']['gateWarnings'] {
+  const jobs = jobsOf(state)
+    .filter((job) => typeof job.jobId === 'string' && Array.isArray(job.gateWarnings) && job.gateWarnings.length > 0)
+    .sort((a, b) => a.jobId.localeCompare(b.jobId))
+    .map((job) => ({ jobId: job.jobId, warnings: (job.gateWarnings ?? []).filter((w): w is string => typeof w === 'string') }));
+  return { total: jobs.reduce((sum, job) => sum + job.warnings.length, 0), jobs };
+}
+
+function jobRows(state: RunState, manifest: RolesManifest): RunReportJobRow[] {
+  const rows: RunReportJobRow[] = [];
+  for (const job of jobsOf(state)) {
+    if (typeof job.jobId !== 'string' || !job.jobId) continue;
+    if (!job.usage) continue;
+    if (!jobHasRun(job)) continue;
+    const usage = job.usage ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, turns: 0, durationMs: 0, costUsd: 0 };
+    rows.push({
+      jobId: job.jobId,
+      role: job.role,
+      area: job.area ?? null,
+      provider: job.provider,
+      model: job.model,
+      billing: manifest.roles[job.role]?.billing ?? 'subscription',
+      status: job.status,
+      inputTokens: asNumber(usage.inputTokens),
+      outputTokens: asNumber(usage.outputTokens),
+      cacheReadTokens: asNumber(usage.cacheReadTokens),
+      turns: asNumber(usage.turns),
+      durationMs: asNumber(usage.durationMs),
+      // Retries of earlier cycles survive a reopen, which resets `attempts`.
+      retries: asNumber(job.priorRetries) + Math.max(0, asNumber(job.attempts) - 1),
+      reopenedCount: asNumber(job.reopenCount),
+      reopenReason: job.lastReopenReason ?? null,
+      costUsd: Number(asNumber(usage.costUsd).toFixed(6)),
+    });
+  }
+  return rows.sort((a, b) => a.jobId.localeCompare(b.jobId));
+}
+
+export function buildRunReport(workspaceDir: string, opts: { rolesManifest?: RolesManifest } = {}): RunReport {
+  const state = loadState(workspaceDir);
+  const controlDir = controlDirFor(workspaceDir);
+  const jobs = jobRows(state, opts.rolesManifest ?? loadRolesManifest());
+  const attempts = attemptEntries(controlDir);
+  const mappingRows = readMappingRows(workspaceDir);
+
+  const totals: RunReportTotals = {
+    totalUsd: Number(jobs.reduce((sum, job) => sum + job.costUsd, 0).toFixed(4)),
+    totalInputTokens: jobs.reduce((sum, job) => sum + job.inputTokens, 0),
+    totalOutputTokens: jobs.reduce((sum, job) => sum + job.outputTokens, 0),
+    totalCacheReadTokens: jobs.reduce((sum, job) => sum + job.cacheReadTokens, 0),
+    totalTurns: jobs.reduce((sum, job) => sum + job.turns, 0),
+    totalDurationMs: jobs.reduce((sum, job) => sum + job.durationMs, 0),
+  };
+
+  const verifiedCases = verifiedCaseCount(state, workspaceDir, mappingRows);
+  const confirmedBugs = confirmedBugCount(workspaceDir);
+  const bugDrafts = bugDraftCount(workspaceDir);
+  const approvedRepairs = approvedRepairCount(state, workspaceDir);
+
+  return {
+    jobs,
+    totals,
+    verifiedCases,
+    confirmedBugs,
+    bugDrafts,
+    approvedRepairs,
+    unitCosts: {
+      costPerVerifiedCase: unitCost(
+        'cost-per-verified-case',
+        totals.totalUsd,
+        verifiedCases,
+        'passing case in the latest execution with a mapped assertion for every check item and no AST error flag',
+      ),
+      costPerConfirmedBug: unitCost(
+        'cost-per-confirmed-bug',
+        totals.totalUsd,
+        confirmedBugs,
+        'bug drafts the owner approved (as is or edited) in the Decision Inbox',
+      ),
+      costPerBugDraft: unitCost(
+        'cost-per-bug-draft',
+        totals.totalUsd,
+        bugDrafts,
+        'bug drafts in the current work/triage.json, before the owner decides',
+      ),
+      costPerApprovedRepair: unitCost(
+        'cost-per-approved-repair',
+        totals.totalUsd,
+        approvedRepairs,
+        'repair proposals with decision "approved" in work/repair-proposals or decisions.json',
+      ),
+    },
+    auditorPeakShardTokens: auditorPeak(state, attempts),
+    security: {
+      sandboxDenials: sandboxDenials(controlDir, attempts),
+      egressHosts: egressSummary(controlDir),
+      mcpToolCalls: mcpToolSummary(controlDir, attempts),
+      astFlags: astFlagSummary(workspaceDir, mappingRows),
+      partsWithoutRule: partsWithoutRule(workspaceDir),
+      failingCasesWithoutTriage: failingCasesWithoutSameExecutionTriage(workspaceDir, state),
+      reopenedJobs: reopenedJobs(state),
+      gateRejectionsBeforeRetries: gateRejections(attempts),
+      gateWarnings: gateWarnings(state),
+    },
+  };
+}
+
+function cell(value: unknown): string {
+  return String(value ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replaceAll('|', '\\|');
+}
+
+function usd(value: number | null): string {
+  return value === null ? 'n/a' : `$${value.toFixed(4)}`;
+}
+
+function countBreakdown(values: Record<string, number>): string {
+  const entries = Object.entries(values).sort(([a], [b]) => a.localeCompare(b));
+  return entries.length === 0 ? '(none)' : entries.map(([key, count]) => `${key}: ${count}`).join('; ');
+}
+
+export function renderRunReportMarkdown(report: RunReport): string {
+  const lines: string[] = ['# Run report', ''];
+  lines.push('## Totals');
+  lines.push('');
+  lines.push('| Metric | Value |');
+  lines.push('| --- | --- |');
+  lines.push(`| Total cost (USD, api-equivalent) | ${usd(report.totals.totalUsd)} |`);
+  lines.push(`| Input tokens | ${report.totals.totalInputTokens} |`);
+  lines.push(`| Output tokens | ${report.totals.totalOutputTokens} |`);
+  lines.push(`| Cache-read tokens | ${report.totals.totalCacheReadTokens} |`);
+  lines.push(`| Turns | ${report.totals.totalTurns} |`);
+  lines.push(`| Duration (ms) | ${report.totals.totalDurationMs} |`);
+  lines.push('');
+
+  lines.push('## Per-job cost and usage');
+  lines.push('');
+  lines.push(
+    '| Job | Role | Area | Provider | Model | Billing | Status | Input | Output | Cache read | Turns | Duration ms | Retries | Reopened | Cost USD |',
+  );
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+  if (report.jobs.length === 0) {
+    lines.push('| _(none)_ | | | | | | | | | | | | | | |');
+  }
+  for (const job of report.jobs) {
+    lines.push(
+      `| ${cell(job.jobId)} | ${cell(job.role)} | ${cell(job.area ?? '-')} | ${cell(job.provider)} | ${cell(job.model)} | ${cell(job.billing)} | ${cell(job.status)} | ${job.inputTokens} | ${job.outputTokens} | ${job.cacheReadTokens} | ${job.turns} | ${job.durationMs} | ${job.retries} | ${job.reopenedCount} | ${job.costUsd.toFixed(4)} |`,
+    );
+  }
+  lines.push('');
+
+  lines.push('## Unit costs (D6)');
+  lines.push('');
+  lines.push('| Metric | USD per unit | Denominator | Basis |');
+  lines.push('| --- | --- | --- | --- |');
+  for (const metric of [
+    report.unitCosts.costPerVerifiedCase,
+    report.unitCosts.costPerConfirmedBug,
+    report.unitCosts.costPerBugDraft,
+    report.unitCosts.costPerApprovedRepair,
+  ]) {
+    lines.push(`| ${cell(metric.metric)} | ${usd(metric.usd)} | ${metric.denominator} | ${cell(metric.basis)} |`);
+  }
+  lines.push('');
+
+  lines.push('## Auditor per-shard token peak');
+  lines.push('');
+  if (report.auditorPeakShardTokens) {
+    const peak = report.auditorPeakShardTokens;
+    lines.push(
+      `Peak shard **${cell(peak.shard)}** (${cell(peak.jobId)}) used ${peak.tokens} tokens (input + output + cache read + cache write) ${
+        peak.basis === 'largest-attempt' ? 'in its largest single attempt' : 'over the whole job (no attempt archive)'
+      }.`,
+    );
+  } else {
+    lines.push('n/a (no auditor shard ran).');
+  }
+  lines.push('');
+
+  const security = report.security;
+  lines.push('## Security and gates');
+  lines.push('');
+  lines.push('| Line | Value |');
+  lines.push('| --- | --- |');
+  lines.push(`| Sandbox denials | ${security.sandboxDenials} |`);
+  lines.push(
+    `| Egress hosts | ${security.egressHosts.total} request(s); ${cell(
+      Object.entries(security.egressHosts.byHost)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([host, counts]) => `${host} (allow ${counts.allow}, deny ${counts.deny})`)
+        .join('; ') || '(none)',
+    )} |`,
+  );
+  lines.push(
+    `| MCP tool calls | ${security.mcpToolCalls.total}; ${cell(countBreakdown(security.mcpToolCalls.byTool))} (source: ${security.mcpToolCalls.source}) |`,
+  );
+  lines.push(
+    `| AST flags | ${security.astFlags.total}; ${cell(countBreakdown(security.astFlags.byFlag))} |`,
+  );
+  lines.push(
+    `| Parts without a rule | informational ${security.partsWithoutRule.informational}, needs clarification ${security.partsWithoutRule.needsClarification}, uncovered testable ${security.partsWithoutRule.uncovered} (testable parts: ${security.partsWithoutRule.testable}) |`,
+  );
+  const withoutTriage = security.failingCasesWithoutTriage;
+  const staleTriage = withoutTriage.count > 0 && withoutTriage.currentExecutionId !== withoutTriage.triageExecutionId
+    ? ` (triage last ran for ${withoutTriage.triageExecutionId ?? 'no execution'}; current execution ${withoutTriage.currentExecutionId ?? 'none'})`
+    : '';
+  lines.push(
+    `| Failing cases without same-execution triage | ${withoutTriage.count}${withoutTriage.cases.length ? `: ${cell(withoutTriage.cases.join(', '))}` : ''}${cell(staleTriage)} |`,
+  );
+  lines.push(
+    `| Reopened jobs | ${security.reopenedJobs.count}${security.reopenedJobs.jobs.length ? `: ${cell(security.reopenedJobs.jobs.map((job) => `${job.jobId} x${job.count}${job.reason ? ` (${job.reason})` : ''}`).join(', '))}` : ''} |`,
+  );
+  lines.push(
+    `| Triage and audit gate rejections (each led to a retry or a failed job) | ${security.gateRejectionsBeforeRetries.total} (triage ${security.gateRejectionsBeforeRetries.triage}, audit ${security.gateRejectionsBeforeRetries.audit}); ${cell(countBreakdown(security.gateRejectionsBeforeRetries.byJob))} |`,
+  );
+  lines.push(
+    `| Gate warnings (latest attempt of each job) | ${security.gateWarnings.total}; ${cell(
+      security.gateWarnings.jobs.map((job) => `${job.jobId} x${job.warnings.length}: ${job.warnings.join(' / ')}`).join('; ') || '(none)',
+    )} |`,
+  );
+  lines.push('');
+  return lines.join('\n');
+}
+
+export function writeRunReport(workspaceDir: string, outPath?: string): { report: RunReport; outPath: string } {
+  const report = buildRunReport(workspaceDir);
+  const markdown = renderRunReportMarkdown(report);
+  const target = outPath
+    ? path.resolve(outPath)
+    : path.join(path.resolve(workspaceDir), 'work', 'run-report.md');
+  if (!outPath) {
+    writeRegularFile(workspaceDir, 'work/run-report.md', markdown);
+  } else {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, markdown);
+  }
+  return { report, outPath: target };
+}
