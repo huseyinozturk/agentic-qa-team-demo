@@ -18,12 +18,14 @@ import {
   type TestCase,
   type AutomationAreaOutput,
   type TriageOutput,
+  type TestabilityOutput,
   type AuditOutput,
 } from '../schemas.ts';
 import type { StatementEntry, WorkspaceMeta } from './workspace.ts';
-import { checkAndBuildAreaMapping, collectCaseItems, writeMappingFiles } from './mapping.ts';
+import { checkAndBuildAreaMapping, collectCaseItems, hasStepBeforeTestId, writeMappingFiles } from './mapping.ts';
 import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
 import { lintSpecFile } from '../broker/tools.ts';
+export { checkRepairProposal } from './repair.ts';
 
 export type GateResult = { ok: boolean; errors: string[]; warnings?: string[] };
 
@@ -501,14 +503,83 @@ export function collectMissingTestIds(
     }));
 }
 
-export function checkTestabilityGate(raw: unknown, missingIds: MissingTestIdRef[]): GateResult {
+export type TestabilityGateOptions = {
+  cases?: TestCase[];
+  /**
+   * 'pre-flow' (Stage 4, first-render page text) may answer
+   * needs-flow-verification; 'post-flow' (after Stage 6) must settle it.
+   */
+  stage?: 'pre-flow' | 'post-flow';
+  workspaceDir?: string;
+  /** Post-flow: the execution that produced each case's snapshot. */
+  caseExecutionIds?: Record<string, string>;
+  currentExecutionId?: string;
+};
+
+export { hasStepBeforeTestId };
+
+export function checkTestabilityGate(
+  raw: unknown,
+  missingIds: MissingTestIdRef[],
+  opts: TestabilityGateOptions = {},
+): GateResult {
   const schema = validateTestabilityOutput(raw);
   if (!schema.ok) return fail(schema.errors);
-  const out = raw as { decisions: Array<{ test_id: string }> };
+  const out = raw as TestabilityOutput;
   const errors: string[] = [];
   const decided = new Set(out.decisions.map((d) => d.test_id));
   for (const m of missingIds) {
     if (!decided.has(m.test_id)) errors.push(`missing testability decision for test_id: ${m.test_id}`);
+  }
+  const postFlow = opts.stage === 'post-flow';
+  const caseById = new Map((opts.cases ?? []).map((c) => [c.id, c]));
+  for (const d of out.decisions) {
+    const missing = missingIds.find((m) => m.test_id === d.test_id);
+    if (!missing) {
+      // Older callers pass no options; keep their unknown-id tolerance.
+      if (opts.stage) errors.push(`testability decision references unknown missing test_id: ${d.test_id}`);
+      continue;
+    }
+    const scopedCases = d.blocks_cases.filter((caseId) => missing.cases.includes(caseId));
+    if (opts.stage && scopedCases.length === 0) errors.push(`${d.test_id}: blocks_cases names none of the cases that use it (${missing.cases.join(', ')})`);
+    if (opts.stage) {
+      for (const caseId of d.blocks_cases.filter((id) => !missing.cases.includes(id))) {
+        errors.push(`${d.test_id}: blocks_cases names ${caseId}, which does not use it (${missing.cases.join(', ')})`);
+      }
+    }
+    if (!postFlow) {
+      // Settlement fields belong to the orchestrated post-flow pass only.
+      if (d.stage === 'post-flow' || d.post_flow_snapshot_ref !== undefined || d.execution_id !== undefined) {
+        errors.push(`${d.test_id}: a pre-flow decision cannot carry post-flow settlement fields`);
+      }
+      if (d.verdict === 'needs-flow-verification') {
+        const reachedByFlow = scopedCases.some((caseId) => {
+          const c = caseById.get(caseId);
+          return c ? hasStepBeforeTestId(c, d.test_id) : false;
+        });
+        if (!reachedByFlow) {
+          errors.push(`${d.test_id}: needs-flow-verification requires a case with a setup or interaction step before the step that lists the test id`);
+        }
+      }
+      continue;
+    }
+    if (d.verdict === 'needs-flow-verification') {
+      errors.push(`${d.test_id}: needs-flow-verification is not allowed in the post-flow settlement`);
+      continue;
+    }
+    const allowedRefs = new Map(missing.cases.map((caseId) => [`work/evidence/${caseId}.aria-snapshot.md`, caseId]));
+    const snapshotCase = d.post_flow_snapshot_ref ? allowedRefs.get(d.post_flow_snapshot_ref) : undefined;
+    if (!d.post_flow_snapshot_ref) {
+      errors.push(`${d.test_id}: post-flow decision must cite post_flow_snapshot_ref`);
+    } else if (!snapshotCase) {
+      errors.push(`${d.test_id}: post_flow_snapshot_ref ${d.post_flow_snapshot_ref} is not the snapshot of ${[...allowedRefs.keys()].join(' or ')}`);
+    } else if (opts.workspaceDir && !fs.existsSync(path.join(opts.workspaceDir, d.post_flow_snapshot_ref))) {
+      errors.push(`${d.test_id}: post-flow snapshot does not exist: ${d.post_flow_snapshot_ref}`);
+    }
+    const expectedExecution = (snapshotCase && opts.caseExecutionIds?.[snapshotCase]) ?? opts.currentExecutionId;
+    if (expectedExecution !== undefined && d.execution_id !== expectedExecution) {
+      errors.push(`${d.test_id}: post-flow decision cites execution_id ${String(d.execution_id)}, not the snapshot's execution ${expectedExecution}`);
+    }
   }
   return errors.length ? fail(errors) : ok();
 }
@@ -538,6 +609,7 @@ export function checkAutomationAreaGate(
   expectedCases: TestCase[],
   workspaceDir: string,
   allAreaCases?: TestCase[],
+  opts: { flowVerificationCases?: Set<string> } = {},
 ): GateResult {
   const schema = validateAutomationAreaOutput(raw);
   if (!schema.ok) return fail(schema.errors);
@@ -565,6 +637,11 @@ export function checkAutomationAreaGate(
       continue;
     }
     if (entry.state === 'not-automated' || entry.state === 'not-in-app') {
+      // A needs-flow-verification case is automated and run like any other:
+      // only its own steps can show whether the feature appears (Day 10).
+      if (opts.flowVerificationCases?.has(c.id)) {
+        errors.push(`case ${c.id}: needs flow verification, so it must be automated and run (state verified or failed), not ${entry.state}`);
+      }
       if (entry.missing_need && EXCUSE_RE.test(entry.missing_need)) {
         errors.push(`case ${c.id}: invalid non-technical excuse in missing_need ("${entry.missing_need}")`);
       }
@@ -650,10 +727,42 @@ export function checkAutomationAreaGate(
 
 // ------------------------------------------------------------------ 6. Triage & Audit Gates
 
+export type TriageGateOptions = {
+  /** The execution every failing case's packet must come from. */
+  currentExecutionId?: string;
+  /** Per-case execution ids, when cases were last run by different executions (approved repair reruns). */
+  caseExecutionIds?: Record<string, string>;
+  caseDefinitions?: TestCase[];
+  requireObservedQuote?: boolean;
+  statementIds?: Set<string> | string[];
+  ticketKeys?: Set<string> | string[];
+  /** Cases blocked by a missing test id: testability-judge owns them, so they get no repair request. */
+  missingTestIdCases?: Set<string> | string[];
+};
+
+const ANSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+/** Quote comparison: no ANSI colour codes, whitespace collapsed. */
+export function normalizeQuoteText(value: string): string {
+  return value.replace(ANSI_RE, '').replace(/\s+/g, ' ').trim();
+}
+
+function jsonStrings(value: unknown, out: string[] = []): string[] {
+  if (typeof value === 'string') out.push(value);
+  else if (Array.isArray(value)) for (const v of value) jsonStrings(v, out);
+  else if (value && typeof value === 'object') for (const v of Object.values(value)) jsonStrings(v, out);
+  return out;
+}
+
+function readJsonSet(file: string, pick: (parsed: unknown) => string[]): Set<string> {
+  if (!fs.existsSync(file)) return new Set();
+  try { return new Set(pick(JSON.parse(fs.readFileSync(file, 'utf8')))); } catch { return new Set(); }
+}
+
 export function checkTriageGate(
   raw: unknown,
   failingCaseIds: string[],
   workspaceDir: string,
+  opts: TriageGateOptions = {},
 ): GateResult {
   const schema = validateTriageOutput(raw);
   if (!schema.ok) return fail(schema.errors);
@@ -664,22 +773,161 @@ export function checkTriageGate(
   for (const id of failingCaseIds) {
     if (!triaged.has(id)) errors.push(`failing case ${id} missing from triage findings`);
   }
-  for (const f of out.findings) {
-    for (const ref of f.evidence_refs) {
-      if (ref.startsWith('work/') || ref.startsWith('results/') || ref.startsWith('inputs/')) {
-        if (!fs.existsSync(path.join(workspaceDir, ref))) {
-          errors.push(`finding ${f.case_id} references non-existent evidence file: ${ref}`);
-        }
+
+  const caseById = new Map((opts.caseDefinitions ?? []).map((c) => [c.id, c]));
+  if (caseById.size === 0) {
+    const casesDir = path.join(workspaceDir, 'work', 'cases');
+    if (fs.existsSync(casesDir)) {
+      for (const name of fs.readdirSync(casesDir).filter((entry) => entry.endsWith('.json')).sort()) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(casesDir, name), 'utf8')) as { cases?: TestCase[] };
+          for (const c of parsed.cases ?? []) caseById.set(c.id, c);
+        } catch { /* malformed case output is reported by its own gate */ }
       }
     }
   }
+  const itemIds = new Set([...caseById.values()].flatMap((c) => collectCaseItems(c).map((item) => item.id)));
+  const root = path.resolve(workspaceDir);
+
+  // An evidence reference resolves to a workspace file (optionally with a
+  // #fragment or :line suffix), a case id, or a check item id, whatever its prefix.
+  const resolveFile = (ref: string): { abs: string; line?: number } | null => {
+    let clean = ref.replaceAll('\\', '/').replace(/#.*$/, '');
+    let line: number | undefined;
+    const lineMatch = /:(\d+)(?:-\d+)?$/.exec(clean);
+    if (lineMatch) { line = Number(lineMatch[1]); clean = clean.slice(0, lineMatch.index); }
+    if (!clean || path.isAbsolute(clean) || clean.split('/').includes('..')) return null;
+    const abs = path.resolve(root, clean);
+    if (!abs.startsWith(`${root}${path.sep}`)) return null;
+    try {
+      if (!fs.statSync(abs).isFile()) return null;
+      const real = fs.realpathSync(abs);
+      if (!real.startsWith(`${fs.realpathSync(root)}${path.sep}`)) return null;
+    } catch {
+      return null;
+    }
+    return { abs, line };
+  };
+  const refResolves = (ref: string): boolean => {
+    if (caseById.has(ref) || itemIds.has(ref)) return true;
+    const file = resolveFile(ref);
+    if (!file) return false;
+    if (file.line === undefined) return true;
+    return file.line >= 1 && file.line <= fs.readFileSync(file.abs, 'utf8').split('\n').length;
+  };
+  const packetPath = (caseId: string): string => `work/evidence/${caseId}.json`;
+  const snapshotPath = (caseId: string): string => `work/evidence/${caseId}.aria-snapshot.md`;
+  // The canonical workspace-relative path of a file reference, however it is
+  // spelled (`./work/...`, `work//evidence/...`, `work/evidence/./...`).
+  const canonicalRel = (ref: string): string | null => {
+    const file = resolveFile(ref);
+    return file ? path.relative(root, file.abs).replaceAll(path.sep, '/') : null;
+  };
+  // A file directly under work/evidence/ belongs to the case its name starts with.
+  const evidenceOwner = (ref: string): string | null => {
+    const rel = canonicalRel(ref);
+    const m = rel ? /^work\/evidence\/([^/.]+)\./.exec(rel) : null;
+    return m ? m[1] : null;
+  };
+  const readPacket = (caseId: string): Record<string, unknown> | null => {
+    const abs = path.join(root, packetPath(caseId));
+    if (!fs.existsSync(abs)) return null;
+    try { return JSON.parse(fs.readFileSync(abs, 'utf8')) as Record<string, unknown>; } catch { return null; }
+  };
+  const expectedExecution = (caseId: string): string | undefined => opts.caseExecutionIds?.[caseId] ?? opts.currentExecutionId;
+  const grounded = opts.currentExecutionId !== undefined || opts.caseExecutionIds !== undefined;
+  const failing = new Set(failingCaseIds);
+  const missingTestIdCases = new Set(opts.missingTestIdCases ?? []);
+
+  for (const f of out.findings) {
+    for (const ref of f.evidence_refs) {
+      if (!refResolves(ref)) errors.push(`finding ${f.case_id} references non-existent evidence file: ${ref}`);
+      const owner = evidenceOwner(ref);
+      if (owner && owner !== f.case_id) errors.push(`finding ${f.case_id} cites another case's packet: ${ref}`);
+    }
+    // Triage explains this execution's failures only.
+    if (grounded && !failing.has(f.case_id)) errors.push(`finding ${f.case_id} is for a case that did not fail in this execution`);
+    if (grounded && failing.has(f.case_id)) {
+      if (!f.evidence_refs.some((ref) => ref.replace(/[#:].*$/, '') === packetPath(f.case_id))) {
+        errors.push(`finding ${f.case_id} must cite its own packet ${packetPath(f.case_id)}`);
+      }
+      const packet = readPacket(f.case_id);
+      const expected = expectedExecution(f.case_id);
+      if (!packet) errors.push(`finding ${f.case_id} packet ${packetPath(f.case_id)} is missing or unreadable`);
+      else if (expected !== undefined && packet.execution_id !== expected) {
+        errors.push(`finding ${f.case_id} cites a packet from execution ${String(packet.execution_id)}, not the current execution ${expected}`);
+      }
+    }
+    if (f.repair) {
+      const c = caseById.get(f.case_id);
+      if (c) {
+        const expectedSurface = c.type === 'api' ? 'api' : 'web';
+        if (f.repair.surface !== expectedSurface) errors.push(`finding ${f.case_id} repair.surface ${f.repair.surface} does not match the ${c.type} case (expected ${expectedSurface})`);
+      }
+      if (!failing.has(f.case_id) && grounded) errors.push(`finding ${f.case_id} requests a repair for a case that did not fail in this execution`);
+      if (missingTestIdCases.has(f.case_id)) errors.push(`finding ${f.case_id} requests a repair for a case blocked by a missing test id; testability-judge decides it (a bug draft or test id request), never a repair`);
+      for (const id of f.repair.item_ids) if (!id.startsWith(`${f.case_id}.`)) errors.push(`finding ${f.case_id} repair names another case's check item ${id}`);
+      const refs = [f.repair.evidence.error_context_ref, f.repair.evidence.aria_snapshot_ref, f.repair.evidence.screenshot_ref].filter((r): r is string => typeof r === 'string');
+      for (const ref of refs) {
+        if (!refResolves(ref)) errors.push(`finding ${f.case_id} repair evidence does not exist: ${ref}`);
+        const owner = evidenceOwner(ref);
+        if (owner && owner !== f.case_id) errors.push(`finding ${f.case_id} repair evidence belongs to another case: ${ref}`);
+      }
+      // The error context and the snapshot are the case's own files, spelled exactly.
+      const exact: Array<[string, string | undefined, string]> = [
+        ['error_context_ref', f.repair.evidence.error_context_ref, packetPath(f.case_id)],
+        ['aria_snapshot_ref', f.repair.evidence.aria_snapshot_ref, snapshotPath(f.case_id)],
+      ];
+      for (const [field, ref, expected] of exact) {
+        if (ref !== undefined && ref !== expected) errors.push(`finding ${f.case_id} repair ${field} must be exactly ${expected}, not ${ref}`);
+      }
+    }
+  }
+
+  const statementIds = opts.statementIds
+    ? new Set(opts.statementIds)
+    : readJsonSet(path.join(root, 'inputs', 'statement-inventory.json'), (parsed) =>
+        ((parsed as { statements?: Array<{ id?: unknown }> }).statements ?? []).flatMap((s) => (typeof s.id === 'string' ? [s.id] : [])));
+  const ticketKeys = opts.ticketKeys
+    ? new Set(opts.ticketKeys)
+    : readJsonSet(path.join(root, 'inputs', 'tracker', 'all-tickets.json'), (parsed) =>
+        ((parsed as { tickets?: Array<{ key?: unknown }> }).tickets ?? []).flatMap((t) => (typeof t.key === 'string' ? [t.key] : [])));
+
   for (const d of out.drafts) {
     for (const ref of d.evidence_refs) {
-      if (ref.startsWith('work/') || ref.startsWith('results/') || ref.startsWith('inputs/')) {
-        if (!fs.existsSync(path.join(workspaceDir, ref))) {
-          errors.push(`draft ${d.id} references non-existent evidence file: ${ref}`);
-        }
+      if (!refResolves(ref)) errors.push(`draft ${d.id} references non-existent evidence file: ${ref}`);
+    }
+    if (grounded) {
+      for (const caseId of d.failing_cases) {
+        if (!failing.has(caseId)) errors.push(`draft ${d.id} cites ${caseId}, which did not fail in this execution`);
       }
+    }
+    if (statementIds.size > 0 || ticketKeys.size > 0) {
+      for (const source of d.violated_sources) {
+        if (!statementIds.has(source) && !ticketKeys.has(source)) errors.push(`draft ${d.id} cites ${source}, which is neither a statement id nor a ticket key`);
+      }
+    }
+    const quote = typeof d.observed_quote === 'string' ? d.observed_quote : '';
+    if (opts.requireObservedQuote && !quote.trim()) errors.push(`draft ${d.id} must include observed_quote`);
+    if (quote.trim()) {
+      // Compare against what was observed: the evidence files it cited under
+      // work/evidence/ (the packet keeps the first 4,000 characters of the
+      // error context). Never triage's own output, the cases or the inputs,
+      // whose expected text is not an observation, and never raw run logs.
+      const needle = normalizeQuoteText(quote);
+      const found = d.evidence_refs.some((ref) => {
+        const file = resolveFile(ref);
+        if (!file) return false;
+        const rel = path.relative(root, file.abs).replaceAll(path.sep, '/');
+        if (!rel.startsWith('work/evidence/')) return false;
+        const text = fs.readFileSync(file.abs, 'utf8');
+        let haystacks: string[] = [text];
+        if (file.abs.endsWith('.json')) {
+          try { haystacks = jsonStrings(JSON.parse(text)); } catch { /* not JSON after all: compare the text */ }
+        }
+        return haystacks.some((h) => normalizeQuoteText(h).includes(needle));
+      });
+      if (!found) errors.push(`draft ${d.id} observed_quote not found in its cited evidence: "${quote}"`);
     }
   }
   return errors.length ? fail(errors) : ok();

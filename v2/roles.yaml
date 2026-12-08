@@ -78,8 +78,8 @@ roles:
     tools: [Read]
     bash_allow: []
     mcp_tools: []
-    reads: [work/missing-testids-evidence.json, inputs/designs/, inputs/tracker/all-tickets.json]
-    writes: [work/testability.json]
+    reads: [work/missing-testids-evidence.json, work/missing-testids-post-flow-evidence.json, inputs/designs/, inputs/tracker/all-tickets.json]
+    writes: [work/testability.json, work/testability-post-flow.json]
     output_schema: testability
     gate: checkTestabilityGate
 
@@ -132,10 +132,28 @@ roles:
     tools: [Read]
     bash_allow: []
     mcp_tools: []
-    reads: [inputs/environment.json, inputs/env-capabilities.json, inputs/source-hierarchy.md, work/cases/, work/testability.json, work/evidence/]
+    reads: [inputs/environment.json, inputs/env-capabilities.json, inputs/source-hierarchy.md, work/cases/, work/testability.json, work/evidence/, work/watch.json, inputs/tracker/all-tickets.json]
     writes: [work/triage.json]
     output_schema: triage
     gate: checkTriageGate
+
+  repair-proposer:
+    purpose: Propose owner-approved repairs for settled test-script failures without editing or executing specs.
+    provider: opencode
+    model: opencode-go/deepseek-v4.1-flash
+    model_family: deepseek
+    billing: subscription
+    sharded: area
+    conditional: true
+    wake_when: triage has a settled repair request in this area
+    max_retries: 1
+    tools: [Read, Write]
+    bash_allow: []
+    mcp_tools: []
+    reads: [work/repair-packets/<area>/]
+    writes: [work/repair-proposals/<area>.json]
+    output_schema: repair-proposals
+    gate: checkRepairProposal
 
   auditor:
     purpose: Independently audit source fidelity, assertion strength via per-area item-to-assertion mapping tables, and triage consistency using a different model from spec producers.

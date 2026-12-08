@@ -13,17 +13,24 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { ROOT } from '../control/lib.ts';
 import { createDefaultAdapters } from './adapters/index.ts';
 import { initWorkspace, loadWorkspaceMeta, controlDirFor } from './orchestrator/workspace.ts';
-import { loadRunState, summarizeCosts } from './orchestrator/state.ts';
+import { loadRunState, saveRunState, summarizeCosts } from './orchestrator/state.ts';
 import { runPipeline } from './orchestrator/engine.ts';
 import { loadRolesManifest } from './roles.ts';
 import type { BudgetOverride } from './roles.ts';
 import { decideItem, loadInbox, renderInboxMarkdown } from './inbox.ts';
+import { hashSpecInputs } from './orchestrator/engine.ts';
+import { applyApprovedRepairProposal, areaOfCase, recordRepairDecision } from './orchestrator/repair.ts';
+import { buildEvidencePackets, executeIsolatedWebCase, type RunRecord } from './orchestrator/runner.ts';
+import { writeConsolidatedMapping } from './orchestrator/mapping.ts';
+import type { AreaCasesOutput, AutomationAreaOutput, RepairProposal } from './schemas.ts';
+import type { StatementEntry } from './orchestrator/workspace.ts';
 import { exportBundle } from './export-bundle.ts';
 import { loadArmSnapshot, renderComparisonMarkdown } from './compare.ts';
 
@@ -41,6 +48,7 @@ function parseFlags(args: string[], command: string) {
     'by',
     'rationale',
     'file',
+    'cases',
     'out',
     'v1',
     'v2',
@@ -72,6 +80,7 @@ function parseFlags(args: string[], command: string) {
     status: ['workspace', 'json', 'help'],
     inbox: ['workspace', 'json', 'help'],
     decide: ['workspace', 'id', 'status', 'by', 'rationale', 'file', 'help'],
+    retest: ['workspace', 'cases', 'help'],
     export: ['workspace', 'out', 'help'],
     score: ['workspace', 'out', 'help'],
     compare: ['v1', 'v2', 'out', 'help'],
@@ -110,6 +119,7 @@ function usage(): void {
       '  status  --workspace <dir> [--json]',
       '  inbox   --workspace <dir> [--json]',
       '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]',
+      '  retest  --workspace <dir> --cases <case-id,...>',
       '  export  --workspace <dir> --out <bundle-dir>',
       '  score   --workspace <dir> [--out <bundle-dir>]',
       '  compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]',
@@ -194,8 +204,9 @@ export async function main(argv: string[]): Promise<number> {
     const state = loadRunState(meta.controlDir);
     const costs = summarizeCosts(state);
     const manifest = loadRolesManifest();
+    // A skipped job's usage counts too: it may have run in an earlier execution.
     const apiCappedUsd = Object.values(state.jobs)
-      .filter((job) => job.status !== 'skipped' && manifest.roles[job.role]?.billing === 'api-capped')
+      .filter((job) => manifest.roles[job.role]?.billing === 'api-capped')
       .reduce((total, job) => total + job.usage.costUsd, 0);
     if (f.has('json')) {
       console.log(JSON.stringify({ meta, state, costs, apiCappedUsd: Number(apiCappedUsd.toFixed(4)) }, null, 2));
@@ -241,9 +252,36 @@ export async function main(argv: string[]): Promise<number> {
     const rationale = f.get('rationale');
     const file = f.get('file');
     const edited = file ? JSON.parse(fs.readFileSync(path.resolve(file), 'utf8')) : undefined;
+    const current = loadInbox(controlDirFor(ws)).items.find((item) => item.id === id);
+    if (!current) throw new Error(`decision item not found: ${id}`);
+    if (current.kind === 'repair-proposal') {
+      // Code checked exactly this proposal; an owner edit would skip those checks.
+      if (status === 'edited' || edited !== undefined) throw new Error('a repair proposal cannot be edited: approve it as checked, or reject it');
+      if (status === 'approved') {
+        const updated = await approveRepairProposal(ws, id, { by, rationale });
+        const payload = updated.payload as RepairProposal;
+        console.log(`decided ${updated.id}: ${updated.status} by ${updated.decided_by}; applied ${payload.patch_id} and reran ${payload.case_id}; resume the run to re-triage`);
+        return 0;
+      }
+      const updated = rejectRepairProposal(ws, id, { by, rationale });
+      console.log(`decided ${updated.id}: ${updated.status} by ${updated.decided_by}`);
+      return 0;
+    }
     const updated = decideItem(controlDirFor(ws), id, status, by, rationale, edited);
     console.log(`decided ${updated.id}: ${updated.status} by ${updated.decided_by}`);
     return 0;
+  }
+
+  if (cmd === 'retest') {
+    const ws = f.get('workspace');
+    const cases = (f.get('cases') ?? '').split(',').map((value) => value.trim()).filter(Boolean);
+    if (!ws || cases.length === 0) {
+      usage();
+      return 2;
+    }
+    const results = await retestCases(ws, cases);
+    for (const result of results) console.log(`${result.caseId}: ${result.ok ? 'confirmed pass' : 'still failing'}${result.error ? ` — ${result.error}` : ''}`);
+    return results.every((result) => result.ok) ? 0 : 1;
   }
 
   if (cmd === 'export') {
@@ -303,6 +341,199 @@ export async function main(argv: string[]): Promise<number> {
 
   usage();
   return 2;
+}
+
+type CaseExecutor = (workspaceDir: string, caseId: string) => Promise<RunRecord>;
+
+const CASE_ID_RE = /^[a-z][a-z0-9-]*-\d{3}$/;
+const newExecutionId = (): string => `exec-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+
+function readJsonFile<T>(file: string): T | null {
+  if (!fs.existsSync(file)) return null;
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')) as T; } catch { return null; }
+}
+
+function loadJsonDir<T>(dir: string): T[] {
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort()
+    .flatMap((name) => { const value = readJsonFile<T>(path.join(dir, name)); return value ? [value] : []; });
+}
+
+function defaultCaseExecutor(workspaceDir: string): CaseExecutor {
+  const controlDir = controlDirFor(workspaceDir);
+  return (dir, caseId) => executeIsolatedWebCase(dir, caseId, { controlDir: fs.existsSync(controlDir) ? controlDir : undefined });
+}
+
+async function runCase(executor: CaseExecutor, workspaceDir: string, caseId: string): Promise<RunRecord> {
+  try {
+    return await executor(workspaceDir, caseId);
+  } catch (error) {
+    // Same contract as the broker runner: an executor error is a failed run.
+    return { caseId, ok: false, error: error instanceof Error ? error.message : String(error), failureClass: null };
+  }
+}
+
+function pendingRepairItem(workspaceDir: string, itemId: string): { proposal: RepairProposal; area: string } {
+  const item = loadInbox(controlDirFor(workspaceDir)).items.find((candidate) => candidate.id === itemId);
+  if (!item || item.kind !== 'repair-proposal') throw new Error(`repair decision item not found: ${itemId}`);
+  if (item.status !== 'pending') throw new Error(`${itemId} was already decided (${item.status})`);
+  const proposal = item.payload as RepairProposal;
+  const area = areaOfCase(workspaceDir, proposal.case_id);
+  if (!area) throw new Error(`${proposal.case_id} is in no work/cases/<area>.json`);
+  return { proposal, area };
+}
+
+/**
+ * `decide --status approved` on a repair proposal (D3 step 7): apply the edits
+ * only if their lines still hash to before_sha256, record the approval, rerun
+ * only the affected case in a new execution, and reopen the jobs that depend on it.
+ */
+export async function approveRepairProposal(
+  workspaceDir: string,
+  itemId: string,
+  opts: { by?: string; rationale?: string; executor?: CaseExecutor } = {},
+): Promise<ReturnType<typeof decideItem>> {
+  const { proposal, area } = pendingRepairItem(workspaceDir, itemId);
+  if (proposal.decision !== 'waiting-for-owner') {
+    throw new Error(`${proposal.patch_id} is ${String(proposal.decision)}; only a proposal waiting for the owner can be approved`);
+  }
+  applyApprovedRepairProposal(workspaceDir, proposal);
+  const controlDir = controlDirFor(workspaceDir);
+  const decided = decideItem(controlDir, itemId, 'approved', opts.by ?? 'human:owner', opts.rationale, undefined, {
+    orchestratorPayload: { ...proposal, decision: 'approved' },
+  });
+  recordRepairDecision(workspaceDir, area, proposal.patch_id, 'approved');
+  const state = loadRunState(controlDir);
+  const executionId = newExecutionId();
+  const result = await runCase(opts.executor ?? defaultCaseExecutor(workspaceDir), workspaceDir, proposal.case_id);
+  reopenRepairTransition(workspaceDir, state, { caseId: proposal.case_id, area, executionId, result });
+  const record = state.repairProposals?.[proposal.case_id];
+  if (record) record.decision = 'approved';
+  saveRunState(controlDir, state);
+  return decided;
+}
+
+/** `decide --status rejected` on a repair proposal: the spec stays as it is. */
+export function rejectRepairProposal(
+  workspaceDir: string,
+  itemId: string,
+  opts: { by?: string; rationale?: string } = {},
+): ReturnType<typeof decideItem> {
+  const { proposal, area } = pendingRepairItem(workspaceDir, itemId);
+  const controlDir = controlDirFor(workspaceDir);
+  const decided = decideItem(controlDir, itemId, 'rejected', opts.by ?? 'human:owner', opts.rationale, undefined, {
+    orchestratorPayload: { ...proposal, decision: proposal.decision === 'waiting-for-owner' ? 'rejected-by-owner' : proposal.decision },
+  });
+  if (proposal.decision === 'waiting-for-owner') {
+    recordRepairDecision(workspaceDir, area, proposal.patch_id, 'rejected-by-owner');
+    // The run's own record of the case's proposal says the same.
+    const state = loadRunState(controlDir);
+    const record = state.repairProposals?.[proposal.case_id];
+    if (record) {
+      record.decision = 'rejected-by-owner';
+      saveRunState(controlDir, state);
+    }
+  }
+  return decided;
+}
+
+/**
+ * The transition after an approved repair: the case's new result replaces only
+ * its own entry in the execution summary, its evidence packet is rewritten for
+ * the new execution (or removed when it now passes), its area's mapping is
+ * rebuilt, and its triage finding, repair job, area audit shard, triage audit
+ * and the verify stamp reopen. Other areas keep their jobs.
+ */
+export function reopenRepairTransition(
+  workspaceDir: string,
+  state: ReturnType<typeof loadRunState>,
+  change: { caseId: string; area: string; executionId: string; result: RunRecord },
+): void {
+  const { caseId, area, executionId } = change;
+  const result = { ...change.result, caseId };
+  const controlDir = controlDirFor(workspaceDir);
+  const areaCases = loadJsonDir<AreaCasesOutput>(path.join(workspaceDir, 'work', 'cases'))
+    .filter((a) => typeof a.area === 'string' && Array.isArray(a.cases));
+  const allCases = areaCases.flatMap((a) => a.cases);
+  const inventory = readJsonFile<{ statements?: StatementEntry[] }>(path.join(workspaceDir, 'inputs', 'statement-inventory.json'))?.statements ?? [];
+
+  // Evidence: this case only, stamped with the new execution.
+  const evidenceDir = path.join(workspaceDir, 'work', 'evidence');
+  fs.rmSync(path.join(evidenceDir, `${caseId}.json`), { force: true });
+  fs.rmSync(path.join(evidenceDir, `${caseId}.aria-snapshot.md`), { force: true });
+  buildEvidencePackets(workspaceDir, [result], allCases, inventory, {}, { executionId });
+
+  // Execution summary: replace only this case's outcome.
+  const prior = state.executionSummary;
+  const caseOutcomes: Record<string, 'passed' | 'failed'> = { ...(prior?.caseOutcomes ?? {}) };
+  if (!prior?.caseOutcomes) for (const id of prior?.failingCases ?? []) caseOutcomes[id] = 'failed';
+  caseOutcomes[caseId] = result.ok ? 'passed' : 'failed';
+  const caseExecutions = { ...(prior?.caseExecutions ?? {}), [caseId]: executionId };
+  const failingCases = [...(prior?.failingCases ?? []).filter((id) => id !== caseId), ...(result.ok ? [] : [caseId])];
+  const outcomes = Object.values(caseOutcomes);
+  state.executionSummary = {
+    total: outcomes.length,
+    passed: outcomes.filter((o) => o === 'passed').length,
+    failed: outcomes.filter((o) => o === 'failed').length,
+    failingCases,
+    executionId,
+    // The edited spec is part of this execution, so a resume reuses it. A
+    // summary from before per-case outcomes existed cannot be reused.
+    specHash: prior?.caseOutcomes ? hashSpecInputs(workspaceDir) : '',
+    flagsHash: prior?.flagsHash ?? '',
+    caseOutcomes,
+    caseExecutions,
+    ranAt: new Date().toISOString(),
+  };
+
+  // Mapping: rebuilt from the edited spec (other areas' rows come out the same).
+  const automation = loadJsonDir<AutomationAreaOutput>(path.join(workspaceDir, 'work', 'automation'))
+    .filter((a) => typeof a.area === 'string' && Array.isArray(a.specs));
+  if (areaCases.length > 0) writeConsolidatedMapping(workspaceDir, areaCases, automation);
+
+  // Jobs whose inputs changed for this case reopen; other areas keep theirs.
+  const affected = new Set(['triage-drafter', `repair-proposer:${area}`, `auditor:${area}`, 'auditor:triage', 'auditor', 'testability-judge:post-flow']);
+  for (const [jobId, job] of Object.entries(state.jobs)) {
+    if (!affected.has(jobId) || job.status === 'skipped') continue;
+    job.status = 'pending';
+    job.attempts = 0;
+    job.inputHash = undefined;
+    job.gateErrors = [];
+    job.lastError = undefined;
+    job.finishedAt = undefined;
+  }
+  // Verify (Stage 9) reopens: its stamp described the old outputs. So does
+  // the pre-audit snapshot: Stage 8 takes a new one for this execution.
+  fs.rmSync(path.join(controlDir, 'verify-stamp.json'), { force: true });
+  fs.rmSync(path.join(controlDir, 'snapshots', 'pre-audit'), { recursive: true, force: true });
+  state.verifyStampPath = undefined;
+  state.stage = 'triage';
+  state.pausedReason = `repair applied for ${caseId}; resume the run to re-triage execution ${executionId}`;
+}
+
+/**
+ * Confirmation test (`retest --cases`): rerun the failing cases of a bug draft
+ * after development's fix, each in isolation, under one new execution id.
+ */
+export async function retestCases(
+  workspaceDir: string,
+  caseIds: string[],
+  opts: { executor?: CaseExecutor } = {},
+): Promise<Array<RunRecord & { executionId: string }>> {
+  const ids = [...new Set(caseIds)];
+  const invalid = ids.filter((id) => !CASE_ID_RE.test(id));
+  if (invalid.length) throw new Error(`invalid case id(s): ${invalid.join(', ')}`);
+  const executionId = newExecutionId();
+  const executor = opts.executor ?? defaultCaseExecutor(workspaceDir);
+  const results: Array<RunRecord & { executionId: string }> = [];
+  for (const caseId of ids) {
+    const result = await runCase(executor, workspaceDir, caseId);
+    results.push({ ...result, executionId });
+    const target = path.join(workspaceDir, 'work', 'retest', `${caseId}.json`);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, JSON.stringify({ execution_id: executionId, case_id: caseId, result }, null, 2) + '\n');
+  }
+  return results;
 }
 
 const isMain = process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

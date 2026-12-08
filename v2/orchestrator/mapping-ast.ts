@@ -140,7 +140,8 @@ function expressionKey(node: ts.Node, sf: ts.SourceFile): string {
   return nodeText(node, sf).replace(/\s+/g, '');
 }
 
-function isExpectFactory(node: ts.LeftHandSideExpression): { soft: boolean; poll: boolean } | null {
+/** `expect`, `expect.soft` or `expect.poll`: the callee of an assertion's root call. */
+export function isExpectFactory(node: ts.LeftHandSideExpression): { soft: boolean; poll: boolean } | null {
   if (ts.isIdentifier(node) && node.text === 'expect') return { soft: false, poll: false };
   if (!ts.isPropertyAccessExpression(node) || !ts.isIdentifier(node.expression)) return null;
   if (node.expression.text !== 'expect') return null;

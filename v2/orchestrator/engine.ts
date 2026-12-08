@@ -5,6 +5,7 @@
 // - Zero-cost skipping of conditional roles when nothing triggers them
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import {
   loadRolesManifest,
   validateRolesManifest,
@@ -25,8 +26,9 @@ import {
   buildAutomationPrompt,
   buildTriagePrompt,
   buildAuditorPrompt,
+  buildRepairProposalPrompt,
 } from '../prompts.ts';
-import { decideItem, getApprovedStrategy, upsertDecision } from '../inbox.ts';
+import { decideItem, getApprovedStrategy, loadInbox, supersedeStaleFindings, upsertDecision } from '../inbox.ts';
 import type {
   AreaCasesOutput,
   AuditOutput,
@@ -36,7 +38,10 @@ import type {
   TestabilityOutput,
   TestCase,
   TriageOutput,
+  RepairProposal,
+  RepairProposalsOutput,
 } from '../schemas.ts';
+import { validateRepairProposalsOutput } from '../schemas.ts';
 import { loadWorkspaceMeta, type StatementEntry, type WorkspaceMeta } from './workspace.ts';
 import { loadRunState, saveRunState, type JobRecord, type RunState } from './state.ts';
 import {
@@ -54,15 +59,26 @@ import {
   type TrackerTicket,
 } from './gates.ts';
 import {
+  buildRepairPackets,
+  evaluateRepairProposal,
+  findCaseSpec,
+  ROUTE_FINDING,
+  type KillGuardRunner,
+  type RepairTrialRunner,
+} from './repair.ts';
+import {
   buildEvidencePackets,
   executeLiveWebSuite,
   rerunFailingCases,
   type CaseRerunExecutor,
+  type EvidencePacket,
   type RerunAttempt,
+  type RunRecord,
+  type SuiteExecutionResult,
   type SuiteExecutor,
 } from './runner.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
-import { writeConsolidatedMapping } from './mapping.ts';
+import { collectCaseItems, hasStepBeforeTestId, writeConsolidatedMapping } from './mapping.ts';
 import { buildWatchPacketViaMcp, writeWatchPacket } from './watch-mcp.ts';
 import { runnerCommand, acquireNodeModules, releaseNodeModules } from '../broker/tools.ts';
 import { controlDirFor } from './workspace.ts';
@@ -87,6 +103,15 @@ export type EngineOptions = {
   maxReruns?: number;
   pageTextCollector?: PageTextCollector;
   requireSchemaV2?: boolean;
+  /** Trial run of a patched spec copy (D3 step 5); default: an isolated broker run of the case. */
+  repairTrialRunner?: RepairTrialRunner;
+  /** Kill-guard for a patched copy (D3 check 4); default: the Day 8 kill matrix for that case and bug. */
+  repairKillGuard?: KillGuardRunner;
+  /**
+   * The scenario's live bug flags, hashed into the Stage 6 checkpoint. Default:
+   * the backend's /flags for live runs; nothing when a suiteExecutor is injected.
+   */
+  flagsProvider?: () => unknown | Promise<unknown>;
 };
 
 export type EngineOutcome = {
@@ -197,15 +222,17 @@ export async function defaultPageTextCollector(
 }
 
 type JobRunOutcome =
-  | { kind: 'done'; value: unknown }
+  | { kind: 'done'; value: unknown; reused?: boolean }
   | { kind: 'paused_rate_limit'; reason: string }
   | { kind: 'paused_budget'; reason: string }
   | { kind: 'pending_external'; requestPath: string }
   | { kind: 'failed'; reason: string };
 
 function globalBudgetReason(state: RunState, manifest: RolesManifest, effectiveBudget: EffectiveBudget): string | null {
+  // Every job's usage counts, a skipped one's too: a conditional job skipped
+  // in this execution may have run (and spent) in an earlier one.
   const apiCappedUsd = Object.values(state.jobs)
-    .filter((job) => job.status !== 'skipped' && manifest.roles[job.role]?.billing === 'api-capped')
+    .filter((job) => manifest.roles[job.role]?.billing === 'api-capped')
     .reduce((total, job) => total + job.usage.costUsd, 0);
   if (apiCappedUsd >= effectiveBudget.run_usd_cap) {
     return `run USD cap reached: $${apiCappedUsd.toFixed(4)} >= $${effectiveBudget.run_usd_cap}`;
@@ -216,7 +243,7 @@ function globalBudgetReason(state: RunState, manifest: RolesManifest, effectiveB
     const roleUsdCap = effectiveBudget.role_usd_caps[roleId];
     if (roleUsdCap === undefined) continue;
     const roleUsd = Object.values(state.jobs)
-      .filter((job) => job.status !== 'skipped' && job.role === roleId)
+      .filter((job) => job.role === roleId)
       .reduce((total, job) => total + job.usage.costUsd, 0);
     if (roleUsd >= roleUsdCap) {
       return `role ${roleId} USD cap reached: $${roleUsd.toFixed(4)} >= $${roleUsdCap}`;
@@ -225,7 +252,7 @@ function globalBudgetReason(state: RunState, manifest: RolesManifest, effectiveB
 
   for (const [roleId] of Object.entries(manifest.roles)) {
     const roleTokens = Object.values(state.jobs)
-      .filter((job) => job.status !== 'skipped' && job.role === roleId)
+      .filter((job) => job.role === roleId)
       .reduce(
         (total, job) =>
           total +
@@ -256,7 +283,7 @@ function budgetReason(
   const roleUsdCap = effectiveBudget.role_usd_caps[role.id];
   if (role.billing === 'api-capped' && roleUsdCap !== undefined) {
     const roleUsd = Object.values(state.jobs)
-      .filter((job) => job.status !== 'skipped' && job.role === role.id)
+      .filter((job) => job.role === role.id)
       .reduce((total, job) => total + job.usage.costUsd, 0);
     if (roleUsd >= roleUsdCap) {
       return `role ${role.id} USD cap reached: $${roleUsd.toFixed(4)} >= $${roleUsdCap}`;
@@ -264,7 +291,7 @@ function budgetReason(
   }
 
   const roleTokens = Object.values(state.jobs)
-    .filter((job) => job.status !== 'skipped' && job.role === role.id)
+    .filter((job) => job.role === role.id)
     .reduce(
       (total, job) =>
         total +
@@ -370,6 +397,104 @@ function resolveEffectiveBudget(
   };
 }
 
+/**
+ * A job is finished only for the inputs it saw (D7): the content of every file
+ * it reads plus the SHA-256 of its generated prompt.
+ */
+function inputHash(workspaceDir: string, contextFiles: string[], prompt: string): string {
+  const root = path.resolve(workspaceDir);
+  const files: string[] = [];
+  const seen = new Set<string>();
+  const add = (relative: string): void => {
+    const abs = path.resolve(root, relative);
+    if (!abs.startsWith(`${root}${path.sep}`) || seen.has(abs)) return;
+    seen.add(abs);
+    let stat: fs.Stats;
+    try { stat = fs.statSync(abs); } catch { files.push(`${relative}:missing`); return; }
+    if (stat.isDirectory()) {
+      for (const name of fs.readdirSync(abs).sort()) add(path.relative(root, path.join(abs, name)));
+    } else if (stat.isFile()) {
+      files.push(`${path.relative(root, abs).replaceAll(path.sep, '/')}:${crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex')}`);
+    }
+  };
+  for (const file of contextFiles) add(file);
+  files.sort();
+  return crypto.createHash('sha256').update(JSON.stringify({ files, prompt: crypto.createHash('sha256').update(prompt).digest('hex') })).digest('hex');
+}
+
+/** Every spec and local helper under e2e/web/: what a suite run executes. */
+export function hashSpecInputs(workspaceDir: string): string {
+  const dir = path.join(workspaceDir, 'e2e', 'web');
+  const entries: Array<{ name: string; sha: string }> = [];
+  const walk = (current: string): void => {
+    if (!fs.existsSync(current)) return;
+    for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name === 'node_modules' || entry.name === '.mock-state') continue;
+      const abs = path.join(current, entry.name);
+      if (entry.isDirectory()) walk(abs);
+      else if (entry.isFile() && /\.(?:[cm]?[jt]s|[jt]sx|json)$/.test(entry.name)) {
+        entries.push({ name: path.relative(dir, abs).replaceAll(path.sep, '/'), sha: crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex') });
+      }
+    }
+  };
+  walk(dir);
+  return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
+/** The scenario's flags: its name, environment modes and the live bug flags. */
+export function hashFlagInputs(workspaceDir: string, scenario: string, provided: unknown): string {
+  const files = ['inputs/environment.json', 'inputs/scenario-flags.json']
+    .filter((rel) => fs.existsSync(path.join(workspaceDir, rel)))
+    .map((rel) => ({ rel, sha: crypto.createHash('sha256').update(fs.readFileSync(path.join(workspaceDir, rel))).digest('hex') }));
+  return crypto.createHash('sha256').update(JSON.stringify({ scenario, files, provided: provided ?? null })).digest('hex');
+}
+
+const defaultLiveFlagsProvider = async (): Promise<unknown> => {
+  const apiUrl = process.env.API_URL ?? ['http:', '', `127.0.0.1:${process.env.BE_PORT ?? '4010'}`].join('/');
+  try {
+    const response = await fetch(`${apiUrl}/flags`, { signal: AbortSignal.timeout(1500) });
+    if (!response.ok) return { unavailable: `HTTP ${response.status}` };
+    const body = await response.json() as { flags?: unknown };
+    return body.flags ?? null;
+  } catch (error) {
+    return { unavailable: (error as Error).name };
+  }
+};
+
+function writeJsonFile(absPath: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  fs.writeFileSync(absPath, JSON.stringify(value, null, 2) + '\n');
+}
+
+function sha256Json(value: unknown): string {
+  return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+/**
+ * Mark a conditional job skipped for this execution. Usage and attempts from
+ * an earlier run of the same job stay on the record: that spend happened and
+ * still counts toward the caps and the cost report.
+ */
+function markJobSkipped(
+  state: RunState,
+  job: { jobId: string; role: string; provider: ProviderId; model: string; outputPath: string; area?: string },
+): void {
+  const existing = state.jobs[job.jobId];
+  state.jobs[job.jobId] = {
+    jobId: job.jobId,
+    role: job.role,
+    ...(job.area ? { area: job.area } : {}),
+    status: 'skipped',
+    attempts: existing?.attempts ?? 0,
+    provider: existing?.provider ?? job.provider,
+    model: existing?.model ?? job.model,
+    outputPath: job.outputPath,
+    usage: existing?.usage ?? EMPTY_USAGE('api-equivalent'),
+    gateErrors: [],
+    finishedAt: new Date().toISOString(),
+  };
+}
+
 async function runJobWithGate(params: {
   jobId: string;
   role: RoleSpec;
@@ -385,6 +510,7 @@ async function runJobWithGate(params: {
   defaultTimeoutSeconds: number;
   manifest: RolesManifest;
   effectiveBudget: EffectiveBudget;
+  executionId?: string;
 }): Promise<JobRunOutcome> {
   const {
     jobId,
@@ -401,13 +527,33 @@ async function runJobWithGate(params: {
     defaultTimeoutSeconds,
     manifest,
     effectiveBudget,
+    executionId,
   } = params;
 
-  // Checkpoint hit: skip jobs already completed cleanly
+  // Checkpoint hit: skip a job completed cleanly for these exact inputs (and,
+  // for execution-dependent jobs, for this execution). The hash uses the
+  // retry-free prompt so a job that passed on a retry is still reusable.
   const existing = state.jobs[jobId];
   const absOut = path.join(meta.workspaceDir, outputPath);
-  if (existing && existing.status === 'done' && fs.existsSync(absOut)) {
-    return { kind: 'done', value: readJson(absOut) };
+  const currentInputHash = inputHash(meta.workspaceDir, contextFiles, buildPrompt([]));
+  if (
+    existing &&
+    existing.status === 'done' &&
+    fs.existsSync(absOut) &&
+    existing.inputHash === currentInputHash &&
+    (executionId === undefined || existing.executionId === executionId)
+  ) {
+    return { kind: 'done', value: readJson(absOut), reused: true };
+  }
+  // Reopen a finished or skipped job (or a failed one whose inputs changed)
+  // with a fresh attempt budget; usage stays accumulated for the budget caps.
+  if (existing && (existing.status === 'done' || existing.status === 'skipped' || (existing.status === 'failed' && existing.inputHash !== currentInputHash))) {
+    existing.status = 'pending';
+    existing.attempts = 0;
+    existing.gateErrors = [];
+    existing.lastError = undefined;
+    existing.startedAt = undefined;
+    existing.finishedAt = undefined;
   }
 
   let provider: ProviderId = existing?.provider ?? role.provider;
@@ -428,6 +574,8 @@ async function runJobWithGate(params: {
     gateErrors: [],
   };
   state.jobs[jobId] = rec;
+  rec.inputHash = currentInputHash;
+  if (executionId) rec.executionId = executionId;
 
   const maxAttempts = 1 + role.max_retries;
   let priorErrors = [...(rec.gateErrors ?? [])];
@@ -880,38 +1028,37 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
 
   const appTestIds = readJson<{ static: string[]; dynamic: string[] }>(path.join(meta.workspaceDir, 'app-facts', 'testids.json'));
   const missingIds = collectMissingTestIds(allCases, appTestIds);
-  let testabilityOut: TestabilityOutput = { decisions: [] };
+  const missingTestIdCases = new Set(missingIds.flatMap((m) => m.cases));
+  const testabilityRole = manifest.roles['testability-judge'];
+  const preFlowEvidence = 'work/missing-testids-evidence.json';
+  const postFlowEvidence = 'work/missing-testids-post-flow-evidence.json';
+  // The judge may write work/testability.json; what it finally holds is the
+  // orchestrator's decision. The judge's pre-flow answer is kept in the control folder.
+  const preFlowCopy = path.join(meta.controlDir, 'testability', 'pre-flow.json');
+  let preFlowOut: TestabilityOutput = { decisions: [] };
 
   if (missingIds.length === 0) {
-    state.jobs['testability-judge'] = {
+    markJobSkipped(state, {
       jobId: 'testability-judge',
       role: 'testability-judge',
-      status: 'skipped',
-      attempts: 0,
-      provider: manifest.roles['testability-judge'].provider,
-      model: manifest.roles['testability-judge'].model,
+      provider: testabilityRole.provider,
+      model: testabilityRole.model,
       outputPath: 'work/testability.json',
-      usage: EMPTY_USAGE('api-equivalent'),
-      gateErrors: [],
-      finishedAt: new Date().toISOString(),
-    };
-    fs.writeFileSync(path.join(meta.workspaceDir, 'work', 'testability.json'), JSON.stringify(testabilityOut, null, 2) + '\n');
+    });
+    fs.rmSync(path.join(meta.controlDir, 'testability'), { recursive: true, force: true });
     saveRunState(meta.controlDir, state);
   } else {
     const collector = opts.pageTextCollector ?? defaultPageTextCollector;
     const pageTextMap = await collector(meta.workspaceDir, missingIds);
-    const evRel = 'work/missing-testids-evidence.json';
-    fs.writeFileSync(
-      path.join(meta.workspaceDir, evRel),
-      JSON.stringify({ missing: missingIds, page_text: pageTextMap }, null, 2) + '\n',
-    );
-    const tRes = await runJobWithGate({
+    writeJsonFile(path.join(meta.workspaceDir, preFlowEvidence), { missing: missingIds, page_text: pageTextMap });
+    const preFlowGate = (v: unknown) => checkTestabilityGate(v, missingIds, { cases: allCases, stage: 'pre-flow' });
+    const runPreFlow = () => runJobWithGate({
       jobId: 'testability-judge',
-      role: manifest.roles['testability-judge'],
+      role: testabilityRole,
       outputPath: 'work/testability.json',
-      contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['testability-judge']),
-      buildPrompt: (errs) => buildTestabilityPrompt(manifest.roles['testability-judge'], evRel, 'work/testability.json', errs),
-      gate: (v) => checkTestabilityGate(v, missingIds),
+      contextFiles: declaredContextFiles(meta.workspaceDir, testabilityRole).filter((file) => file !== postFlowEvidence),
+      buildPrompt: (errs) => buildTestabilityPrompt(testabilityRole, preFlowEvidence, 'work/testability.json', errs, 'pre-flow'),
+      gate: preFlowGate,
       meta,
       state,
       adapters: opts.adapters,
@@ -920,6 +1067,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       manifest,
       effectiveBudget,
     });
+    let tRes = await runPreFlow();
+    if (tRes.kind === 'done' && tRes.reused && !fs.existsSync(preFlowCopy) && !preFlowGate(tRes.value).ok) {
+      // A checkpoint from before the trusted copy existed: the workspace file
+      // may hold a settled view, not the judge's pre-flow answer. Ask again.
+      state.jobs['testability-judge'].inputHash = undefined;
+      tRes = await runPreFlow();
+    }
     if (tRes.kind !== 'done') {
       state.pausedReason = tRes.kind === 'pending_external' ? tRes.requestPath : tRes.reason;
       saveRunState(meta.controlDir, state);
@@ -931,7 +1085,28 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         pendingExternalJobs: tRes.kind === 'pending_external' ? ['testability-judge'] : undefined,
       };
     }
-    testabilityOut = tRes.value as TestabilityOutput;
+    preFlowOut = tRes.reused && fs.existsSync(preFlowCopy)
+      ? readJson<TestabilityOutput>(preFlowCopy)
+      : (tRes.value as TestabilityOutput);
+    writeJsonFile(preFlowCopy, preFlowOut);
+  }
+  // Until Stage 6b settles them, needs-flow-verification decisions stay in the
+  // file: spec_lint exempts exactly those case/test id pairs during Stage 5.
+  let testabilityOut: TestabilityOutput = preFlowOut;
+  writeJsonFile(path.join(meta.workspaceDir, 'work', 'testability.json'), testabilityOut);
+  const flowDecisions = preFlowOut.decisions.filter((d) => d.verdict === 'needs-flow-verification');
+  // A decision covers only the cases that use the id and reach its step
+  // through an earlier step; a first-render case of the same id is not exempt.
+  const flowCases = (d: TestabilityOutput['decisions'][number]): string[] => {
+    const missing = missingIds.find((m) => m.test_id === d.test_id);
+    return d.blocks_cases.filter((id) => {
+      const c = allCases.find((x) => x.id === id);
+      return Boolean(missing?.cases.includes(id) && c && hasStepBeforeTestId(c, d.test_id));
+    });
+  };
+  const flowVerification: Record<string, string[]> = {};
+  for (const d of flowDecisions) {
+    for (const caseId of flowCases(d)) (flowVerification[caseId] ??= []).push(d.test_id);
   }
 
   // ------------------------------------------------------------------ Stage 5: Sharded Automation (API + Web)
@@ -952,14 +1127,17 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     const role = manifest.roles[roleId];
     const jobId = `${roleId}:${shard.area}`;
     const outputPath = `work/automation/${shard.kind}-${shard.area}.json`;
+    const shardFlow = Object.fromEntries(shard.cases.filter((c) => flowVerification[c.id]).map((c) => [c.id, flowVerification[c.id]]));
     const r = await runJobWithGate({
       jobId,
       role,
       area: shard.area,
       outputPath,
       contextFiles: declaredContextFiles(meta.workspaceDir, role, { area: shard.area }),
-      buildPrompt: (errs) => buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, outputPath, errs),
-      gate: (v) => checkAutomationAreaGate(v, shard.cases, meta.workspaceDir, shard.allAreaCases),
+      buildPrompt: (errs) => buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, outputPath, errs, shardFlow),
+      gate: (v) => checkAutomationAreaGate(v, shard.cases, meta.workspaceDir, shard.allAreaCases, {
+        flowVerificationCases: new Set(Object.keys(shardFlow)),
+      }),
       meta,
       state,
       adapters: opts.adapters,
@@ -1008,28 +1186,179 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   state.stage = 'execution';
   saveRunState(meta.controlDir, state);
 
-  const records = opts.suiteExecutor
-    ? await opts.suiteExecutor(meta.workspaceDir)
-    : await executeLiveWebSuite(meta.workspaceDir, { controlDir: meta.controlDir });
-  let rerunsByCase: Record<string, RerunAttempt[]> = {};
-  if (records.some((record) => !record.ok) && (!opts.suiteExecutor || opts.caseRerunExecutor)) {
-    // A fake suite executor is used heavily by unit tests. Do not silently
-    // turn those tests into live browser runs; callers can opt in explicitly.
-    rerunsByCase = await rerunFailingCases(meta.workspaceDir, records, {
-      executor: opts.caseRerunExecutor,
-      maxReruns: opts.maxReruns,
-      controlDir: meta.controlDir,
-    });
+  // Checkpoint (Day 10): an execution is reused while the specs and the
+  // scenario's flags are unchanged; otherwise a new execution id runs the suite.
+  const specHash = hashSpecInputs(meta.workspaceDir);
+  const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor ? undefined : defaultLiveFlagsProvider);
+  const flagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, flagsProvider ? await flagsProvider() : undefined);
+  const evidenceDir = path.join(meta.workspaceDir, 'work', 'evidence');
+  const readPacket = (caseId: string): EvidencePacket | null => {
+    try { return readJsonOpt<EvidencePacket>(path.join(evidenceDir, `${caseId}.json`)); } catch { return null; }
+  };
+  const prior = state.executionSummary;
+  const reusable = Boolean(
+    prior &&
+    prior.executionId &&
+    prior.specHash === specHash &&
+    prior.flagsHash === flagsHash &&
+    prior.caseOutcomes &&
+    prior.caseExecutions &&
+    prior.failingCases.every((caseId) => readPacket(caseId)?.execution_id === prior.caseExecutions?.[caseId]),
+  );
+  let execRes: SuiteExecutionResult;
+  let caseExecutions: Record<string, string>;
+  if (reusable && prior?.caseOutcomes && prior.caseExecutions) {
+    const records: RunRecord[] = Object.entries(prior.caseOutcomes).map(([caseId, outcome]) =>
+      outcome === 'failed' ? readPacket(caseId)!.run_record : { caseId, ok: true });
+    execRes = {
+      total: records.length,
+      passed: records.filter((r) => r.ok).length,
+      failed: records.filter((r) => !r.ok).length,
+      failingCases: [...prior.failingCases],
+      evidencePackets: Object.fromEntries(prior.failingCases.map((caseId) => [caseId, `work/evidence/${caseId}.json`])),
+      records,
+      executionId: prior.executionId,
+    };
+    caseExecutions = { ...prior.caseExecutions };
+  } else {
+    const newExecutionId = `exec-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    // The pre-audit snapshot described the earlier execution: Stage 8 takes a new one.
+    fs.rmSync(path.join(meta.controlDir, 'snapshots', 'pre-audit'), { recursive: true, force: true });
+    // Packets and snapshots of an earlier execution must not be read as this one's.
+    if (fs.existsSync(evidenceDir)) {
+      for (const name of fs.readdirSync(evidenceDir)) {
+        if (name.endsWith('.json') || name.endsWith('.aria-snapshot.md')) fs.rmSync(path.join(evidenceDir, name), { force: true });
+      }
+    }
+    const records = opts.suiteExecutor
+      ? await opts.suiteExecutor(meta.workspaceDir)
+      : await executeLiveWebSuite(meta.workspaceDir, { controlDir: meta.controlDir });
+    let rerunsByCase: Record<string, RerunAttempt[]> = {};
+    if (records.some((record) => !record.ok) && (!opts.suiteExecutor || opts.caseRerunExecutor)) {
+      // A fake suite executor is used heavily by unit tests. Do not silently
+      // start a live broker in those tests unless a fake rerun executor is set.
+      rerunsByCase = await rerunFailingCases(meta.workspaceDir, records, {
+        executor: opts.caseRerunExecutor,
+        maxReruns: opts.maxReruns,
+        controlDir: meta.controlDir,
+      });
+    }
+    execRes = buildEvidencePackets(meta.workspaceDir, records, allCases, inventory, rerunsByCase, { executionId: newExecutionId });
+    caseExecutions = Object.fromEntries(records.map((record) => [record.caseId, newExecutionId]));
   }
-  const execRes = buildEvidencePackets(meta.workspaceDir, records, allCases, inventory, rerunsByCase);
+  const executionId = execRes.executionId;
   state.executionSummary = {
     total: execRes.total,
     passed: execRes.passed,
     failed: execRes.failed,
     failingCases: execRes.failingCases,
-    ranAt: new Date().toISOString(),
+    executionId,
+    specHash,
+    flagsHash,
+    caseOutcomes: Object.fromEntries(execRes.records.map((record) => [record.caseId, record.ok ? 'passed' : 'failed'])),
+    caseExecutions,
+    ranAt: reusable && prior ? prior.ranAt : new Date().toISOString(),
   };
   saveRunState(meta.controlDir, state);
+
+  // ------------------------------------------------------------------ Stage 6b: Post-flow testability settlement
+  // A pre-flow judge cannot settle a feature that appears only after earlier
+  // steps. Each such case ran its own steps in Stage 6; when the flow reached
+  // the step that needs the test id, the same judge settles it from the full
+  // post-flow aria snapshot of that execution. A flow that stopped earlier
+  // draws no verdict: the case stays a failing case for triage.
+  const caseById = new Map(allCases.map((c) => [c.id, c]));
+  const flowReached = (caseId: string, testId: string): boolean => {
+    const packet = readPacket(caseId);
+    if (!packet || packet.execution_id !== caseExecutions[caseId] || !packet.aria_snapshot_ref) return false;
+    if (!fs.existsSync(path.join(meta.workspaceDir, packet.aria_snapshot_ref))) return false;
+    if (packet.run_record.ok) return true;
+    const c = caseById.get(caseId);
+    const stepIndex = c ? c.steps.findIndex((step) => (step.ui_testids ?? []).includes(testId)) : -1;
+    if (stepIndex < 0 || !c) return false;
+    const error = packet.run_record.error ?? '';
+    const laterItems = c.steps.slice(stepIndex).flatMap((step) => (step.items ?? []).map((item) => item.id));
+    return error.includes(testId) || laterItems.some((id) => error.includes(id));
+  };
+  const postFlowEntries = flowDecisions.flatMap((d) => {
+    const caseId = flowCases(d).find((id) => flowReached(id, d.test_id));
+    if (!caseId) return [];
+    const snapshotRef = `work/evidence/${caseId}.aria-snapshot.md`;
+    return [{ decision: d, caseId, snapshotRef, executionId: caseExecutions[caseId] }];
+  });
+  if (postFlowEntries.length === 0) {
+    // No post-flow pass in this execution: a pass from an earlier execution
+    // is neither pending nor current, and its files must not be stamped.
+    if (state.jobs['testability-judge:post-flow']) {
+      markJobSkipped(state, {
+        jobId: 'testability-judge:post-flow',
+        role: 'testability-judge',
+        provider: testabilityRole.provider,
+        model: testabilityRole.model,
+        outputPath: 'work/testability-post-flow.json',
+      });
+    }
+    fs.rmSync(path.join(meta.workspaceDir, 'work', 'testability-post-flow.json'), { force: true });
+    fs.rmSync(path.join(meta.workspaceDir, postFlowEvidence), { force: true });
+    saveRunState(meta.controlDir, state);
+  }
+  if (flowDecisions.length > 0) {
+    const entries = postFlowEntries;
+    let settledDecisions: TestabilityOutput['decisions'] = [];
+    if (entries.length > 0) {
+      writeJsonFile(path.join(meta.workspaceDir, postFlowEvidence), {
+        stage: 'post-flow',
+        missing: entries.map((e) => ({
+          test_id: e.decision.test_id,
+          screen: e.decision.screen,
+          route: e.decision.route,
+          cases: [e.caseId],
+          execution_id: e.executionId,
+          post_flow_snapshot_ref: e.snapshotRef,
+        })),
+        page_text: Object.fromEntries(entries.map((e) => [e.decision.test_id, fs.readFileSync(path.join(meta.workspaceDir, e.snapshotRef), 'utf8')])),
+      });
+      const settledMissing = entries.map((e) => ({ test_id: e.decision.test_id, cases: [e.caseId], routes: [e.decision.route] }));
+      const postResult = await runJobWithGate({
+        jobId: 'testability-judge:post-flow',
+        role: testabilityRole,
+        outputPath: 'work/testability-post-flow.json',
+        contextFiles: declaredContextFiles(meta.workspaceDir, testabilityRole).filter((file) => file !== preFlowEvidence),
+        buildPrompt: (errs) => buildTestabilityPrompt(testabilityRole, postFlowEvidence, 'work/testability-post-flow.json', errs, 'post-flow'),
+        gate: (value) => checkTestabilityGate(value, settledMissing, {
+          cases: allCases,
+          stage: 'post-flow',
+          workspaceDir: meta.workspaceDir,
+          caseExecutionIds: caseExecutions,
+        }),
+        meta,
+        state,
+        adapters: opts.adapters,
+        allowFallback,
+        defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+        manifest,
+        effectiveBudget,
+        executionId,
+      });
+      if (postResult.kind !== 'done') {
+        state.pausedReason = postResult.kind === 'pending_external' ? postResult.requestPath : postResult.reason;
+        saveRunState(meta.controlDir, state);
+        return {
+          status: postResult.kind,
+          stage: state.stage,
+          message: postResult.kind === 'pending_external' ? 'awaiting external job: testability-judge:post-flow' : postResult.reason,
+          state,
+          pendingExternalJobs: postResult.kind === 'pending_external' ? ['testability-judge:post-flow'] : undefined,
+        };
+      }
+      settledDecisions = (postResult.value as TestabilityOutput).decisions.map((d) => ({ ...d, stage: 'post-flow' as const }));
+    }
+    // Only settled verdicts go on to triage and the inbox.
+    testabilityOut = {
+      decisions: [...preFlowOut.decisions.filter((d) => d.verdict !== 'needs-flow-verification'), ...settledDecisions],
+    };
+    writeJsonFile(path.join(meta.workspaceDir, 'work', 'testability.json'), testabilityOut);
+  }
 
   // ------------------------------------------------------------------ Stage 7: Conditional Triage & Drafter
   state.stage = 'triage';
@@ -1040,18 +1369,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   let triageOut: TriageOutput = { findings: [], drafts: [] };
 
   if (!needsTriage) {
-    state.jobs['triage-drafter'] = {
+    markJobSkipped(state, {
       jobId: 'triage-drafter',
       role: 'triage-drafter',
-      status: 'skipped',
-      attempts: 0,
       provider: manifest.roles['triage-drafter'].provider,
       model: manifest.roles['triage-drafter'].model,
       outputPath: 'work/triage.json',
-      usage: EMPTY_USAGE('api-equivalent'),
-      gateErrors: [],
-      finishedAt: new Date().toISOString(),
-    };
+    });
     fs.writeFileSync(path.join(meta.workspaceDir, 'work', 'triage.json'), JSON.stringify(triageOut, null, 2) + '\n');
     saveRunState(meta.controlDir, state);
   } else {
@@ -1060,9 +1384,20 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       jobId: 'triage-drafter',
       role: manifest.roles['triage-drafter'],
       outputPath: 'work/triage.json',
-      contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['triage-drafter']),
+      contextFiles: [
+        ...evidencePaths,
+        ...declaredContextFiles(meta.workspaceDir, manifest.roles['triage-drafter']).filter((file) => file !== 'work/evidence/'),
+      ],
       buildPrompt: (errs) => buildTriagePrompt(manifest.roles['triage-drafter'], evidencePaths, 'work/triage.json', errs),
-      gate: (v) => checkTriageGate(v, execRes.failingCases, meta.workspaceDir),
+      gate: (v) => checkTriageGate(v, execRes.failingCases, meta.workspaceDir, {
+        currentExecutionId: executionId,
+        caseExecutionIds: caseExecutions,
+        caseDefinitions: allCases,
+        requireObservedQuote: true,
+        statementIds: inventory.map((s) => s.id),
+        ticketKeys: allTicketKeys,
+        missingTestIdCases,
+      }),
       meta,
       state,
       adapters: opts.adapters,
@@ -1070,6 +1405,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
       manifest,
       effectiveBudget,
+      executionId,
     });
     if (trRes.kind !== 'done') {
       state.pausedReason = trRes.kind === 'pending_external' ? trRes.requestPath : trRes.reason;
@@ -1085,11 +1421,190 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     triageOut = trRes.value as TriageOutput;
   }
 
+  // ------------------------------------------------------------------ Stage 7b: Repair proposals, owner-approved (D3)
+  state.stage = 'repair';
+  saveRunState(meta.controlDir, state);
+  const repairRole = manifest.roles['repair-proposer'];
+  const repairAreas = repairRole
+    ? buildRepairPackets(meta.workspaceDir, triageOut, { areaCases: allAreaCases, executionId, missingTestIdCases })
+    : {};
+  let repairPending = false;
+  state.repairProposals ??= {};
+  const repairControl = path.join(meta.controlDir, 'repair');
+  // Every findings item this execution raises; Stage 9 supersedes the rest.
+  const activeFindingIds = new Set<string>();
+  // An area without packets in this execution has no repair job: one from an
+  // earlier execution is neither pending nor current. Its proposals file stays,
+  // since it records the owner's decisions.
+  for (const [jobId, job] of Object.entries(state.jobs)) {
+    if (!jobId.startsWith('repair-proposer:') || job.status === 'skipped') continue;
+    const area = jobId.slice('repair-proposer:'.length);
+    if (repairAreas[area]) continue;
+    markJobSkipped(state, { jobId, role: job.role, provider: job.provider, model: job.model, outputPath: job.outputPath, area });
+  }
+  // Never overwrite an item the owner already decided: a later proposal with
+  // the same patch id gets its own inbox item. A superseded item was never
+  // decided, so it is raised again under its own id.
+  const upsertRepairItem = (item: { id: string; kind: 'repair-proposal' | 'clarification'; title: string; payload: unknown }): void => {
+    const existing = loadInbox(meta.controlDir).items.find((x) => x.id === item.id);
+    const undecided = existing?.status === 'pending' || existing?.status === 'superseded';
+    const id = existing && !undecided && JSON.stringify(existing.payload) !== JSON.stringify(item.payload)
+      ? `${item.id}@${executionId}`
+      : item.id;
+    const saved = upsertDecision(meta.controlDir, { ...item, id, stage: 'findings' });
+    activeFindingIds.add(saved.id);
+    if (saved.status === 'pending') repairPending = true;
+  };
+  for (const area of Object.keys(repairAreas).sort()) {
+    const outputPath = `work/repair-proposals/${area}.json`;
+    const packetPaths = repairAreas[area];
+    const packetCases = new Set(packetPaths.map((p) => path.basename(p, '.json')));
+    const roleJob = await runJobWithGate({
+      jobId: `repair-proposer:${area}`,
+      role: repairRole,
+      area,
+      outputPath,
+      contextFiles: declaredContextFiles(meta.workspaceDir, repairRole, { area }),
+      buildPrompt: (errs) => buildRepairProposalPrompt(repairRole, area, packetPaths, outputPath, errs),
+      // Schema only. The D3 checks run below on each patch, so a patch they
+      // stop still reaches the owner's inbox with its reasons.
+      gate: (value) => {
+        const schema = validateRepairProposalsOutput(value);
+        if (!schema.ok) return { ok: false, errors: schema.errors };
+        const out = value as RepairProposalsOutput;
+        return out.area === area ? { ok: true, errors: [] } : { ok: false, errors: [`area must be ${area}, got ${out.area}`] };
+      },
+      meta,
+      state,
+      adapters: opts.adapters,
+      allowFallback,
+      defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+      manifest,
+      effectiveBudget,
+      executionId,
+    });
+    if (roleJob.kind !== 'done') {
+      state.pausedReason = roleJob.kind === 'pending_external' ? roleJob.requestPath : roleJob.reason;
+      saveRunState(meta.controlDir, state);
+      return {
+        status: roleJob.kind,
+        stage: state.stage,
+        message: roleJob.kind === 'pending_external' ? `awaiting external job: repair-proposer:${area}` : roleJob.reason,
+        state,
+        pendingExternalJobs: roleJob.kind === 'pending_external' ? [`repair-proposer:${area}`] : undefined,
+      };
+    }
+    // Model output is evaluated only as model output. A reused job's workspace
+    // file holds the orchestrator's enriched copy, so the trusted copies in
+    // the control folder are used; the workspace file never decides anything.
+    const modelCopy = path.join(repairControl, `${area}.model.json`);
+    const evaluatedCopy = path.join(repairControl, `${area}.evaluated.json`);
+    let raw: RepairProposalsOutput;
+    if (!roleJob.reused) {
+      raw = roleJob.value as RepairProposalsOutput;
+      writeJsonFile(modelCopy, raw);
+      fs.rmSync(evaluatedCopy, { force: true });
+    } else {
+      raw = readJsonOpt<RepairProposalsOutput>(modelCopy) ?? (roleJob.value as RepairProposalsOutput);
+    }
+    const rawHash = sha256Json(raw);
+    const specShas = Object.fromEntries([...new Set(raw.patches.map((p) => p.spec_file))].sort().map((file) => {
+      const abs = path.join(meta.workspaceDir, file);
+      return [file, fs.existsSync(abs) ? crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex') : null];
+    }));
+    const cached = readJsonOpt<{ raw_sha256: string; execution_id: string; spec_sha256: unknown; patches: RepairProposal[] }>(evaluatedCopy);
+    let patches: RepairProposal[];
+    if (roleJob.reused && cached && cached.raw_sha256 === rawHash && cached.execution_id === executionId &&
+        JSON.stringify(cached.spec_sha256) === JSON.stringify(specShas)) {
+      patches = cached.patches;
+    } else {
+      patches = [];
+      const watch = readJsonOpt(path.join(meta.workspaceDir, 'work', 'watch.json'));
+      for (const proposal of raw.patches) {
+        const caseDef = caseById.get(proposal.case_id) ?? null;
+        const earlier = state.repairProposals[proposal.case_id];
+        const proposedThisRun = new Set(patches.map((p) => p.case_id));
+        // A second proposal is one for a later run of the same case. An approved
+        // repair gives only its own case a new execution, so the other cases'
+        // pending proposals are re-evaluated, not counted as second proposals.
+        const caseExecution = caseExecutions[proposal.case_id] ?? executionId;
+        if (earlier && earlier.execution_id !== caseExecution) proposedThisRun.add(proposal.case_id);
+        const evaluated = await evaluateRepairProposal(meta.workspaceDir, proposal, {
+          workspaceDir: meta.workspaceDir,
+          triage: triageOut,
+          proposedThisRun,
+          allowedCases: packetCases,
+          caseTestIds: caseDef?.steps.flatMap((s) => s.ui_testids ?? []),
+          appTestIds,
+          caseText: caseDef ? caseDef.steps.map((s) => [s.action, s.expected, ...(s.items ?? []).map((i) => i.text)].join('\n')).join('\n') : '',
+          caseItems: caseDef ? collectCaseItems(caseDef) : [],
+          missingTestIds: missingIds,
+          expectedSpecFile: findCaseSpec(meta.workspaceDir, proposal.case_id),
+          watch,
+        }, { trialRunner: opts.repairTrialRunner, killGuard: opts.repairKillGuard, controlDir: meta.controlDir });
+        patches.push(evaluated);
+        if (!earlier) {
+          state.repairProposals[proposal.case_id] = { patch_id: evaluated.patch_id, area, execution_id: caseExecution, decision: evaluated.decision ?? 'stopped-by-checks' };
+        }
+      }
+      writeJsonFile(evaluatedCopy, { raw_sha256: rawHash, execution_id: executionId, spec_sha256: specShas, patches });
+    }
+    writeJsonFile(path.join(meta.workspaceDir, outputPath), {
+      schema_version: 1,
+      run_id: raw.run_id,
+      area,
+      patches,
+    } satisfies RepairProposalsOutput);
+    saveRunState(meta.controlDir, state);
+    for (const patch of patches) {
+      upsertRepairItem({
+        id: `dec-repair-${patch.patch_id}`,
+        kind: 'repair-proposal',
+        title: `${patch.decision === 'waiting-for-owner' ? 'Approve' : 'Stopped'} repair ${patch.patch_id} (${patch.case_id})`,
+        payload: patch,
+      });
+      // D3 check 3: an unannounced app change is a finding for development,
+      // not a script repair. It reaches the owner as a clarification draft.
+      const appChange = (patch.rejection_reasons ?? []).find((reason) => reason.includes(ROUTE_FINDING));
+      if (appChange) {
+        const caseDef = caseById.get(patch.case_id);
+        const sources = [...new Set(caseDef?.steps.flatMap((s) => s.sources) ?? [])];
+        upsertRepairItem({
+          id: `dec-repair-finding-${patch.case_id}`,
+          kind: 'clarification',
+          title: `App changed without an announcement: ${patch.case_id}`,
+          payload: {
+            id: `repair-finding-${patch.case_id}`,
+            kind: 'clarification',
+            title: `App changed without an announcement (${patch.case_id})`,
+            failing_cases: [patch.case_id],
+            violated_sources: sources,
+            ...(sources.length ? {} : { clarification_id: `repair-finding-${patch.case_id}` }),
+            expected_behavior: 'The app keeps the test ids and accessible names the design names, or a ticket or chat message announces the change.',
+            observed_symptom: appChange,
+            evidence_refs: [`work/evidence/${patch.case_id}.json`, `work/repair-proposals/${area}.json`],
+            body: `The repair proposal ${patch.patch_id} was stopped: ${appChange}. Development decides whether the app or the design is right.`,
+          },
+        });
+      }
+    }
+  }
+
   // ------------------------------------------------------------------ Stage 8: Cross-Model Independent Auditor
   state.stage = 'audit';
   saveRunState(meta.controlDir, state);
   const allAutomationOutputs = autoOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AutomationAreaOutput }).value);
   writeConsolidatedMapping(meta.workspaceDir, allAreaCases, allAutomationOutputs);
+  if (!needsTriage) {
+    // No triage in this execution: no triage audit, and an earlier one's
+    // output must not be snapshotted or stamped as current.
+    const triageAudit = state.jobs['auditor:triage'];
+    if (triageAudit && triageAudit.status !== 'skipped') {
+      markJobSkipped(state, { jobId: 'auditor:triage', role: triageAudit.role, provider: triageAudit.provider, model: triageAudit.model, outputPath: triageAudit.outputPath, area: 'triage' });
+    }
+    fs.rmSync(path.join(meta.workspaceDir, 'work', 'audit', 'triage.json'), { force: true });
+    saveRunState(meta.controlDir, state);
+  }
   snapshotPreAudit(meta.workspaceDir, meta.controlDir);
 
   const auditorRole = manifest.roles['auditor'];
@@ -1126,6 +1641,9 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
         manifest,
         effectiveBudget,
+        // An area shard audits cases, mapping and specs: its input hash already
+        // covers them, so a new execution reopens only the triage shard.
+        executionId: isTriage ? executionId : undefined,
       });
       return { shard, jobId, outcome: r };
     });
@@ -1218,6 +1736,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
       manifest,
       effectiveBudget,
+      executionId,
     });
     if (audRes.kind !== 'done') {
       state.pausedReason = audRes.kind === 'pending_external' ? audRes.requestPath : audRes.reason;
@@ -1247,6 +1766,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
 
   // Populate Decision Inbox with all actionable items for owner (or future policy approver)
   for (const d of triageOut.drafts) {
+    activeFindingIds.add(`dec-draft-${d.id}`);
     upsertDecision(meta.controlDir, {
       id: `dec-draft-${d.id}`,
       stage: 'findings',
@@ -1256,6 +1776,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     });
   }
   for (const tid of testabilityOut.decisions.filter((x) => x.verdict === 'testid-request')) {
+    activeFindingIds.add(`dec-testid-${tid.test_id}`);
     upsertDecision(meta.controlDir, {
       id: `dec-testid-${tid.test_id}`,
       stage: 'findings',
@@ -1265,6 +1786,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     });
   }
   for (const fl of auditOut.disagreements) {
+    activeFindingIds.add(`dec-audit-${fl.id}`);
     upsertDecision(meta.controlDir, {
       id: `dec-audit-${fl.id}`,
       stage: 'findings',
@@ -1274,12 +1796,17 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     });
   }
 
+  // A pending item an earlier execution raised and this one did not is no
+  // longer a question for the owner. Decided items keep their decision.
+  supersedeStaleFindings(meta.controlDir, activeFindingIds, executionId);
+
   // Also ensure automation outputs are readable for downstream exporter
   void (autoOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AutomationAreaOutput }).value));
 
   const hasPendingFindings =
     triageOut.drafts.length > 0 ||
     testabilityOut.decisions.some((x) => x.verdict === 'testid-request') ||
+    repairPending ||
     auditOut.disagreements.length > 0;
 
   state.stage = hasPendingFindings ? 'awaiting_findings_decision' : 'completed';

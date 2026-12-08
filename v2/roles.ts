@@ -89,6 +89,7 @@ const VALID_SCHEMAS = new Set<string>([
   'testability',
   'automation-area',
   'triage',
+  'repair-proposals',
   'audit',
   'decisions',
 ]);
@@ -480,6 +481,10 @@ export function resolveShardWriteScope(
   const expanded = expandWorkspaceTargets(workspaceDir, resolveRoleWrites(role, ctx));
   return { writeSubpaths: expanded.subpaths, writeLiterals: expanded.literals };
 }
+
+// Explicit Day 10 name: role write scopes are the same jail scope used by
+// sharded jobs, but this alias makes the permission contract discoverable.
+export const resolveRoleWriteScope = resolveShardWriteScope;
 
 export function loadRolesManifest(file = DEFAULT_ROLES_FILE): RolesManifest {
   const raw = YAML.parse(fs.readFileSync(file, 'utf8'));

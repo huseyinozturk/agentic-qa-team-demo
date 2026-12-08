@@ -9,6 +9,7 @@ const fail = (errors: string[]): ValidationResult => ({ ok: false, errors });
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
+const isStr = (v: unknown): v is string => typeof v === 'string';
 const isNonEmptyStr = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
 const isStrArr = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
 const isNonEmptyStrArr = (v: unknown): v is string[] =>
@@ -592,10 +593,13 @@ export type TestabilityDecision = {
   screen: string;
   route: string;
   blocks_cases: string[];
-  verdict: 'testid-request' | 'missing-feature-bug';
+  verdict: 'testid-request' | 'missing-feature-bug' | 'needs-flow-verification';
   page_text_evidence: string;
   ticket_key?: string;
   reason: string;
+  execution_id?: string;
+  stage?: 'pre-flow' | 'post-flow';
+  post_flow_snapshot_ref?: string;
 };
 
 export type TestabilityOutput = {
@@ -618,13 +622,18 @@ export function validateTestabilityOutput(v: unknown): ValidationResult {
     if (!isNonEmptyStr(d.screen)) errors.push(`decisions[${i}].screen is required`);
     if (!isNonEmptyStr(d.route)) errors.push(`decisions[${i}].route is required`);
     if (!isNonEmptyStrArr(d.blocks_cases)) errors.push(`decisions[${i}].blocks_cases must be non-empty`);
-    if (d.verdict !== 'testid-request' && d.verdict !== 'missing-feature-bug') {
+    if (d.verdict !== 'testid-request' && d.verdict !== 'missing-feature-bug' && d.verdict !== 'needs-flow-verification') {
       errors.push(`decisions[${i}].verdict invalid`);
     }
     if (!isNonEmptyStr(d.page_text_evidence)) {
       errors.push(`decisions[${i}].page_text_evidence is required`);
     }
     if (!isNonEmptyStr(d.reason)) errors.push(`decisions[${i}].reason is required`);
+    if (d.execution_id !== undefined && !isNonEmptyStr(d.execution_id)) errors.push(`decisions[${i}].execution_id must be non-empty`);
+    if (d.stage !== undefined && d.stage !== 'pre-flow' && d.stage !== 'post-flow') errors.push(`decisions[${i}].stage invalid`);
+    if (d.post_flow_snapshot_ref !== undefined && (!isNonEmptyStr(d.post_flow_snapshot_ref) || !d.post_flow_snapshot_ref.startsWith('work/evidence/'))) {
+      errors.push(`decisions[${i}].post_flow_snapshot_ref must start with work/evidence/`);
+    }
   }
   return errors.length ? fail(errors) : ok();
 }
@@ -689,7 +698,80 @@ export type TriageFinding = {
   env_check: string;
   reason: string;
   candidates_if_unknown?: string[];
+  repair?: RepairRequest;
 };
+
+export type RepairSurface = 'web' | 'api';
+export type RepairReasonCode =
+  | 'locator-not-found'
+  | 'locator-ambiguous'
+  | 'action-before-transition'
+  | 'navigation-race'
+  | 'test-data-setup';
+
+export type RepairRequest = {
+  surface: RepairSurface;
+  reason_code: RepairReasonCode;
+  failing_locator?: string;
+  item_ids: string[];
+  evidence: {
+    aria_snapshot_ref?: string;
+    error_context_ref: string;
+    screenshot_ref?: string;
+  };
+};
+
+const ITEM_ID_RE = /^[a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+$/;
+const REPAIR_REASON_CODES = new Set<string>([
+  'locator-not-found',
+  'locator-ambiguous',
+  'action-before-transition',
+  'navigation-race',
+  'test-data-setup',
+]);
+
+function checkRepairRequest(repair: unknown, index: string, parent?: { class?: unknown; confidence?: unknown }): string[] {
+  const errors: string[] = [];
+  if (!isObj(repair)) return [`${index} must be an object`];
+  noUnknownKeys(repair, ['surface', 'reason_code', 'failing_locator', 'item_ids', 'evidence'], index, errors);
+  if (repair.surface !== 'web' && repair.surface !== 'api') errors.push(`${index}.surface must be web or api`);
+  if (typeof repair.reason_code !== 'string' || !REPAIR_REASON_CODES.has(repair.reason_code)) {
+    errors.push(`${index}.reason_code invalid`);
+  }
+  if (repair.failing_locator !== undefined && (typeof repair.failing_locator !== 'string' || repair.failing_locator.length > 300)) {
+    errors.push(`${index}.failing_locator must be at most 300 characters`);
+  }
+  if (!Array.isArray(repair.item_ids) || repair.item_ids.length < 1 || !repair.item_ids.every((id) => typeof id === 'string' && ITEM_ID_RE.test(id))) {
+    errors.push(`${index}.item_ids must be a non-empty array of check item ids`);
+  }
+  if (!isObj(repair.evidence)) {
+    errors.push(`${index}.evidence must be an object`);
+  } else {
+    noUnknownKeys(repair.evidence, ['aria_snapshot_ref', 'error_context_ref', 'screenshot_ref'], `${index}.evidence`, errors);
+    if (!isNonEmptyStr(repair.evidence.error_context_ref) || !repair.evidence.error_context_ref.startsWith('work/evidence/')) {
+      errors.push(`${index}.evidence.error_context_ref must start with work/evidence/`);
+    }
+    for (const key of ['aria_snapshot_ref', 'screenshot_ref'] as const) {
+      if (repair.evidence[key] !== undefined && (typeof repair.evidence[key] !== 'string' || !repair.evidence[key].startsWith('work/evidence/'))) {
+        errors.push(`${index}.evidence.${key} must start with work/evidence/`);
+      }
+    }
+  }
+  if (repair.surface === 'web') {
+    if (!isNonEmptyStr(repair.failing_locator)) errors.push(`${index}.failing_locator is required for web repairs`);
+    if (!isObj(repair.evidence) || !isNonEmptyStr(repair.evidence.aria_snapshot_ref)) {
+      errors.push(`${index}.evidence.aria_snapshot_ref is required for web repairs`);
+    }
+  }
+  if (repair.surface === 'api' && repair.reason_code !== 'test-data-setup') {
+    errors.push(`${index}.reason_code must be test-data-setup for api repairs`);
+  }
+  if (parent && (parent.class !== 'selector' && parent.class !== 'test')) {
+    errors.push(`${index} is only allowed on selector or test findings`);
+  }
+  if (parent && parent.confidence !== 'settled') errors.push(`${index} requires settled confidence`);
+  return errors;
+}
 
 export type TicketDraft = {
   id: string;
@@ -699,6 +781,7 @@ export type TicketDraft = {
   violated_sources: string[];
   expected_behavior: string;
   observed_symptom: string;
+  observed_quote?: string;
   evidence_refs: string[];
   clarification_id?: string;
   ticket_key?: string;
@@ -740,6 +823,7 @@ export function validateTriageOutput(v: unknown): ValidationResult {
       if (!isNonEmptyStrArr(f.evidence_refs)) errors.push(`findings[${i}].evidence_refs must be non-empty`);
       if (!isNonEmptyStr(f.env_check)) errors.push(`findings[${i}].env_check is required`);
       if (!isNonEmptyStr(f.reason)) errors.push(`findings[${i}].reason is required`);
+      if (f.repair !== undefined) errors.push(...checkRepairRequest(f.repair, `findings[${i}].repair`, f));
     }
   }
 
@@ -763,6 +847,7 @@ export function validateTriageOutput(v: unknown): ValidationResult {
       const violatedSources = isStrArr(d.violated_sources) ? d.violated_sources : [];
       if (!isNonEmptyStr(d.expected_behavior)) errors.push(`drafts[${i}].expected_behavior is required`);
       if (!isNonEmptyStr(d.observed_symptom)) errors.push(`drafts[${i}].observed_symptom is required`);
+      if (d.observed_quote !== undefined && typeof d.observed_quote !== 'string') errors.push(`drafts[${i}].observed_quote must be a string`);
       if (!isNonEmptyStrArr(d.evidence_refs)) errors.push(`drafts[${i}].evidence_refs must be non-empty`);
       if (!isNonEmptyStr(d.body)) errors.push(`drafts[${i}].body is required`);
       if (d.kind === 'bug' && failingCases.length === 0 && !isNonEmptyStr(d.ticket_key)) {
@@ -849,10 +934,156 @@ export function validateAuditOutput(v: unknown): ValidationResult {
   return errors.length ? fail(errors) : ok();
 }
 
+// ------------------------------------------------------------------ Repair Proposals
+
+export type RepairEdit = {
+  line_start: number;
+  line_end: number;
+  before: string;
+  after: string;
+  before_sha256?: string;
+  locator_after?: string;
+};
+
+export type RepairProvenance = {
+  type: 'test-defect' | 'product-change';
+  watch_refs?: string[];
+};
+
+export type RepairVerification = {
+  rerun: { status: 'passed' | 'failed'; run_ref: string };
+  kill_guard: { bug_flag?: string | null; status: 'still-killed' | 'lost-kill' | 'not-applicable' };
+  mapping: { item_set_equal: boolean; assertions_unchanged: boolean; ast_flags: string[] };
+};
+
+export type RepairProposal = {
+  patch_id: string;
+  case_id: string;
+  spec_file: string;
+  triage_ref: string;
+  kind: 'locator' | 'wait' | 'navigation' | 'test-data';
+  provenance: RepairProvenance;
+  edits: RepairEdit[];
+  item_ids_before: string[];
+  item_ids_after: string[];
+  rationale: string;
+  verification?: RepairVerification;
+  decision?: 'waiting-for-owner' | 'approved' | 'rejected-by-owner' | 'stopped-by-checks';
+  rejection_reasons?: string[];
+};
+
+export type RepairProposalsOutput = {
+  schema_version: 1;
+  run_id: string;
+  area: string;
+  patches: RepairProposal[];
+};
+
+const REPAIR_KINDS = new Set(['locator', 'wait', 'navigation', 'test-data']);
+const REPAIR_DECISIONS = new Set(['waiting-for-owner', 'approved', 'rejected-by-owner', 'stopped-by-checks']);
+const REPAIR_PROVENANCE = new Set(['test-defect', 'product-change']);
+
+function noUnknownKeys(value: Record<string, unknown>, allowed: string[], label: string, errors: string[]): void {
+  for (const key of Object.keys(value)) if (!allowed.includes(key)) errors.push(`${label} has unknown field ${key}`);
+}
+
+export function validateRepairProposalsOutput(v: unknown, opts: { allowOrchestratorFields?: boolean } = {}): ValidationResult {
+  const allowOrchestratorFields = opts.allowOrchestratorFields ?? true;
+  const errors: string[] = [];
+  if (!isObj(v)) return fail(['repair-proposals output must be an object']);
+  noUnknownKeys(v, ['schema_version', 'run_id', 'area', 'patches'], 'repair-proposals', errors);
+  if (v.schema_version !== 1) errors.push('schema_version must be 1');
+  if (!isNonEmptyStr(v.run_id)) errors.push('run_id is required');
+  if (!isNonEmptyStr(v.area)) errors.push('area is required');
+  if (!Array.isArray(v.patches)) return fail([...errors, 'patches must be an array']);
+  const patchIds = new Set<string>();
+  const itemId = (id: unknown): id is string => typeof id === 'string' && ITEM_ID_RE.test(id);
+  for (const [i, raw] of v.patches.entries()) {
+    const label = `patches[${i}]`;
+    if (!isObj(raw)) {
+      errors.push(`${label} must be an object`);
+      continue;
+    }
+    noUnknownKeys(
+      raw,
+      ['patch_id', 'case_id', 'spec_file', 'triage_ref', 'kind', 'provenance', 'edits', 'item_ids_before', 'item_ids_after', 'rationale',
+        ...(allowOrchestratorFields ? ['verification', 'decision', 'rejection_reasons'] : [])],
+      label,
+      errors,
+    );
+    if (!isNonEmptyStr(raw.patch_id) || !/^fix-[a-z0-9-]+$/.test(raw.patch_id)) errors.push(`${label}.patch_id is invalid`);
+    else if (patchIds.has(raw.patch_id)) errors.push(`duplicate patch_id: ${raw.patch_id}`);
+    else patchIds.add(raw.patch_id);
+    if (!isNonEmptyStr(raw.case_id) || !/^[a-z][a-z0-9-]*-\d{3}$/.test(raw.case_id)) errors.push(`${label}.case_id is invalid`);
+    if (!isNonEmptyStr(raw.spec_file) || !/^e2e\/web\/[a-z0-9-]+\.spec\.ts$/.test(raw.spec_file)) errors.push(`${label}.spec_file is invalid`);
+    if (!isNonEmptyStr(raw.triage_ref)) errors.push(`${label}.triage_ref is required`);
+    if (typeof raw.kind !== 'string' || !REPAIR_KINDS.has(raw.kind)) errors.push(`${label}.kind invalid`);
+    if (!isObj(raw.provenance)) {
+      errors.push(`${label}.provenance must be an object`);
+    } else {
+      noUnknownKeys(raw.provenance, ['type', 'watch_refs'], `${label}.provenance`, errors);
+      if (typeof raw.provenance.type !== 'string' || !REPAIR_PROVENANCE.has(raw.provenance.type)) errors.push(`${label}.provenance.type invalid`);
+      if (raw.provenance.watch_refs !== undefined && !isStrArr(raw.provenance.watch_refs)) errors.push(`${label}.provenance.watch_refs must be a string array`);
+      if (raw.provenance.type === 'product-change' && (!Array.isArray(raw.provenance.watch_refs) || raw.provenance.watch_refs.length === 0)) {
+        errors.push(`${label}.product-change provenance requires watch_refs`);
+      }
+    }
+    if (!Array.isArray(raw.edits) || raw.edits.length < 1 || raw.edits.length > 5) {
+      errors.push(`${label}.edits must contain 1 to 5 edits`);
+    } else {
+      for (const [j, edit] of raw.edits.entries()) {
+        const el = `${label}.edits[${j}]`;
+        if (!isObj(edit)) {
+          errors.push(`${el} must be an object`);
+          continue;
+        }
+        noUnknownKeys(edit, ['line_start', 'line_end', 'before', 'after', 'before_sha256', 'locator_after'], el, errors);
+        if (!Number.isInteger(edit.line_start) || Number(edit.line_start) < 1) errors.push(`${el}.line_start must be >= 1`);
+        if (!Number.isInteger(edit.line_end) || Number(edit.line_end) < 1) errors.push(`${el}.line_end must be >= 1`);
+        if (!isStr(edit.before) || !isStr(edit.after)) errors.push(`${el}.before and after must be strings`);
+        if (edit.before_sha256 !== undefined && (!isStr(edit.before_sha256) || !/^[a-f0-9]{64}$/.test(edit.before_sha256))) errors.push(`${el}.before_sha256 is invalid`);
+        if (edit.locator_after !== undefined && (!isStr(edit.locator_after) || !/^(getByTestId|getByRole|getByLabel|getByText)\(/.test(edit.locator_after))) errors.push(`${el}.locator_after is invalid`);
+      }
+    }
+    for (const key of ['item_ids_before', 'item_ids_after'] as const) {
+      if (!Array.isArray(raw[key]) || !raw[key].every(itemId)) errors.push(`${label}.${key} must be an array of item ids`);
+    }
+    if (!isStr(raw.rationale) || raw.rationale.length > 600) errors.push(`${label}.rationale must be at most 600 characters`);
+    if (!allowOrchestratorFields && ('verification' in raw || 'decision' in raw || 'rejection_reasons' in raw || (Array.isArray(raw.edits) && raw.edits.some((e) => isObj(e) && 'before_sha256' in e)))) {
+      errors.push(`${label}: orchestrator fields are not allowed in model output`);
+    }
+    if (allowOrchestratorFields) {
+      if (raw.decision !== undefined && (typeof raw.decision !== 'string' || !REPAIR_DECISIONS.has(raw.decision))) errors.push(`${label}.decision invalid`);
+      if (raw.rejection_reasons !== undefined && !isStrArr(raw.rejection_reasons)) errors.push(`${label}.rejection_reasons must be a string array`);
+      if (raw.verification !== undefined) {
+        if (!isObj(raw.verification)) {
+          errors.push(`${label}.verification must be an object`);
+        } else {
+          noUnknownKeys(raw.verification, ['rerun', 'kill_guard', 'mapping'], `${label}.verification`, errors);
+          if (!isObj(raw.verification.rerun) || raw.verification.rerun.status !== 'passed' && raw.verification.rerun.status !== 'failed' || !isNonEmptyStr(raw.verification.rerun?.run_ref)) {
+            errors.push(`${label}.verification.rerun is invalid`);
+          }
+          if (!isObj(raw.verification.kill_guard) || !['still-killed', 'lost-kill', 'not-applicable'].includes(String(raw.verification.kill_guard.status))) {
+            errors.push(`${label}.verification.kill_guard is invalid`);
+          }
+          if (!isObj(raw.verification.mapping) ||
+              typeof raw.verification.mapping.item_set_equal !== 'boolean' ||
+              typeof raw.verification.mapping.assertions_unchanged !== 'boolean' ||
+              !isStrArr(raw.verification.mapping.ast_flags)) {
+            errors.push(`${label}.verification.mapping is invalid`);
+          }
+        }
+      }
+    }
+  }
+  return errors.length ? fail(errors) : ok();
+}
+
 // ------------------------------------------------------------------ Decision Inbox
 
-export type DecisionStatus = 'pending' | 'approved' | 'rejected' | 'edited';
-export type DecisionKind = 'strategy' | 'bug' | 'env-note' | 'clarification' | 'testid-request' | 'audit-flag';
+/** `superseded`: a pending findings item a later execution no longer raised (set by the orchestrator only). */
+export type DecisionStatus = 'pending' | 'approved' | 'rejected' | 'edited' | 'superseded';
+export type DecisionKind = 'strategy' | 'bug' | 'env-note' | 'clarification' | 'testid-request' | 'audit-flag' | 'repair-proposal';
 
 export type DecisionItem = {
   id: string;
@@ -871,8 +1102,8 @@ export type DecisionInbox = {
   items: DecisionItem[];
 };
 
-const DECISION_STATUSES = new Set<string>(['pending', 'approved', 'rejected', 'edited']);
-const DECISION_KINDS = new Set<string>(['strategy', 'bug', 'env-note', 'clarification', 'testid-request', 'audit-flag']);
+const DECISION_STATUSES = new Set<string>(['pending', 'approved', 'rejected', 'edited', 'superseded']);
+const DECISION_KINDS = new Set<string>(['strategy', 'bug', 'env-note', 'clarification', 'testid-request', 'audit-flag', 'repair-proposal']);
 
 export function validateDecisionInbox(v: unknown): ValidationResult {
   const errors: string[] = [];
@@ -892,6 +1123,7 @@ export function validateDecisionInbox(v: unknown): ValidationResult {
     if (typeof it.kind !== 'string' || !DECISION_KINDS.has(it.kind)) errors.push(`items[${i}].kind invalid`);
     if (!isNonEmptyStr(it.title)) errors.push(`items[${i}].title is required`);
     if (typeof it.status !== 'string' || !DECISION_STATUSES.has(it.status)) errors.push(`items[${i}].status invalid`);
+    if (it.status === 'superseded' && it.stage !== 'findings') errors.push(`items[${i}] only a findings item can be superseded`);
     if (it.status !== 'pending' && !isNonEmptyStr(it.decided_by)) {
       errors.push(`items[${i}] non-pending decision requires decided_by`);
     }
@@ -908,6 +1140,7 @@ export type SchemaName =
   | 'testability'
   | 'automation-area'
   | 'triage'
+  | 'repair-proposals'
   | 'audit'
   | 'decisions';
 
@@ -925,6 +1158,8 @@ export function validateBySchema(schema: SchemaName, value: unknown): Validation
       return validateAutomationAreaOutput(value);
     case 'triage':
       return validateTriageOutput(value);
+    case 'repair-proposals':
+      return validateRepairProposalsOutput(value);
     case 'audit':
       return validateAuditOutput(value);
     case 'decisions':

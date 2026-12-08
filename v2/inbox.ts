@@ -35,13 +35,26 @@ export function saveInbox(controlDir: string, inbox: DecisionInbox): void {
 
 export function upsertDecision(
   controlDir: string,
-  item: { id: string; stage: 'strategy' | 'findings'; kind: DecisionKind; title: string; payload: unknown },
+  item: { id: string; stage: 'strategy' | 'findings'; kind: DecisionKind; title: string; payload: unknown; reopen?: boolean },
 ): DecisionItem {
   const inbox = loadInbox(controlDir);
   const existing = inbox.items.find((x) => x.id === item.id);
   if (existing) {
+    const changed = JSON.stringify(existing.payload) !== JSON.stringify(item.payload);
     existing.title = item.title;
+    existing.kind = item.kind;
     existing.payload = item.payload;
+    // Strategy approval is a checkpoint for the same approved plan. Older
+    // callers may serialize equivalent strategy values with different key
+    // ordering; only an explicit reopen can invalidate that owner decision.
+    // A superseded item raised again is a question for the owner again, even
+    // with the same payload.
+    if ((changed && existing.kind !== 'strategy') || item.reopen || existing.status === 'superseded') {
+      existing.status = 'pending';
+      existing.decided_by = null;
+      existing.decided_at = null;
+      existing.rationale = null;
+    }
     saveInbox(controlDir, inbox);
     return existing;
   }
@@ -61,6 +74,27 @@ export function upsertDecision(
   return created;
 }
 
+/**
+ * Supersede every pending findings item that the current execution did not
+ * raise (`activeIds`): it described an earlier execution. Decided items keep
+ * their decision; an item raised again later returns to pending.
+ */
+export function supersedeStaleFindings(controlDir: string, activeIds: Set<string>, executionId: string): string[] {
+  const inbox = loadInbox(controlDir);
+  const superseded: string[] = [];
+  const now = new Date().toISOString();
+  for (const item of inbox.items) {
+    if (item.stage !== 'findings' || item.status !== 'pending' || activeIds.has(item.id)) continue;
+    item.status = 'superseded';
+    item.decided_by = 'orchestrator';
+    item.decided_at = now;
+    item.rationale = `not raised again by execution ${executionId}`;
+    superseded.push(item.id);
+  }
+  if (superseded.length) saveInbox(controlDir, inbox);
+  return superseded;
+}
+
 export function decideItem(
   controlDir: string,
   id: string,
@@ -68,6 +102,7 @@ export function decideItem(
   decidedBy: string,
   rationale?: string,
   editedPayload?: unknown,
+  opts: { orchestratorPayload?: unknown } = {},
 ): DecisionItem {
   const inbox = loadInbox(controlDir);
   const target = inbox.items.find((x) => x.id === id);
@@ -79,6 +114,9 @@ export function decideItem(
   if (status === 'edited' && editedPayload !== undefined) {
     target.payload = editedPayload;
   }
+  // The orchestrator records what the decision did to the payload (a repair
+  // proposal becomes "approved" or "rejected-by-owner"); the owner cannot.
+  if (opts.orchestratorPayload !== undefined) target.payload = opts.orchestratorPayload;
   saveInbox(controlDir, inbox);
   return target;
 }

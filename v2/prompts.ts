@@ -1,4 +1,4 @@
-// Short prompt builders for all 8 v2 roles.
+// Short prompt builders for all 9 v2 roles.
 // Four lines carry this app's facts as Phase 2 target-profile work (owner decision
 // 7 Dec, roadmap section 8): tracker ticket statuses (line 66 / buildStrategistPrompt);
 // first-party and third-party items (line 104 / buildAnalystPrompt); apiSignIn and
@@ -121,7 +121,9 @@ export function buildTestabilityPrompt(
   evidencePath: string,
   outputPath: string,
   priorErrors: string[] = [],
+  stage: 'pre-flow' | 'post-flow' = 'pre-flow',
 ): string {
+  // Stage 4 judges first-render page text; the post-flow pass judges Stage 6's full aria snapshot.
   const reads = readLine(role).replace('work/missing-testids-evidence.json', evidencePath);
   return [
     `Role: ${role.id} — ${role.purpose}`,
@@ -129,12 +131,10 @@ export function buildTestabilityPrompt(
     `Output JSON to: ${outputPath}`,
     '',
     'Task:',
-    '- For each missing test_id in the pre-collected evidence file, examine the page-text output:',
-    '  - If the feature/content IS rendered on the page without its data-testid -> verdict: "testid-request".',
-    '  - If the feature/content is genuinely NOT on the page (and the page was NOT the sign-in redirect) -> verdict: "missing-feature-bug" (include ticket_key if a ticket requires it).',
+    ...(stage === 'post-flow' ? TESTABILITY_POST_FLOW_TASK : TESTABILITY_PRE_FLOW_TASK),
     '',
     'Required JSON shape:',
-    '{"decisions":[{"test_id":"<test id>","screen":"<screen>","route":"<route>","blocks_cases":["<case id>"],"verdict":"testid-request","page_text_evidence":"...","ticket_key":"<ticket id>","reason":"..."}]}',
+    stage === 'post-flow' ? TESTABILITY_POST_FLOW_SHAPE : TESTABILITY_PRE_FLOW_SHAPE,
     retryBlock(priorErrors),
     SECURITY_FOOTER,
   ].join('\n');
@@ -145,8 +145,8 @@ export function buildAutomationPrompt(
   kind: 'api' | 'web',
   area: string,
   cases: TestCase[],
-  outputPath: string,
-  priorErrors: string[] = [],
+  outputPath: string, priorErrors: string[] = [],
+  flowVerification: Record<string, string[]> = {},
 ): string {
   const modeHint =
     kind === 'api'
@@ -175,6 +175,7 @@ export function buildAutomationPrompt(
     '- NEVER neutralize an active scenario mode with withPaymentMode("none") / withShippingMode("none") / withSellersMode("none") and never call /admin/ directly.',
     '- NEVER omit a case due to budget/time/length. Only mark "not-automated" when a concrete capability in inputs/env-capabilities.json is missing, and name that technical need in missing_need.',
     '- A failing app assertion is a valid finding: record state:"failed" with evidence; do not delete or skip assertions.',
+    ...flowVerificationLines(flowVerification),
     '',
     'Required JSON shape:',
     `{"kind":"${kind}","area":"${area}","specs":[{"case_id":"<case id>","spec_path":"e2e/web/<case-id>-<slug>.spec.ts","state":"verified","run_id":"<run id>","evidence":"...","checked_rules":["<rule id>"]}]}`,
@@ -199,17 +200,84 @@ export function buildTriagePrompt(
     '1. For every failing case packet, classify into: app | env | selector | test | driver | unknown.',
     '   - Check environment/integration modes BEFORE blaming the app: if an active outage/mode explains the failure, class is "env".',
     '   - If evidence does not settle the class, set confidence:"uncertain" AND class:"unknown" (enforced mechanically).',
-    '   - Reference only real workspace paths in evidence_refs[].',
+    '   - Each finding cites its own packet work/evidence/<case id>.json from this execution, and never another case\'s packet.',
+    '   - Reference only real workspace paths, case ids or check item ids in evidence_refs[].',
+    '   - A test id or accessible name the design named that the app now shows differently is an app change, not a script error:',
+    '     it is a script error only if a ticket or chat message in work/watch.json or inputs/tracker/all-tickets.json announced it;',
+    '     otherwise classify it as app and draft a bug or clarification.',
+    '   - For a settled selector/test finding, add a repair request: {"surface":"web"|"api","reason_code":"locator-not-found|locator-ambiguous|action-before-transition|navigation-race|test-data-setup","failing_locator":"...","item_ids":["<case id>.<step>.<letter>"],"evidence":{"error_context_ref":"work/evidence/<case id>.json","aria_snapshot_ref":"work/evidence/<case id>.aria-snapshot.md"}}.',
+    '     An API case has no page: its only repair is surface "api" with reason_code "test-data-setup". A case blocked by a missing test id never gets a repair request.',
     '2. Draft catalog-free proposals in drafts[] (kind: bug | env-note | clarification).',
-    '   - Group failures sharing the same root defect into one bug draft naming all failing_cases[] and violated_sources[].',
+    '   - Group failures sharing the same root defect into one bug draft naming all failing_cases[] and violated_sources[] (statement ids or ticket keys).',
     '   - Draft env-note with service_mode for environment-caused failures; draft clarification for conflicts/gaps.',
+    '   - Every draft carries observed_quote: text copied exactly from a file in its evidence_refs (the packet, not a raw log).',
     '   - Never draft a bug for a guess, an unknown class, or a wrong test case.',
     '',
     'Required JSON shape:',
-    '{"findings":[{"case_id":"<case id>","class":"app","confidence":"settled","evidence_refs":["work/evidence/<case id>.json"],"env_check":"<service>=<mode>, ...","reason":"..."}],"drafts":[{"id":"d-1","kind":"bug","title":"...","failing_cases":["<case id>"],"violated_sources":["<statement id>"],"expected_behavior":"...","observed_symptom":"...","evidence_refs":["work/evidence/<case id>.json"],"body":"..."}]}',
+    '{"findings":[{"case_id":"<case id>","class":"app","confidence":"settled","evidence_refs":["work/evidence/<case id>.json"],"env_check":"<service>=<mode>, ...","reason":"..."}],"drafts":[{"id":"d-1","kind":"bug","title":"...","failing_cases":["<case id>"],"violated_sources":["<statement id>"],"expected_behavior":"...","observed_symptom":"...","observed_quote":"<exact text from the cited packet>","evidence_refs":["work/evidence/<case id>.json"],"body":"..."}]}',
     retryBlock(priorErrors),
     SECURITY_FOOTER,
   ].join('\n');
+}
+
+export function buildRepairProposalPrompt(
+  role: RoleSpec,
+  area: string,
+  packetPaths: string[],
+  outputPath: string,
+  priorErrors: string[] = [],
+): string {
+  return [
+    `Role: ${role.id} (area: ${area}) — ${role.purpose}`,
+    `Read: ${readLine(role, { area })}; packet files: ${packetPaths.join(', ') || '(none)'}`,
+    `Output JSON to: ${outputPath}`,
+    '',
+    'Task:',
+    '- Answer each packet\'s repair_request with at most one patch per case; propose only test-script or test-data repairs.',
+    '- Write patch_id, case_id, spec_file, triage_ref (the case id), kind (locator | wait | navigation | test-data), provenance, edits, item_ids_before, item_ids_after and rationale.',
+    '- Each edit names line_start/line_end from the packet\'s numbered_spec, and "before" is exactly the text of those lines (without the "N: " prefix).',
+    '- Never write before_sha256, verification, decision or rejection_reasons: the orchestrator computes them, and a patch that contains them is stopped.',
+    '- Never change expect(...) calls, expected values or check item ids. Locators only move toward getByTestId > getByRole > getByLabel > getByText, never to CSS or XPath.',
+    '- Never drop a test id the design names: that is a test id request for testability-judge, not a repair.',
+    '- provenance.type is "test-defect" when the script was wrong (the design and the app agree), or "product-change" when the app changed:',
+    '  then watch_refs must list the packet watch entry refs (a ticket key, or a chat ref like "chat:<channel>@<at>") that announced the change. Without one, propose nothing for that case.',
+    '',
+    'Required JSON shape:',
+    '{"schema_version":1,"run_id":"<run id>","area":"<area>","patches":[{"patch_id":"fix-<id>","case_id":"<case id>","spec_file":"e2e/web/<case>.spec.ts","triage_ref":"<case id>","kind":"locator","provenance":{"type":"test-defect"},"edits":[{"line_start":1,"line_end":1,"before":"...","after":"..."}],"item_ids_before":["<item id>"],"item_ids_after":["<item id>"],"rationale":"..."}]}',
+    retryBlock(priorErrors),
+    SECURITY_FOOTER,
+  ].join('\n');
+}
+
+const TESTABILITY_PRE_FLOW_TASK = [
+  '- For each missing test_id in the pre-collected evidence file, examine the first-render page text:',
+  '  - If the feature/content IS rendered on the page without its data-testid -> verdict: "testid-request".',
+  '  - If the feature/content is genuinely NOT on the page (and the page was NOT the sign-in redirect) -> verdict: "missing-feature-bug" (include ticket_key if a ticket requires it).',
+  '  - If the feature is not in the first-render text but a blocked case reaches it through an earlier setup or interaction step (opening an accordion, applying a coupon, adding items) -> verdict: "needs-flow-verification".',
+  '    Never use it when the step that lists the test id is the case\'s first step: then the first render settles it.',
+];
+
+const TESTABILITY_POST_FLOW_TASK = [
+  '- Each entry in the post-flow evidence file is a needs-flow-verification test id with the full aria snapshot its case captured after running its own steps.',
+  '  - If the feature is rendered in that snapshot without its data-testid -> verdict: "testid-request".',
+  '  - If the feature is still absent from that snapshot -> verdict: "missing-feature-bug".',
+  '  - Never answer "needs-flow-verification" again. Copy the entry\'s execution_id and cite its snapshot path as post_flow_snapshot_ref.',
+];
+
+const TESTABILITY_PRE_FLOW_SHAPE =
+  '{"decisions":[{"test_id":"<test id>","screen":"<screen>","route":"<route>","blocks_cases":["<case id>"],"verdict":"testid-request|missing-feature-bug|needs-flow-verification","page_text_evidence":"...","ticket_key":"<ticket id>","reason":"..."}]}';
+
+const TESTABILITY_POST_FLOW_SHAPE =
+  '{"decisions":[{"test_id":"<test id>","screen":"<screen>","route":"<route>","blocks_cases":["<case id>"],"verdict":"testid-request|missing-feature-bug","page_text_evidence":"...","reason":"...","stage":"post-flow","execution_id":"<execution id from the entry>","post_flow_snapshot_ref":"work/evidence/<case id>.aria-snapshot.md"}]}';
+
+function flowVerificationLines(flowVerification: Record<string, string[]>): string[] {
+  const entries = Object.entries(flowVerification).filter(([, ids]) => ids.length > 0);
+  if (entries.length === 0) return [];
+  return [
+    '- Flow verification (testability-judge): these cases use a test id that is not in app-facts/testids.json because the feature appears only after earlier steps.',
+    `  Automate them fully and use the listed test id as written (spec_lint allows it for that case only): ${entries.map(([caseId, ids]) => `${caseId}: ${ids.join(', ')}`).join('; ')}.`,
+    '  A run that fails at that step is expected evidence (state "failed"); never mark these cases not-automated or not-in-app.',
+  ];
 }
 
 function auditorSchemaBlock(model: string): string[] {

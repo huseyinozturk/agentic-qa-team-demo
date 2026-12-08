@@ -37,7 +37,7 @@ test('roles.yaml loads cleanly and satisfies all security & cross-model invarian
   assert.equal(m.opencode_timeout_seconds, 900);
   assert.deepEqual(
     Object.keys(m.roles).sort(),
-    ['analyst', 'auditor', 'automation-api', 'automation-web', 'strategist', 'testability-judge', 'triage-drafter', 'watcher'],
+    ['analyst', 'auditor', 'automation-api', 'automation-web', 'repair-proposer', 'strategist', 'testability-judge', 'triage-drafter', 'watcher'],
   );
 
   // Every role runs through OpenCode without shell execution.

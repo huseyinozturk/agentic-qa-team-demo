@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { ROOT } from '../../control/lib.ts';
 import { assertNoWorkspaceSymlinkEscape, PROTECTED_WEB_HARNESS_FILES } from '../adapters/sandbox.ts';
 import { runSandboxedCommand, selectSandboxBackend, type JailSpec } from '../adapters/sandbox-backend.ts';
-import { collectCaseItems } from '../orchestrator/mapping.ts';
+import { collectCaseItems, hasStepBeforeTestId } from '../orchestrator/mapping.ts';
 import { analyzeSpecFile, relativeImportCandidates } from '../orchestrator/mapping-ast.ts';
 import type { TestCase } from '../schemas.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
@@ -547,6 +547,27 @@ export function lintSpecFile(
     [/\bwithSellersMode\s*\(\s*(['"`])none\1/, 'sellers-mode', "withSellersMode('none') is not allowed"],
   ];
   const ids = loadWebTestIds(workspaceDir);
+  // Flow verification (Day 10): a case judged needs-flow-verification uses its
+  // missing test id on purpose, so Stage 6 can capture the post-flow snapshot.
+  // The exemption covers exactly that case and test id, and only when the
+  // case reaches the step that lists the id through an earlier step. The
+  // orchestrator writes the judge's pre-flow answer back before Stage 5 runs.
+  const flowVerifiedIds = new Set<string>();
+  const headerCase = allCases.find((c) => c.id === header.caseId);
+  const testabilityPath = path.join(workspaceDir, 'work', 'testability.json');
+  if (fs.existsSync(testabilityPath)) {
+    try {
+      const testability = JSON.parse(fs.readFileSync(testabilityPath, 'utf8')) as {
+        decisions?: Array<{ test_id?: unknown; blocks_cases?: unknown; verdict?: unknown }>;
+      };
+      for (const decision of testability.decisions ?? []) {
+        if (decision.verdict === 'needs-flow-verification' && typeof decision.test_id === 'string' && Array.isArray(decision.blocks_cases) &&
+          decision.blocks_cases.includes(header.caseId) && headerCase && hasStepBeforeTestId(headerCase, decision.test_id)) {
+          flowVerifiedIds.add(decision.test_id);
+        }
+      }
+    } catch { /* malformed testability output is reported by its own gate */ }
+  }
   // Every text rule applies to the spec and to each local helper it imports,
   // directly or through other helpers: a helper is agent-written code too.
   const scanSource = (sourceText: string, sourceFile: string): void => {
@@ -560,7 +581,7 @@ export function lintSpecFile(
     for (const m of sourceText.matchAll(/\bwithSellersMode\s*\(\s*(['"])([^'"]*)\1/g)) if (!(SELLERS_MODES as readonly string[]).includes(m[2])) add(lineAt(sourceText, m.index ?? 0), 'sellers-mode', where(`sellers mode "${m[2]}" is invalid`));
     for (const m of sourceText.matchAll(/getByTestId\((['"`])([^'"`]+)\1\)/g)) {
       const id = m[2].includes('${') ? m[2].slice(0, m[2].indexOf('${')) : m[2];
-      if (!webIdMatches(id, ids)) add(lineAt(sourceText, m.index ?? 0), 'testid', where(`selector "${m[2]}" is not in app facts`));
+      if (!webIdMatches(id, ids) && !flowVerifiedIds.has(m[2])) add(lineAt(sourceText, m.index ?? 0), 'testid', where(`selector "${m[2]}" is not in app facts`));
     }
   };
   scanSource(text, relative);

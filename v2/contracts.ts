@@ -108,7 +108,13 @@ function capabilityUntrustedInput(role: RoleSpec, manifest: RolesManifest): stri
     if (read.includes('inputs/docs') || read.includes('inputs/designs')) labels.add('docs/designs');
     if (read.includes('work/evidence')) labels.add('evidence');
     if (read.includes('missing-testids-evidence')) labels.add('app page-text');
+    if (read.includes('missing-testids-post-flow-evidence')) labels.add('evidence');
     if (read.includes('app-facts')) labels.add('app facts');
+    // Orchestrator-built repair packets quote the spec, its aria snapshot, the
+    // triage request and the watch entries (D3 step 3).
+    if (read.includes('work/repair-packets')) {
+      for (const label of ['app page-text', 'evidence', 'watcher output', 'triage-drafter output', 'automation-web output', 'automation-api output']) labels.add(label);
+    }
     // A file another role writes can quote any untrusted text that role read.
     for (const writer of Object.values(manifest.roles)) {
       if (writer.id !== role.id && writer.writes.some((write) => pathsOverlap(write, read))) {

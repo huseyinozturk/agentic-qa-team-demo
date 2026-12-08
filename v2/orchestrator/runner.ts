@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import type { TestCase } from '../schemas.ts';
 import type { StatementEntry } from './workspace.ts';
 import { ExecutionBroker } from '../broker/server.ts';
@@ -17,6 +18,8 @@ export type RunRecord = {
   error?: string | null;
   logPath?: string | null;
   contextPath?: string | null;
+  ariaSnapshotPath?: string | null;
+  ariaSnapshot?: string | null;
   pageText?: string | null;
   failureClass?: string | null;
   integrationModes?: Record<string, string>;
@@ -44,6 +47,9 @@ export type EvidencePacket = {
   error_context: string | null;
   reruns: RerunAttempt[];
   reproducibility: Reproducibility;
+  execution_id: string;
+  error_context_ref: string;
+  aria_snapshot_ref?: string;
 };
 
 export type SuiteExecutionResult = {
@@ -53,6 +59,7 @@ export type SuiteExecutionResult = {
   failingCases: string[];
   evidencePackets: Record<string, string>; // caseId -> workspace-relative path
   records: RunRecord[];
+  executionId: string;
 };
 
 export type SuiteExecutor = (workspaceDir: string) => Promise<RunRecord[]>;
@@ -322,6 +329,7 @@ export function buildEvidencePackets(
   allCases: TestCase[],
   inventory: StatementEntry[],
   rerunsByCase: Record<string, RerunAttempt[]> = {},
+  opts: { executionId?: string } = {},
 ): SuiteExecutionResult {
   const byCase = new Map(allCases.map((c) => [c.id, c]));
   const byStmt = new Map(inventory.map((s) => [s.id, s.text]));
@@ -332,8 +340,9 @@ export function buildEvidencePackets(
   const evidencePackets: Record<string, string> = {};
   const evDir = path.join(workspaceDir, 'work', 'evidence');
   fs.mkdirSync(evDir, { recursive: true });
+  const executionId = opts.executionId ?? `exec-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
 
-  for (const rec of failing) {
+  for (const rec of records) {
     const c = byCase.get(rec.caseId) ?? null;
     const citedIds = new Set<string>();
     if (c) {
@@ -355,12 +364,28 @@ export function buildEvidencePackets(
       }
     }
     let error_context: string | null = null;
+    let fullContext: string | null = null;
     if (rec.contextPath) {
       const absCtx = path.isAbsolute(rec.contextPath) ? rec.contextPath : path.join(workspaceDir, rec.contextPath);
       if (fs.existsSync(absCtx)) {
-        error_context = fs.readFileSync(absCtx, 'utf8').slice(0, 4000);
+        fullContext = fs.readFileSync(absCtx, 'utf8');
+        error_context = fullContext.slice(0, 4000);
       }
     }
+    if (rec.ariaSnapshotPath) {
+      const absAria = path.isAbsolute(rec.ariaSnapshotPath) ? rec.ariaSnapshotPath : path.join(workspaceDir, rec.ariaSnapshotPath);
+      if (fs.existsSync(absAria)) fullContext = fs.readFileSync(absAria, 'utf8');
+    }
+    if (rec.ariaSnapshot !== undefined && rec.ariaSnapshot !== null) fullContext = rec.ariaSnapshot;
+    const ariaRef = fullContext !== null
+      ? path.join('work', 'evidence', `${rec.caseId}.aria-snapshot.md`)
+      : undefined;
+    if (ariaRef) fs.writeFileSync(path.join(workspaceDir, ariaRef), fullContext!);
+
+    // Keep packets for failures, and also for successful conditional flows
+    // carrying a full snapshot so post-flow testability can cite the same
+    // execution without rerunning the case.
+    if (rec.ok && fullContext === null) continue;
 
     const packet: EvidencePacket = {
       case_id: rec.caseId,
@@ -372,10 +397,13 @@ export function buildEvidencePackets(
       error_context,
       reruns: rerunsByCase[rec.caseId] ?? [],
       reproducibility: deriveReproducibility(rerunsByCase[rec.caseId] ?? []),
+      execution_id: executionId,
+      error_context_ref: path.join('work', 'evidence', `${rec.caseId}.json`),
+      ...(ariaRef ? { aria_snapshot_ref: ariaRef } : {}),
     };
     const rel = path.join('work', 'evidence', `${rec.caseId}.json`);
     fs.writeFileSync(path.join(workspaceDir, rel), JSON.stringify(packet, null, 2) + '\n');
-    evidencePackets[rec.caseId] = rel;
+    if (!rec.ok) evidencePackets[rec.caseId] = rel;
   }
 
   return {
@@ -385,5 +413,6 @@ export function buildEvidencePackets(
     failingCases: failing.map((r) => r.caseId),
     evidencePackets,
     records,
+    executionId,
   };
 }

@@ -13,7 +13,7 @@ import { loadScenario } from '../control/scenario.ts';
 import { loadRegistry } from '../control/registry.ts';
 import { getApprovedStrategy } from './inbox.ts';
 import { loadWorkspaceMeta } from './orchestrator/workspace.ts';
-import { loadRunState, summarizeCosts } from './orchestrator/state.ts';
+import { jobHasRun, loadRunState, summarizeCosts } from './orchestrator/state.ts';
 import { runVerifyGate } from './orchestrator/gates.ts';
 import { loadRolesManifest } from './roles.ts';
 import type {
@@ -370,8 +370,9 @@ export function exportBundle(workspaceDir: string, outDir: string): ExportBundle
   const manifest = loadRolesManifest();
   fs.writeFileSync(path.join(bundle, 'cost.json'), JSON.stringify({ basis: 'api-equivalent', ...costs }, null, 2) + '\n');
   const tsvHeader = 'date\trole\ttask\tmodel\tmode\tin_tokens\tout_tokens\tusd\tcache_read\tcache_create\tduration_ms\tturns\tauth';
+  // One row per job that ran, a now-skipped job's earlier run included.
   const tsvRows = Object.values(state.jobs)
-    .filter((j) => j.status !== 'skipped')
+    .filter(jobHasRun)
     .map((j) =>
       [
         meta.date,

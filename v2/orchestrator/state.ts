@@ -30,6 +30,8 @@ export type JobRecord = {
   lastError?: string;
   startedAt?: string;
   finishedAt?: string;
+  inputHash?: string;
+  executionId?: string;
 };
 
 export type PipelineStage =
@@ -41,6 +43,7 @@ export type PipelineStage =
   | 'automation'
   | 'execution'
   | 'triage'
+  | 'repair'
   | 'audit'
   | 'verify'
   | 'awaiting_findings_decision'
@@ -57,8 +60,21 @@ export type RunState = {
     passed: number;
     failed: number;
     failingCases: string[];
+    /** The newest execution: a full suite run, or the single-case rerun after an approved repair. */
+    executionId: string;
+    specHash: string;
+    flagsHash: string;
+    /** Result of every case in its latest execution. */
+    caseOutcomes?: Record<string, 'passed' | 'failed'>;
+    /** Execution that produced each case's current result and evidence packet. */
+    caseExecutions?: Record<string, string>;
     ranAt: string;
   };
+  /**
+   * Repair proposals checked in this workspace run, keyed by case id. A case
+   * gets one proposal per run; a later failure of the same case is a finding.
+   */
+  repairProposals?: Record<string, { patch_id: string; area: string; execution_id: string; decision: string }>;
   verifyStampPath?: string;
   updatedAt: string;
 };
@@ -87,6 +103,18 @@ export function saveRunState(controlDir: string, state: RunState): void {
   const tmp = `${statePath(controlDir)}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
   fs.renameSync(tmp, statePath(controlDir));
+}
+
+/**
+ * A job that ran: not skipped, or skipped in this execution after running in
+ * an earlier one (its usage stays on the record). A conditional job skipped
+ * from the start has no usage and is not a cost row.
+ */
+export function jobHasRun(job: JobRecord): boolean {
+  if (job.status !== 'skipped') return true;
+  const u = job.usage;
+  return u.costUsd > 0 || u.inputTokens > 0 || u.outputTokens > 0 || u.cacheReadTokens > 0 ||
+    u.cacheCreationTokens > 0 || u.turns > 0 || u.durationMs > 0;
 }
 
 export function summarizeCosts(state: RunState): {
@@ -130,7 +158,7 @@ export function summarizeCosts(state: RunState): {
   let totalCacheReadTokens = 0;
 
   for (const j of Object.values(state.jobs)) {
-    if (j.status === 'skipped') continue;
+    if (!jobHasRun(j)) continue;
     totalUsd += j.usage.costUsd;
     totalDurationMs += j.usage.durationMs;
     totalTurns += j.usage.turns;

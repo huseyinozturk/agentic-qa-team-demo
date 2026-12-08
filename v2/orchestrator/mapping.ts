@@ -453,6 +453,15 @@ export function extractCaseAssertions(
   };
 }
 
+/**
+ * True when the case reaches the step listing `testId` through at least one
+ * earlier step (needs-flow-verification, Day 10). Shared by the testability
+ * gate, the engine and spec_lint.
+ */
+export function hasStepBeforeTestId(c: TestCase, testId: string): boolean {
+  return c.steps.findIndex((step) => (step.ui_testids ?? []).includes(testId)) > 0;
+}
+
 export function collectCaseItems(c: TestCase): CaseCheckItem[] {
   const out: CaseCheckItem[] = [];
   for (const s of c.steps) {
