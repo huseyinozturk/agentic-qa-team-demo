@@ -20,9 +20,12 @@ import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
 import { collectCaseItems } from './mapping.ts';
 import { analyzeSpecFile, isExpectFactory, type AstFinding } from './mapping-ast.ts';
 import { executeIsolatedWebCase, type RunRecord } from './runner.ts';
+import { lintSpecFile } from '../broker/tools.ts';
 
 const ITEM_ID_RE = /\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/g;
 const SPEC_FILE_RE = /^e2e\/web\/[a-z0-9-]+\.spec\.ts$/;
+/** Every spec starts with `// case:`, `// tickets:`, `// name:` and `// tags:`; a repair never edits them. */
+const SPEC_HEADER_LINES = 4;
 const sha256 = (value: string): string => crypto.createHash('sha256').update(value).digest('hex');
 const readJsonFile = (file: string): unknown => JSON.parse(fs.readFileSync(file, 'utf8'));
 /** A regular file, not a symlink (lstat): a link planted in work/evidence/ is not read. */
@@ -36,23 +39,54 @@ export const ROUTE_TESTABILITY = 'route to testability-judge';
 
 export type WatchEntry = Record<string, unknown> & { ref: string; source: 'ticket' | 'chat'; untrusted: true };
 
+/** Hard cap on one packet file. A real model reads a bounded packet, never a whole trace. */
+export const DEFAULT_REPAIR_PACKET_MAX_BYTES = 48_000;
+/** Below this the metadata envelope cannot be guaranteed, so the cap is refused. */
+export const MIN_REPAIR_PACKET_MAX_BYTES = 2_048;
+
+export type RepairPacketCap = {
+  max_bytes: number;
+  original_bytes: number;
+  final_bytes: number;
+  /** Fields a deterministic trim touched, in the order they were trimmed. */
+  truncated_fields: string[];
+};
+
 export type RepairPacket = {
   case_id: string;
   area: string;
   execution_id: string;
+  /** The run id the proposal must echo; the model never has to guess it. */
+  run_id: string;
   spec_file: string | null;
   numbered_spec: string;
+  /**
+   * Every check item id in the whole spec file, as the item-set check reads
+   * it: item_ids_before/after must equal this even when numbered_spec is windowed.
+   */
+  spec_item_ids: string[];
+  /** The test ids the case design names (its steps' ui_testids): what tells a script error from an app change. */
+  design_testids: string[];
   aria_snapshot: string | null;
+  /** Real `data-testid` values, since an aria snapshot carries roles and names, not test ids. */
+  app_testids: { static: string[]; dynamic: string[] } | null;
+  /** Failure text from the case's own evidence packet; always untrusted. */
+  error_excerpt: { text: string; untrusted: true } | null;
   failing_locator?: string;
   repair_request: NonNullable<TriageOutput['findings'][number]['repair']>;
   check_items: CaseCheckItem[];
   watch: WatchEntry[];
+  packet_cap: RepairPacketCap;
 };
 
 export type BuildRepairPacketsOptions = {
   cases?: TestCase[];
   areaCases?: AreaCasesOutput[];
   executionId: string;
+  /** Run id a proposal echoes; defaults to the execution id. */
+  runId?: string;
+  /** Hard cap on each packet file's UTF-8 size; default `DEFAULT_REPAIR_PACKET_MAX_BYTES`. */
+  maxPacketBytes?: number;
   /** Cases blocked by a missing test id: testability-judge decides them, never a repair. */
   missingTestIdCases?: Set<string>;
 };
@@ -132,11 +166,15 @@ function readWatch(workspaceDir: string): unknown {
 }
 
 /**
- * Watch entries that can announce an app change: a ticket the watcher did not
+ * A watch entry that can announce an app change: a ticket the watcher did not
  * mark no-test-impact, or a chat message it marked relevant.
  */
+function announces(entry: WatchEntry): boolean {
+  return entry.source === 'ticket' ? entry.group !== 'no-test-impact' : entry.relevant === true;
+}
+
 function announcementEntries(watch: unknown): WatchEntry[] {
-  return watchEntries(watch).filter((entry) => (entry.source === 'ticket' ? entry.group !== 'no-test-impact' : entry.relevant === true));
+  return watchEntries(watch).filter(announces);
 }
 
 /** Watch entries a repair packet carries: the case's tickets, other test-relevant tickets, and all chat. */
@@ -146,6 +184,566 @@ function relatedWatchEntries(watch: unknown, caseDef: TestCase | null): WatchEnt
     entry.source === 'chat' || caseTickets.has(entry.ref) || entry.group !== 'no-test-impact');
 }
 
+// ---------------------------------------------------------------- packet enrichment and cap
+
+/**
+ * `app-facts/testids.json`, read only as a regular file: a link planted there
+ * is not followed. Either list may be missing (the web lint reads `static`
+ * alone); a file with neither list gives no facts.
+ */
+function loadAppTestIds(workspaceDir: string): { static: string[]; dynamic: string[] } | null {
+  const file = path.join(workspaceDir, 'app-facts', 'testids.json');
+  if (!isRegularFile(file)) return null;
+  try {
+    const raw = readJsonFile(file) as { static?: unknown; dynamic?: unknown } | null;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (!Array.isArray(raw.static) && !Array.isArray(raw.dynamic)) return null;
+    const strings = (value: unknown): string[] =>
+      Array.isArray(value) ? [...new Set(value.filter((x): x is string => typeof x === 'string' && x.length > 0))] : [];
+    return { static: strings(raw.static), dynamic: strings(raw.dynamic) };
+  } catch {
+    return null;
+  }
+}
+
+const ANSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+/** Control characters left after colour codes go (tab and line breaks stay): noise to a model, and six bytes each once JSON-escaped. */
+const CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+const plainText = (text: string): string => text.replace(ANSI_RE, '').replace(CONTROL_RE, '');
+/** Longest excerpt line, in UTF-16 units. */
+const MAX_EXCERPT_LINE_CHARS = 400;
+/** The excerpt's own bound, so one huge error line cannot push the aria snapshot out of the packet. */
+export const MAX_ERROR_EXCERPT_BYTES = 4_000;
+/** Sections of Playwright's error-context.md that are not the failure itself. */
+const SKIPPED_CONTEXT_SECTION = /^#{1,6}\s+(instructions|test info|page snapshot|test source)\s*$/i;
+
+/** A prefix of at most `maxUnits` UTF-16 units; a surrogate pair is never split. */
+function codePointPrefix(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) return text;
+  let out = '';
+  for (const char of text) {
+    if (out.length + char.length > maxUnits) break;
+    out += char;
+  }
+  return out;
+}
+
+/**
+ * The failure lines of an error context. Playwright's error-context.md is
+ * Markdown: "# Instructions" (text addressed to a model), "# Test info",
+ * "# Error details", "# Page snapshot" (the aria tree the packet already
+ * carries) and "# Test source". Only the error text is kept: no headings, no
+ * fenced YAML (a matcher's own snapshot), no stack frames. Text without those
+ * headings is read whole.
+ */
+function errorContextLines(context: string): string[] {
+  const out: string[] = [];
+  let skipSection = false;
+  let fence: 'keep' | 'skip' | null = null;
+  for (const raw of plainText(context).split(/\r?\n/)) {
+    const line = raw.trimEnd();
+    if (/^\s*```/.test(line)) {
+      fence = fence !== null ? null : skipSection || /^\s*```\s*yaml\b/i.test(line) ? 'skip' : 'keep';
+      continue;
+    }
+    if (fence === null && /^#{1,6}\s+\S/.test(line)) {
+      skipSection = SKIPPED_CONTEXT_SECTION.test(line);
+      continue;
+    }
+    if (skipSection || fence === 'skip' || !line.trim() || /^\s*at\s/.test(line)) continue;
+    out.push(line);
+  }
+  return out;
+}
+
+/** A heading only Playwright's error-context.md writes. */
+const ERROR_CONTEXT_HEADING = /^# (Instructions|Test info|Error details)$/;
+
+/**
+ * The aria tree of a case's snapshot file. A Playwright error-context.md
+ * (it has an "# Instructions", "# Test info" or "# Error details" heading)
+ * gives only the yaml fence of its last "# Page snapshot" section, so its
+ * instructions to a model, error text and test source never reach
+ * packet.aria_snapshot; without such a section it gives null, never the whole
+ * file. Any other text is a plain snapshot and is kept whole. Colour codes and
+ * control characters go either way.
+ */
+export function extractAriaSnapshot(raw: string): string | null {
+  const lines = plainText(raw).split(/\r?\n/);
+  if (!lines.some((line) => ERROR_CONTEXT_HEADING.test(line.trimEnd()))) return plainText(raw);
+  for (let heading = lines.length - 1; heading >= 0; heading--) {
+    if (!/^# Page snapshot\s*$/.test(lines[heading])) continue;
+    let open = heading + 1;
+    while (open < lines.length && !lines[open].trim()) open++;
+    if (open >= lines.length || !/^```\s*yaml\s*$/i.test(lines[open])) continue;
+    const body: string[] = [];
+    for (let i = open + 1; i < lines.length; i++) {
+      if (/^```\s*$/.test(lines[i]) || /^# /.test(lines[i])) break;
+      body.push(lines[i]);
+    }
+    return body.join('\n');
+  }
+  return null;
+}
+
+/**
+ * A concise failure excerpt from the case's own evidence packet: the run
+ * record's error plus the error lines of its context, without colour codes,
+ * stack frames, Playwright's model instructions or its page snapshot. The
+ * proposer can read packets only, so this is its view of the error.
+ */
+function failureExcerpt(workspaceDir: string, caseId: string): { text: string; untrusted: true } | null {
+  const file = path.join(workspaceDir, 'work', 'evidence', `${caseId}.json`);
+  if (!isRegularFile(file)) return null;
+  try {
+    const raw = readJsonFile(file) as { run_record?: { error?: unknown }; error_context?: unknown } | null;
+    const error = typeof raw?.run_record?.error === 'string' ? plainText(raw.run_record.error) : '';
+    const context = typeof raw?.error_context === 'string' ? raw.error_context : '';
+    const errorLines = error.split(/\r?\n/)
+      .map((line) => line.trimEnd())
+      .filter((line) => line.trim().length > 0 && !/^\s*at\s/.test(line))
+      .slice(0, 12);
+    const lines: string[] = [];
+    for (const line of [...errorLines, ...errorContextLines(context).slice(0, 20)]) {
+      const clipped = codePointPrefix(line, MAX_EXCERPT_LINE_CHARS);
+      if (!lines.includes(clipped)) lines.push(clipped);
+    }
+    const text = lines.join('\n').trim();
+    return text ? { text: truncatedText(text, MAX_ERROR_EXCERPT_BYTES, 'error_excerpt', 'the excerpt limit'), untrusted: true } : null;
+  } catch {
+    return null;
+  }
+}
+
+const utf8Length = (text: string): number => Buffer.byteLength(text, 'utf8');
+
+/** The longest code-point prefix within a UTF-8 byte budget; a surrogate pair is never split. */
+function utf8Prefix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  if (utf8Length(text) <= maxBytes) return text;
+  let used = 0;
+  let out = '';
+  for (const char of text) {
+    const size = Buffer.byteLength(char, 'utf8');
+    if (used + size > maxBytes) break;
+    out += char;
+    used += size;
+  }
+  return out;
+}
+
+function packetBytes(packet: RepairPacket): number {
+  return utf8Length(JSON.stringify(packet, null, 2) + '\n');
+}
+
+const ROLE_NAMES = new Set([
+  'button', 'link', 'textbox', 'heading', 'checkbox', 'radio', 'combobox', 'img', 'image',
+  'list', 'listitem', 'navigation', 'main', 'form', 'dialog', 'alert', 'banner', 'contentinfo', 'region',
+]);
+
+function quotedFragments(text: string): string[] {
+  return [...text.matchAll(/['"`]([^'"`\n]+)['"`]/g)].map((m) => m[1]);
+}
+
+/** Tokens a snapshot line can be matched against: locators, item ids and quoted failure text. */
+function repairTokens(packet: RepairPacket): string[] {
+  const tokens = new Set<string>();
+  const add = (value: string): void => {
+    const trimmed = value.trim();
+    if (trimmed.length >= 3 && !ROLE_NAMES.has(trimmed.toLowerCase())) tokens.add(trimmed);
+  };
+  if (packet.failing_locator) {
+    add(packet.failing_locator);
+    for (const piece of quotedFragments(packet.failing_locator)) add(piece);
+  }
+  for (const id of packet.repair_request.item_ids ?? []) add(id);
+  if (packet.error_excerpt) for (const piece of quotedFragments(packet.error_excerpt.text)) add(piece);
+  return [...tokens];
+}
+
+const ARIA_GAP_MARKER = '... [lines omitted] ...';
+
+/**
+ * A bounded aria snapshot: matching lines first (with two lines of context),
+ * then head and tail, then the rest from the middle outward. The first gap's
+ * marker names every omitted character; every later gap gets a short marker,
+ * so lines from different parts of the tree never read as neighbours.
+ */
+function truncateAriaSnapshot(text: string, maxBytes: number, tokens: string[]): string {
+  if (maxBytes <= 0) return '';
+  if (utf8Length(text) <= maxBytes) return text;
+  const lines = text.split('\n');
+  const lowerTokens = tokens.map((token) => token.toLowerCase());
+  const matching: number[] = [];
+  if (lowerTokens.length) {
+    lines.forEach((line, index) => {
+      const lower = line.toLowerCase();
+      if (lowerTokens.some((token) => lower.includes(token))) matching.push(index);
+    });
+  }
+  // Matching lines with two lines of context, merged into runs.
+  const runs: Array<[number, number]> = [];
+  for (const index of matching) {
+    const start = Math.max(0, index - 2);
+    const end = Math.min(lines.length - 1, index + 2);
+    const last = runs.at(-1);
+    if (last && start <= last[1] + 1) last[1] = Math.max(last[1], end);
+    else runs.push([start, end]);
+  }
+  const anchor = runs.findIndex(([start, end]) => matching.some((index) => index >= start && index <= end));
+  const runOrder: number[] = [];
+  if (anchor >= 0) {
+    runOrder.push(anchor);
+    for (let distance = 1; distance < runs.length; distance++) {
+      if (anchor - distance >= 0) runOrder.push(anchor - distance);
+      if (anchor + distance < runs.length) runOrder.push(anchor + distance);
+    }
+  } else {
+    runs.forEach((_run, index) => runOrder.push(index));
+  }
+  const priority: number[] = [];
+  const seen = new Set<number>();
+  const addIndex = (index: number): void => {
+    if (index >= 0 && index < lines.length && !seen.has(index)) { seen.add(index); priority.push(index); }
+  };
+  // In each run the matching lines come before their context.
+  for (const runIndex of runOrder) {
+    const [start, end] = runs[runIndex];
+    for (const index of matching) if (index >= start && index <= end) addIndex(index);
+    for (let i = start; i <= end; i++) addIndex(i);
+  }
+  for (let i = 0; i < Math.min(3, lines.length); i++) addIndex(i);
+  for (let i = Math.max(0, lines.length - 3); i < lines.length; i++) addIndex(i);
+  const middle = (lines.length - 1) / 2;
+  lines.map((_line, index) => index)
+    .filter((index) => !seen.has(index))
+    .sort((a, b) => Math.abs(a - middle) - Math.abs(b - middle) || a - b)
+    .forEach(addIndex);
+
+  const markerFor = (omitted: number): string =>
+    `... [truncated: omitted ${omitted} chars of aria_snapshot to fit packet cap] ...`;
+  // Reserve for the marker with the widest possible count and one line break on each side.
+  const reserve = utf8Length(markerFor(text.length)) + 4;
+  const contentBudget = Math.max(0, maxBytes - reserve);
+  const kept: number[] = [];
+  const partial = new Map<number, string>();
+  let used = 0;
+  for (const index of priority) {
+    const size = utf8Length(lines[index]);
+    if (used + size + 1 > contentBudget) continue;
+    kept.push(index);
+    used += size + 1;
+  }
+  if (kept.length === 0) {
+    const first = matching[0] ?? 0;
+    // A partial line is followed by a gap marker of its own.
+    const prefix = utf8Prefix(lines[first], contentBudget - utf8Length(ARIA_GAP_MARKER) - 1);
+    if (!prefix) return '';
+    kept.push(first);
+    partial.set(first, prefix);
+  }
+  kept.sort((a, b) => a - b);
+  const keptText = kept.map((index) => partial.get(index) ?? lines[index]);
+  const rankOf = new Map(priority.map((index, rank) => [index, rank]));
+  const render = (): string => {
+    const renderedContent = keptText.join('\n');
+    const omitted = Math.max(0, text.length - renderedContent.length);
+    if (omitted === 0) return renderedContent;
+    const chunks: string[] = [];
+    let placed = false;
+    const gapMarker = (): void => {
+      chunks.push(placed ? ARIA_GAP_MARKER : markerFor(omitted));
+      placed = true;
+    };
+    for (let position = 0; position < kept.length; position++) {
+      const index = kept[position];
+      if (position === 0 ? index > 0 : index > kept[position - 1] + 1) gapMarker();
+      chunks.push(keptText[position]);
+      // A partial line lost its tail.
+      if (partial.has(index)) gapMarker();
+    }
+    const last = kept.at(-1)!;
+    if (last !== lines.length - 1 && !partial.has(last)) gapMarker();
+    return chunks.join('\n');
+  };
+  let rendered = render();
+  // Gap markers can overshoot the reserve: drop the least important kept line
+  // until the text fits (the first matching line is the most important).
+  while (utf8Length(rendered) > maxBytes && kept.length > 1) {
+    let worst = 0;
+    for (let position = 1; position < kept.length; position++) {
+      if ((rankOf.get(kept[position]) ?? 0) > (rankOf.get(kept[worst]) ?? 0)) worst = position;
+    }
+    partial.delete(kept[worst]);
+    kept.splice(worst, 1);
+    keptText.splice(worst, 1);
+    rendered = render();
+  }
+  return utf8Length(rendered) <= maxBytes ? rendered : '';
+}
+
+/** A text shortened from the tail with a marker that names the field, the omitted length and the limit. */
+function truncatedText(text: string, maxBytes: number, field: string, limit = 'packet cap'): string {
+  if (maxBytes <= 0) return '';
+  if (utf8Length(text) <= maxBytes) return text;
+  const markerFor = (omitted: number): string =>
+    `... [truncated: omitted ${omitted} chars of ${field} to fit ${limit}] ...`;
+  const reserve = utf8Length(markerFor(text.length)) + 2;
+  if (maxBytes < reserve) return '';
+  const prefix = utf8Prefix(text, maxBytes - reserve);
+  const out = `${prefix}\n${markerFor(text.length - prefix.length)}\n`;
+  return utf8Length(out) <= maxBytes ? out : prefix;
+}
+
+/**
+ * Lower ranks are kept longer. An entry a product-change patch may cite (an
+ * announcement) always outranks a context-only entry; among announcements a
+ * chat message marked relevant comes first, then the case's own tickets.
+ */
+function watchRank(entry: WatchEntry, caseTickets: Set<string>): number {
+  const linked = entry.source === 'ticket' && caseTickets.has(entry.ref);
+  if (announces(entry)) return entry.source === 'chat' ? 0 : linked ? 1 : 2;
+  return linked ? 3 : 4;
+}
+
+/** Identity and routing fields of a watch entry: never shortened. */
+const WATCH_IDENTITY_KEYS = new Set(['ref', 'source', 'untrusted', 'key', 'group', 'channel', 'at', 'author', 'relevant', 'id', 'message_id']);
+const WATCH_TRUNCATION_MARK = ' ... [truncated to fit packet cap]';
+/** A text field is halved only while it holds at least twice this many bytes, so every halving saves more than its marker costs. */
+const WATCH_TEXT_FLOOR_BYTES = 120;
+
+/**
+ * Halve the longest text field of one entry (any string field but its
+ * identity), on a code-point boundary, with a marker. False when no field is
+ * long enough to halve.
+ */
+function shortenWatchEntry(entry: WatchEntry): boolean {
+  let best: { key: string; body: string; bytes: number } | null = null;
+  for (const key of Object.keys(entry).sort()) {
+    const value = entry[key];
+    if (WATCH_IDENTITY_KEYS.has(key) || typeof value !== 'string') continue;
+    const body = value.endsWith(WATCH_TRUNCATION_MARK) ? value.slice(0, -WATCH_TRUNCATION_MARK.length) : value;
+    const bytes = utf8Length(body);
+    if (bytes >= 2 * WATCH_TEXT_FLOOR_BYTES && (!best || bytes > best.bytes)) best = { key, body, bytes };
+  }
+  if (!best) return false;
+  entry[best.key] = utf8Prefix(best.body, Math.floor(best.bytes / 2)) + WATCH_TRUNCATION_MARK;
+  return true;
+}
+
+/**
+ * Trim watch entries in two tiers. Context-only entries go first, least
+ * important first: each is shortened, then dropped if the packet is still
+ * over. Announcements are touched only after every context-only entry is
+ * gone: all of them are shortened (least important first) before any is
+ * dropped, so a citable ref stays in the packet as long as possible.
+ */
+function trimWatch(packet: RepairPacket, maxBytes: number, caseTickets: Set<string>): boolean {
+  // Copies: trimming never edits an object another packet shares.
+  packet.watch = packet.watch.map((entry) => ({ ...entry }));
+  const over = (): boolean => packetBytes(packet) > maxBytes;
+  const leastFirst = (citable: boolean): WatchEntry[] => packet.watch
+    .map((entry, index) => ({ entry, index, rank: watchRank(entry, caseTickets) }))
+    .filter(({ entry }) => announces(entry) === citable)
+    .sort((a, b) => b.rank - a.rank || b.index - a.index)
+    .map(({ entry }) => entry);
+  const drop = (entry: WatchEntry): void => {
+    packet.watch.splice(packet.watch.indexOf(entry), 1);
+  };
+  let changed = false;
+  for (const entry of leastFirst(false)) {
+    while (over() && shortenWatchEntry(entry)) changed = true;
+    if (over()) { drop(entry); changed = true; }
+  }
+  const citable = leastFirst(true);
+  for (const entry of citable) while (over() && shortenWatchEntry(entry)) changed = true;
+  for (const entry of citable) if (over()) { drop(entry); changed = true; }
+  return changed;
+}
+
+/**
+ * Keep the test ids a repair most likely needs (the design's ids, ids a
+ * repair token or an announcement names); drop the rest, tail first, only
+ * while the packet is over budget. The fewest removals are found by binary
+ * search, since every removal shrinks the packet.
+ */
+function trimAppTestIds(packet: RepairPacket, maxBytes: number, tokens: string[]): boolean {
+  if (!packet.app_testids) return false;
+  const anchors = [packet.case_id, packet.area, ...tokens].filter(Boolean).map((token) => token.toLowerCase());
+  const designed = new Set(packet.design_testids);
+  const announced = packet.watch.filter(announces).map((entry) => JSON.stringify(entry).toLowerCase()).join('\n');
+  const important = (id: string): boolean => {
+    const lower = id.toLowerCase();
+    return designed.has(id) || anchors.some((token) => lower.includes(token)) || (lower.length >= 3 && announced.includes(lower));
+  };
+  // A stable sort keeps the app-facts order inside each group.
+  const sorted = {
+    static: [...packet.app_testids.static].sort((a, b) => Number(important(b)) - Number(important(a))),
+    dynamic: [...packet.app_testids.dynamic].sort((a, b) => Number(important(b)) - Number(important(a))),
+  };
+  // Removal order: unimportant dynamic, unimportant static, important dynamic, important static; each from its tail.
+  const order: Array<{ list: 'static' | 'dynamic'; index: number }> = [];
+  for (const [list, wanted] of [['dynamic', false], ['static', false], ['dynamic', true], ['static', true]] as const) {
+    for (let index = sorted[list].length - 1; index >= 0; index--) if (important(sorted[list][index]) === wanted) order.push({ list, index });
+  }
+  const removeFirst = (count: number): void => {
+    const gone = { static: new Set<number>(), dynamic: new Set<number>() };
+    for (const item of order.slice(0, count)) gone[item.list].add(item.index);
+    packet.app_testids = {
+      static: sorted.static.filter((_id, index) => !gone.static.has(index)),
+      dynamic: sorted.dynamic.filter((_id, index) => !gone.dynamic.has(index)),
+    };
+  };
+  let low = 0;
+  let high = order.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    removeFirst(middle);
+    if (packetBytes(packet) <= maxBytes) high = middle;
+    else low = middle + 1;
+  }
+  removeFirst(low);
+  return low > 0;
+}
+
+/**
+ * Window a numbered spec around the failing lines, keeping each original
+ * "N: ..." prefix intact: the widest context (around every matching line, or
+ * from the top when nothing matches) that fits, plus the first and last two
+ * lines. A wider window holds every line of a narrower one, so the widest
+ * fitting window is found by binary search.
+ */
+function trimNumberedSpec(packet: RepairPacket, maxBytes: number, tokens: string[]): boolean {
+  const lines = packet.numbered_spec.split('\n');
+  const lowerTokens = tokens.map((token) => token.toLowerCase());
+  const matching: number[] = [];
+  if (lowerTokens.length) {
+    lines.forEach((line, index) => {
+      const lower = line.toLowerCase();
+      if (lowerTokens.some((token) => lower.includes(token))) matching.push(index);
+    });
+  }
+  const windowAt = (context: number): string => {
+    const keep = new Set<number>();
+    for (const index of matching) {
+      for (let i = Math.max(0, index - context); i <= Math.min(lines.length - 1, index + context); i++) keep.add(i);
+    }
+    if (matching.length === 0) for (let i = 0; i < Math.min(context, lines.length); i++) keep.add(i);
+    for (let i = 0; i < Math.min(2, lines.length); i++) keep.add(i);
+    for (let i = Math.max(0, lines.length - 2); i < lines.length; i++) keep.add(i);
+    return [...keep].sort((a, b) => a - b).map((index) => lines[index]).join('\n');
+  };
+  const fitsWith = (text: string): boolean => {
+    packet.numbered_spec = text;
+    return packetBytes(packet) <= maxBytes;
+  };
+  if (fitsWith(windowAt(0))) {
+    let low = 0;
+    let high = lines.length;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (fitsWith(windowAt(middle))) low = middle;
+      else high = middle - 1;
+    }
+    packet.numbered_spec = windowAt(low);
+    return true;
+  }
+  const candidates = [...matching.slice(0, 8).map((index) => lines[index]), lines[0] ?? '', lines.at(-1) ?? ''];
+  for (const candidate of candidates) if (fitsWith(candidate)) return true;
+  packet.numbered_spec = lines.length ? lines[matching[0] ?? 0] ?? lines[0] : '';
+  return true;
+}
+
+/**
+ * Cap one packet at `maxBytes`. Trimming order is strict: aria snapshot, error
+ * excerpt, watch, app test ids, and only then the numbered spec. Required
+ * envelope fields are never touched, and a numbered spec keeps its original
+ * "N: ..." prefixes so every line number stays exact.
+ */
+function capRepairPacket(packet: RepairPacket, maxBytes: number, caseTickets: Set<string>): void {
+  // The uncapped size, measured with the cap metadata present.
+  packet.packet_cap = { max_bytes: maxBytes, original_bytes: 0, final_bytes: 0, truncated_fields: [] };
+  let original = packetBytes(packet);
+  for (let pass = 0; pass < 8; pass++) {
+    packet.packet_cap.original_bytes = original;
+    packet.packet_cap.final_bytes = original;
+    const next = packetBytes(packet);
+    if (next === original) break;
+    original = next;
+  }
+  packet.packet_cap.original_bytes = original;
+  packet.packet_cap.final_bytes = original;
+  if (original <= maxBytes) return;
+
+  const tokens = repairTokens(packet);
+  // Bytes are measured with final_bytes still at original_bytes: a safe upper
+  // bound, because the final number can only have fewer digits.
+  const fits = (): boolean => packetBytes(packet) <= maxBytes;
+  // A stage names its field in truncated_fields before it measures anything,
+  // so the name's own bytes are inside every fit it finds; the name is taken
+  // back when the stage changed nothing.
+  const stage = (field: string, trim: () => boolean): void => {
+    if (fits()) return;
+    packet.packet_cap.truncated_fields = [...packet.packet_cap.truncated_fields, field];
+    if (!trim()) packet.packet_cap.truncated_fields = packet.packet_cap.truncated_fields.filter((name) => name !== field);
+  };
+  /** The largest byte budget whose rendering fits; 0 when none does. */
+  const largestFit = (full: string, render: (budget: number) => string, apply: (text: string) => void): void => {
+    let low = 0;
+    let high = utf8Length(full);
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      apply(render(middle));
+      if (fits()) low = middle;
+      else high = middle - 1;
+    }
+    apply(render(low));
+  };
+
+  // 1. aria snapshot.
+  if (packet.aria_snapshot !== null) {
+    const full = packet.aria_snapshot;
+    stage('aria_snapshot', () => {
+      largestFit(full, (budget) => truncateAriaSnapshot(full, budget, tokens), (text) => { packet.aria_snapshot = text; });
+      return packet.aria_snapshot !== full;
+    });
+  }
+
+  // 2. error excerpt text (its untrusted marker object stays).
+  const excerpt = packet.error_excerpt;
+  if (excerpt) {
+    const full = excerpt.text;
+    stage('error_excerpt', () => {
+      largestFit(full, (budget) => truncatedText(full, budget, 'error_excerpt'), (text) => { excerpt.text = text; });
+      return excerpt.text !== full;
+    });
+  }
+
+  // 3. watch entries.
+  if (packet.watch.length > 0) stage('watch', () => trimWatch(packet, maxBytes, caseTickets));
+
+  // 4. app test ids, only when they are enormous.
+  if (packet.app_testids) stage('app_testids', () => trimAppTestIds(packet, maxBytes, tokens));
+
+  // 5. numbered spec, only as a last resort; line numbers keep their prefixes.
+  stage('numbered_spec', () => trimNumberedSpec(packet, maxBytes, tokens));
+
+  if (!fits()) {
+    throw new Error(`repair packet for ${packet.case_id} cannot fit maxPacketBytes=${maxBytes}: its required metadata envelope alone needs more`);
+  }
+  let final = packetBytes(packet);
+  for (let pass = 0; pass < 8; pass++) {
+    packet.packet_cap.final_bytes = final;
+    const next = packetBytes(packet);
+    if (next === final) break;
+    final = next;
+  }
+  packet.packet_cap.final_bytes = final;
+  if (packetBytes(packet) > maxBytes) {
+    throw new Error(`repair packet for ${packet.case_id} exceeds maxPacketBytes=${maxBytes} after trimming`);
+  }
+}
+
 // ---------------------------------------------------------------- packets
 
 export function buildRepairPackets(
@@ -153,9 +751,15 @@ export function buildRepairPackets(
   triage: TriageOutput,
   opts: BuildRepairPacketsOptions,
 ): Record<string, string[]> {
+  const maxBytes = opts.maxPacketBytes ?? DEFAULT_REPAIR_PACKET_MAX_BYTES;
+  if (!Number.isInteger(maxBytes) || maxBytes < MIN_REPAIR_PACKET_MAX_BYTES) {
+    throw new Error(`maxPacketBytes must be an integer >= ${MIN_REPAIR_PACKET_MAX_BYTES} (got ${String(opts.maxPacketBytes)})`);
+  }
+  const runId = opts.runId ?? opts.executionId;
   const cases = opts.cases ?? opts.areaCases?.flatMap((a) => a.cases) ?? [];
   const byCase = new Map(cases.map((c) => [c.id, c]));
   const watch = readWatch(workspaceDir);
+  const appTestIds = loadAppTestIds(workspaceDir);
   const packetRoot = path.join(workspaceDir, 'work', 'repair-packets');
   // Packets describe one execution only: a packet from an earlier execution
   // must not reach the proposer (or its input hash) again.
@@ -177,14 +781,21 @@ export function buildRepairPackets(
       case_id: finding.case_id,
       area,
       execution_id: opts.executionId,
+      run_id: runId,
       spec_file: specFile,
       numbered_spec: specText.split('\n').map((text, i) => `${i + 1}: ${text}`).join('\n'),
-      aria_snapshot: finding.repair.surface === 'web' && isRegularFile(ariaPath) ? fs.readFileSync(ariaPath, 'utf8') : null,
+      spec_item_ids: itemIds(specText),
+      design_testids: [...new Set((caseDef?.steps ?? []).flatMap((step) => step.ui_testids ?? []))],
+      aria_snapshot: finding.repair.surface === 'web' && isRegularFile(ariaPath) ? extractAriaSnapshot(fs.readFileSync(ariaPath, 'utf8')) : null,
+      app_testids: appTestIds ? { static: [...appTestIds.static], dynamic: [...appTestIds.dynamic] } : null,
+      error_excerpt: failureExcerpt(workspaceDir, finding.case_id),
       ...(finding.repair.failing_locator ? { failing_locator: finding.repair.failing_locator } : {}),
       repair_request: finding.repair,
       check_items: caseDef ? collectCaseItems(caseDef) : [],
       watch: relatedWatchEntries(watch, caseDef),
+      packet_cap: { max_bytes: maxBytes, original_bytes: 0, final_bytes: 0, truncated_fields: [] },
     };
+    capRepairPacket(packet, maxBytes, new Set(caseDef?.tickets ?? []));
     const rel = `work/repair-packets/${area}/${finding.case_id}.json`;
     fs.mkdirSync(path.dirname(path.join(workspaceDir, rel)), { recursive: true });
     fs.writeFileSync(path.join(workspaceDir, rel), JSON.stringify(packet, null, 2) + '\n');
@@ -320,8 +931,31 @@ function knownAppId(id: string, app: RepairCtx['appTestIds']): boolean {
   return (app?.static ?? []).includes(id) || (app?.dynamic ?? []).some((prefix) => prefix && id.startsWith(prefix));
 }
 
-/** Analyze a spec text at its real relative path inside a throwaway copy of e2e/, so helpers resolve. */
-function analyzeSpecText(workspaceDir: string, specFile: string, text: string, caseId: string, items: CaseCheckItem[]): AstFinding[] {
+/**
+ * Web lint rules a patched spec must pass before any trial run. Test ids,
+ * mapping and AST findings are left out: the item-set, locator and AST delta
+ * checks above own those.
+ */
+const PRE_TRIAL_LINT_RULES = new Set([
+  'header', 'case-id', 'filename', 'tickets', 'name', 'tags', 'tag', 'tag-allowlist', 'config',
+  'forbidden-construct', 'payment-mode', 'shipping-mode', 'sellers-mode', 'file-exists',
+]);
+
+type LintProblem = ReturnType<typeof lintSpecFile>['problems'][number];
+
+/**
+ * Analyze a spec text at its real relative path inside a throwaway copy of
+ * e2e/, so helpers resolve. With `lint`, the same copy also gets the web lint
+ * (only the pre-trial rules), so a patched spec costs one copy, not two.
+ */
+function analyzeSpecText(
+  workspaceDir: string,
+  specFile: string,
+  text: string,
+  caseId: string,
+  items: CaseCheckItem[],
+  opts: { lint?: boolean } = {},
+): { findings: AstFinding[]; lint: LintProblem[] } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-repair-ast-'));
   try {
     const e2e = path.join(workspaceDir, 'e2e');
@@ -336,7 +970,12 @@ function analyzeSpecText(workspaceDir: string, specFile: string, text: string, c
     // A copied symlink would be written through: replace it with a plain file.
     fs.rmSync(target, { force: true });
     fs.writeFileSync(target, text);
-    return analyzeSpecFile(target, root, items, caseId).findings;
+    const findings = analyzeSpecFile(target, root, items, caseId).findings;
+    const lint = opts.lint
+      ? lintSpecFile(root, specFile, [], null).problems
+        .filter((problem) => PRE_TRIAL_LINT_RULES.has(problem.rule) && !problem.message.startsWith('AST '))
+      : [];
+    return { findings, lint };
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -386,6 +1025,9 @@ export function checkRepairProposal(p: RepairProposal, before: string, after: st
     if (!Number.isInteger(edit.line_start) || !Number.isInteger(edit.line_end) || edit.line_start < 1 || edit.line_start > edit.line_end) {
       add(`invalid line range ${edit.line_start}-${edit.line_end}`);
       continue;
+    }
+    if (edit.line_start <= SPEC_HEADER_LINES) {
+      add(`lines ${edit.line_start}-${edit.line_end}: edits the ${SPEC_HEADER_LINES}-line spec header (// case:, // tickets:, // name:, // tags:), which a repair never changes`);
     }
     if (edit.line_end > lineCount) add(`line range ${edit.line_start}-${edit.line_end} is outside the spec (${lineCount} lines)`);
     else if (linesOf(before, edit.line_start, edit.line_end) !== edit.before) add(`'before' is not the text of lines ${edit.line_start}-${edit.line_end}`);
@@ -475,15 +1117,18 @@ export function checkRepairProposal(p: RepairProposal, before: string, after: st
   // 5. One proposal per case per run.
   if (ctx.proposedThisRun?.has(p.case_id)) add(`one proposal per case per run; a second failure of ${p.case_id} is a finding`);
 
-  // The patched spec must still parse and must not add blocking AST errors.
+  // The patched spec must still parse, must not add blocking AST errors and
+  // must pass the web lint (any hit, not only a new one) before a trial run.
   errors.push(...parseErrors(after).map((e) => `${p.patch_id}: syntax error in patched spec: ${e}`));
   if (ctx.workspaceDir && SPEC_FILE_RE.test(String(p.spec_file)) && errors.length === 0) {
     try {
       const items = ctx.caseItems ?? [];
-      const baseline = new Set(analyzeSpecText(ctx.workspaceDir, p.spec_file, before, p.case_id, items).filter((f) => f.severity === 'error').map(findingKey));
-      for (const f of analyzeSpecText(ctx.workspaceDir, p.spec_file, after, p.case_id, items)) {
+      const baseline = new Set(analyzeSpecText(ctx.workspaceDir, p.spec_file, before, p.case_id, items).findings.filter((f) => f.severity === 'error').map(findingKey));
+      const patched = analyzeSpecText(ctx.workspaceDir, p.spec_file, after, p.case_id, items, { lint: true });
+      for (const f of patched.findings) {
         if (f.severity === 'error' && !baseline.has(findingKey(f))) add(`new blocking AST error: ${f.message}`);
       }
+      for (const problem of patched.lint) add(`patched spec fails web lint (${problem.rule}, line ${problem.line}): ${problem.message}`);
     } catch (error) {
       add(`could not analyze patched spec: ${(error as Error).message}`);
     }
@@ -599,7 +1244,7 @@ export async function evaluateRepairProposal(
   if (before !== null) {
     try {
       astFlags = analyzeSpecText(workspaceDir, proposal.spec_file, after, proposal.case_id, ctx.caseItems ?? [])
-        .map((f) => `${f.severity}:${f.rule}:${f.line}: ${f.message}`);
+        .findings.map((f) =>`${f.severity}:${f.rule}:${f.line}: ${f.message}`);
     } catch (error) {
       astFlags = [`error:analysis: ${(error as Error).message}`];
     }

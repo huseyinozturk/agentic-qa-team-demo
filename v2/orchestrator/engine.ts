@@ -107,6 +107,8 @@ export type EngineOptions = {
   repairTrialRunner?: RepairTrialRunner;
   /** Kill-guard for a patched copy (D3 check 4); default: the Day 8 kill matrix for that case and bug. */
   repairKillGuard?: KillGuardRunner;
+  /** Hard cap on one repair packet's UTF-8 size; default `DEFAULT_REPAIR_PACKET_MAX_BYTES`. */
+  maxRepairPacketBytes?: number;
   /**
    * The scenario's live bug flags, hashed into the Stage 6 checkpoint. Default:
    * the backend's /flags for live runs; nothing when a suiteExecutor is injected.
@@ -1426,7 +1428,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   saveRunState(meta.controlDir, state);
   const repairRole = manifest.roles['repair-proposer'];
   const repairAreas = repairRole
-    ? buildRepairPackets(meta.workspaceDir, triageOut, { areaCases: allAreaCases, executionId, missingTestIdCases })
+    ? buildRepairPackets(meta.workspaceDir, triageOut, {
+      areaCases: allAreaCases,
+      executionId,
+      runId: executionId,
+      maxPacketBytes: opts.maxRepairPacketBytes,
+      missingTestIdCases,
+    })
     : {};
   let repairPending = false;
   state.repairProposals ??= {};
