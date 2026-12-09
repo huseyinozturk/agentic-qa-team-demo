@@ -55,6 +55,7 @@ The locked matrix is:
 | automation-api | `spec_lint`, `spec_list`, `spec_run` |
 | automation-web | `spec_lint`, `spec_list`, `spec_run`, `aria_snapshot` |
 | triage-drafter | none |
+| repair-proposer | none |
 | auditor | `source_get`, `source_search` |
 
 No agent role can invoke tracker or chat tools. Opening a tracker or chat tool

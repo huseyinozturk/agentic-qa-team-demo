@@ -523,8 +523,8 @@ test('every cited function, field, status and file name exists in the code', asy
     ['scripts/score.ts', /checks\.secrets = /, '`checks.secrets`'],
     ['scripts/score.ts', /\bforbidden,\n/, '`forbidden`'],
     ['scripts/answer-key.ts', /export const SCENARIO = 'baseline-clean';/, '`SCENARIO` in\n  `scripts/answer-key.ts`'],
-    ['scripts/answer-key.ts', /os\.homedir\(\), 'qa-workspace', 'answer-key-draft', 'compare\.md'/, 'the default output path is inside the external benchmark\n  workspace'],
-    ['scripts/source-coverage.ts', /path\.join\(dir, 'docs\/cases'\)/, '`<dir>/docs/cases/`'],
+    ['scripts/answer-key.ts', /os\.homedir\(\), 'qa-workspace', 'answer-key-draft', 'compare\.md'/, 'the default output path is\n  inside the external benchmark workspace'],
+    ['scripts/source-coverage.ts', /path\.join\(dir, 'docs\/cases'\)/, '`docs/cases/*.md`'],
     ['v2/export-bundle.ts', /'catalog-mapping\.json'/, '`catalog-mapping.json`'],
     // The live stack and the scenario switch (sections 3, 7.2, 7.3).
     ['control/lib.ts', /process\.env\.MOCK_STATE_DIR \?\? '\.mock-state'/, '`.mock-state/state.json`'],
@@ -549,13 +549,12 @@ test('every cited function, field, status and file name exists in the code', asy
     ['scripts/score.ts', /checks\.bug_detection = mk\(bugsToFind\.length > 0,/, '`checks.bug_detection.applicable`'],
     ['scripts/score.ts', /bugDrafts\.length,\n\s*10,\n\s*\);/, '`checks.precision.of`'],
     ['scripts/score.ts', /ratio: applicable \? \(of === 0/, '`checks.bug_detection.of`'],
-    // Metric 6 traps on a v2 workspace.
-    ['v2/export-bundle.ts', /path\.join\(bundle, 'cases', `\$\{areaOut\.area\}\.md`\)/, '`cases/<area>.md`'],
-    ['v2/export-bundle.ts', /lines\.push\(`   - \[\$\{it\.id\}\] \(\$\{it\.kind\}\) \$\{it\.text\}\. Source: \$\{it\.source\}`\);/, 'indented sub-bullet with its own'],
-    ['scripts/source-coverage.ts', /else if \(steps\.length\) steps\[steps\.length - 1\]\.text \+= ` \$\{line\}`;/, 'appends every un-numbered line'],
-    ['scripts/source-coverage.ts', /s\.text\.match\(\/Source:\\s\*\(\.\*\)\$\/\)/, '`Source:\\s*(.*)$`'],
+    // Metric 6 native v2 support.
+    ['scripts/source-coverage.ts', /path\.join\(dir, 'work\/cases'\)/, '`work/cases/*.json`'],
+    ['scripts/source-coverage.ts', /path\.join\(dir, 'cases'\)/, '`cases/*.md`'],
+    ['scripts/source-coverage.ts', /V2_ITEM_BULLET_RE/, 'indented check-item\n  sub-bullet'],
     ['scripts/source-coverage.ts', /path\.join\(dir, 'inputs\/docs'\)/, '`DIR/inputs/`'],
-    ['scripts/answer-key.ts', /no cases in \$\{dir\}\/docs\/cases/, '`DIR/docs/cases/*.md`'],
+    ['scripts/answer-key.ts', /no cases in \$\{dir\}\/docs\/cases, \$\{dir\}\/work\/cases, or \$\{dir\}\/cases/, 'compare "$WS" --out "$OUT/answer-key-compare.md"'],
     // Metric 8.
     ['v2/orchestrator/mapping.ts', /'work\/mapping\/spec-mapping\.json'/, '`work/mapping/spec-mapping.json`'],
     ['v2/orchestrator/mapping-ast.ts', /rule: 'soft-assertion',\s*severity: 'flag'/, '`flag:soft-assertion`'],
@@ -1007,11 +1006,11 @@ test('pre-registered reading rules for metrics 2, 3, 4, 6, 8 and 18 and the judg
   assert.match(notes, /reports two numbers and never merges them/);
   assert.match(notes, /it never overwrites it/);
 
-  // Metric 6: both traps and the read-only staging folder.
-  assert.match(notes, /\*Layout\.\*/);
-  assert.match(notes, /\*Citation mangling\.\*/);
-  assert.match(notes, /Neither `v2\/` nor `scripts\/` is changed during the frozen series/);
-  assert.match(notes, /The workspace and the bundle are only read/);
+  // Metric 6: native v2 workspace and bundle support (no staging folder needed).
+  assert.match(notes, /runs directly against `\$WS` with no staging folder/);
+  assert.match(notes, /`work\/cases\/\*\.json`/);
+  assert.match(notes, /`cases\/\*\.md`/);
+  assert.match(notes, /without letting the step's `Source:` swallow it/);
 
   // Metric 8: the bar is on error flags of the active suite.
   assert.match(notes, /the bar of 0 applies to `error:\*` AST findings on the active\s+suite/);

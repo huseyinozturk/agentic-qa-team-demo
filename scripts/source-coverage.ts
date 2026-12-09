@@ -91,29 +91,130 @@ export function loadUnits(dir: string): Unit[] {
   return units;
 }
 
-export function loadCases(dir: string): Case[] {
-  const folder = path.join(dir, 'docs/cases');
+const jsonFiles = (dir: string) => (fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort() : []);
+
+const V2_ITEM_BULLET_RE = /^-\s+\[[^\]]+\]\s+\([^)]+\)\s+/;
+
+function parseSources(text: string): string[] {
+  return (text.match(/Source:\s*(.*)$/)?.[1] ?? '')
+    .split(',')
+    .map((c) => c.trim())
+    .filter(Boolean);
+}
+
+function loadMarkdownCases(folder: string, label: string): Case[] {
   const out: Case[] = [];
   for (const f of mdFiles(folder).filter((n) => !/clarifications|README/.test(n)))
     for (const b of read(path.join(folder, f)).split(/^## /m).slice(1)) {
       const [first, ...rest] = b.split('\n');
       const m = first.match(/^([a-z0-9][a-z0-9-]*):\s*(.*)$/);
-      if (!m) throw new Error(`docs/cases/${f}: "## ${first}" is not "## <case id>: <title>", so it cannot be checked`);
+      if (!m) throw new Error(`${label}/${f}: "## ${first}" is not "## <case id>: <title>", so it cannot be checked`);
       if (out.some((c) => c.id === m[1])) throw new Error(`the test case ${m[1]} is defined twice`);
-      const steps: Step[] = [];
+      const steps: (Step & { baseText: string; itemCites: string[] })[] = [];
       const head: string[] = [];
       for (const line of rest.map((l) => l.trim()).filter(Boolean)) {
         const n = line.match(/^(\d+)\.\s+(.*)$/);
-        if (n) steps.push({ id: `${m[1]}.${n[1]}`, text: n[2], cites: [] });
-        else if (steps.length) steps[steps.length - 1].text += ` ${line}`;
-        else head.push(line);
+        if (n) {
+          steps.push({ id: `${m[1]}.${n[1]}`, text: n[2], baseText: n[2], itemCites: [], cites: [] });
+        } else if (steps.length) {
+          const cur = steps[steps.length - 1];
+          cur.text += ` ${line}`;
+          if (V2_ITEM_BULLET_RE.test(line)) {
+            cur.itemCites.push(...parseSources(line));
+          } else {
+            cur.baseText += ` ${line}`;
+          }
+        } else {
+          head.push(line);
+        }
       }
-      for (const s of steps) s.cites = (s.text.match(/Source:\s*(.*)$/)?.[1] ?? '').split(',').map((c) => c.trim()).filter(Boolean);
-      if (!steps.length) throw new Error(`docs/cases/${f}: the test case ${m[1]} has no numbered steps`);
-      if (new Set(steps.map((x) => x.id)).size < steps.length) throw new Error(`docs/cases/${f}: the test case ${m[1]} uses a step number twice`);
-      out.push({ id: m[1], title: m[2], head: head.join(' | '), steps });
+      for (const s of steps) s.cites = [...new Set([...parseSources(s.baseText), ...s.itemCites])];
+      if (!steps.length) throw new Error(`${label}/${f}: the test case ${m[1]} has no numbered steps`);
+      if (new Set(steps.map((x) => x.id)).size < steps.length) throw new Error(`${label}/${f}: the test case ${m[1]} uses a step number twice`);
+      out.push({
+        id: m[1],
+        title: m[2],
+        head: head.join(' | '),
+        steps: steps.map(({ id, text, cites }) => ({ id, text, cites })),
+      });
     }
   return out;
+}
+
+type V2CaseFile = {
+  cases?: {
+    id: string;
+    title: string;
+    type?: string;
+    suite?: string;
+    group?: string;
+    tickets?: string[];
+    status?: string;
+    steps?: {
+      action: string;
+      expected?: string;
+      sources?: string[];
+      unchanged_checks?: string[];
+      ui_testids?: string[];
+      items?: { source?: string }[];
+    }[];
+  }[];
+};
+
+function loadV2JsonCases(folder: string): Case[] {
+  const out: Case[] = [];
+  for (const f of jsonFiles(folder)) {
+    const parsed = JSON.parse(read(path.join(folder, f))) as V2CaseFile;
+    if (!Array.isArray(parsed.cases)) continue;
+    for (const c of parsed.cases) {
+      if (typeof c.id !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(c.id)) {
+        throw new Error(`work/cases/${f}: invalid case id "${String(c.id)}"`);
+      }
+      if (out.some((x) => x.id === c.id)) throw new Error(`the test case ${c.id} is defined twice`);
+      const rawSteps = Array.isArray(c.steps) ? c.steps : [];
+      if (!rawSteps.length) throw new Error(`work/cases/${f}: the test case ${c.id} has no numbered steps`);
+      const tickets = Array.isArray(c.tickets) && c.tickets.length ? c.tickets.join(', ') : 'none';
+      const head = [
+        `type: ${c.type ?? 'unknown'} | suite: ${c.suite ?? 'unknown'} | tickets: ${tickets} | status: ${c.status ?? 'unknown'}`,
+        ...(c.group ? [`group: ${c.group}`] : []),
+      ].join(' | ');
+      const steps: Step[] = rawSteps.map((s, idx) => {
+        const uiTags = (s.ui_testids ?? []).map((id) => `[ui: ${id}]`).join(' ');
+        const exp = s.expected ? ` -> Expect: ${s.expected}` : '';
+        const unch = s.unchanged_checks?.length ? ` (Unchanged: ${s.unchanged_checks.join('; ')})` : '';
+        const prefix = uiTags ? `${uiTags} ` : '';
+        const cites = [
+          ...new Set([
+            ...(s.sources ?? []).map((src) => src.trim()).filter(Boolean),
+            ...(s.items ?? []).map((it) => (it.source ?? '').trim()).filter(Boolean),
+          ]),
+        ];
+        return {
+          id: `${c.id}.${idx + 1}`,
+          text: `${prefix}${s.action}${exp}${unch}`,
+          cites,
+        };
+      });
+      out.push({ id: c.id, title: c.title, head, steps });
+    }
+  }
+  return out;
+}
+
+export function loadCases(dir: string): Case[] {
+  const v1Folder = path.join(dir, 'docs/cases');
+  if (mdFiles(v1Folder).some((n) => !/clarifications|README/.test(n))) {
+    return loadMarkdownCases(v1Folder, 'docs/cases');
+  }
+  const v2JsonFolder = path.join(dir, 'work/cases');
+  if (jsonFiles(v2JsonFolder).length) {
+    return loadV2JsonCases(v2JsonFolder);
+  }
+  const v2BundleFolder = path.join(dir, 'cases');
+  if (mdFiles(v2BundleFolder).some((n) => !/clarifications|README/.test(n))) {
+    return loadMarkdownCases(v2BundleFolder, 'cases');
+  }
+  return [];
 }
 
 export function snapshot(dir: string, scenario: string): Snapshot {

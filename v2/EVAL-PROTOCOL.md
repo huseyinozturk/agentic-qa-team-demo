@@ -308,55 +308,20 @@ Scope and reading notes, fixed with the table:
   `baseline-clean` answer-key comparison for rule coverage. The Day 15 report
   cites that reference's run id and date.
 - **Metric 6** has a key only for `baseline-clean` (`SCENARIO` in
-  `scripts/answer-key.ts`), and `compare` reads the cases from `<dir>/docs/cases/`.
-  It is therefore a tuning-scenario metric: on every held-out scenario it is
-  reported as *not applicable (no key)*, never estimated. `--out` is always
-  passed, because the default output path is inside the external benchmark
-  workspace.
+  `scripts/answer-key.ts`). It is therefore a tuning-scenario metric: on every
+  held-out scenario it is reported as *not applicable (no key)*, never
+  estimated. `--out` is always passed, because the default output path is
+  inside the external benchmark workspace.
 - **Metric 6 on a v2 workspace** (only the Day 15 `baseline-clean` v1-vs-v2
-  comparison) has two traps, because `compare` was written for the v1 layout:
-  - *Layout.* `compare DIR` reads the cases from `DIR/docs/cases/*.md`
-    (`loadCases` in `scripts/source-coverage.ts`) and the sources from
-    `DIR/inputs/`. A v2 workspace keeps its cases in `work/cases/<area>.json`,
-    and the export bundle writes `cases/<area>.md`; neither folder is
-    `docs/cases/`, so pointing `compare` at the workspace or the bundle finds
-    no case.
-  - *Citation mangling.* `loadCases` appends every un-numbered line to the
-    step before it and reads the step's citations with `Source:\s*(.*)$`. The
-    bundle renders each check item as an indented sub-bullet with its own
-    `Source:` after the step's line, so the step's citation list swallows the
-    item lines and their text: the citations come out mangled, count as
-    citations that are no statement, and hide real links.
-
-  Neither `v2/` nor `scripts/` is changed during the frozen series to fix
-  this. The comparison runs on a read-only staging folder outside the
-  repository and the workspace: `inputs/` is copied from the workspace, and
-  each bundle `cases/<area>.md` is written to `docs/cases/<area>.md` with
-  every check-item sub-bullet removed and its `Source:` ids added, without
-  duplicates and in order, to the `Source:` list of the step it belongs to.
-  The workspace and the bundle are only read.
+  comparison) runs directly against `$WS` with no staging folder:
+  `loadCases` in `scripts/source-coverage.ts` checks `docs/cases/*.md` (v1
+  layout), then `work/cases/*.json` (v2 workspace, reading `steps[].sources`,
+  `steps[].items[].source`, and `steps[].ui_testids` alongside `DIR/inputs/`),
+  then `cases/*.md` (v2 export bundle, extracting each indented check-item
+  sub-bullet's `Source:` without letting the step's `Source:` swallow it).
 
   ```sh
-  STAGE="$RUN_ROOT/answer-key-stage/$RUN_ID"
-  mkdir -p "$STAGE/docs/cases"
-  cp -R "$WS/inputs" "$STAGE/inputs"
-  node --input-type=module -e '
-  import fs from "node:fs";
-  import path from "node:path";
-  const [from, to] = process.argv.slice(1);
-  for (const file of fs.readdirSync(from).filter((name) => name.endsWith(".md"))) {
-    const out = [];
-    for (const line of fs.readFileSync(path.join(from, file), "utf8").split("\n")) {
-      const item = /^\s+- \[[^\]]+\] .*Source: (.*)$/.exec(line);
-      if (!item) { out.push(line); continue; }
-      const step = /^(.*Source: )(.*)$/.exec(out[out.length - 1]);
-      if (!step) throw new Error(`${file}: a check item follows no step: ${line}`);
-      out[out.length - 1] = step[1] + [...new Set([...step[2].split(", "), ...item[1].split(", ")])].join(", ");
-    }
-    fs.writeFileSync(path.join(to, file), out.join("\n"));
-  }
-  ' "$OUT/bundle/cases" "$STAGE/docs/cases"
-  node scripts/answer-key.ts compare "$STAGE" --out "$OUT/answer-key-compare.md"
+  node scripts/answer-key.ts compare "$WS" --out "$OUT/answer-key-compare.md"
   ```
 - **Metric 7** counts cases with a result in the latest execution against the
   cases whose status is `ready`. `verifiedCases` counts only passed cases with

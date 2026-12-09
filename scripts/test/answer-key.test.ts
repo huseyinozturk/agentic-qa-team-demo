@@ -151,3 +151,39 @@ test('compare: links by citation, also through the same rule elsewhere, and list
   assert.match(missing, /### API §1\.1-R1\n/);
   assert.match(linked, /### API §1\.1-R2\/late\n[^#]*Linked steps: cart-001\.1, cart-001\.2\n[^]*- cart-001\.1: text of cart-001\.1/);
 });
+
+test('compare CLI works directly on a v2 workspace with work/cases/*.json', () => {
+  const v2ws = path.join(WORK, 'v2-compare-ws');
+  fs.mkdirSync(path.join(v2ws, 'work/cases'), { recursive: true });
+  fs.writeFileSync(
+    path.join(v2ws, 'work/cases/cart.json'),
+    JSON.stringify({
+      schema_version: 2,
+      area: 'cart',
+      cases: [
+        {
+          id: 'cart-001',
+          title: 'Cart rule check',
+          type: 'web',
+          suite: 'regression',
+          group: 'g-cart',
+          tickets: [],
+          status: 'ready',
+          steps: [
+            {
+              action: 'Add item to cart',
+              expected: 'Cart updates',
+              sources: ['PRD §1.1'],
+              items: [{ id: 'cart-001.1.a', kind: 'expectation', text: 'item visible', source: 'PRD §1.1' }],
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  const out = path.join(WORK, 'v2-compare.md');
+  const r = spawnSync('node', ['scripts/answer-key.ts', 'compare', v2ws, '--out', out], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /citations that are no statement: 0/);
+  assert.ok(fs.existsSync(out));
+});

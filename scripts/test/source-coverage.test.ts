@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { checkAnswer, packText, snapshot, table, unquoted, writePack } from '../source-coverage.ts';
+import { checkAnswer, loadCases, packText, snapshot, table, unquoted, writePack } from '../source-coverage.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'source-coverage-'));
@@ -204,4 +204,64 @@ test('the command checks two answers and lists where they differ', () => {
   assert.match(bad.stdout, /NOT ACCEPTED: 10 problems/);
   assert.equal(run('check', snap).status, 2);
   assert.match(run('table').stderr, /no workspace yet/);
+});
+
+test('loadCases supports v2 work/cases/*.json and v2 bundle cases/*.md without mangling item citations', () => {
+  const v2ws = path.join(WORK, 'v2-ws');
+  fs.mkdirSync(path.join(v2ws, 'work/cases'), { recursive: true });
+  fs.writeFileSync(
+    path.join(v2ws, 'work/cases/cart.json'),
+    JSON.stringify({
+      schema_version: 2,
+      area: 'cart',
+      cases: [
+        {
+          id: 'cart-001',
+          title: 'Limit',
+          type: 'web',
+          suite: 'regression',
+          group: 'g-cart',
+          tickets: ['T-1'],
+          status: 'ready',
+          steps: [
+            {
+              action: 'Add 10 units',
+              expected: 'shows 10',
+              sources: ['PRD §1.1'],
+              ui_testids: ['line-${productId}'],
+              items: [
+                { id: 'cart-001.1.a', kind: 'expectation', text: 'qty is 10', source: 'T-1 AC1' },
+                { id: 'cart-001.1.b', kind: 'expectation', text: 'duplicate source stays unique', source: 'PRD §1.1' },
+              ],
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  const fromJson = loadCases(v2ws);
+  assert.equal(fromJson.length, 1);
+  assert.equal(fromJson[0].id, 'cart-001');
+  assert.match(fromJson[0].steps[0].text, /\[ui: line-\$\{productId\}\]/);
+  assert.deepEqual(fromJson[0].steps[0].cites, ['PRD §1.1', 'T-1 AC1']);
+
+  const v2bundle = path.join(WORK, 'v2-bundle');
+  fs.mkdirSync(path.join(v2bundle, 'cases'), { recursive: true });
+  fs.writeFileSync(
+    path.join(v2bundle, 'cases/cart.md'),
+    [
+      '# Cases: cart',
+      '',
+      '## cart-001: Limit',
+      'type: web | suite: regression | tickets: T-1 | status: ready',
+      '',
+      '1. [ui: line-${productId}] Add 10 units -> Expect: shows 10. Source: PRD §1.1, PRD §1.2',
+      '   - [cart-001.1.a] (expectation) qty is 10. Source: T-1 AC1',
+      '   - [cart-001.1.b] (expectation) stays deduplicated. Source: PRD §1.1',
+      '',
+    ].join('\n'),
+  );
+  const fromBundle = loadCases(v2bundle);
+  assert.equal(fromBundle.length, 1);
+  assert.deepEqual(fromBundle[0].steps[0].cites, ['PRD §1.1', 'PRD §1.2', 'T-1 AC1']);
 });

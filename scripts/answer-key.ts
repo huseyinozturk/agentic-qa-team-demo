@@ -4,7 +4,7 @@
 //
 //   node scripts/answer-key.ts check                 the problems, what is open and what is left to do
 //   node scripts/answer-key.ts view [--out DIR]      one readable file per section, for the owner's review
-//   node scripts/answer-key.ts compare DIR [--out FILE]   the Analyst's cases in DIR/docs/cases against the key
+//   node scripts/answer-key.ts compare DIR [--out FILE]   the Analyst's cases in DIR (docs/cases, work/cases, or cases) against the key
 //
 // `compare` uses the `Source:` citations of the Analyst's steps (for an
 // element of a design, the `[ui: ...]` test ids). It finds the
@@ -262,7 +262,7 @@ function mainCompare(dir: string, out: string): number {
   const problems = checkKey(key, units).problems;
   if (problems.length) throw new Error(`the key has ${problems.length} problems, run check first`);
   const cases = loadCases(dir);
-  if (!cases.length) throw new Error(`no cases in ${dir}/docs/cases`);
+  if (!cases.length) throw new Error(`no cases in ${dir}/docs/cases, ${dir}/work/cases, or ${dir}/cases`);
   const theirs = new Map(loadUnits(dir).map((u) => [u.id, squash(u.text)]));
   const changed = [...new Set([...units.keys(), ...theirs.keys()])].filter((id) => units.get(id) !== theirs.get(id));
   if (!theirs.size) console.log('WARNING: this folder has no inputs/, so it is unknown which documents the cases were written from');

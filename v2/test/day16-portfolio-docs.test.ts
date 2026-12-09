@@ -822,10 +822,21 @@ test('every command the documents give runs a real file, subcommand and flag, an
   const demoCommands = [...demo.matchAll(SHELL_BLOCK)].flatMap((m) => m[1].split(/\r?\n/).map((line) => squash(line).trim()).filter(Boolean));
   assert.ok(demoCommands.includes('./scripts/ci.sh'));
   // The stack tests build web/ with its own lockfile: a clean clone needs that install too.
-  if (exists('web/package-lock.json')) assert.ok(demoCommands.includes('npm ci --prefix web'), 'the clean-clone setup misses the web/ install');
+  if (exists('web/package-lock.json')) {
+    assert.ok(demoCommands.includes('npm ci --prefix web'), 'the clean-clone setup misses the web/ install');
+    assert.match(read('.github/workflows/ci.yml'), /run:\s*npm ci --prefix web/, 'CI workflow misses the web/ install');
+  }
   assert.ok(demoCommands.filter((line) => line.startsWith('node --test ')).length >= 6, 'the demo runs the proof suites');
   assert.doesNotMatch(demo, /qa-workspace/, 'the demo must not touch the frozen benchmark workspace');
   for (const match of demo.matchAll(/v2\/cli\.ts\s+([a-z][a-z-]*)/g)) assert.ok(cliFlags.has(match[1]), `unknown CLI command: ${match[1]}`);
+
+  // CONNECTORS.md locked role matrix must stay in lockstep with v2/roles.yaml (all 9 roles and mcp_tools).
+  const connectorsMatrix = tableRows(sectionBetween(read('v2/CONNECTORS.md'), '## Locked role matrix', '\nNo agent role'));
+  const expectedMatrix = Object.entries(loadRolesManifest().roles).map(([id, role]) => [
+    id,
+    role.mcp_tools.length ? role.mcp_tools.map((tool) => `\`${tool}\``).join(', ') : 'none',
+  ]);
+  assert.deepEqual(connectorsMatrix, expectedMatrix, 'v2/CONNECTORS.md locked role matrix drifted from v2/roles.yaml');
 });
 
 test('the demo adds up to ten minutes and states what has not run live before any claim', () => {
