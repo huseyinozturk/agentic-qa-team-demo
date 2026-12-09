@@ -16,11 +16,13 @@ import {
   type TriageOutput,
   type TestCase,
 } from '../schemas.ts';
-import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
+import { assertNoWorkspaceSymlinkEscape, PROTECTED_WEB_HARNESS_FILES } from '../adapters/sandbox.ts';
 import { collectCaseItems } from './mapping.ts';
-import { analyzeSpecFile, isExpectFactory, type AstFinding } from './mapping-ast.ts';
+import { analyzeSpecFile, isExpectFactory, relativeImportCandidates, type AstFinding } from './mapping-ast.ts';
 import { executeIsolatedWebCase, type RunRecord } from './runner.ts';
 import { lintSpecFile } from '../broker/tools.ts';
+import { mappingHelperPaths } from '../roles.ts';
+import { readRegularFile } from './safe-fs.ts';
 
 const ITEM_ID_RE = /\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/g;
 const SPEC_FILE_RE = /^e2e\/web\/[a-z0-9-]+\.spec\.ts$/;
@@ -943,10 +945,50 @@ const PRE_TRIAL_LINT_RULES = new Set([
 
 type LintProblem = ReturnType<typeof lintSpecFile>['problems'][number];
 
+/** Web lint configuration the pre-trial rules read (tags, smoke/critical allowlist). */
+const WEB_LINT_CONFIG_FILES = ['e2e/e2e.config.json', 'e2e/smoke-allowlist.json'] as const;
+const RELATIVE_IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]+|\.{1,2})['"]/g;
+
 /**
- * Analyze a spec text at its real relative path inside a throwaway copy of
- * e2e/, so helpers resolve. With `lint`, the same copy also gets the web lint
- * (only the pre-trial rules), so a patched spec costs one copy, not two.
+ * The files a spec analysis may see besides the spec itself: the helpers the
+ * ORIGINAL workspace spec loads (`mappingHelperPaths`: strict regular files
+ * inside e2e/web, never another spec, never through a symlink) and the
+ * protected web harness. Nothing else from e2e/ is ever copied, so a patch
+ * cannot make the analysis open another area's spec or helper.
+ */
+function specAnalysisScope(workspaceDir: string, specFile: string): { helpers: string[]; harness: string[] } {
+  if (!SPEC_FILE_RE.test(specFile)) throw new Error(`spec_file ${specFile} is not a spec under e2e/web/`);
+  const helpers = mappingHelperPaths(workspaceDir, [specFile]);
+  const harness = PROTECTED_WEB_HARNESS_FILES.filter((rel) => readRegularFile(workspaceDir, rel) !== null);
+  return { helpers, harness: [...harness] };
+}
+
+/**
+ * Relative imports the patch adds (by specifier) that load no file of the
+ * spec's analysis scope. Decided from the patch text and the scope alone, so
+ * the answer never depends on which other files exist in the workspace.
+ */
+function newImportsOutsideScope(specFile: string, before: string, after: string, allowed: ReadonlySet<string>): string[] {
+  const specifiers = (text: string): Set<string> => new Set([...text.matchAll(RELATIVE_IMPORT_RE)].map((m) => m[1]));
+  const existing = specifiers(before);
+  // A fixed fake root keeps the candidate list purely lexical.
+  const fakeRoot = path.resolve(path.sep, 'repair-scope');
+  const fromFile = path.join(fakeRoot, ...specFile.split('/'));
+  const outside: string[] = [];
+  for (const specifier of specifiers(after)) {
+    if (existing.has(specifier)) continue;
+    const candidates = relativeImportCandidates(fromFile, specifier).map((candidate) => path.relative(fakeRoot, candidate).split(path.sep).join('/'));
+    if (!candidates.some((candidate) => allowed.has(candidate))) outside.push(specifier);
+  }
+  return outside;
+}
+
+/**
+ * Analyze a spec text at its real relative path inside a throwaway folder that
+ * holds only that spec, its own helper closure (from the original workspace
+ * spec), the protected harness and the web lint configuration, so helpers
+ * resolve and nothing else does. With `lint`, the same copy also gets the web
+ * lint (only the pre-trial rules), so a patched spec costs one copy, not two.
  */
 function analyzeSpecText(
   workspaceDir: string,
@@ -956,19 +998,20 @@ function analyzeSpecText(
   items: CaseCheckItem[],
   opts: { lint?: boolean } = {},
 ): { findings: AstFinding[]; lint: LintProblem[] } {
+  const scope = specAnalysisScope(workspaceDir, specFile);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-repair-ast-'));
   try {
-    const e2e = path.join(workspaceDir, 'e2e');
-    if (fs.existsSync(e2e)) {
-      fs.cpSync(e2e, path.join(root, 'e2e'), {
-        recursive: true,
-        filter: (src) => !src.split(path.sep).includes('node_modules') && !src.split(path.sep).includes('.mock-state'),
-      });
+    for (const rel of new Set<string>([...scope.helpers, ...scope.harness, ...WEB_LINT_CONFIG_FILES])) {
+      if (rel === specFile) continue;
+      // safe-fs: a strict regular file inside the workspace, no symlink in any segment.
+      const content = readRegularFile(workspaceDir, rel);
+      if (content === null) continue;
+      const dest = path.join(root, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, content);
     }
-    const target = path.join(root, specFile);
+    const target = path.join(root, ...specFile.split('/'));
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    // A copied symlink would be written through: replace it with a plain file.
-    fs.rmSync(target, { force: true });
     fs.writeFileSync(target, text);
     const findings = analyzeSpecFile(target, root, items, caseId).findings;
     const lint = opts.lint
@@ -1120,7 +1163,21 @@ export function checkRepairProposal(p: RepairProposal, before: string, after: st
   // The patched spec must still parse, must not add blocking AST errors and
   // must pass the web lint (any hit, not only a new one) before a trial run.
   errors.push(...parseErrors(after).map((e) => `${p.patch_id}: syntax error in patched spec: ${e}`));
-  if (ctx.workspaceDir && SPEC_FILE_RE.test(String(p.spec_file)) && errors.length === 0) {
+  const analyze = Boolean(ctx.workspaceDir) && SPEC_FILE_RE.test(String(p.spec_file)) && errors.length === 0;
+  if (ctx.workspaceDir && SPEC_FILE_RE.test(String(p.spec_file))) {
+    // A new relative import may load only the spec's own helpers or the
+    // protected harness: the analysis copy holds nothing else, and the answer
+    // never depends on which other workspace files exist.
+    try {
+      const scope = specAnalysisScope(ctx.workspaceDir, p.spec_file);
+      for (const specifier of newImportsOutsideScope(p.spec_file, before, after, new Set([...scope.helpers, ...scope.harness]))) {
+        add(`the patch adds an import of ${specifier}, which is neither a helper the original spec already loads nor the protected web harness`);
+      }
+    } catch (error) {
+      add(`could not check the patched spec's imports: ${(error as Error).message}`);
+    }
+  }
+  if (analyze && ctx.workspaceDir) {
     try {
       const items = ctx.caseItems ?? [];
       const baseline = new Set(analyzeSpecText(ctx.workspaceDir, p.spec_file, before, p.case_id, items).findings.filter((f) => f.severity === 'error').map(findingKey));

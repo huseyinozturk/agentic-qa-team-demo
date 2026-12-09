@@ -119,6 +119,8 @@ export class OpenCodeAdapter implements ModelAdapter {
       auditLog: path.join(req.controlDir, 'egress.jsonl'),
       authToken: egressAuthToken,
     });
+    // Any role with MCP tools gets a job-scoped broker, including the JSON
+    // roles whose only tool is the read-only validate_output gate.
     const ownBroker = req.role.mcp_tools.length > 0 && !this.broker;
     const broker = req.role.mcp_tools.length > 0 ? this.broker ?? new ExecutionBroker({
       auditLog: path.join(req.controlDir, 'broker-audit.jsonl'),
@@ -138,6 +140,8 @@ export class OpenCodeAdapter implements ModelAdapter {
           allowedTools: req.role.mcp_tools,
           workspaceDir: req.workspaceDir,
           controlDir: req.controlDir,
+          outputPath: req.outputPath,
+          ...(req.gateContext === undefined ? {} : { gateContext: req.gateContext }),
         });
       }
 

@@ -14,6 +14,12 @@ export type JobRequest = {
   outputPath: string; // relative to workspaceDir
   prompt: string;
   contextFiles: string[]; // relative to workspaceDir
+  /**
+   * Deterministic gate inputs pinned by the orchestrator for `validate_output`.
+   * It stays in broker memory (never in the workspace), so the agent cannot
+   * change what its own validation gate checks.
+   */
+  gateContext?: Record<string, unknown>;
   provider: ProviderId;
   model: string;
   options?: Record<string, unknown>;

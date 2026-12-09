@@ -603,8 +603,8 @@ test('the tool-agnostic decision and the architecture name the core, the four ad
   const cited: Array<[string, string[], number, RegExp]> = [
     ['v2/schemas.ts', schemaLines, 1023, /raw\.spec_file[^\n]*\^e2e\\\/web\\\/\[a-z0-9-\]\+\\\.spec\\\.ts\$/],
     ['v2/schemas.ts', schemaLines, 1050, /locator_after[^\n]*\(getByTestId\|getByRole\|getByLabel\|getByText\)/],
-    ['v2/broker/tools.ts', toolLines, 47, /inputSchema[^\n]*pattern: '\^e2e\/web\//],
-    ['v2/broker/tools.ts', toolLines, 63, /inputSchema[^\n]*route: \{ type: 'string', pattern: '\^\//],
+    ['v2/broker/tools.ts', toolLines, 58, /inputSchema[^\n]*pattern: '\^e2e\/web\//],
+    ['v2/broker/tools.ts', toolLines, 74, /inputSchema[^\n]*route: \{ type: 'string', pattern: '\^\//],
   ];
   for (const [file, source, line, pattern] of cited) {
     assert.match(source[line - 1] ?? '', pattern, `${file} line ${line} no longer carries the pattern the decision record cites`);
@@ -612,8 +612,8 @@ test('the tool-agnostic decision and the architecture name the core, the four ad
   }
   for (const line of [1023, 1050]) assert.ok(line - 1 > repairStart && line - 1 < repairEnd, `v2/schemas.ts line ${line} is outside validateRepairProposalsOutput`);
   const toolName = (line: number): string | undefined => toolLines.slice(0, line).reverse().map((text) => /^\s*name: '([a-z_]+)'/.exec(text)?.[1]).find(Boolean);
-  assert.equal(toolName(47), 'spec_lint');
-  assert.equal(toolName(63), 'aria_snapshot');
+  assert.equal(toolName(58), 'spec_lint');
+  assert.equal(toolName(74), 'aria_snapshot');
   for (const text of [adr, read('docs/demo-script.md')]) {
     assert.match(squash(text), /upstream core schemas[^.]*surface-free/i, 'the surface-free claim is limited to the upstream core schemas');
     assert.doesNotMatch(squash(text), /core schemas (?:stay|stayed) clean because they never mention Playwright/i);

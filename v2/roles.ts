@@ -105,6 +105,7 @@ const KNOWN_MCP_TOOLS = new Set<string>([
   'tracker_search',
   'tracker_get_issue',
   'chat_history',
+  'validate_output',
 ]);
 
 const ORCHESTRATOR_ONLY_MCP_TOOLS = new Set(['tracker_search', 'tracker_get_issue', 'chat_history']);

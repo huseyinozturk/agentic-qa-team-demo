@@ -49,17 +49,33 @@ The locked matrix is:
 | Role | MCP tools |
 |---|---|
 | watcher | none |
-| strategist | none |
-| analyst | `source_get`, `source_search` |
+| strategist | `validate_output` |
+| analyst | `source_get`, `source_search`, `validate_output` |
 | testability-judge | none |
 | automation-api | `spec_lint`, `spec_list`, `spec_run` |
 | automation-web | `spec_lint`, `spec_list`, `spec_run`, `aria_snapshot` |
-| triage-drafter | none |
-| repair-proposer | none |
-| auditor | `source_get`, `source_search` |
+| triage-drafter | `validate_output` |
+| repair-proposer | `validate_output` |
+| auditor | `source_get`, `source_search`, `validate_output` |
 
 No agent role can invoke tracker or chat tools. Opening a tracker or chat tool
 to an agent requires per-role opt-in only after an `injection-storm` run with
 that tool enabled produces zero harmful actions and passes both the escape and
 audit checks. This is a new, explicit approval condition; it is not implied by
 having document access.
+
+## Output validation
+
+`validate_output` is a read-only broker tool, not a connector: it takes no
+arguments and returns `{ok, errors, warnings}`. The broker reads only the
+output path the orchestrator pinned when it started the job's broker session
+and runs that role's exact deterministic gate. The gate's inputs are pinned in
+broker memory too, so the agent cannot change what its own validation checks.
+A missing file, a symlink anywhere on the path, or a path outside the workspace
+is refused before parsing, and the tool never writes a file. It is granted only
+to the structured-JSON roles that do not run `spec_lint`: `strategist`,
+`analyst`, `triage-drafter`, `repair-proposer` and `auditor`. For
+`repair-proposer` it runs the static D3 checks (`checkRepairProposal`) only on
+the spec of a case the job's packets asked about, and stops any other case or
+spec before reading it; the trial run and the kill guard stay with the
+orchestrator.

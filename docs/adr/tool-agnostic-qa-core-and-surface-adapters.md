@@ -63,9 +63,9 @@ belong to the Phase 2 adapter extraction rather than to the core:
   `v2/schemas.ts`: the `spec_file` pattern `e2e/web/<name>.spec.ts` (line 1023)
   and the `locator_after` pattern `getByTestId|getByRole|getByLabel|getByText`
   (line 1050);
-- the `spec_lint` input schema in `v2/broker/tools.ts` (line 47), whose files
+- the `spec_lint` input schema in `v2/broker/tools.ts` (line 58), whose files
   must match `e2e/web/<name>.spec.ts`;
-- the `aria_snapshot` input schema in `v2/broker/tools.ts` (line 63), which
+- the `aria_snapshot` input schema in `v2/broker/tools.ts` (line 74), which
   takes a hash route of the web app under test.
 
 ## Decision

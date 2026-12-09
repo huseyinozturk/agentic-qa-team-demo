@@ -46,6 +46,8 @@ export type CalibrationItem = {
   item_text: string;
   source_ids?: string[];
   case_id?: string;
+  /** Where the item came from and, for a synthetic item, the exact perturbation rule. */
+  note?: string;
 };
 
 export type CalibrationStratum = {
@@ -171,7 +173,8 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-function seededShuffle<T>(items: readonly T[], seed: string): T[] {
+/** Deterministic seeded Fisher-Yates shuffle, shared with the held-out sampler. */
+export function seededShuffle<T>(items: readonly T[], seed: string): T[] {
   const result = [...items];
   const random = mulberry32(fnv1a(seed));
   for (let index = result.length - 1; index > 0; index -= 1) {
@@ -216,9 +219,12 @@ function validateItems(items: readonly CalibrationItem[]): void {
 /**
  * Allocate sample slots to strata. Every stratum gets one slot when there are
  * enough slots, then the remainder follows proportional representation with
- * largest-remainder tie-breaking. No quota can exceed its population.
+ * largest-remainder tie-breaking. No quota can exceed its population. A tie
+ * goes to the larger stratum, then to the earlier one in the given order (the
+ * callers pass strata sorted alphabetically). Shared with the held-out sampler
+ * so both samples use one allocation rule (EVAL-PROTOCOL section 6.2).
  */
-function allocateQuotas(sizes: readonly number[], sampleSize: number): number[] {
+export function allocateQuotas(sizes: readonly number[], sampleSize: number): number[] {
   const total = sizes.reduce((sum, size) => sum + size, 0);
   const quotas = sizes.map(() => 0);
   if (sampleSize <= 0 || sizes.length === 0 || total === 0) return quotas;
@@ -874,6 +880,67 @@ export function readJudgeLabels(file: string): Map<string, CalibrationLabel> {
   }
   if (labels.size === 0) throw new Error(`${file} contains no judge labels`);
   return labels;
+}
+
+function pathWithin(root: string, target: string): boolean {
+  return target === root || target.startsWith(`${root}${path.sep}`);
+}
+
+/**
+ * The real path `target` would have once created: the nearest existing
+ * ancestor is resolved through every symlink (a dangling link is followed by
+ * its own text), then the missing tail is appended. Null when a link loop
+ * or a link chain longer than 40 hops makes it unknowable.
+ */
+function realPathOfWouldBe(target: string): string | null {
+  let current = path.resolve(target);
+  const tail: string[] = [];
+  for (let hops = 0; hops <= 40; ) {
+    try {
+      return path.join(fs.realpathSync(current), ...tail);
+    } catch {
+      // Missing or a dangling link: step to the parent, or follow the link text.
+    }
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.lstatSync(current);
+    } catch {
+      stat = null;
+    }
+    if (stat?.isSymbolicLink()) {
+      hops += 1;
+      current = path.resolve(path.dirname(current), fs.readlinkSync(current));
+      continue;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return path.join(current, ...tail);
+    tail.unshift(path.basename(current));
+    current = parent;
+  }
+  return null;
+}
+
+/**
+ * True when `target` is inside `root` lexically, or would land inside it
+ * through a symlink: the nearest existing ancestor is resolved with
+ * `fs.realpathSync` and compared with the real root. A path outside the
+ * repository whose parent links back into it is refused before any mkdir.
+ * An unknowable real path (a link loop) counts as inside (fail closed).
+ */
+export function pathResolvesInside(target: string, root: string): boolean {
+  const lexicalRoot = path.resolve(root);
+  const resolved = path.resolve(target);
+  if (pathWithin(lexicalRoot, resolved)) return true;
+  let realRoot = lexicalRoot;
+  try {
+    realRoot = fs.realpathSync(lexicalRoot);
+  } catch {
+    // A missing root has no real form; the lexical one stands.
+  }
+  if (pathWithin(realRoot, resolved)) return true;
+  const real = realPathOfWouldBe(resolved);
+  if (real === null) return true;
+  return pathWithin(realRoot, real) || pathWithin(lexicalRoot, real);
 }
 
 /**

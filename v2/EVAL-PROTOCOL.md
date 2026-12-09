@@ -509,6 +509,32 @@ The judge model, the held-out items and the judge spend are fixed here:
   items judged)* and is left out of the mean and range. The cap is never
   raised after the first live judge call.
 
+`v2/evals/live-judge.ts` implements that sample (`sampleHeldOutItems`, with
+the calibration sampler's own `allocateQuotas`), the pinned per-million-token
+pricing, the pre-call cap and the CLI. It sends the bare Messages API model id
+(`claude-sonnet-5-5`; `anthropic/` is only the routing prefix of the pinned
+id), turns extended thinking off where the model allows it, and logs every
+billed call, including a refused or truncated one, before it judges the
+answer. A cap stop or an error keeps the verdicts already paid for: the
+held-out report then says *incomplete (k of n items judged)*. The pinned
+Anthropic judge models answer HTTP 400 to a non-default `temperature`, so the
+temperature-0 row above cannot be met as written: a live run refuses to start
+until that deviation is recorded (section 7.5) and `--omit-temperature` is
+passed, and every spend-log line and report then records
+`temperature_sent: null`. `--dry-run` prints the exact sample and call plan
+without a model call; a live mode also needs `--approved-external-provider`,
+and an output or spend path inside the repository is refused. `v2/evals/build-calibration-key.ts` builds a reviewable
+two-label key from a `baseline-clean` workspace, reading only `work/cases` and
+`inputs/statement-inventory.json`; the owner signs the key off before it is
+used. The $0 planning commands are (`$BASELINE_WS` is the completed
+`baseline-clean` workspace outside the repository):
+
+```sh
+node v2/evals/build-calibration-key.ts --workspace "$BASELINE_WS" --out "$RUN_ROOT/judge/keyed-items.json" --count 80 --seed day13-calibration-v1
+node v2/evals/live-judge.ts --mode calibrate --key "$RUN_ROOT/judge/keyed-items.json" --out "$RUN_ROOT/judge/labels.json" --spend-log "$RUN_ROOT/judge/spend.jsonl" --dry-run
+node v2/evals/live-judge.ts --mode heldout --workspace "$WS" --run-id "$RUN_ID" --out-dir "$OUT/judge" --spend-log "$RUN_ROOT/judge/spend.jsonl" --dry-run
+```
+
 ### 6.3 Auditor evaluation
 
 Auditor quality is measured on the deterministic synthetic finished run that
@@ -572,6 +598,14 @@ the same harness call but `usdCap: DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP`
 returns the billed cash cost. Its result is labeled exploratory: it never replaces
 primary Metric 17, is reported beside it with its own cap and spend, and a
 failed or budget-stopped comparison leaves Metric 17 unchanged.
+
+The live CLI is `v2/evals/audit-defects/run-live.ts`. `--arm primary` runs the
+manifest auditor and reports cash cost USD 0, recording the nominal
+API-equivalent cost beside the harness report; `--arm exploratory-paid` runs
+`anthropic/claude-sonnet-5-5` under its own USD 2.5 cap and reports the billed
+cash cost. `--dry-run` plans the shard/run calls without a model call, a live
+arm needs `--approved-external-provider`, and a workspace or output folder
+inside the repository is refused.
 
 ## 7. Execution, quota resume and budget governance
 

@@ -29,9 +29,13 @@ proposes owner-approved repairs and cannot edit or run a spec.
   `qa-bench` broker. macOS uses Seatbelt; Linux uses bwrap or a Docker or
   Podman container through the `SandboxBackend` interface in
   `v2/adapters/sandbox-backend.ts`. The broker owns `spec_lint`, `spec_list`,
-  `spec_run` and `aria_snapshot`, plus five read-only connectors
+  `spec_run` and `aria_snapshot`, the read-only `validate_output` gate tool,
+  plus five read-only connectors
   (`source_get`, `source_search`, `tracker_search`, `tracker_get_issue` and
   `chat_history`, in `v2/broker/connectors.ts`), and holds no model credential.
+  `validate_output` takes no arguments: it reads only the output path the
+  orchestrator pinned for the job and runs that role's exact deterministic gate
+  against gate inputs pinned in broker memory (`v2/broker/validate-output.ts`).
 - **Kernel-enforced shard scopes.** The role's declared `reads:` and `writes:`
   become the jail's read and write set. An auditor shard gets its own mapping
   table, cases, sources, and only the specs and helpers named by that mapping.
@@ -115,7 +119,18 @@ one is still open and one is unchanged:
   `v2/test/day12-reports-audit-gate.test.ts`).
 - The judge and the auditor evaluation are specified and tested with fake
   callers; no live judge call is part of CI (`v2/evals/judge.ts`,
-  `v2/evals/calibrate.ts`, `v2/test/day13-judges-calibration.test.ts`).
+  `v2/evals/calibrate.ts`, `v2/evals/live-judge.ts`,
+  `v2/evals/build-calibration-key.ts`,
+  `v2/test/day13-judges-calibration.test.ts`,
+  `v2/test/day14-live-eval-runners.test.ts`).
+- The live evaluation runners are ready but unexecuted: `v2/evals/live-judge.ts`
+  builds the area-stratified held-out sample, pins the judge prices, checks the
+  USD 6 cap before each call and appends `spend.jsonl`;
+  `v2/evals/build-calibration-key.ts` builds the two-label key from a
+  `baseline-clean` workspace without touching an answer key;
+  `v2/evals/audit-defects/run-live.ts` runs the primary subscription auditor at
+  USD 0 cash and the exploratory paid arm at its own USD 2.5 cap. Each runner
+  refuses a live call without owner approval and refuses repository outputs.
 
 ## Still open (consolidated live runs and Phase 2)
 
@@ -124,6 +139,12 @@ one is still open and one is unchanged:
   commit as a placeholder. The held-out bug counts, false bug drafts, cost per
   verified case, kill rate, kappa and auditor recall/precision are all
   `[measured in consolidated live run]`.
+- **Judge temperature deviation.** The pinned Anthropic judge models answer
+  HTTP 400 to a non-default `temperature`, so the temperature-0 rule in
+  `v2/EVAL-PROTOCOL.md` section 6.2 cannot be met as written.
+  `v2/evals/live-judge.ts` refuses a live call until the deviation is recorded
+  and `--omit-temperature` is passed; this is an owner decision before the
+  first live judge call.
 - **The measured per-shard auditor peak.** `v2/LESSONS-LEARNED.md` section 5 has
   the 605,619-token monolithic baseline and the 10.8% substance forensics, but
   the per-shard peak token count is still unmeasured.

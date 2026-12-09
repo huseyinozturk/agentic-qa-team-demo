@@ -521,6 +521,8 @@ async function runJobWithGate(params: {
   manifest: RolesManifest;
   effectiveBudget: EffectiveBudget;
   executionId?: string;
+  /** Deterministic gate inputs pinned for the role's `validate_output` broker tool. */
+  gateContext?: Record<string, unknown>;
 }): Promise<JobRunOutcome> {
   const {
     jobId,
@@ -538,6 +540,7 @@ async function runJobWithGate(params: {
     manifest,
     effectiveBudget,
     executionId,
+    gateContext,
   } = params;
 
   // Checkpoint hit: skip a job completed cleanly for these exact inputs (and,
@@ -638,6 +641,7 @@ async function runJobWithGate(params: {
         outputPath,
         prompt: buildPrompt(priorErrors),
         contextFiles,
+        ...(gateContext === undefined ? {} : { gateContext }),
         provider,
         model,
         options,
@@ -926,6 +930,11 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
     manifest,
     effectiveBudget,
+    gateContext: {
+      statements: inventory,
+      tickets: trackerDoc.tickets,
+      active_sprints: trackerDoc.active_sprints ?? [],
+    },
   });
   if (sRes.kind !== 'done') {
     state.pausedReason = sRes.kind === 'pending_external' ? sRes.requestPath : sRes.reason;
@@ -983,6 +992,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     const areaGroups = groupsByArea.get(area)!;
     const jobId = `analyst:${area}`;
     const outputPath = `work/cases/${area}.json`;
+    // A real model must answer in schema v2; the fake adapter keeps
+    // replaying v1 fixtures unless a test asks for v2.
+    const requireV2 = opts.requireSchemaV2 ?? opts.adapters[manifest.roles['analyst'].provider]?.id !== 'fake';
+    const ticketKeys = [...allTicketKeys];
     const r = await runJobWithGate({
       jobId,
       role: manifest.roles['analyst'],
@@ -990,17 +1003,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       outputPath,
       contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['analyst'], { area }),
       buildPrompt: (errs) => buildAnalystPrompt(manifest.roles['analyst'], area, areaGroups, outputPath, errs),
-      gate: (v) => checkAreaCasesGate(
-        v,
-        areaGroups,
-        inventory,
-        allTicketKeys,
-        {
-          // A real model must answer in schema v2; the fake adapter keeps
-          // replaying v1 fixtures unless a test asks for v2.
-          requireV2: opts.requireSchemaV2 ?? opts.adapters[manifest.roles['analyst'].provider]?.id !== 'fake',
-        },
-      ),
+      gate: (v) => checkAreaCasesGate(v, areaGroups, inventory, allTicketKeys, { requireV2 }),
       meta,
       state,
       adapters: opts.adapters,
@@ -1008,6 +1011,12 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
       manifest,
       effectiveBudget,
+      gateContext: {
+        groups: areaGroups,
+        statements: inventory,
+        ticket_keys: ticketKeys,
+        require_v2: requireV2,
+      },
     });
     return { area, jobId, outcome: r };
   });
@@ -1433,6 +1442,16 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       manifest,
       effectiveBudget,
       executionId,
+      gateContext: {
+        failed_cases: execRes.failingCases,
+        current_execution_id: executionId,
+        case_execution_ids: caseExecutions,
+        case_definitions: allCases,
+        require_observed_quote: true,
+        statement_ids: inventory.map((s) => s.id),
+        ticket_keys: [...allTicketKeys],
+        missing_test_id_cases: [...missingTestIdCases],
+      },
     });
     if (trRes.kind !== 'done') {
       state.pausedReason = trRes.kind === 'pending_external' ? trRes.requestPath : trRes.reason;
@@ -1475,6 +1494,27 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     if (repairAreas[area]) continue;
     markJobSkipped(state, { jobId, role: job.role, provider: job.provider, model: job.model, outputPath: job.outputPath, area });
   }
+  const repairAreaNames = Object.keys(repairAreas).sort();
+  // Pinned for `validate_output`: the same triage, packets, case text and app
+  // facts the D3 checks below use, held in broker memory rather than a file.
+  const repairWatch = repairAreaNames.length > 0 ? readJsonOpt(path.join(meta.workspaceDir, 'work', 'watch.json')) : null;
+  // Only the cases an area's packets ask about: validate_output stops any other
+  // case before it reads a spec, exactly as the D3 checks stop it below.
+  const repairGateCases = (caseIds: Iterable<string>): Record<string, unknown> =>
+    Object.fromEntries(
+      [...caseIds].map((caseId) => {
+        const caseDef = caseById.get(caseId) ?? null;
+        return [
+          caseId,
+          {
+            items: caseDef ? collectCaseItems(caseDef) : [],
+            ...(caseDef ? { test_ids: caseDef.steps.flatMap((s) => s.ui_testids ?? []) } : {}),
+            text: caseDef ? caseDef.steps.map((s) => [s.action, s.expected, ...(s.items ?? []).map((i) => i.text)].join('\n')).join('\n') : '',
+            spec_file: findCaseSpec(meta.workspaceDir, caseId),
+          },
+        ];
+      }),
+    );
   // Never overwrite an item the owner already decided: a later proposal with
   // the same patch id gets its own inbox item. A superseded item was never
   // decided, so it is raised again under its own id.
@@ -1488,7 +1528,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     activeFindingIds.add(saved.id);
     if (saved.status === 'pending') repairPending = true;
   };
-  for (const area of Object.keys(repairAreas).sort()) {
+  for (const area of repairAreaNames) {
     const outputPath = `work/repair-proposals/${area}.json`;
     const packetPaths = repairAreas[area];
     const packetCases = new Set(packetPaths.map((p) => path.basename(p, '.json')));
@@ -1515,6 +1555,19 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       manifest,
       effectiveBudget,
       executionId,
+      gateContext: {
+        triage: triageOut,
+        allowed_cases: [...packetCases],
+        // D3 check 5: a case proposed in an earlier execution of this run.
+        proposed_earlier: [...packetCases].filter((caseId) => {
+          const earlier = state.repairProposals?.[caseId];
+          return earlier !== undefined && earlier.execution_id !== (caseExecutions[caseId] ?? executionId);
+        }),
+        cases: repairGateCases(packetCases),
+        app_test_ids: appTestIds,
+        missing_test_ids: missingIds,
+        watch: repairWatch,
+      },
     });
     if (roleJob.kind !== 'done') {
       state.pausedReason = roleJob.kind === 'pending_external' ? roleJob.requestPath : roleJob.reason;
@@ -1552,7 +1605,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       patches = cached.patches;
     } else {
       patches = [];
-      const watch = readJsonOpt(path.join(meta.workspaceDir, 'work', 'watch.json'));
+      const watch = repairWatch;
       for (const proposal of raw.patches) {
         const caseDef = caseById.get(proposal.case_id) ?? null;
         const earlier = state.repairProposals[proposal.case_id];
@@ -1680,6 +1733,11 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         // An area shard audits cases, mapping and specs: its input hash already
         // covers them, so a new execution reopens only the triage shard.
         executionId: isTriage ? executionId : undefined,
+        gateContext: {
+          scope: isTriage ? 'triage' : 'area',
+          area: shard,
+          expected_findings: isTriage ? triageOut.findings.length + triageOut.drafts.length : 0,
+        },
       });
       return { shard, jobId, outcome: r };
     });
@@ -1773,6 +1831,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       manifest,
       effectiveBudget,
       executionId,
+      gateContext: { scope: 'all' },
     });
     if (audRes.kind !== 'done') {
       state.pausedReason = audRes.kind === 'pending_external' ? audRes.requestPath : audRes.reason;

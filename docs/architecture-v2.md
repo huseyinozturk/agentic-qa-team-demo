@@ -53,7 +53,7 @@ flowchart LR
     R["OpenCode role process: Read, Edit and Write tools only"]
   end
   P["Host egress proxy: provider host allowlist"]
-  B["Host MCP broker qa-bench: spec_lint, spec_list, spec_run, aria_snapshot and five read-only connectors"]
+  B["Host MCP broker qa-bench: spec_lint, spec_list, spec_run, aria_snapshot, validate_output and five read-only connectors"]
   subgraph RJ["Runner jail: no credential, loopback only"]
     PW["Playwright spec run: runner/src/cli.ts"]
   end
@@ -68,10 +68,14 @@ flowchart LR
   SB -.->|enforces both jails| RJ
 ```
 
-Besides the four execution tools, the broker serves five read-only connectors
-(`source_get`, `source_search`, `tracker_search`, `tracker_get_issue` and
-`chat_history`, in `v2/broker/connectors.ts`); their results carry an
-untrusted-data marker.
+Besides the four execution tools, the broker serves the read-only
+`validate_output` gate tool and five read-only connectors (`source_get`,
+`source_search`, `tracker_search`, `tracker_get_issue` and `chat_history`, in
+`v2/broker/connectors.ts`); connector results carry an untrusted-data marker.
+`validate_output` takes no arguments: it reads only the output path the
+orchestrator pinned for the job and runs that role's deterministic gate, so an
+agent gets the same gate result before it finishes without any way to choose a
+path or change the gate's inputs.
 
 The two jails have different jobs:
 

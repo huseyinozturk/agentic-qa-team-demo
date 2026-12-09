@@ -41,7 +41,7 @@ roles:
     max_retries: 2
     tools: [Read]
     bash_allow: []
-    mcp_tools: []
+    mcp_tools: [validate_output]
     reads: [inputs/statement-inventory.json, inputs/tracker/all-tickets.json, inputs/docs/, inputs/designs/, inputs/source-hierarchy.md]
     writes: [work/strategy.json]
     output_schema: strategy
@@ -57,9 +57,10 @@ roles:
     conditional: false
     wake_when: after strategy approval, once per area
     max_retries: 2
+    timeout_seconds: 1200
     tools: [Read]
     bash_allow: []
-    mcp_tools: [source_get, source_search]
+    mcp_tools: [source_get, source_search, validate_output]
     reads: [inputs/docs/, inputs/designs/, inputs/tracker/all-tickets.json, inputs/source-hierarchy.md, inputs/env-capabilities.json, inputs/flows.md, work/watch.json]
     writes: [work/cases/<area>.json]
     output_schema: area-cases
@@ -131,7 +132,7 @@ roles:
     max_retries: 2
     tools: [Read]
     bash_allow: []
-    mcp_tools: []
+    mcp_tools: [validate_output]
     reads: [inputs/environment.json, inputs/env-capabilities.json, inputs/source-hierarchy.md, work/cases/, work/testability.json, work/evidence/, work/watch.json, inputs/tracker/all-tickets.json]
     writes: [work/triage.json]
     output_schema: triage
@@ -149,7 +150,7 @@ roles:
     max_retries: 1
     tools: [Read, Write]
     bash_allow: []
-    mcp_tools: []
+    mcp_tools: [validate_output]
     reads: [work/repair-packets/<area>/]
     writes: [work/repair-proposals/<area>.json]
     output_schema: repair-proposals
@@ -167,7 +168,7 @@ roles:
     max_retries: 1
     tools: [Read]
     bash_allow: []
-    mcp_tools: [source_get, source_search]
+    mcp_tools: [source_get, source_search, validate_output]
     reads:
       area: [work/mapping/<area>.md, inputs/docs/, inputs/designs/, inputs/environment.json, work/cases/<area>.json, work/testability.json, e2e/web/support.ts, e2e/web/<specs-from-area-mapping>]
       triage: [work/triage.json, inputs/environment.json, inputs/env-capabilities.json, work/evidence/, work/testability.json]

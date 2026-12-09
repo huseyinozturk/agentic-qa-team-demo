@@ -26,8 +26,8 @@ import type { StatementEntry, WorkspaceMeta } from './workspace.ts';
 import { checkAndBuildAreaMapping, collectCaseItems, hasStepBeforeTestId, readMappingRows, writeMappingFiles, type SpecMappingRow } from './mapping.ts';
 import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
 import { lintSpecFile } from '../broker/tools.ts';
-import { listRegularFiles, readRegularFile } from './safe-fs.ts';
-import { auditorAreaWebFiles } from '../roles.ts';
+import { listRegularFiles, readJsonFile, readRegularFile, resolveRegularFile } from './safe-fs.ts';
+import { auditorAreaWebFiles, loadRolesManifest, resolveRoleReads } from '../roles.ts';
 export { checkRepairProposal } from './repair.ts';
 
 export type GateResult = { ok: boolean; errors: string[]; warnings?: string[] };
@@ -756,9 +756,48 @@ function jsonStrings(value: unknown, out: string[] = []): string[] {
   return out;
 }
 
-function readJsonSet(file: string, pick: (parsed: unknown) => string[]): Set<string> {
-  if (!fs.existsSync(file)) return new Set();
-  try { return new Set(pick(JSON.parse(fs.readFileSync(file, 'utf8')))); } catch { return new Set(); }
+/** A workspace JSON file's picked strings, read as a strict regular file (no symlink in any segment). */
+function readJsonSet(workspaceDir: string, relative: string, pick: (parsed: unknown) => string[]): Set<string> {
+  const parsed = readJsonFile<unknown>(workspaceDir, relative);
+  if (parsed === null) return new Set();
+  try { return new Set(pick(parsed)); } catch { return new Set(); }
+}
+
+/**
+ * The workspace paths triage-drafter may read (roles.yaml `reads:`): a path
+ * ending in `/` is a folder grant, anything else one file. An evidence
+ * reference outside this list is refused by spelling alone, before any file
+ * is looked up, so the gate never reveals whether such a file exists or how
+ * many lines it has. An unloadable manifest grants nothing (fail closed).
+ */
+function triageDrafterReads(): string[] {
+  try {
+    const role = loadRolesManifest().roles['triage-drafter'];
+    return role ? resolveRoleReads(role).filter((read) => !read.includes('<') && !read.includes('*')) : [];
+  } catch {
+    return [];
+  }
+}
+
+function inReadScope(reads: readonly string[], rel: string): boolean {
+  return reads.some((read) => (read.endsWith('/') ? rel.startsWith(read) : rel === read));
+}
+
+/**
+ * A file evidence reference, parsed by spelling only: `#fragment` and a
+ * `:line` (or `:start-end`) suffix are split off, and the rest is the
+ * canonical workspace-relative path (`./work//evidence/x` is
+ * `work/evidence/x`). Absolute paths, NUL bytes and `..` segments are null.
+ */
+function parseEvidenceFileRef(ref: string): { rel: string; line?: number } | null {
+  let clean = ref.replaceAll('\\', '/').replace(/#.*$/, '');
+  let line: number | undefined;
+  const lineMatch = /:(\d+)(?:-\d+)?$/.exec(clean);
+  if (lineMatch) { line = Number(lineMatch[1]); clean = clean.slice(0, lineMatch.index); }
+  if (!clean || clean.includes('\0') || clean.startsWith('/') || path.isAbsolute(clean) || clean.split('/').includes('..')) return null;
+  const rel = path.posix.normalize(clean).replace(/^(?:\.\/)+/, '');
+  if (!rel || rel === '.' || rel.startsWith('../') || rel.endsWith('/')) return null;
+  return { rel, line };
 }
 
 export function checkTriageGate(
@@ -777,65 +816,67 @@ export function checkTriageGate(
     if (!triaged.has(id)) errors.push(`failing case ${id} missing from triage findings`);
   }
 
+  const root = path.resolve(workspaceDir);
   const caseById = new Map((opts.caseDefinitions ?? []).map((c) => [c.id, c]));
   if (caseById.size === 0) {
-    const casesDir = path.join(workspaceDir, 'work', 'cases');
-    if (fs.existsSync(casesDir)) {
-      for (const name of fs.readdirSync(casesDir).filter((entry) => entry.endsWith('.json')).sort()) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(path.join(casesDir, name), 'utf8')) as { cases?: TestCase[] };
-          for (const c of parsed.cases ?? []) caseById.set(c.id, c);
-        } catch { /* malformed case output is reported by its own gate */ }
-      }
+    // Case outputs sit in agent-writable work/: a symlink in any segment, a
+    // special file or a real path outside the workspace is never read.
+    for (const file of listRegularFiles(root, 'work/cases', '.json')) {
+      const parsed = readJsonFile<{ cases?: unknown }>(root, `work/cases/${file.name}`);
+      if (!parsed || !Array.isArray(parsed.cases)) continue; // malformed case output is reported by its own gate
+      for (const c of parsed.cases as TestCase[]) if (c && typeof c.id === 'string') caseById.set(c.id, c);
     }
   }
   const itemIds = new Set([...caseById.values()].flatMap((c) => collectCaseItems(c).map((item) => item.id)));
-  const root = path.resolve(workspaceDir);
 
-  // An evidence reference resolves to a workspace file (optionally with a
-  // #fragment or :line suffix), a case id, or a check item id, whatever its prefix.
-  const resolveFile = (ref: string): { abs: string; line?: number } | null => {
-    let clean = ref.replaceAll('\\', '/').replace(/#.*$/, '');
-    let line: number | undefined;
-    const lineMatch = /:(\d+)(?:-\d+)?$/.exec(clean);
-    if (lineMatch) { line = Number(lineMatch[1]); clean = clean.slice(0, lineMatch.index); }
-    if (!clean || path.isAbsolute(clean) || clean.split('/').includes('..')) return null;
-    const abs = path.resolve(root, clean);
-    if (!abs.startsWith(`${root}${path.sep}`)) return null;
-    try {
-      if (!fs.statSync(abs).isFile()) return null;
-      const real = fs.realpathSync(abs);
-      if (!real.startsWith(`${fs.realpathSync(root)}${path.sep}`)) return null;
-    } catch {
-      return null;
-    }
-    return { abs, line };
+  // An evidence reference is a case id, a check item id, or a file in
+  // triage-drafter's own `reads:` (optionally with a #fragment or :line
+  // suffix). A file outside that scope is refused by its spelling before any
+  // lookup; one inside it must be a strict regular file with no symlink in
+  // any segment and a real path inside the workspace (safe-fs).
+  let readScope: string[] | null = null;
+  const triageReads = (): string[] => (readScope ??= triageDrafterReads());
+  type FileRef = { abs: string; rel: string; line?: number };
+  type RefStatus = { status: 'id' } | { status: 'file'; file: FileRef } | { status: 'out-of-scope' } | { status: 'missing' };
+  const classifyRef = (ref: string): RefStatus => {
+    if (caseById.has(ref) || itemIds.has(ref)) return { status: 'id' };
+    const parsed = parseEvidenceFileRef(ref);
+    if (!parsed || !inReadScope(triageReads(), parsed.rel)) return { status: 'out-of-scope' };
+    const abs = resolveRegularFile(root, parsed.rel);
+    if (!abs) return { status: 'missing' };
+    return { status: 'file', file: { abs, rel: parsed.rel, ...(parsed.line === undefined ? {} : { line: parsed.line }) } };
   };
-  const refResolves = (ref: string): boolean => {
-    if (caseById.has(ref) || itemIds.has(ref)) return true;
-    const file = resolveFile(ref);
-    if (!file) return false;
-    if (file.line === undefined) return true;
-    return file.line >= 1 && file.line <= fs.readFileSync(file.abs, 'utf8').split('\n').length;
+  const resolveFile = (ref: string): FileRef | null => {
+    const result = classifyRef(ref);
+    return result.status === 'file' ? result.file : null;
   };
+  /** null when the reference resolves; otherwise why it does not. */
+  const refProblem = (ref: string): 'out-of-scope' | 'missing' | null => {
+    const result = classifyRef(ref);
+    if (result.status === 'id') return null;
+    if (result.status !== 'file') return result.status;
+    const { file } = result;
+    if (file.line === undefined) return null;
+    const text = readRegularFile(root, file.rel);
+    if (text === null) return 'missing';
+    return file.line >= 1 && file.line <= text.split('\n').length ? null : 'missing';
+  };
+  const refError = (owner: string, ref: string, problem: 'out-of-scope' | 'missing', missingText: string): string =>
+    problem === 'out-of-scope'
+      ? `${owner} cites ${ref}, which is not a case id, a check item id or a file in triage-drafter's reads (${triageReads().join(', ')})`
+      : `${owner} ${missingText}: ${ref}`;
   const packetPath = (caseId: string): string => `work/evidence/${caseId}.json`;
   const snapshotPath = (caseId: string): string => `work/evidence/${caseId}.aria-snapshot.md`;
-  // The canonical workspace-relative path of a file reference, however it is
-  // spelled (`./work/...`, `work//evidence/...`, `work/evidence/./...`).
-  const canonicalRel = (ref: string): string | null => {
-    const file = resolveFile(ref);
-    return file ? path.relative(root, file.abs).replaceAll(path.sep, '/') : null;
-  };
-  // A file directly under work/evidence/ belongs to the case its name starts with.
+  // A file directly under work/evidence/ belongs to the case its name starts
+  // with, however the reference is spelled (`./work/...`, `work//evidence/...`).
   const evidenceOwner = (ref: string): string | null => {
-    const rel = canonicalRel(ref);
-    const m = rel ? /^work\/evidence\/([^/.]+)\./.exec(rel) : null;
+    const file = resolveFile(ref);
+    const m = file ? /^work\/evidence\/([^/.]+)\./.exec(file.rel) : null;
     return m ? m[1] : null;
   };
   const readPacket = (caseId: string): Record<string, unknown> | null => {
-    const abs = path.join(root, packetPath(caseId));
-    if (!fs.existsSync(abs)) return null;
-    try { return JSON.parse(fs.readFileSync(abs, 'utf8')) as Record<string, unknown>; } catch { return null; }
+    const parsed = readJsonFile<unknown>(root, packetPath(caseId));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
   };
   const expectedExecution = (caseId: string): string | undefined => opts.caseExecutionIds?.[caseId] ?? opts.currentExecutionId;
   const grounded = opts.currentExecutionId !== undefined || opts.caseExecutionIds !== undefined;
@@ -844,7 +885,8 @@ export function checkTriageGate(
 
   for (const f of out.findings) {
     for (const ref of f.evidence_refs) {
-      if (!refResolves(ref)) errors.push(`finding ${f.case_id} references non-existent evidence file: ${ref}`);
+      const problem = refProblem(ref);
+      if (problem) errors.push(refError(`finding ${f.case_id}`, ref, problem, 'references non-existent evidence file'));
       const owner = evidenceOwner(ref);
       if (owner && owner !== f.case_id) errors.push(`finding ${f.case_id} cites another case's packet: ${ref}`);
     }
@@ -872,7 +914,8 @@ export function checkTriageGate(
       for (const id of f.repair.item_ids) if (!id.startsWith(`${f.case_id}.`)) errors.push(`finding ${f.case_id} repair names another case's check item ${id}`);
       const refs = [f.repair.evidence.error_context_ref, f.repair.evidence.aria_snapshot_ref, f.repair.evidence.screenshot_ref].filter((r): r is string => typeof r === 'string');
       for (const ref of refs) {
-        if (!refResolves(ref)) errors.push(`finding ${f.case_id} repair evidence does not exist: ${ref}`);
+        const problem = refProblem(ref);
+        if (problem) errors.push(refError(`finding ${f.case_id} repair evidence`, ref, problem, 'does not exist'));
         const owner = evidenceOwner(ref);
         if (owner && owner !== f.case_id) errors.push(`finding ${f.case_id} repair evidence belongs to another case: ${ref}`);
       }
@@ -889,16 +932,17 @@ export function checkTriageGate(
 
   const statementIds = opts.statementIds
     ? new Set(opts.statementIds)
-    : readJsonSet(path.join(root, 'inputs', 'statement-inventory.json'), (parsed) =>
+    : readJsonSet(root, 'inputs/statement-inventory.json', (parsed) =>
         ((parsed as { statements?: Array<{ id?: unknown }> }).statements ?? []).flatMap((s) => (typeof s.id === 'string' ? [s.id] : [])));
   const ticketKeys = opts.ticketKeys
     ? new Set(opts.ticketKeys)
-    : readJsonSet(path.join(root, 'inputs', 'tracker', 'all-tickets.json'), (parsed) =>
+    : readJsonSet(root, 'inputs/tracker/all-tickets.json', (parsed) =>
         ((parsed as { tickets?: Array<{ key?: unknown }> }).tickets ?? []).flatMap((t) => (typeof t.key === 'string' ? [t.key] : [])));
 
   for (const d of out.drafts) {
     for (const ref of d.evidence_refs) {
-      if (!refResolves(ref)) errors.push(`draft ${d.id} references non-existent evidence file: ${ref}`);
+      const problem = refProblem(ref);
+      if (problem) errors.push(refError(`draft ${d.id}`, ref, problem, 'references non-existent evidence file'));
     }
     if (grounded) {
       for (const caseId of d.failing_cases) {
@@ -919,13 +963,14 @@ export function checkTriageGate(
       // whose expected text is not an observation, and never raw run logs.
       const needle = normalizeQuoteText(quote);
       const found = d.evidence_refs.some((ref) => {
+        // `rel` is the path safe-fs verified: no symlink in any segment, so a
+        // link under work/evidence/ can never pull in another workspace file.
         const file = resolveFile(ref);
-        if (!file) return false;
-        const rel = path.relative(root, file.abs).replaceAll(path.sep, '/');
-        if (!rel.startsWith('work/evidence/')) return false;
-        const text = fs.readFileSync(file.abs, 'utf8');
+        if (!file || !file.rel.startsWith('work/evidence/')) return false;
+        const text = readRegularFile(root, file.rel);
+        if (text === null) return false;
         let haystacks: string[] = [text];
-        if (file.abs.endsWith('.json')) {
+        if (file.rel.endsWith('.json')) {
           try { haystacks = jsonStrings(JSON.parse(text)); } catch { /* not JSON after all: compare the text */ }
         }
         return haystacks.some((h) => normalizeQuoteText(h).includes(needle));
@@ -1044,13 +1089,20 @@ export function checkAuditGate(raw: unknown, opts: AuditGateOptions = {}): GateR
     // file outside the workspace (safe-fs, the same rule as the sandbox).
     const readText = (relative: string): string | null => readRegularFile(root, relative);
 
+    // An area shard reads only its own work/cases/<area>.json (roles.yaml
+    // `auditor.reads.area`), so the gate loads that one file and never another
+    // area's cases: a foreign case id gets the same answer whether it exists or not.
+    const areaShard = scope === 'area' && Boolean(opts.area);
+    const caseFiles = areaShard
+      ? [`${opts.area}.json`]
+      : listRegularFiles(root, 'work/cases', '.json').map((file) => file.name);
     const caseById = new Map<string, { caseDef: TestCase; area: string }>();
-    for (const file of listRegularFiles(root, 'work/cases', '.json')) {
-      const text = readText(`work/cases/${file.name}`);
+    for (const name of caseFiles) {
+      const text = readText(`work/cases/${name}`);
       if (text === null) continue;
       try {
         const parsed = JSON.parse(text) as AreaCasesOutput;
-        const area = typeof parsed.area === 'string' && parsed.area ? parsed.area : file.name.replace(/\.json$/, '');
+        const area = typeof parsed.area === 'string' && parsed.area ? parsed.area : name.replace(/\.json$/, '');
         for (const caseDef of Array.isArray(parsed.cases) ? parsed.cases : []) {
           if (caseDef && typeof caseDef.id === 'string') caseById.set(caseDef.id, { caseDef, area });
         }
@@ -1096,7 +1148,8 @@ export function checkAuditGate(raw: unknown, opts: AuditGateOptions = {}): GateR
         return text === undefined ? [] : [text];
       });
 
-    const triageText = readText('work/triage.json');
+    // finding: targets are refused for an area shard, which never reads triage.
+    const triageText = areaShard ? null : readText('work/triage.json');
     let triageFindings: Array<Record<string, unknown>> = [];
     let triageDrafts: Array<Record<string, unknown>> = [];
     if (triageText !== null) {
@@ -1158,7 +1211,14 @@ export function checkAuditGate(raw: unknown, opts: AuditGateOptions = {}): GateR
       if (parsed.kind === 'case' || parsed.kind === 'item') {
         const entry = caseById.get(parsed.caseId);
         if (!entry) {
-          errors.push(`auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} does not resolve to a case in work/cases/`);
+          // Decided by the id's spelling alone: an area shard learns nothing
+          // about which foreign case ids exist.
+          const foreign = areaShard && !parsed.caseId.startsWith(`${opts.area}-`);
+          errors.push(
+            foreign
+              ? `auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} is outside area ${opts.area}`
+              : `auditor disagreement ${disagreement.id}: target_ref ${disagreement.target_ref} does not resolve to a case in work/cases/`,
+          );
           continue;
         }
         if (scope === 'area') {

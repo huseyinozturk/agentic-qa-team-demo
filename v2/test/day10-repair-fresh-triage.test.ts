@@ -369,7 +369,8 @@ test('repair packets are area-sharded with the full snapshot and untrusted watch
 
     const role = loadRolesManifest().roles['repair-proposer'];
     assert.deepEqual(role.tools, ['Read', 'Write']);
-    assert.deepEqual(role.mcp_tools, []);
+    // Only the read-only validation tool; no spec execution or document connector.
+    assert.deepEqual(role.mcp_tools, ['validate_output']);
     const scope = resolveRoleWriteScope(ws, role, { area: 'auth' });
     assert.deepEqual(scope.writeSubpaths, []);
     assert.deepEqual(scope.writeLiterals, [path.join(fs.realpathSync(ws), 'work', 'repair-proposals', 'auth.json')]);

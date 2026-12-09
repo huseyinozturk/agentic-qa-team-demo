@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { runSpecList, runSpecLint, runSpecRun, validateToolInput, TOOL_DEFINITIONS, isKnownTool, withWorkspaceBrokerMutex, type BrokerJob } from './tools.ts';
 import { isConnectorTool, runConnectorTool } from './connectors.ts';
+import { roleCanValidateOutput, runValidateOutput } from './validate-output.ts';
 import { ROOT } from '../../control/lib.ts';
 
 export type BrokerOptions = {
@@ -128,6 +129,7 @@ export class ExecutionBroker {
       else if (name === 'spec_list') value = await runSpecList(job);
       else if (name === 'spec_lint') value = runSpecLint(job, args.files as string[]);
       else if (name === 'spec_run') value = await runSpecRun(job, args.flows as string[], (args.repeat as number | undefined) ?? 1);
+      else if (name === 'validate_output') value = await runValidateOutput(job);
       else {
         const worker = path.join(ROOT, 'v2', 'broker', 'aria-worker.ts');
         const input = JSON.stringify({ as: args.as, route: args.route, new_order: args.new_order ?? false });
@@ -192,6 +194,7 @@ function toolAllowedForRole(role: string, name: string): boolean {
   if (name === 'tracker_search' || name === 'tracker_get_issue' || name === 'chat_history') return role === 'orchestrator';
   if (name === 'source_get' || name === 'source_search') return role === 'analyst' || role === 'auditor';
   if (name === 'aria_snapshot') return role === 'automation-web';
+  if (name === 'validate_output') return roleCanValidateOutput(role);
   if (name === 'spec_list' || name === 'spec_lint' || name === 'spec_run') {
     return role === 'automation-api' || role === 'automation-web';
   }

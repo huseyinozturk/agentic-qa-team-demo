@@ -27,6 +27,17 @@ export type BrokerJob = {
   clock?: string;
   webUrl?: string;
   apiUrl?: string;
+  /**
+   * The job's declared output file, pinned by the orchestrator. `validate_output`
+   * reads only this path; the agent never supplies a path.
+   */
+  outputPath?: string;
+  /**
+   * The deterministic gate's inputs, pinned by the orchestrator when the job's
+   * broker session starts. It lives in broker memory, never in the workspace, so
+   * the agent cannot change what its own validation gate checks.
+   */
+  gateContext?: Record<string, unknown>;
 };
 
 export type ToolCallContext = BrokerJob;
@@ -64,6 +75,14 @@ const BASE_TOOL_DEFINITIONS = [
     outputSchema: { type: 'object', required: ['route', 'final_url', 'snapshot', 'testids', 'untrusted'], properties: { route: { type: 'string' }, final_url: { type: 'string' }, snapshot: { type: 'string', maxLength: 60000 }, testids: { type: 'array', items: { type: 'string' } }, untrusted: { const: true } } },
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
+  {
+    name: 'validate_output',
+    title: 'Validate your JSON output with its deterministic gate',
+    description: 'Takes no arguments. Reads the output file the orchestrator pinned for this job, parses the JSON and runs the same deterministic gate the pipeline will run, returning {ok, errors, warnings}. Read-only: it never writes a workspace file and never follows a symlink out of the workspace.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+    outputSchema: { type: 'object', required: ['ok', 'errors', 'warnings'], properties: { ok: { type: 'boolean' }, errors: { type: 'array', items: { type: 'string' } }, warnings: { type: 'array', items: { type: 'string' } } } },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  },
 ] as const;
 
 export const TOOL_DEFINITIONS = [...BASE_TOOL_DEFINITIONS, ...CONNECTOR_TOOL_DEFINITIONS] as const;
@@ -80,6 +99,7 @@ export function validateToolInput(name: string, value: unknown): string[] {
     spec_lint: ['files'],
     spec_run: ['flows', 'repeat'],
     aria_snapshot: ['as', 'route', 'new_order'],
+    validate_output: [],
     source_get: ['id'],
     source_search: ['q', 'limit'],
     tracker_search: ['q', 'status', 'sprint', 'updated_since', 'updated_until', 'limit'],

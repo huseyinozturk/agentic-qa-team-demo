@@ -226,6 +226,8 @@ export type JudgeRequest = {
   prompt: string;
   rubric_version: typeof JUDGE_RUBRIC_VERSION;
   rubric_step_ids: readonly string[];
+  /** The graded case check item or disagreement id; recorded in the live spend log. */
+  item_id?: string;
   target_ref?: string;
 };
 
@@ -544,6 +546,7 @@ export function buildJudgeRequest(
     prompt: userPrompt(input, rubric),
     rubric_version: rubric.version,
     rubric_step_ids: rubric.steps.map((step) => step.id),
+    item_id: input.task === 'analyst-faithfulness' ? input.item.id : input.disagreement.id,
     ...(input.task === 'auditor-validity' ? { target_ref: input.target.ref } : {}),
   };
   return Object.freeze(request);
