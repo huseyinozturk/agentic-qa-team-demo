@@ -1,14 +1,147 @@
 # Agentic QA v2 baseline
 
-This is the deterministic Day 1 baseline. The role contracts are generated in
-[CONTRACTS.md](CONTRACTS.md); that file is the source-backed summary of each
-role's inputs, output, evidence, billing, and gate.
+This is the current deterministic baseline, not the Day 1 baseline. The role
+contracts are generated in [CONTRACTS.md](CONTRACTS.md); that file is the
+source-backed summary of each role's inputs, output, evidence, billing and gate.
+The threat model is [THREAT-MODEL.md](THREAT-MODEL.md), and the pre-registered
+held-out protocol is [EVAL-PROTOCOL.md](EVAL-PROTOCOL.md).
 
 ## Roles
 
-The eight roles are watcher, strategist, analyst, testability-judge,
-automation-api, automation-web, triage-drafter, and auditor. The orchestrator
-is the only component that hands work from one role to another.
+The nine roles are `watcher`, `strategist`, `analyst`, `testability-judge`,
+`automation-api`, `automation-web`, `triage-drafter`, `repair-proposer` and
+`auditor`. The orchestrator is the only component that hands work from one role
+to another. `repair-proposer` is the role added after the Day 1 baseline; it
+proposes owner-approved repairs and cannot edit or run a spec.
+
+## Current deterministic baseline
+
+- **Nine role contracts, one source.** `v2/roles.yaml` declares reads, writes,
+  tools, MCP tools, billing, retries, timeout and gate for every role.
+  `v2/contracts.ts` renders `v2/CONTRACTS.md` and checks it byte-for-byte.
+- **AST mapping.** `v2/orchestrator/mapping-ast.ts` parses every spec with
+  `ts.createSourceFile`; the legacy text scanner in
+  `v2/orchestrator/mapping.ts` is kept as a cross-check. The repository's 15 web
+  specs produce zero AST findings and the two scanners agree
+  (`v2/test/day7-ast-mapping.test.ts`).
+- **Dual jail and execution broker.** An agent job runs in a kernel jail with no
+  shell; specs run in a second, credential-free runner jail behind the
+  `qa-bench` broker. macOS uses Seatbelt; Linux uses bwrap or a Docker or
+  Podman container through the `SandboxBackend` interface in
+  `v2/adapters/sandbox-backend.ts`. The broker owns `spec_lint`, `spec_list`,
+  `spec_run` and `aria_snapshot`, plus five read-only connectors
+  (`source_get`, `source_search`, `tracker_search`, `tracker_get_issue` and
+  `chat_history`, in `v2/broker/connectors.ts`), and holds no model credential.
+- **Kernel-enforced shard scopes.** The role's declared `reads:` and `writes:`
+  become the jail's read and write set. An auditor shard gets its own mapping
+  table, cases, sources, and only the specs and helpers named by that mapping.
+  The jail scope (`resolveShardReadScope`) and the audit gate's file list
+  (`auditorAreaWebFiles`) both come from `mappingSpecPaths` and
+  `mappingHelperPaths` in `v2/roles.ts`, so the gate accepts exactly what the
+  shard could open (`v2/test/jail-escape.test.ts`,
+  `v2/test/day4-egress-mcp-scopes.test.ts`).
+- **Archive redaction and 0 `todo` tests.** The attempt archive and pre-audit
+  snapshot redact prompts, raw output, tool traces and copied files; a symlink in
+  any path segment is refused (`v2/orchestrator/archive.ts`). The suite reports
+  0 fail and 0 `todo`.
+- **Run report and PRD analysis.** `v2/report.ts` writes cost, unit costs,
+  security and gate lines, and the auditor's largest per-shard attempt.
+  `v2/prd-analysis.ts` writes `work/prd-analysis.md` with the full statement to
+  assertion chain. The engine writes both before the verify stamp.
+- **Repair proposals and fresh triage.** `v2/orchestrator/repair.ts` builds a
+  capped `RepairPacket`, enforces the five D3 check groups, trials the patched
+  copy and guards known kills. `v2/cli.ts decide` applies only an owner-approved
+  proposal after `before_sha256` verification; only dependent jobs reopen and
+  `priorRetries`/usage are preserved.
+- **G-Eval judge, calibration and planted audit defects.**
+  `v2/evals/judge.ts` enforces temperature 0, cross-family judging and strict
+  verdict validation. `v2/evals/calibrate.ts` owns the stratified sample,
+  Cohen's kappa and the `kappa >= 0.6` gate. The audit-defect harness defines 12
+  planted defects of 4 kinds on 3 pre-selected shards.
+- **Pre-registered evaluation.** `v2/EVAL-PROTOCOL.md` fixes the held-out
+  scenarios, metrics, thresholds, minimum `n = 3`, pass@k/pass^k reporting,
+  judge rules, caps and stopping rules before the first held-out run.
+
+## Day 1 gaps: what closed and what did not
+
+The Day 1 baseline carried six gaps from roadmap section 1.1. Four are closed,
+one is still open and one is unchanged:
+
+- **Closed: regex-only mapping.** The legacy text scanner is no longer the only
+  assertion mapper; the AST scanner is primary and the text scanner is the
+  cross-check (`v2/orchestrator/mapping-ast.ts`,
+  `v2/test/day7-ast-mapping.test.ts`).
+- **Closed: open network and a readable auth home.** The agent jail has
+  loopback-only egress through the proxy. The runner jail reaches only
+  loopback: on Linux only the declared ports or an internal container network,
+  while Seatbelt on macOS allows any loopback port. Agent-written spec code now
+  runs in the runner jail, where it cannot read the job's isolated auth home;
+  in the agent jail only OpenCode itself reads it (`v2/broker/egress-proxy.ts`,
+  `v2/test/jail-escape.test.ts`, `v2/test/jail-contract.test.ts`). An agent
+  jail cannot reach an arbitrary host.
+- **Closed: Bash in the automation roles.** Shell execution is gone from every
+  role. Automation roles use typed broker MCP tools (`v2/roles.yaml`,
+  `v2/test/jail-escape.test.ts`).
+- **Closed: `reads:` declared only.** `reads:` is enforced in three layers:
+  `v2/roles.ts` resolves the per-role and per-shard scope and generates the
+  OpenCode permissions, `v2/adapters/sandbox.ts` turns that scope into the
+  macOS Seatbelt profile, and `v2/adapters/sandbox-backend.ts` applies the same
+  scope on the bwrap and container backends (`v2/test/jail-escape.test.ts`,
+  `v2/test/jail-contract.test.ts`).
+- **Still open: the per-shard auditor context.** The per-shard token count is
+  still an expectation, not a run measurement; see the open items below.
+- **Unchanged: the brief's external sources.** The roadmap's external source
+  references are still not independently verified here; the portfolio documents
+  do not cite them.
+
+## Also added since Day 1
+
+- A subscription role no longer receives the paid API credential; the isolated
+  OpenCode home receives only the rows for the role's provider and billing
+  (`v2/adapters/opencode-home.ts`, `v2/test/day4-egress-mcp-scopes.test.ts`).
+- An execution is checkpointed. A resume reuses it while the spec and flag
+  hashes are unchanged; a changed spec or flag starts a new `executionId`
+  (`v2/orchestrator/engine.ts`, `v2/orchestrator/state.ts`,
+  `v2/test/day10-repair-fresh-triage.test.ts`).
+- Triage and audit claims are grounded by code, not accepted because a model
+  asserts them (`v2/orchestrator/gates.ts`,
+  `v2/test/day10-repair-fresh-triage.test.ts`,
+  `v2/test/day12-reports-audit-gate.test.ts`).
+- A repair never writes a spec before owner approval; a model-written
+  `before_sha256`, `decision` or `verification` is stopped
+  (`v2/orchestrator/repair.ts`, `v2/test/day10-repair-fresh-triage.test.ts`).
+- Reports and traceability moved from implicit to generated documents
+  (`v2/report.ts`, `v2/prd-analysis.ts`,
+  `v2/test/day12-reports-audit-gate.test.ts`).
+- The judge and the auditor evaluation are specified and tested with fake
+  callers; no live judge call is part of CI (`v2/evals/judge.ts`,
+  `v2/evals/calibrate.ts`, `v2/test/day13-judges-calibration.test.ts`).
+
+## Still open (consolidated live runs and Phase 2)
+
+- **Live Day 11, Day 13, Day 14 and Day 15 runs.** No held-out run has executed.
+  `v2/EVAL-PROTOCOL.md` section 8 marks every planned run pending and the frozen
+  commit as a placeholder. The held-out bug counts, false bug drafts, cost per
+  verified case, kill rate, kappa and auditor recall/precision are all
+  `[measured in consolidated live run]`.
+- **The measured per-shard auditor peak.** `v2/LESSONS-LEARNED.md` section 5 has
+  the 605,619-token monolithic baseline and the 10.8% substance forensics, but
+  the per-shard peak token count is still unmeasured.
+- **Project-tracker ticket `#203`: MCP Code Mode check.** The broker tools are
+  typed MCP tools; the Code Mode compatibility check remains an open follow-up.
+- **Project-tracker tickets `#206`–`#208`: Linux follow-ups.** The bwrap and
+  container contract lanes are wired in CI; the remaining Linux operational
+  follow-ups and the runner's localhost stack ports are tracked there.
+- **Phase 2 target profile and execution surface adapters.** Four
+  `v2/prompts.ts` lines (66, 104, 153 and 175) still carry this app's facts, and
+  the runner, AST mapper, aria provider and target profile are still coupled to
+  Playwright. Moving them into a replaceable execution surface adapter is Phase
+  2 work, documented in
+  `docs/adr/tool-agnostic-qa-core-and-surface-adapters.md`; it is not solved
+  today.
+- **Linux local parity.** The 8 Linux backend cases in
+  `v2/test/jail-contract.test.ts` are skipped on macOS. CI has a separate Linux
+  job; a local Linux run is not part of this baseline.
 
 ## Tests and CI
 
@@ -19,9 +152,12 @@ the test runner output. Run the no-model CI checks with:
 ./scripts/ci.sh
 ```
 
-The CI script runs the project tests, verifies the protected gates, checks the
-generated role contracts, runs the privacy check, and runs the local benchmark
-checker when that optional tool is installed.
+The CI script type-checks `v2/`, runs the project tests, verifies the protected
+gates, checks the generated role contracts and the threat-model matrix, runs the
+privacy check, and runs the local benchmark checker when that optional tool is
+installed. At the current checkout the result is 0 fail, 0 todo; on macOS the
+only skips are the 8 Linux backend cases. The command prints the exact test
+count.
 
 ## Deterministically enforced today
 
@@ -29,27 +165,11 @@ checker when that optional tool is installed.
   scopes, and named deterministic gates.
 - The engine checkpoints atomically and checks caps before and after each
   attempt, pausing with `paused_budget` before the next attempt. An in-flight
-  attempt, or an already-started concurrent shard, may exceed a cap by up to
-  one attempt. USD caps count only `api-capped` roles, and token caps exclude
+  attempt, or an already-started concurrent shard, may exceed a cap by up to one
+  attempt. USD caps count only `api-capped` roles, and token caps exclude
   `cacheReadTokens`. Completed work resumes without re-running it.
 - Role outputs are schema-validated by deterministic gates with bounded retries.
-- Writes, Bash commands, API-key stripping, workspace isolation, and the
-  cross-model auditor invariant are checked in code.
-- CI checks CONTRACTS.md byte-for-byte and makes no model
+- Writes, Bash, API-key stripping, workspace isolation, per-shard reads, archive
+  redaction and the cross-model auditor invariant are checked in code.
+- CI checks `CONTRACTS.md` and `THREAT-MODEL.md` byte-for-byte and makes no model
   calls.
-
-## Known gaps carried from roadmap section 1.1
-
-- `mapping.ts` is a deterministic regex/static scanner, not an AST-based
-  scanner.
-- The macOS jail protects files but the network remains open. The job's
-  OpenCode home, including copied authentication tables, can be read inside
-  the jail.
-- The automation roles still run their allowed Bash commands inside that jail;
-  the roadmap later replaces this with a typed runner outside the agent jail.
-- The auditor's per-shard context reduction is an estimate based on file size,
-  not a full-run token measurement.
-- The roadmap's external source references have not been independently
-  verified here.
-- `reads:` scopes are currently manifest/prompt declarations only; kernel
-  filesystem enforcement is planned for Day 4.
