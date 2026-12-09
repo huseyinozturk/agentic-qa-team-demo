@@ -537,11 +537,21 @@ export function buildOpenCodePermissions(
       continue;
     }
     const resolved = read.replaceAll('<area>', area ?? '*').replaceAll('<date>', '*');
-    readRules[resolved.endsWith('/') ? `${resolved}**` : resolved] = 'allow';
+    if (resolved.endsWith('/')) {
+      readRules[resolved.slice(0, -1)] = 'allow';
+      readRules[`${resolved}**`] = 'allow';
+    } else {
+      readRules[resolved] = 'allow';
+    }
   }
   for (const write of resolveRoleWrites(role, { area })) {
     const resolved = write.replaceAll('<area>', area ?? '*');
-    readRules[resolved.endsWith('/') ? `${resolved}**` : resolved] = 'allow';
+    if (resolved.endsWith('/')) {
+      readRules[resolved.slice(0, -1)] = 'allow';
+      readRules[`${resolved}**`] = 'allow';
+    } else {
+      readRules[resolved] = 'allow';
+    }
   }
 
   const permission: Record<string, unknown> = {

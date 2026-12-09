@@ -297,6 +297,21 @@ test('auditor prompt and shard scope use only mapped specs and reject escaping s
   assert.equal(readRules['e2e/web/support.ts'], 'allow');
   assert.equal(readRules['e2e/web/escape-helper.ts'], undefined);
   assert.equal(readRules['e2e/web/*.spec.ts'], undefined);
+  assert.equal(readRules['e2e/web'], undefined);
+  assert.equal(readRules['inputs/docs'], 'allow');
+  assert.equal(readRules['inputs/docs/**'], 'allow');
+  assert.equal(readRules['inputs'], undefined);
+
+  // Analyst gets directory read for declared inputs/docs and inputs/designs, but
+  // never parent folders or sibling work/cases files.
+  const analyst = loadRolesManifest().roles.analyst;
+  const analystRead = buildOpenCodePermissions(analyst, 'cart').permission.read as Record<string, string>;
+  assert.equal(analystRead['inputs/docs'], 'allow');
+  assert.equal(analystRead['inputs/designs'], 'allow');
+  assert.equal(analystRead['inputs'], undefined);
+  assert.equal(analystRead['work'], undefined);
+  assert.equal(analystRead['work/cases'], undefined);
+  assert.equal(analystRead['work/cases/cart.json'], 'allow');
 
   const prompt = buildAuditorPrompt(auditor, 'work/audit/cart.json', [], 'cart');
   assert.equal(prompt.includes('the specs named in work/mapping/cart.md'), true);
