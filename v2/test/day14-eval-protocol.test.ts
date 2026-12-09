@@ -30,9 +30,14 @@ import {
   parseCalibrationArgs,
 } from '../evals/calibrate.ts';
 import {
+  DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP,
+  DEFAULT_HELDOUT_JUDGE_SAMPLE_SIZE,
+  DEFAULT_JUDGE_SERIES_USD_CAP,
   JUDGE_APPROVAL_RULE,
   JUDGE_RUBRIC_VERSION,
   JUDGE_TEMPERATURE,
+  PRIMARY_JUDGE,
+  SERIES_CASH_USD_CEILING,
   assertDifferentModelFamily,
   assertModelMatchesFamily,
   normalizeModelFamily,
@@ -77,6 +82,13 @@ function section(text: string, start: string, end: string): string {
   const to = text.indexOf(end, from + start.length);
   assert.notEqual(to, -1, `missing section end: ${end}`);
   return text.slice(from, to);
+}
+
+/** Section 2.3 up to the role table: the budget table and the cash allocation table. */
+function budgetTableBlock(lock: string): string {
+  const roleTable = lock.search(/\n\| Role \|/);
+  assert.notEqual(roleTable, -1, 'section 2.3 has no role table');
+  return lock.slice(0, roleTable);
 }
 
 /** Body rows of every Markdown table in a block (header and separator dropped). */
@@ -352,12 +364,16 @@ test('caps, roles and budget source match roles.yaml', () => {
   const text = readProtocol();
   const manifest = loadRolesManifest();
   const lock = section(text, '### 2.3 Role, billing and budget lock', '### 2.4 Sandbox');
-  const [budgetTable, roleTable] = (() => {
+  const [budgetTable, allocationTable, roleTable] = (() => {
     const tables = lock.split(/\n(?=\| Role \|)/);
-    assert.equal(tables.length, 2, 'section 2.3 must hold the budget table, then the role table');
-    return [tableRows(tables[0]), tableRows(tables[1])];
+    assert.equal(tables.length, 2, 'section 2.3 must hold the budget tables, then the role table');
+    const preRole = tables[0].split(/\n(?=\| Arm \|)/);
+    assert.equal(preRole.length, 2, 'section 2.3 must hold the manifest budget table, then the cash allocation table');
+    return [tableRows(preRole[0]), tableRows(preRole[1]), tableRows(tables[1])];
   })();
 
+  assert.equal(budgetTable.length, 7, 'manifest budget table must have exactly 7 rows');
+  assert.ok(budgetTable.every((row) => row.length === 2), 'manifest budget table rows must have 2 cells');
   const budget = new Map(budgetTable.map(([field, value]) => [field, value]));
   const auditor = manifest.roles.auditor;
   assert.ok(auditor, 'auditor role is missing');
@@ -365,7 +381,10 @@ test('caps, roles and budget source match roles.yaml', () => {
   assert.equal(budget.get('`budget.role_token_cap`'), `${manifest.budget.role_token_cap.toLocaleString('en-US')} tokens per role per run`);
   assert.equal(budget.get('`budget.job_turn_cap`'), `${manifest.budget.job_turn_cap} turns per job`);
   assert.equal(budget.get('`auditor.billing`'), `\`${auditor.billing}\``);
-  assert.equal(budget.get('`auditor.usd_cap`'), `USD ${auditor.usd_cap} per run for the auditor role`);
+  assert.equal(
+    budget.get('`auditor.usd_cap`'),
+    auditor.usd_cap === undefined ? 'none' : `USD ${auditor.usd_cap} per run for the auditor role`,
+  );
   assert.equal(budget.get('`opencode_timeout_seconds`'), String(manifest.opencode_timeout_seconds));
   assert.equal(budget.get('`defect_catalog_visible`'), `\`${manifest.defect_catalog_visible}\``);
 
@@ -381,9 +400,55 @@ test('caps, roles and budget source match roles.yaml', () => {
     assert.equal(cellCap, role.usd_cap === undefined ? 'none' : `USD ${role.usd_cap}`, `${id} cap drifted`);
   }
   const subscription = Object.entries(manifest.roles).filter(([, role]) => role.billing === 'subscription');
-  assert.equal(subscription.length, Object.keys(manifest.roles).length - 1, 'only the auditor may bill the API');
-  assert.match(lock, new RegExp(`All other ${['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'][subscription.length]} roles are \`subscription\``));
+  assert.equal(subscription.length, Object.keys(manifest.roles).length, 'all nine pipeline roles must be subscription');
+  assert.match(lock, /All nine roles are `subscription`; no pipeline role bills the API\./);
+  assert.match(lock, /No role carries a `usd_cap`/);
+  for (const [id, role] of Object.entries(manifest.roles)) {
+    assert.equal(role.usd_cap, undefined, `${id} carries a usd_cap, but section 2.3 says no role does`);
+  }
+
+  // The series cash allocation table: every arm is its code constant, and the
+  // arms add up to the owner-approved ceiling.
+  assert.equal(allocationTable.length, 4, 'the cash allocation table must have exactly four rows');
+  assert.ok(allocationTable.every((row) => row.length === 3), 'cash allocation table rows must have 3 cells');
+  const arms = new Map(allocationTable.map(([arm, cap, source]) => [arm, { cap: Number(cap), source }]));
+  assert.equal(arms.size, 4, 'the cash allocation table must have exactly four distinct arms');
+  const judgeArm = arms.get('Judge series (calibration + held-out faithfulness)');
+  const exploratoryArm = arms.get('Optional exploratory paid-auditor planted-defect comparison');
+  const bufferArm = arms.get('Unallocated safety buffer');
+  const pipelineArm = arms.get('Pipeline roles and the primary planted-defect runs');
+  assert.ok(judgeArm && exploratoryArm && bufferArm && pipelineArm, 'a cash allocation arm is missing');
+  assert.equal(judgeArm.cap, DEFAULT_JUDGE_SERIES_USD_CAP);
+  assert.equal(judgeArm.source, `\`DEFAULT_JUDGE_SERIES_USD_CAP = ${DEFAULT_JUDGE_SERIES_USD_CAP}\``);
+  assert.equal(exploratoryArm.cap, DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP);
+  assert.equal(exploratoryArm.source, `\`DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP = ${DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP}\``);
+  assert.equal(pipelineArm.cap, 0, 'the pipeline bills no cash while every role is subscription');
+  assert.equal(
+    bufferArm.cap,
+    SERIES_CASH_USD_CEILING - DEFAULT_JUDGE_SERIES_USD_CAP - DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP,
+    'the buffer is the remainder of the ceiling',
+  );
+  assert.equal(
+    [...arms.values()].reduce((sum, arm) => sum + arm.cap, 0),
+    SERIES_CASH_USD_CEILING,
+    'the cash allocation must add up to the series ceiling',
+  );
+  assert.ok(lock.includes(`\`SERIES_CASH_USD_CEILING = ${SERIES_CASH_USD_CEILING}\``));
+  for (const [id, role] of Object.entries(manifest.roles)) {
+    assertModelMatchesFamily(role.model, role.model_family);
+    if (id !== 'auditor') {
+      assert.equal(normalizeModelFamily(role.model_family), 'deepseek', `${id} must belong to the deepseek producer family`);
+    }
+  }
+  assert.equal(normalizeModelFamily(auditor.model_family), 'openai');
   assert.notEqual(normalizeModelFamily(auditor.model_family), normalizeModelFamily(manifest.roles.analyst.model_family));
+  assert.notEqual(normalizeModelFamily(PRIMARY_JUDGE.family), normalizeModelFamily(auditor.model_family));
+  assert.notEqual(normalizeModelFamily(PRIMARY_JUDGE.family), normalizeModelFamily(manifest.roles.analyst.model_family));
+  assertModelMatchesFamily(PRIMARY_JUDGE.model, PRIMARY_JUDGE.family);
+  // Pre-registered pre-lock fallback auditor stays strictly separated from producers and judge.
+  assertModelMatchesFamily('opencode-go/gemini-4-argon', 'google');
+  assert.notEqual(normalizeModelFamily('google'), 'deepseek');
+  assert.notEqual(normalizeModelFamily('google'), normalizeModelFamily(PRIMARY_JUDGE.family));
 
   // No override can change the effective budget, and the engine really has both override paths.
   const engine = readRepo('v2/orchestrator/engine.ts');
@@ -405,6 +470,11 @@ test('every judge, calibration and audit constant is the code constant', () => {
     `\`JUDGE_RUBRIC_VERSION = ${JUDGE_RUBRIC_VERSION}\``,
     `\`JUDGE_TEMPERATURE = ${JUDGE_TEMPERATURE}\``,
     `\`DEFAULT_AUDIT_EVAL_USD_CAP = ${DEFAULT_AUDIT_EVAL_USD_CAP}\``,
+    `\`DEFAULT_HELDOUT_JUDGE_SAMPLE_SIZE = ${DEFAULT_HELDOUT_JUDGE_SAMPLE_SIZE}\``,
+    `\`DEFAULT_JUDGE_SERIES_USD_CAP = ${DEFAULT_JUDGE_SERIES_USD_CAP}\``,
+    `\`DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP = ${DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP}\``,
+    `\`SERIES_CASH_USD_CEILING = ${SERIES_CASH_USD_CEILING}\``,
+    `the judge grades a deterministic seeded area-stratified sample`,
     `\`DEFAULT_AUDIT_EVAL_RUNS = ${DEFAULT_AUDIT_EVAL_RUNS}\``,
     `\`MIN_AUDIT_EVAL_RUNS_FOR_CLAIM = ${MIN_AUDIT_EVAL_RUNS_FOR_CLAIM}\``,
     `\`PLANTED_AUDIT_DEFECTS.length = ${PLANTED_AUDIT_DEFECTS.length}\``,
@@ -417,6 +487,13 @@ test('every judge, calibration and audit constant is the code constant', () => {
   ]) {
     assert.ok(text.includes(phrase), `protocol is missing: ${phrase}`);
   }
+
+  // The paid arms fit inside the owner-approved ceiling with a positive buffer
+  // (the allocation table itself is checked against roles.yaml in section 2.3).
+  assert.ok(
+    DEFAULT_JUDGE_SERIES_USD_CAP + DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP < SERIES_CASH_USD_CEILING,
+    'the judge and exploratory caps must leave a buffer under the series ceiling',
+  );
 
   // Planted defects: every category named, and the per-kind count the text claims.
   const byCategory = new Map<string, number>();
@@ -462,6 +539,14 @@ test('every cited function, field, status and file name exists in the code', asy
       assert.equal(typeof mod[name], 'function', `${modulePath} does not export function ${name}`);
     }
   }
+
+  // The primary judge is a frozen constant exported by the judge module and
+  // deliberately decoupled from the auditor role in roles.yaml.
+  assert.deepEqual(PRIMARY_JUDGE, { model: 'anthropic/claude-sonnet-5-5', family: 'anthropic' });
+  assert.ok(Object.isFrozen(PRIMARY_JUDGE));
+  assert.ok(text.includes('`PRIMARY_JUDGE`'), 'protocol must cite PRIMARY_JUDGE');
+  const auditorRole = loadRolesManifest().roles.auditor;
+  assert.notEqual(normalizeModelFamily(PRIMARY_JUDGE.family), normalizeModelFamily(auditorRole.model_family));
 
   // Source facts the protocol relies on: [file, pattern in that file, text the protocol cites].
   const facts: Array<[string, RegExp, string]> = [
@@ -602,7 +687,10 @@ test('every cited function, field, status and file name exists in the code', asy
   try {
     const report = buildRunReport(ws, { rolesManifest: loadRolesManifest() }) as unknown as Record<string, unknown>;
     const cited = new Set<string>(['verifiedCases']);
-    for (const match of text.matchAll(/`((?:security|unitCosts)\.[A-Za-z.]+)(?:\[[^\]`]*\])?`/g)) cited.add(match[1]);
+    for (const match of text.matchAll(/`((?:security|unitCosts|totals)\.[A-Za-z.]+)(?:\[[^\]`]*\])?`/g)) cited.add(match[1]);
+    for (const field of ['totals.billedApiUsd', 'totals.totalUsd', 'totals.totalCacheReadTokens', 'unitCosts.billedApiCostPerVerifiedCase', 'unitCosts.tokensPerVerifiedCase']) {
+      assert.ok(cited.has(field), `protocol no longer cites ${field}`);
+    }
     assert.ok(cited.size >= 10, `only ${cited.size} report fields cited`);
     for (const dotted of cited) {
       let value: unknown = report;
@@ -704,19 +792,27 @@ test('every command parses with the real CLI and keeps outputs out of the reposi
   const calibrationCommands = commandArgs(text, 'node v2/evals/calibrate.ts');
   assert.equal(calibrationCommands.length, 2);
   const analystFamily = normalizeModelFamily(manifest.roles.analyst.model_family);
-  const auditorRole = manifest.roles.auditor;
+  const auditorFamily = normalizeModelFamily(manifest.roles.auditor.model_family);
+  const judgeFamily = normalizeModelFamily(PRIMARY_JUDGE.family);
+  // Strict 3-way family separation: deepseek producers, openai auditor, anthropic judge.
+  assert.equal(analystFamily, 'deepseek');
+  assert.equal(auditorFamily, 'openai');
+  assert.equal(judgeFamily, 'anthropic');
+  assert.notEqual(judgeFamily, analystFamily);
+  assert.notEqual(judgeFamily, auditorFamily);
+  assert.notEqual(auditorFamily, analystFamily);
   for (const args of calibrationCommands) {
     const parsed = parseCalibrationArgs(args);
     assert.equal(parsed.sampleSize, DEFAULT_CALIBRATION_SAMPLE_SIZE);
     assert.equal(parsed.seed, DEFAULT_CALIBRATION_SEED);
     assert.equal(normalizeModelFamily(parsed.producerFamily), analystFamily, 'producer family must be the analyst family');
-    // The pre-declared primary judge is the auditor's cross-family model.
-    assert.equal(parsed.judgeModel, auditorRole.model, 'calibration must pin the pre-declared judge model');
-    assert.equal(parsed.judgeFamily, auditorRole.model_family);
+    // The pre-declared primary judge is the frozen PRIMARY_JUDGE, not the auditor.
+    assert.equal(parsed.judgeModel, PRIMARY_JUDGE.model, 'calibration must pin the pre-declared judge model');
+    assert.equal(parsed.judgeFamily, PRIMARY_JUDGE.family);
     assert.doesNotThrow(() => assertModelMatchesFamily(parsed.judgeModel, parsed.judgeFamily));
     assert.doesNotThrow(() => assertDifferentModelFamily(parsed.producerFamily, parsed.judgeFamily));
   }
-  assert.ok(text.includes(`The primary judge is \`${auditorRole.model}\`, family\n  \`${auditorRole.model_family}\``), 'section 6.2 must name the primary judge');
+  assert.ok(text.includes(`The primary judge is \`${PRIMARY_JUDGE.model}\`, family\n  \`${PRIMARY_JUDGE.family}\``), 'section 6.2 must name the primary judge');
   const [planOnly, scored] = calibrationCommands.map((args) => parseCalibrationArgs(args));
   assert.equal(planOnly.plan, true);
   assert.equal(planOnly.judgeLabelsFile, undefined);
@@ -965,7 +1061,8 @@ test('the held-out commit and results are pending, with no fabricated numbers', 
     run_usd_cap: manifest.budget.run_usd_cap,
     role_token_cap: manifest.budget.role_token_cap,
     job_turn_cap: manifest.budget.job_turn_cap,
-    auditor_usd_cap: manifest.roles.auditor.usd_cap,
+    auditor_usd_cap: manifest.roles.auditor.usd_cap ?? null,
+    judge_series_usd_cap: DEFAULT_JUDGE_SERIES_USD_CAP,
   });
   assert.equal(record.effective_budget_source, 'manifest');
   assert.equal(record.report_path, '<workspace>/work/run-report.md');
@@ -1028,12 +1125,34 @@ test('pre-registered reading rules for metrics 2, 3, 4, 6, 8 and 18 and the judg
   assert.ok(snippet, 'section 6.3 has no snippet');
   assert.match(snippet, /const workspaceDir = createSyntheticAuditEvalWorkspace\(/);
   assert.match(snippet, /evaluateAuditorOnPlantedDefects\(\{\n\s+workspaceDir,/);
+  // Primary arm: the subscription auditor, cash-capped; the paid arm is exploratory only.
+  assert.match(audit, /\(`opencode-go\/gpt-6-luna`, family `openai`, `subscription`\)/);
+  assert.match(audit, /`usdCap` therefore\s+caps cash only/);
+  assert.match(audit, /The primary arm is the basis of Metric 17/);
+  assert.match(audit, /`usdCap: DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP`/);
+  assert.match(audit, /it never replaces\s+primary Metric 17/);
 
-  // Section 6.2: one pre-declared judge, a census of held-out items, a hard USD cap.
+  // Section 6.2: one pre-declared judge, a seeded stratified sample, a hard USD cap.
   const judge = section(text, '### 6.2 Calibration gate', '### 6.3 Auditor evaluation');
   assert.match(judge, /at most one fallback judge/);
-  assert.match(judge, /failed primary calibration is reported beside the fallback's/);
-  assert.match(judge, /the judge grades a full census/);
-  assert.match(judge, /hard cap of USD [0-9]+ for live judge\s+calls/);
+  assert.match(judge, /failed primary calibration is reported\s+beside the fallback's/);
+  assert.match(
+    judge,
+    new RegExp(
+      `deterministic seeded area-stratified sample of\\s+\`DEFAULT_HELDOUT_JUDGE_SAMPLE_SIZE = ${DEFAULT_HELDOUT_JUDGE_SAMPLE_SIZE}\` check items per completed held-out\\s+run`,
+    ),
+  );
+  assert.match(judge, /pinned\s+calibration seed \(`DEFAULT_CALIBRATION_SEED`, section 7\.2\)/);
+  assert.match(
+    judge,
+    new RegExp(
+      `That is\\s+${DEFAULT_HELDOUT_JUDGE_SAMPLE_SIZE * 6} sampled items over the six primary runs, plus ${DEFAULT_HELDOUT_JUDGE_SAMPLE_SIZE * 3} if the\\s+\`noisy-tickets\` secondary series runs`,
+    ),
+  );
+  assert.match(judge, /one slot per area first, then the remaining slots in\s+proportion to each area's item count, largest remainder first/);
+  assert.match(judge, new RegExp(`A run with\\s+${DEFAULT_HELDOUT_JUDGE_SAMPLE_SIZE} or fewer check items is judged in full`));
+  assert.match(judge, /full census across the six\s+runs would be 6k-10k judge calls/);
+  assert.match(judge, /roughly\s+\$30-\$85/);
+  assert.match(judge, new RegExp(`hard cap of USD ${DEFAULT_JUDGE_SERIES_USD_CAP} for live judge\\s+calls`));
   assert.match(judge, /The cap is never\s+raised after the first live judge call/);
 });

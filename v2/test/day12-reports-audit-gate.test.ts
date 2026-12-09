@@ -12,7 +12,7 @@ import { buildAuditorPrompt } from '../prompts.ts';
 import { loadRolesManifest } from '../roles.ts';
 import { runPipeline } from '../orchestrator/engine.ts';
 import { initWorkspace, controlDirFor } from '../orchestrator/workspace.ts';
-import { loadRunState, saveRunState } from '../orchestrator/state.ts';
+import { loadRunState, saveRunState, summarizeCosts } from '../orchestrator/state.ts';
 import { reopenRepairTransition } from '../cli.ts';
 import { exportBundle } from '../export-bundle.ts';
 import { FakeAdapter, EMPTY_USAGE, type AdapterRegistry, type JobRequest } from '../adapters/index.ts';
@@ -96,7 +96,7 @@ test('run report: per-job table, unit costs, auditor peak, and every security/ga
         }),
         'triage-drafter': job({
           jobId: 'triage-drafter', role: 'triage-drafter', status: 'done', attempts: 2, executionId: 'exec-1',
-          usage: usage({ inputTokens: 1000, outputTokens: 100, turns: 1, durationMs: 200, costUsd: 0.3 }),
+          usage: usage({ inputTokens: 1000, outputTokens: 100, cacheCreationTokens: 200, turns: 1, durationMs: 200, costUsd: 0.3 }),
           reopenCount: 1, lastReopenReason: 'input-hash',
         }),
         // Ran in an earlier execution, skipped in this one: still a cost row.
@@ -238,7 +238,13 @@ test('run report: per-job table, unit costs, auditor peak, and every security/ga
       JSON.stringify({ tool: 'spec_run' }),
     ].join('\n') + '\n');
 
-    const report = buildRunReport(ws);
+    const liveManifest = loadRolesManifest();
+    // The live manifest is fully subscription. This fixture keeps the
+    // api-capped billing path (and the cash-only totals) covered.
+    const apiCappedManifest = structuredClone(liveManifest);
+    apiCappedManifest.roles.auditor.billing = 'api-capped';
+    apiCappedManifest.roles.auditor.usd_cap = 8;
+    const report = buildRunReport(ws, { rolesManifest: apiCappedManifest });
 
     // Per-job rows: retries = attempts - 1, reopened counts, billing per role.
     const analyst = report.jobs.find((row) => row.jobId === 'analyst:auth')!;
@@ -249,6 +255,10 @@ test('run report: per-job table, unit costs, auditor peak, and every security/ga
     assert.equal(analyst.billing, 'subscription');
     const auditor = report.jobs.find((row) => row.jobId === 'auditor:triage')!;
     assert.equal(auditor.billing, 'api-capped');
+    // The live manifest moved the auditor to subscription; only a fixture
+    // role with `billing: api-capped` may bill the API.
+    assert.equal(liveManifest.roles.auditor.billing, 'subscription');
+    assert.equal(liveManifest.roles.auditor.usd_cap, undefined);
     // A skipped job that ran earlier stays a cost row.
     assert.equal(report.jobs.find((row) => row.jobId === 'testability-judge:post-flow')?.status, 'skipped');
 
@@ -257,8 +267,12 @@ test('run report: per-job table, unit costs, auditor peak, and every security/ga
     assert.equal(report.totals.totalInputTokens, 2000);
     assert.equal(report.totals.totalOutputTokens, 300);
     assert.equal(report.totals.totalCacheReadTokens, 80);
+    assert.equal(report.totals.totalCacheCreationTokens, 200);
+    assert.equal(report.jobs.find((row) => row.jobId === 'triage-drafter')?.cacheCreationTokens, 200);
     assert.equal(report.totals.totalTurns, 5);
     assert.equal(report.totals.totalDurationMs, 2200);
+    // Only the two api-capped auditor jobs bill the API: 0.2 + 0.1.
+    assert.equal(report.totals.billedApiUsd, 0.3);
 
     // Unit costs: cart-001 and cart-004 pass in the latest execution with
     // clean mappings; cart-005 passed only in the cumulative runner log.
@@ -270,6 +284,19 @@ test('run report: per-job table, unit costs, auditor peak, and every security/ga
     assert.equal(report.unitCosts.costPerConfirmedBug.usd, 1.1);
     assert.equal(report.unitCosts.costPerBugDraft.usd, 0.55);
     assert.equal(report.unitCosts.costPerApprovedRepair.usd, 0.55);
+    assert.equal(report.unitCosts.billedApiCostPerVerifiedCase.usd, 0.15);
+    // role_token_cap basis: input 2000 + output 300 + cache-write 200, cache
+    // reads (80) excluded, over 2 verified cases.
+    assert.equal(report.unitCosts.tokensPerVerifiedCase.tokens, 1250);
+    assert.match(report.unitCosts.tokensPerVerifiedCase.basis, /cache-write tokens/);
+    assert.match(report.unitCosts.tokensPerVerifiedCase.basis, /cache-read tokens excluded/);
+
+    // The live manifest bills nothing: api-equivalent volume, $0 cash.
+    const liveReport = buildRunReport(ws, { rolesManifest: liveManifest });
+    assert.equal(liveReport.totals.totalUsd, 1.1);
+    assert.equal(liveReport.totals.billedApiUsd, 0);
+    assert.equal(liveReport.jobs.find((row) => row.jobId === 'auditor:triage')?.billing, 'subscription');
+    assert.equal(liveReport.unitCosts.billedApiCostPerVerifiedCase.usd, 0);
 
     // Auditor peak names the shard, not just the job (no usage archived per
     // attempt here, so the job total is the basis).
@@ -313,8 +340,17 @@ test('run report: per-job table, unit costs, auditor peak, and every security/ga
     assert.ok(markdown.includes('m\\|1'));
     assert.ok(markdown.includes('| cost-per-confirmed-bug | $1.1000 | 1 |'));
     assert.ok(markdown.includes('| cost-per-bug-draft | $0.5500 | 2 |'));
+    assert.ok(markdown.includes('| Billed API cost (USD, api-capped) | $0.3000 |'));
+    assert.ok(markdown.includes('**Billed API cost per verified case:** $0.1500'));
+    assert.ok(markdown.includes('| Cache-write tokens | 200 |'));
+    assert.ok(markdown.includes('| Input | Output | Cache read | Cache write | Turns |'));
+    assert.ok(markdown.includes('| triage-drafter |') && markdown.includes('| 200 |'));
+    assert.ok(markdown.includes('**Tokens per verified case:** 1250'));
     assert.ok(markdown.includes('Peak shard **triage**'));
     assert.ok(markdown.includes('Failing cases without same-execution triage | 1: cart-003'));
+    const liveMarkdown = renderRunReportMarkdown(liveReport);
+    assert.ok(liveMarkdown.includes('| Total cost (USD, api-equivalent) | $1.1000 |'));
+    assert.ok(liveMarkdown.includes('| Billed API cost (USD, api-capped) | $0.0000 |'));
 
     // Broker log removed: the attempt tool traces are the fallback, read is
     // not an MCP call, and OpenCode's `qa-bench_` server prefix is stripped.
@@ -347,11 +383,69 @@ test('run report: zero denominators render n/a and a fresh workspace never crash
     assert.equal(report.unitCosts.costPerConfirmedBug.usd, null);
     assert.equal(report.unitCosts.costPerBugDraft.usd, null);
     assert.equal(report.unitCosts.costPerApprovedRepair.usd, null);
+    assert.equal(report.unitCosts.billedApiCostPerVerifiedCase.usd, null);
+    assert.equal(report.unitCosts.tokensPerVerifiedCase.tokens, null);
+    assert.equal(report.totals.billedApiUsd, 0);
     assert.equal(report.auditorPeakShardTokens, null);
     assert.equal(report.security.failingCasesWithoutTriage.count, 0);
     const markdown = renderRunReportMarkdown(report);
     assert.equal(markdown.match(/\| n\/a \|/g)?.length, 4);
+    assert.ok(markdown.includes('| Billed API cost (USD, api-capped) | $0.0000 |'));
+    assert.ok(markdown.includes('**Billed API cost per verified case:** n/a (no verified case)'));
+    assert.ok(markdown.includes('**Tokens per verified case:** n/a (no verified case)'));
     assert.ok(fs.existsSync(path.join(root, 'work', 'run-report.md')));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('run report: billed API cash keeps a skipped api-capped job\'s spend, like the engine and summarizeCosts', () => {
+  const root = tmpRoot('v2-day12-report-billed-');
+  const ws = path.join(root, 'ws');
+  const ctrl = controlDirFor(ws);
+  try {
+    writeJson(path.join(ctrl, 'state.json'), {
+      version: 2,
+      stage: 'completed',
+      pausedReason: null,
+      jobs: {
+        'analyst:cart': job({
+          jobId: 'analyst:cart', role: 'analyst', area: 'cart', status: 'done',
+          usage: usage({ inputTokens: 100, outputTokens: 10, costUsd: 0.5 }),
+        }),
+        // Ran and spent in an earlier execution, skipped in this one.
+        'auditor:cart': job({
+          jobId: 'auditor:cart', role: 'auditor', area: 'cart', status: 'skipped',
+          usage: usage({ inputTokens: 300, outputTokens: 30, cacheReadTokens: 900, cacheCreationTokens: 40, costUsd: 0.4 }),
+        }),
+        // Skipped with no usage: never a cost row and never billed.
+        'auditor:auth': job({ jobId: 'auditor:auth', role: 'auditor', area: 'auth', status: 'skipped' }),
+      },
+      updatedAt: '2026-03-09T00:00:00.000Z',
+    });
+    const liveManifest = loadRolesManifest();
+    const apiCappedManifest = structuredClone(liveManifest);
+    apiCappedManifest.roles.auditor.billing = 'api-capped';
+    apiCappedManifest.roles.auditor.usd_cap = 8;
+
+    const report = buildRunReport(ws, { rolesManifest: apiCappedManifest });
+    assert.deepEqual(report.jobs.map((row) => [row.jobId, row.status, row.billing]), [
+      ['analyst:cart', 'done', 'subscription'],
+      ['auditor:cart', 'skipped', 'api-capped'],
+    ]);
+    assert.equal(report.totals.billedApiUsd, 0.4);
+    assert.equal(report.totals.totalUsd, 0.9);
+    assert.equal(report.totals.totalCacheCreationTokens, 40);
+    // The api-equivalent total is the same sum summarizeCosts gives.
+    assert.equal(Number(summarizeCosts(loadRunState(ctrl)).totalUsd.toFixed(4)), report.totals.totalUsd);
+    // No verified case: both new unit values are null, never 0 or NaN.
+    assert.equal(report.unitCosts.billedApiCostPerVerifiedCase.usd, null);
+    assert.equal(report.unitCosts.tokensPerVerifiedCase.tokens, null);
+
+    // The live manifest: the same usage is api-equivalent volume, $0 cash.
+    const live = buildRunReport(ws, { rolesManifest: liveManifest });
+    assert.equal(live.totals.totalUsd, 0.9);
+    assert.equal(live.totals.billedApiUsd, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

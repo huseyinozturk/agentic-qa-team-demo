@@ -22,6 +22,23 @@ import type { AuditDisagreement, CaseCheckItem } from '../schemas.ts';
 export const JUDGE_TEMPERATURE = 0 as const;
 export const JUDGE_RUBRIC_VERSION = 1 as const;
 
+// The primary judge is independent of the pipeline roles: it is pinned here,
+// not read from v2/roles.yaml, so the auditor model can change (for example a
+// subscription auditor) without silently changing what calibrates and scores
+// held-out analyst faithfulness.
+export const PRIMARY_JUDGE = Object.freeze({
+  model: 'anthropic/claude-sonnet-5-5',
+  family: 'anthropic',
+});
+
+// Series cash budget (owner-approved): 60 area-stratified held-out items per
+// completed run, a USD 6 judge cap, an optional USD 2.5 exploratory paid-auditor
+// arm, and a USD 10 overall cash ceiling.
+export const DEFAULT_HELDOUT_JUDGE_SAMPLE_SIZE = 60 as const;
+export const DEFAULT_JUDGE_SERIES_USD_CAP = 6 as const;
+export const DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP = 2.5 as const;
+export const SERIES_CASH_USD_CEILING = 10 as const;
+
 export type JudgeTask = 'analyst-faithfulness' | 'auditor-validity';
 
 export type JudgeRubricStep = {

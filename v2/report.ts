@@ -29,6 +29,8 @@ export type RunReportJobRow = {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  /** Cache-write tokens; counted by `role_token_cap`, unlike cache reads. */
+  cacheCreationTokens: number;
   turns: number;
   durationMs: number;
   retries: number;
@@ -38,10 +40,14 @@ export type RunReportJobRow = {
 };
 
 export type RunReportTotals = {
+  /** API-equivalent cost summed from every job's usage, whatever its billing. */
   totalUsd: number;
+  /** Cash billed to the API: only jobs of roles with `billing: api-capped`. */
+  billedApiUsd: number;
   totalInputTokens: number;
   totalOutputTokens: number;
   totalCacheReadTokens: number;
+  totalCacheCreationTokens: number;
   totalTurns: number;
   totalDurationMs: number;
 };
@@ -50,6 +56,16 @@ export type RunReportUnitCost = {
   metric: string;
   usd: number | null;
   denominator: number;
+  basis: string;
+};
+
+export type RunReportBilledUnitCost = {
+  usd: number | null;
+  basis: string;
+};
+
+export type RunReportTokenUnitCost = {
+  tokens: number | null;
   basis: string;
 };
 
@@ -67,6 +83,13 @@ export type RunReport = {
     costPerConfirmedBug: RunReportUnitCost;
     costPerBugDraft: RunReportUnitCost;
     costPerApprovedRepair: RunReportUnitCost;
+    /** Cash (api-capped roles only) per verified case; transparent when every role is subscription. */
+    billedApiCostPerVerifiedCase: RunReportBilledUnitCost;
+    /**
+     * Input + output + cache-write tokens per verified case: the token basis of
+     * `role_token_cap`, which excludes cache reads.
+     */
+    tokensPerVerifiedCase: RunReportTokenUnitCost;
   };
   /**
    * The largest auditor shard: input + output + cache-read + cache-write
@@ -500,7 +523,7 @@ function jobRows(state: RunState, manifest: RolesManifest): RunReportJobRow[] {
     if (typeof job.jobId !== 'string' || !job.jobId) continue;
     if (!job.usage) continue;
     if (!jobHasRun(job)) continue;
-    const usage = job.usage ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, turns: 0, durationMs: 0, costUsd: 0 };
+    const usage = job.usage ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, turns: 0, durationMs: 0, costUsd: 0 };
     rows.push({
       jobId: job.jobId,
       role: job.role,
@@ -512,6 +535,7 @@ function jobRows(state: RunState, manifest: RolesManifest): RunReportJobRow[] {
       inputTokens: asNumber(usage.inputTokens),
       outputTokens: asNumber(usage.outputTokens),
       cacheReadTokens: asNumber(usage.cacheReadTokens),
+      cacheCreationTokens: asNumber(usage.cacheCreationTokens),
       turns: asNumber(usage.turns),
       durationMs: asNumber(usage.durationMs),
       // Retries of earlier cycles survive a reopen, which resets `attempts`.
@@ -533,12 +557,23 @@ export function buildRunReport(workspaceDir: string, opts: { rolesManifest?: Rol
 
   const totals: RunReportTotals = {
     totalUsd: Number(jobs.reduce((sum, job) => sum + job.costUsd, 0).toFixed(4)),
+    billedApiUsd: Number(
+      jobs
+        .filter((job) => job.billing === 'api-capped')
+        .reduce((sum, job) => sum + job.costUsd, 0)
+        .toFixed(4),
+    ),
     totalInputTokens: jobs.reduce((sum, job) => sum + job.inputTokens, 0),
     totalOutputTokens: jobs.reduce((sum, job) => sum + job.outputTokens, 0),
     totalCacheReadTokens: jobs.reduce((sum, job) => sum + job.cacheReadTokens, 0),
+    totalCacheCreationTokens: jobs.reduce((sum, job) => sum + job.cacheCreationTokens, 0),
     totalTurns: jobs.reduce((sum, job) => sum + job.turns, 0),
     totalDurationMs: jobs.reduce((sum, job) => sum + job.durationMs, 0),
   };
+
+  // Token volume per verified case uses the engine's role_token_cap basis:
+  // input + output + cache-write tokens. Cache reads are reported separately.
+  const capBasisTokens = totals.totalInputTokens + totals.totalOutputTokens + totals.totalCacheCreationTokens;
 
   const verifiedCases = verifiedCaseCount(state, workspaceDir, mappingRows);
   const confirmedBugs = confirmedBugCount(workspaceDir);
@@ -577,6 +612,19 @@ export function buildRunReport(workspaceDir: string, opts: { rolesManifest?: Rol
         approvedRepairs,
         'repair proposals with decision "approved" in work/repair-proposals or decisions.json',
       ),
+      billedApiCostPerVerifiedCase: {
+        usd:
+          verifiedCases > 0
+            ? Number((totals.billedApiUsd / verifiedCases).toFixed(4))
+            : null,
+        basis:
+          'billed API cost (jobs of api-capped roles only) per passing case in the latest execution with a mapped assertion for every check item and no AST error flag',
+      },
+      tokensPerVerifiedCase: {
+        tokens: verifiedCases > 0 ? Math.round(capBasisTokens / verifiedCases) : null,
+        basis:
+          'input + output + cache-write tokens of every job (cache-read tokens excluded, as in role_token_cap) per passing case in the latest execution with a mapped assertion for every check item and no AST error flag',
+      },
     },
     auditorPeakShardTokens: auditorPeak(state, attempts),
     security: {
@@ -615,9 +663,11 @@ export function renderRunReportMarkdown(report: RunReport): string {
   lines.push('| Metric | Value |');
   lines.push('| --- | --- |');
   lines.push(`| Total cost (USD, api-equivalent) | ${usd(report.totals.totalUsd)} |`);
+  lines.push(`| Billed API cost (USD, api-capped) | ${usd(report.totals.billedApiUsd)} |`);
   lines.push(`| Input tokens | ${report.totals.totalInputTokens} |`);
   lines.push(`| Output tokens | ${report.totals.totalOutputTokens} |`);
   lines.push(`| Cache-read tokens | ${report.totals.totalCacheReadTokens} |`);
+  lines.push(`| Cache-write tokens | ${report.totals.totalCacheCreationTokens} |`);
   lines.push(`| Turns | ${report.totals.totalTurns} |`);
   lines.push(`| Duration (ms) | ${report.totals.totalDurationMs} |`);
   lines.push('');
@@ -625,15 +675,15 @@ export function renderRunReportMarkdown(report: RunReport): string {
   lines.push('## Per-job cost and usage');
   lines.push('');
   lines.push(
-    '| Job | Role | Area | Provider | Model | Billing | Status | Input | Output | Cache read | Turns | Duration ms | Retries | Reopened | Cost USD |',
+    '| Job | Role | Area | Provider | Model | Billing | Status | Input | Output | Cache read | Cache write | Turns | Duration ms | Retries | Reopened | Cost USD |',
   );
-  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
   if (report.jobs.length === 0) {
-    lines.push('| _(none)_ | | | | | | | | | | | | | | |');
+    lines.push('| _(none)_ | | | | | | | | | | | | | | | |');
   }
   for (const job of report.jobs) {
     lines.push(
-      `| ${cell(job.jobId)} | ${cell(job.role)} | ${cell(job.area ?? '-')} | ${cell(job.provider)} | ${cell(job.model)} | ${cell(job.billing)} | ${cell(job.status)} | ${job.inputTokens} | ${job.outputTokens} | ${job.cacheReadTokens} | ${job.turns} | ${job.durationMs} | ${job.retries} | ${job.reopenedCount} | ${job.costUsd.toFixed(4)} |`,
+      `| ${cell(job.jobId)} | ${cell(job.role)} | ${cell(job.area ?? '-')} | ${cell(job.provider)} | ${cell(job.model)} | ${cell(job.billing)} | ${cell(job.status)} | ${job.inputTokens} | ${job.outputTokens} | ${job.cacheReadTokens} | ${job.cacheCreationTokens} | ${job.turns} | ${job.durationMs} | ${job.retries} | ${job.reopenedCount} | ${job.costUsd.toFixed(4)} |`,
     );
   }
   lines.push('');
@@ -650,6 +700,19 @@ export function renderRunReportMarkdown(report: RunReport): string {
   ]) {
     lines.push(`| ${cell(metric.metric)} | ${usd(metric.usd)} | ${metric.denominator} | ${cell(metric.basis)} |`);
   }
+  lines.push('');
+  const billedPerCase = report.unitCosts.billedApiCostPerVerifiedCase;
+  lines.push(
+    `**Billed API cost per verified case:** ${
+      billedPerCase.usd === null ? 'n/a (no verified case)' : usd(billedPerCase.usd)
+    } — ${cell(billedPerCase.basis)}.`,
+  );
+  const tokensPerCase = report.unitCosts.tokensPerVerifiedCase;
+  lines.push(
+    `**Tokens per verified case:** ${
+      tokensPerCase.tokens === null ? 'n/a (no verified case)' : tokensPerCase.tokens
+    } — ${cell(tokensPerCase.basis)}.`,
+  );
   lines.push('');
 
   lines.push('## Auditor per-shard token peak');

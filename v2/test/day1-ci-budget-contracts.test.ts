@@ -14,6 +14,19 @@ function tmpWorkspace(prefix: string): string {
   return path.join(fs.mkdtempSync(path.join(os.tmpdir(), prefix)), 'workspace');
 }
 
+/**
+ * A test-only manifest whose auditor is `api-capped`. The live manifest moves
+ * every pipeline role to `subscription`, so the engine's USD pause, role-cap
+ * and billing tests need their own api-capped role to stay covered; the
+ * FinOps code is independent of which role carries the cap.
+ */
+function withApiCappedAuditor(manifest: RolesManifest, usdCap = 8): RolesManifest {
+  const copy = structuredClone(manifest) as RolesManifest;
+  copy.roles.auditor.billing = 'api-capped';
+  copy.roles.auditor.usd_cap = usdCap;
+  return copy;
+}
+
 function activeTicketKeys(ws: string): string[] {
   const tracker = JSON.parse(fs.readFileSync(path.join(ws, 'inputs/tracker/all-tickets.json'), 'utf8')) as {
     tickets: Array<{ key: string; status: string; type: string }>;
@@ -245,7 +258,11 @@ test('validateRolesManifest requires complete billing, budget, reads, and gate c
     ],
     [
       'missing API cap',
-      (raw) => delete (raw.roles as Record<string, Record<string, unknown>>).auditor.usd_cap,
+      (raw) => {
+        const auditor = (raw.roles as Record<string, Record<string, unknown>>).auditor;
+        auditor.billing = 'api-capped';
+        delete auditor.usd_cap;
+      },
       'api-capped roles require',
     ],
     [
@@ -283,7 +300,7 @@ test('budget pause checkpoints and resumes without re-running a completed job', 
     const base = loadRolesManifest();
     fs.writeFileSync(path.join(controlDirFor(ws), 'budget.json'), JSON.stringify({ run_usd_cap: 0.005 }));
 
-    const first = await runPipeline({ workspaceDir: ws, adapters: registry, autoAcceptStrategy: true, suiteExecutor: cleanSuite });
+    const first = await runPipeline({ workspaceDir: ws, adapters: registry, manifest: withApiCappedAuditor(base), autoAcceptStrategy: true, suiteExecutor: cleanSuite });
     assert.equal(first.status, 'paused_budget');
     assert.equal(first.state.jobs.watcher.status, 'skipped');
     assert.equal(first.state.stage, 'audit');
@@ -302,6 +319,7 @@ test('budget pause checkpoints and resumes without re-running a completed job', 
     const second = await runPipeline({
       workspaceDir: ws,
       adapters: registry,
+      manifest: withApiCappedAuditor(base),
       budgetOverride: { run_usd_cap: 10 },
       autoAcceptStrategy: true,
       suiteExecutor: cleanSuite,
@@ -636,8 +654,7 @@ test('multi-area runPool pauses cleanly on role_token_cap and auditor api-capped
     assert.equal(r1.state.jobs['analyst:catalog'], undefined, 'second area should not start after runPool stops');
 
     // 2) Raise role_token_cap, set tight auditor api-capped usd_cap (2.0 < 2.5 per shard)
-    const m2 = structuredClone(loadRolesManifest()) as RolesManifest;
-    m2.roles.auditor.usd_cap = 2.0;
+    const m2 = withApiCappedAuditor(loadRolesManifest(), 2.0);
     const r2 = await runPipeline({ workspaceDir: ws, adapters: registry, manifest: m2, concurrency: 1, autoAcceptStrategy: true, suiteExecutor: suite });
     assert.equal(r2.status, 'paused_budget', r2.message);
     assert.match(r2.message, /role auditor USD cap reached/i);
@@ -646,7 +663,7 @@ test('multi-area runPool pauses cleanly on role_token_cap and auditor api-capped
     assert.equal(r2.state.jobs['auditor:catalog'], undefined);
 
     // 3) Raise auditor usd_cap and resume cleanly to completion
-    const m3 = loadRolesManifest();
+    const m3 = withApiCappedAuditor(loadRolesManifest());
     const r3 = await runPipeline({ workspaceDir: ws, adapters: registry, manifest: m3, concurrency: 1, autoAcceptStrategy: true, suiteExecutor: suite });
     assert.equal(r3.status, 'completed', r3.message);
     assert.equal(r3.state.jobs['auditor:catalog'].status, 'done');
@@ -708,7 +725,7 @@ test('job_turn_cap pauses after gate rejection, archives attempt, preserves retr
 });
 
 test('subscription nominal USD does not consume run cap, while api-capped USD does', async () => {
-  const run = async (apiCost: number): Promise<string> => {
+  const run = async (apiCost: number, manifest: RolesManifest = withApiCappedAuditor(loadRolesManifest())): Promise<string> => {
     const ws = tmpWorkspace('v2-day1-billing-');
     const parent = path.dirname(ws);
     try {
@@ -717,6 +734,7 @@ test('subscription nominal USD does not consume run cap, while api-capped USD do
       const result = await runPipeline({
         workspaceDir: ws,
         adapters: registry,
+        manifest,
         budgetOverride: { run_usd_cap: 0.02 },
         autoAcceptStrategy: true,
         suiteExecutor: cleanSuite,
@@ -729,6 +747,11 @@ test('subscription nominal USD does not consume run cap, while api-capped USD do
 
   assert.equal(await run(0.01), 'completed');
   assert.equal(await run(0.03), 'paused_budget');
+  // The live manifest is fully subscription: the same nominal spend that
+  // pauses an api-capped auditor never reaches the run USD cap.
+  const live = loadRolesManifest();
+  assert.ok(Object.values(live.roles).every((role) => role.billing === 'subscription'));
+  assert.equal(await run(0.03, live), 'completed');
 });
 
 test('cache reads do not consume role token cap, while non-cache tokens do', async () => {

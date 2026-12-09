@@ -156,12 +156,11 @@ roles:
     gate: checkRepairProposal
 
   auditor:
-    purpose: Independently audit source fidelity, assertion strength via per-area item-to-assertion mapping tables, and triage consistency using a different model from spec producers.
+    purpose: Independently audit source fidelity, assertion strength via per-area item-to-assertion mapping tables, and triage consistency using a different model family from spec producers.
     provider: opencode
-    model: anthropic/claude-sonnet-5-5
-    model_family: claude
-    billing: api-capped
-    usd_cap: 8
+    model: opencode-go/gpt-6-luna
+    model_family: openai
+    billing: subscription
     sharded: area
     conditional: false
     wake_when: after deterministic gates pass, before owner decision inbox

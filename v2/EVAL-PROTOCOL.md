@@ -76,17 +76,29 @@ The active role configuration is pinned to `v2/roles.yaml`, loaded by
 | `budget.run_usd_cap` | USD 10 of api-capped spend per run |
 | `budget.role_token_cap` | 5,000,000 tokens per role per run |
 | `budget.job_turn_cap` | 250 turns per job |
-| `auditor.billing` | `api-capped` |
-| `auditor.usd_cap` | USD 8 per run for the auditor role |
+| `auditor.billing` | `subscription` |
+| `auditor.usd_cap` | none |
 | `opencode_timeout_seconds` | 900 |
 | `defect_catalog_visible` | `false` |
 
-The auditor's `usd_cap` is the engine's per-run role cap. It is not the cap of
-the planted-defect evaluation, which has its own constant
-(`DEFAULT_AUDIT_EVAL_USD_CAP`, section 6.3).
+No role carries a `usd_cap`: the engine's USD caps apply only to `api-capped`
+roles, and no pipeline role bills the API. The primary planted-defect
+evaluation has its own constant (`DEFAULT_AUDIT_EVAL_USD_CAP`, section 6.3);
+with the subscription auditor its cash spend is $0.
 
-All other eight roles are `subscription`; only the auditor may bill the API.
-The exact role configuration is:
+**Series cash API budget allocation.** All paid cash of the series comes from
+the owner-approved USD 10 ceiling (`SERIES_CASH_USD_CEILING = 10`), split
+before the first live call and never raised after it:
+
+| Arm | Cash cap (USD) | Source |
+| --- | --- | --- |
+| Judge series (calibration + held-out faithfulness) | 6 | `DEFAULT_JUDGE_SERIES_USD_CAP = 6` |
+| Optional exploratory paid-auditor planted-defect comparison | 2.5 | `DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP = 2.5` |
+| Unallocated safety buffer | 1.5 | the remainder of `SERIES_CASH_USD_CEILING` |
+| Pipeline roles and the primary planted-defect runs | 0 | all nine roles are `subscription` |
+
+All nine roles are `subscription`; no pipeline role bills the API. The exact
+role configuration is:
 
 | Role | Model | Family | Billing | Cap |
 | --- | --- | --- | --- | --- |
@@ -98,11 +110,16 @@ The exact role configuration is:
 | `automation-web` | `opencode-go/deepseek-v4.1-flash` | deepseek | subscription | none |
 | `triage-drafter` | `opencode-go/deepseek-v4.1-flash` | deepseek | subscription | none |
 | `repair-proposer` | `opencode-go/deepseek-v4.1-flash` | deepseek | subscription | none |
-| `auditor` | `anthropic/claude-sonnet-5-5` | claude | `api-capped` | USD 8 |
+| `auditor` | `opencode-go/gpt-6-luna` | openai | `subscription` | none |
 
 The auditor family differs from the producer family, as the judge and audit
-rules require. `v2/roles.yaml` remains the single source of truth: a run whose
-manifest differs from this table is a deviation and is reported separately.
+rules require. The three families are strictly separated: `deepseek`
+producers, the `openai` auditor and the `anthropic` judge. If the pre-series
+auditor check fails before the lock, the one recorded fallback is
+`opencode-go/gemini-4-argon`, family `google`, chosen and recorded as a
+deviation before any held-out run. `v2/roles.yaml` remains the single source of
+truth: a run whose manifest differs from this table is a deviation and is
+reported separately.
 
 The effective budget of every run must come from the manifest alone:
 
@@ -262,7 +279,7 @@ held-out run.
 | 16 | Analyst faithfulness | `v2/evals/judge.ts`; `v2/evals/calibrate.ts` (`assertJudgeCalibrated`) | judge (κ ≥ 0.6) | report |
 | 17 | Auditor recall / precision | `v2/evals/audit-defects/eval.ts` on 12 planted defects (`recall`, `precision`, `test_retest`) | deterministic | report |
 | 18 | Repair proposals approved / rejected / stopped by checks; lost kills | `v2/orchestrator/repair.ts` checks (`verification.kill_guard.status`); post-measurement kill-guard with `v2/evals/kill-matrix.ts` on a patched copy (section 7.2, step 3); `node v2/cli.ts inbox --workspace <dir> --json` (`dec-repair-*` decisions) | deterministic | lost kills = 0 |
-| 19 | Cost per verified case, per bug | `v2/report.ts` (`unitCosts.costPerVerifiedCase`, `unitCosts.costPerBugDraft`, `unitCosts.costPerConfirmedBug`); `node v2/cli.ts report --workspace <dir> --json` | deterministic | report; bar set after Day 12 |
+| 19 | Cost per verified case, per bug | `v2/report.ts` (`unitCosts.costPerVerifiedCase`, `unitCosts.costPerBugDraft`, `unitCosts.costPerConfirmedBug`, `unitCosts.billedApiCostPerVerifiedCase`, `unitCosts.tokensPerVerifiedCase`); `node v2/cli.ts report --workspace <dir> --json` | deterministic | report; bar set after Day 12 |
 
 **There is no weighted total score, no composite grade and no single
 aggregate.** Every metric stands on its own, so a high aggregate cannot hide
@@ -350,6 +367,13 @@ Scope and reading notes, fixed with the table:
   the metric is report-only. At measurement time `costPerBugDraft` is the
   per-bug cost; `costPerConfirmedBug` needs the owner's findings decisions and
   is reported afterwards as a separate, post-decision value.
+  `totals.billedApiUsd` is the cash actually billed (api-capped roles only; $0
+  when all nine roles are `subscription`), while `totals.totalUsd` remains the
+  api-equivalent volume. `unitCosts.billedApiCostPerVerifiedCase` and
+  `unitCosts.tokensPerVerifiedCase` report the cash and token volume per
+  verified case beside the api-equivalent unit costs. The token volume uses
+  the `budget.role_token_cap` basis: input, output and cache-write tokens,
+  with cache reads excluded (`totals.totalCacheReadTokens` reports them).
 
 ## 5. Statistical rules and small-n reporting
 
@@ -408,6 +432,7 @@ conditions are enforced by `runJudgeTask` in `v2/evals/judge.ts` on every call.
 | Agreement matrix | only the labels `supported` and `unsupported`, both present in the key, pair count equal to the sample size | `calibrationTrustBlockers` |
 | Rubric version | the report's version equals the current rubric | `JUDGE_RUBRIC_VERSION = 1` |
 | Model family | judge family differs from the producer's, and the judge model id belongs to the declared family | `assertDifferentModelFamily`, `assertModelMatchesFamily` |
+| Family separation | producer, auditor and judge families are pairwise different: `deepseek` producers, `openai` auditor, `anthropic` judge | `PRIMARY_JUDGE` against `v2/roles.yaml`, checked with `normalizeModelFamily` by `v2/test/day14-eval-protocol.test.ts`; `runJudgeTask` checks only judge against producer on each call |
 | Judge in use | the same judge model and family the report calibrated | `assertJudgeCalibrated` |
 | Judge temperature | 0 on every request | `JUDGE_TEMPERATURE = 0` (`v2/evals/judge.ts`) |
 | External-provider approval | recorded before content leaves the machine | owner approval #179, checked by `runJudgeTask` |
@@ -435,35 +460,51 @@ approval. `--approved-external-provider` records that approval in the report
 
 The judge model, the held-out items and the judge spend are fixed here:
 
-- **Judge model.** The primary judge is `anthropic/claude-sonnet-5-5`, family
-  `claude`: the auditor's model in `v2/roles.yaml`. Its family differs from
-  the producer family `deepseek`, so `assertDifferentModelFamily` and
+- **Primary judge.** The primary judge is `anthropic/claude-sonnet-5-5`, family
+  `anthropic`, pinned in `v2/evals/judge.ts` as `PRIMARY_JUDGE` and decoupled
+  from `v2/roles.yaml`: it does not change when the auditor model changes. The
+  three families are strictly separated: `deepseek` producers, the `openai`
+  auditor (`opencode-go/gpt-6-luna`) and the `anthropic` judge. The judge
+  family differs from the producer family, so `assertDifferentModelFamily` and
   `assertModelMatchesFamily` accept it, and both calibration commands in
   section 7.2 pass it. If it fails calibration (κ below 0.6 or any other
-  blocker), at most one fallback judge, of a family other than `deepseek`,
-  may be calibrated on the same sample and seed. The switch is a recorded
-  deviation (section 7.5) made before the fallback's calibration, and the
-  failed primary calibration is reported beside the fallback's, never
-  dropped. If the fallback fails too, metric 16 is *not measured*.
+  blocker), at most one fallback judge, of a family other than `deepseek` and
+  other than the auditor's family in the series, may be calibrated on the same
+  sample and seed. The switch is a recorded deviation (section 7.5) made before
+  the fallback's calibration, and the failed primary calibration is reported
+  beside the fallback's, never dropped. If the fallback fails too, metric 16 is
+  *not measured*.
 - **Judge scope in this series.** The judge grades analyst faithfulness
-  (metric 16) only. Auditor finding validity would grade the auditor's
-  `claude` output, which a `claude` judge may not do
-  (`assertDifferentModelFamily`); auditor quality is measured on the planted
-  defects instead (metric 17, section 6.3).
+  (metric 16) only. Auditor finding validity would grade the auditor's `openai`
+  output; that is measurable with an `anthropic` judge, but auditor quality is
+  measured on the planted defects instead (metric 17, section 6.3), so no
+  judge call is spent on it.
 - **Held-out items.** If the recorded #179 decision covers held-out content,
-  the judge grades a full census: every check item (`steps[].items[]`) of
-  every case in `work/cases/<area>.json` of every completed run, each judged
-  once, in a fixed order (run id, area, case id, item id). No sample is drawn,
-  because `sampleStratifiedItems` stratifies by keyed label and a held-out
-  item has no key.
+  the judge grades a deterministic seeded area-stratified sample of
+  `DEFAULT_HELDOUT_JUDGE_SAMPLE_SIZE = 60` check items per completed held-out
+  run (`steps[].items[]` of `work/cases/<area>.json`), drawn with the pinned
+  calibration seed (`DEFAULT_CALIBRATION_SEED`, section 7.2) across the run's
+  business areas, in a fixed order (run id, area, case id, item id). That is
+  360 sampled items over the six primary runs, plus 180 if the
+  `noisy-tickets` secondary series runs.
+  `sampleStratifiedItems` stratifies by keyed label, and a held-out item has
+  no key, so the held-out sample is stratified by area alone with the same
+  allocation rule: one slot per area first, then the remaining slots in
+  proportion to each area's item count, largest remainder first. A run with
+  60 or fewer check items is judged in full. A full census across the six runs would be 6k-10k judge calls at
+  roughly $30-$85, incompatible with the USD 10 cash ceiling of section 2.3,
+  so it is not used; the sample size is fixed here and is never enlarged after
+  a result.
 - **Judge spend.** All live judge calls of the series, calibration and
-  held-out faithfulness together, have a hard cap of USD 8 for live judge
-  calls, separate from the per-run caps (section 2.3) and from the cap of
-  the planted-defect evaluation (section 6.3). The judge module counts no cost
+  held-out faithfulness together, have a hard cap of USD 6 for live judge
+  calls (`DEFAULT_JUDGE_SERIES_USD_CAP = 6`), separate from the per-run caps
+  (section 2.3) and from the primary planted-defect evaluation (section 6.3).
+  It is the judge row of the `SERIES_CASH_USD_CEILING = 10` allocation in
+  section 2.3. The judge module counts no cost
   (`JudgeCaller` has no cost field), so the live caller records each call's
   cost in `$RUN_ROOT/judge/spend.jsonl` and, before each call, checks the
   spend so far plus the next call's estimate (the previous call's cost)
-  against the cap. Calibration runs first. When the cap stops the census, a
+  against the cap. Calibration runs first. When the cap stops the sample, a
   run whose items were not all judged is reported as *incomplete (k of n
   items judged)* and is left out of the mean and range. The cap is never
   raised after the first live judge call.
@@ -492,6 +533,13 @@ uses:
 - a strict USD 8 cap (`DEFAULT_AUDIT_EVAL_USD_CAP = 8`), checked against the
   spend plus the next call's estimate before each shard of each run.
 
+The primary arm evaluates the manifest's `auditor`
+(`opencode-go/gpt-6-luna`, family `openai`, `subscription`): its cash spend is
+$0. The harness caps the `costUsd` each `auditorRunner` call returns, so the
+runner returns the cash cost (0 for this subscription arm) and logs the
+API-equivalent cost separately, beside the harness report; `usdCap` therefore
+caps cash only. The primary arm is the basis of Metric 17.
+
 The harness is `v2/evals/audit-defects/eval.ts`; it has no standalone CLI, so
 `evaluateAuditorOnPlantedDefects` is invoked programmatically as:
 
@@ -517,11 +565,19 @@ spend and is excluded from the averages; the report sets `paused_budget`,
 `over_cap` and `meets_min_runs` from the actual runs. No auditor claim is made
 from fewer than 3 completed runs.
 
+An optional exploratory comparison arm runs `anthropic/claude-sonnet-5-5`
+(family `anthropic`) on the same 12 planted defects and the same 3 runs, with
+the same harness call but `usdCap: DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP`
+(USD 2.5, the second row of the section 2.3 cash allocation); its runner
+returns the billed cash cost. Its result is labeled exploratory: it never replaces
+primary Metric 17, is reported beside it with its own cap and spend, and a
+failed or budget-stopped comparison leaves Metric 17 unchanged.
+
 ## 7. Execution, quota resume and budget governance
 
 ### 7.1 Approval
 
-No paid held-out run starts before owner approval #178 is recorded. #178 is
+No held-out run or paid evaluation call starts before owner approval #178 is recorded. #178 is
 the owner's decision on the model budget for days 11, 13, 14 and 15. The
 approval covers the scenario list, the caps in section 2.3 and the
 judge/auditor spend in section 6. A run started without that approval is
@@ -719,8 +775,8 @@ rerun.
 Calibration and auditor evaluation are separate from the held-out run itself:
 
 ```sh
-node v2/evals/calibrate.ts --key <keyed-items.json> --judge-model anthropic/claude-sonnet-5-5 --judge-family claude --producer-family deepseek --sample-size 60 --seed day13-calibration-v1 --plan
-node v2/evals/calibrate.ts --key <keyed-items.json> --judge-model anthropic/claude-sonnet-5-5 --judge-family claude --producer-family deepseek --sample-size 60 --seed day13-calibration-v1 --judge-labels <labels.json> --approved-external-provider --out-dir "$RUN_ROOT/calibration"
+node v2/evals/calibrate.ts --key <keyed-items.json> --judge-model anthropic/claude-sonnet-5-5 --judge-family anthropic --producer-family deepseek --sample-size 60 --seed day13-calibration-v1 --plan
+node v2/evals/calibrate.ts --key <keyed-items.json> --judge-model anthropic/claude-sonnet-5-5 --judge-family anthropic --producer-family deepseek --sample-size 60 --seed day13-calibration-v1 --judge-labels <labels.json> --approved-external-provider --out-dir "$RUN_ROOT/calibration"
 ```
 
 Neither command calls a model. The first prints the sample plan. The second
@@ -763,6 +819,11 @@ The expected pauses are:
 | `paused_budget` | owner records a cap amendment or ends the series | shortfall `completed / planned` |
 | `pending_external` | the external job's output is supplied | same workspace, `resume` |
 
+On `paused_rate_limit` for an `OpenCode Go` subscription role, resuming the
+same workspace is allowed, including a switch to another stored `OpenCode Go`
+subscription account, provided the model id and the commit stay exactly the
+same; the account switch is logged in the run ledger.
+
 Do not raise the manifest caps in the middle of the primary series without a
 recorded amendment. If a cap amendment is approved, it is recorded with its
 date and run ids and the affected runs are reported under the amended cap; the
@@ -788,7 +849,8 @@ workspace). Every field is required:
     "run_usd_cap": 10,
     "role_token_cap": 5000000,
     "job_turn_cap": 250,
-    "auditor_usd_cap": 8
+    "auditor_usd_cap": null,
+    "judge_series_usd_cap": 6
   },
   "final_status": "<status printed by the last run or resume>",
   "report_path": "<workspace>/work/run-report.md",

@@ -133,8 +133,7 @@ test('EgressProxy enforces host and port allowlists and records JSONL events', a
   }
 });
 
-test('filtered credentials never cross role billing boundaries', () => {
-  const base = tempDir('v2-credential-filter-');
+function credentialFixtureDb(base: string): string {
   const source = path.join(base, 'fake-opencode-243.db');
   const db = new DatabaseSync(source);
   db.exec(`
@@ -161,6 +160,12 @@ test('filtered credentials never cross role billing boundaries', () => {
     INSERT INTO credential VALUES ('api-credential', 'anthropic', 'api', 'api-value', NULL, NULL, 1, 1, 1);
   `);
   db.close();
+  return source;
+}
+
+test('filtered credentials never cross role billing boundaries', () => {
+  const base = tempDir('v2-credential-filter-');
+  const source = credentialFixtureDb(base);
   const manifest = loadRolesManifest();
   const subscription = prepareIsolatedOpenCodeHome({
     controlDir: base,
@@ -174,7 +179,9 @@ test('filtered credentials never cross role billing boundaries', () => {
     jobId: 'api-capped',
     attempt: 1,
     sourceDbPath: source,
-    role: { model: manifest.roles.auditor.model, billing: 'api-capped' },
+    // The live manifest is fully subscription; this literal pins the paid
+    // Anthropic credential path the engine must keep supporting.
+    role: { model: 'anthropic/claude-sonnet-5-5', billing: 'api-capped' },
   });
   try {
     const subDb = new DatabaseSync(subscription.dbPath, { readOnly: true });
@@ -197,6 +204,42 @@ test('filtered credentials never cross role billing boundaries', () => {
   } finally {
     cleanupIsolatedOpenCodeHome(subscription);
     cleanupIsolatedOpenCodeHome(api);
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('the live subscription auditor receives only opencode-go credentials and zero anthropic rows', () => {
+  const base = tempDir('v2-credential-auditor-');
+  const source = credentialFixtureDb(base);
+  const auditor = loadRolesManifest().roles.auditor;
+  assert.equal(auditor.model, 'opencode-go/gpt-6-luna');
+  assert.equal(auditor.model_family, 'openai');
+  assert.equal(auditor.billing, 'subscription');
+  assert.equal(auditor.usd_cap, undefined);
+  // Egress follows the model: the subscription auditor reaches only OpenCode hosts.
+  assert.deepEqual(defaultAllowedHostsForModel(auditor.model), ['models.opencode.ai', 'opencode.ai', 'api.opencode.ai']);
+  assert.equal(defaultAllowedHostsForModel(auditor.model).includes('api.anthropic.com'), false);
+
+  const home = prepareIsolatedOpenCodeHome({
+    controlDir: base,
+    jobId: 'auditor:cart',
+    attempt: 1,
+    sourceDbPath: source,
+    role: { model: auditor.model, billing: auditor.billing },
+  });
+  try {
+    const db = new DatabaseSync(home.dbPath, { readOnly: true });
+    const rows = db
+      .prepare('SELECT integration_id FROM credential ORDER BY id')
+      .all() as Array<{ integration_id: string }>;
+    db.close();
+    assert.deepEqual(
+      rows.map((row) => ({ integration_id: row.integration_id })),
+      [{ integration_id: 'opencode-go' }],
+    );
+    assert.equal(rows.some((row) => row.integration_id === 'anthropic'), false, 'subscription auditor must not receive the paid API credential');
+  } finally {
+    cleanupIsolatedOpenCodeHome(home);
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
