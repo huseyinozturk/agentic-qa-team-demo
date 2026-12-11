@@ -87,10 +87,11 @@ This repository separates **deterministically verified controls** from **live he
 
 ---
 
-## The test bench (mock app & scenarios)
+## Try the Test Bench With Your Own QA Agent
 
-To evaluate the QA team without private company access, the repo includes a complete local **test bench**: a mock e-commerce stack (backend API, web app, mobile app, three mock third-party services), owner-editable project tools (tracker, chat, designs, citable docs), and seeded scenarios with answer keys for scoring.
+To evaluate any AI QA agent without private company access, the repo includes a complete local **test bench**: a mock e-commerce stack (backend API, web app, mobile app, three mock third-party services), owner-editable project tools (tracker, chat, designs, citable docs), 17 toggleable seeded bugs (`kill-matrix.ts`), and deterministic scenarios with answer keys.
 
+- **Quickstart guide (bring your own agent or run v2):** [docs/try-the-bench.md](docs/try-the-bench.md)
 - **Control UI & workspace:** `node control/cli.ts ui` opens a local control page to apply scenarios, move the clock, run scenarios in a persistent **workspace**, and inspect scorecards.
 - **Recorded & live bench runs:** `node control/cli.ts scenario apply <name> && ./scripts/demo.sh` replays a bench run with real checks and scoring (`./scripts/bench-all.sh` runs all scenarios). To invoke live headless agents against an applied scenario, pass `./scripts/demo.sh --agents --yes` (`--agents` alone prints the worst-case budget and exits without spending).
 - **Classic offline story:** `./scripts/demo.sh --classic` plays the original offline teaching story.
