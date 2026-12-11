@@ -658,6 +658,7 @@ export type LiveJudgeCliOptions = {
   omitTemperature: boolean;
   dryRun: boolean;
   allowInRepo: boolean;
+  resume: boolean;
 };
 
 const REPO_ROOT = path.resolve(ROOT);
@@ -689,6 +690,7 @@ export function parseLiveJudgeArgs(args: string[]): LiveJudgeCliOptions {
       'omit-temperature': { type: 'boolean', default: false },
       'dry-run': { type: 'boolean', default: false },
       'allow-in-repo': { type: 'boolean', default: false },
+      resume: { type: 'boolean', default: false },
     },
   });
   const mode = values.mode;
@@ -739,6 +741,7 @@ export function parseLiveJudgeArgs(args: string[]): LiveJudgeCliOptions {
     omitTemperature: values['omit-temperature'] === true,
     dryRun: values['dry-run'] === true,
     allowInRepo: values['allow-in-repo'] === true,
+    resume: values.resume === true,
   };
 }
 
@@ -774,29 +777,51 @@ function isRetryableVerdictError(error: unknown): boolean {
   );
 }
 
+function callerWithValidationFeedback(base: JudgeCaller, validationError: string): JudgeCaller {
+  return {
+    model: base.model,
+    family: base.family,
+    external: base.external,
+    call: (request: JudgeRequest) =>
+      base.call({
+        ...request,
+        prompt: [
+          request.prompt,
+          '',
+          'SCHEMA VALIDATION FEEDBACK (your previous JSON response for this item was rejected):',
+          validationError,
+          'Remember the strict consistency rule: verdict "supported" requires score 1.0 and every rubric_step passed:true; any score < 1.0 requires verdict "unsupported" and at least one rubric_step passed:false. Re-evaluate the INPUT independently and return one valid JSON object.',
+        ].join('\n'),
+      }),
+  };
+}
+
 /**
  * Judge every entry in order and keep what was judged when a call fails: a
  * cap stop or an error mid-series leaves an incomplete result (k of n judged)
- * on disk instead of discarding verdicts that were already paid for. A single
- * retry is allowed only when the judge returned a malformed or inconsistent
- * verdict (never for budget, HTTP, refusal or max_tokens errors); the retry
- * still goes through the caller's cap check and spend log.
+ * on disk instead of discarding verdicts that were already paid for. Up to two
+ * retries are allowed ONLY when the judge returned a malformed or inconsistent
+ * verdict (never for budget, HTTP, refusal or max_tokens errors), passing the
+ * neutral schema validation error on retry; every retry still goes through the
+ * caller's cap check and spend log.
  */
 async function judgeEach<E, V>(
   entries: readonly E[],
-  judgeOne: (entry: E) => Promise<V>,
+  judgeOne: (entry: E, validationError: string | null) => Promise<V>,
   out: V[],
-  maxValidationRetries = 1,
+  maxValidationRetries = 2,
 ): Promise<JudgeLoopOutcome> {
   for (const entry of entries) {
     let attempt = 0;
+    let lastValidationError: string | null = null;
     for (;;) {
       try {
-        out.push(await judgeOne(entry));
+        out.push(await judgeOne(entry, lastValidationError));
         break;
       } catch (error) {
         if (attempt < maxValidationRetries && isRetryableVerdictError(error)) {
           attempt += 1;
+          lastValidationError = error instanceof Error ? error.message : String(error);
           continue;
         }
         return {
@@ -868,8 +893,9 @@ async function runCalibrateLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): 
   const labels: Array<{ item_id: string; label: string; score: number; rationale: string }> = [];
   const outcome = await judgeEach(
     sample.items,
-    async (item) => {
+    async (item, validationError) => {
       const sourceIds = item.source_ids && item.source_ids.length > 0 ? item.source_ids : [item.item_id];
+      const activeCaller = validationError ? callerWithValidationFeedback(caller, validationError) : caller;
       const verdict: AnalystFaithfulnessVerdict = await judgeAnalystFaithfulness(
         {
           case_id: item.case_id ?? item.item_id,
@@ -877,7 +903,7 @@ async function runCalibrateLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): 
           sources: sourceIds.map((id) => ({ statement_id: id, text: item.source_text })),
           ...(item.case_context ? { case_context: item.case_context } : {}),
         },
-        { caller, producerFamily: DEFAULT_PRODUCER_FAMILY, approvedExternalProvider: true },
+        { caller: activeCaller, producerFamily: DEFAULT_PRODUCER_FAMILY, approvedExternalProvider: true },
       );
       return { item_id: item.item_id, label: verdict.verdict, score: verdict.score, rationale: verdict.rationale };
     },
@@ -944,9 +970,38 @@ async function runHeldOutLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): Pr
     score: number;
     rationale: string;
   }> = [];
+  const resumedById = new Map<string, (typeof verdicts)[number]>();
+  if (cli.resume) {
+    const existingText = fs.existsSync(outDir) ? readRegularFile(outDir, 'heldout-judge.json') : null;
+    if (existingText !== null) {
+      const existing = JSON.parse(existingText) as {
+        run_id?: unknown;
+        judge_model?: unknown;
+        seed?: unknown;
+        sample_size?: unknown;
+        verdicts?: Array<(typeof verdicts)[number]>;
+      };
+      if (
+        existing.run_id === sample.run_id &&
+        existing.judge_model === cli.model &&
+        existing.seed === sample.seed &&
+        existing.sample_size === sample.sample_size &&
+        Array.isArray(existing.verdicts)
+      ) {
+        for (const v of existing.verdicts) {
+          if (v && typeof v.item_id === 'string' && (v.verdict === 'supported' || v.verdict === 'unsupported')) {
+            resumedById.set(v.item_id, v);
+          }
+        }
+      }
+    }
+  }
   const outcome = await judgeEach(
     sample.items,
-    async (entry) => {
+    async (entry, validationError) => {
+      const cached = resumedById.get(entry.item.id);
+      if (cached) return cached;
+      const activeCaller = validationError ? callerWithValidationFeedback(caller, validationError) : caller;
       const verdict = await judgeAnalystFaithfulness(
         {
           case_id: entry.case_id,
@@ -954,7 +1009,7 @@ async function runHeldOutLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): Pr
           sources: entry.sources,
           ...(entry.case_context ? { case_context: entry.case_context } : {}),
         },
-        { caller, producerFamily: DEFAULT_PRODUCER_FAMILY, approvedExternalProvider: true },
+        { caller: activeCaller, producerFamily: DEFAULT_PRODUCER_FAMILY, approvedExternalProvider: true },
       );
       return {
         area: entry.area,

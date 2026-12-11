@@ -1846,9 +1846,30 @@ test('runLiveJudge retries a single verdict consistency error once while logging
     assert.equal(res.complete, true);
     assert.equal(res.judged, 1);
     assert.equal(retryFake.calls.length, 2, 'retried once after verdict validation error');
+    const secondPrompt = String((JSON.parse(String(retryFake.calls[1].init.body)).messages as Array<{ content: string }>)[0].content);
+    assert.match(secondPrompt, /SCHEMA VALIDATION FEEDBACK/, 'retry prompt includes neutral schema validation feedback');
     assert.equal(readJudgeSpendLog(spendPath).length, 2, 'both initial and retry calls are logged in spend.jsonl');
 
-    // Persistent invalid verdicts still fail closed after 1 retry.
+    // --resume reuses already-judged verdicts without repeating calls.
+    const resumeFake = supportedVerdictFetch();
+    const resumed = await runLiveJudge(
+      parseLiveJudgeArgs([
+        '--mode', 'heldout',
+        '--workspace', ws,
+        '--run-id', 'retry-r1',
+        '--out-dir', outDir,
+        '--spend-log', spendPath,
+        '--sample-size', '1',
+        '--approved-external-provider',
+        '--omit-temperature',
+        '--resume',
+      ]),
+      { fetchFn: resumeFake.fetchFn, apiKey: 'test-key' },
+    );
+    assert.equal(resumed.complete, true);
+    assert.equal(resumeFake.calls.length, 0, '--resume skips already-judged items');
+
+    // Persistent invalid verdicts still fail closed after 2 retries (3 total calls).
     const badSpend = path.join(root, 'bad-spend.jsonl');
     const alwaysBad = fakeAnthropicFetch([
       { content: [{ type: 'text', text: '{not json' }], input_tokens: 500, output_tokens: 50 },
@@ -1867,7 +1888,7 @@ test('runLiveJudge retries a single verdict consistency error once while logging
       { fetchFn: alwaysBad.fetchFn, apiKey: 'test-key' },
     );
     assert.equal(badRes.complete, false);
-    assert.equal(alwaysBad.calls.length, 2, 'stops after 1 retry on persistent bad JSON');
+    assert.equal(alwaysBad.calls.length, 3, 'stops after 2 retries on persistent bad JSON');
 
     // HTTP errors are never retried.
     let httpCalls = 0;
