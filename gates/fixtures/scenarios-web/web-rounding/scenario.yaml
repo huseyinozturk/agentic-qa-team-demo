@@ -1,6 +1,0 @@
-name: web-rounding
-description: "Gate fixture - the backend rounds tax down, so a cart total is one cent short"
-clock: "2026-03-05T08:00:00Z"
-backend:
-  modes: []
-  bugs: [BE-rounding-error]

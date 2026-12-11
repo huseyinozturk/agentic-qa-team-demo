@@ -1,9 +1,0 @@
-name: web-bug-demo
-description: "Gate fixture - two web bugs switched on through the scenario"
-clock: "2026-03-05T08:00:00Z"
-backend:
-  modes: []
-  bugs: []
-surfaces:
-  web:
-    bugs: [WEB-cart-badge-stale, WEB-pay-button-hidden]

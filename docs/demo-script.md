@@ -48,10 +48,6 @@ node --test v2/test/day12-reports-audit-gate.test.ts
 node --test v2/test/day16-portfolio-docs.test.ts
 ```
 
-Optional background: the v1 interactive visual is still available with
-`./scripts/demo.sh` and `docs/visual/index.html`. It is a story aid, not part of
-the v2 proof, and it is not needed for this walkthrough.
-
 ## 0. Opening: what this is and what has not run live [0:00–0:40]
 
 Say the scope first, before any claim:

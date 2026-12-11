@@ -1,2 +1,0 @@
-- { id: TEST-bug-one, kind: bug, surface: be, summary: A bug used by the gate tests, caught_by_cases: [], expected_failure_class: app, severity: low }
-- { id: test-mode, kind: mode, surface: be, summary: A mode used by the gate tests }

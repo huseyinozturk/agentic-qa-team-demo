@@ -37,8 +37,6 @@ Run the full no-model verification suite first to confirm your environment is cl
 ./scripts/ci.sh
 ```
 
-*(Or run `./scripts/demo.sh` for a 15-second offline recorded walkthrough.)*
-
 ---
 
 ## 2. Start the Local Stack (CLI)

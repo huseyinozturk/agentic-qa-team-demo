@@ -140,7 +140,6 @@ test('the run lock covers the devices: a held lock refuses with the owner name',
   assert.match(r.stderr, /automation-engineer/);
 });
 
-test('the old surfaces are untouched: lint (old demo) and lint --surface web still pass', () => {
-  assert.equal(cli(['lint']).status, 0);
+test('the web surface is untouched: lint --surface web still passes', () => {
   assert.equal(cli(['lint', '--surface', 'web']).status, 0);
 });

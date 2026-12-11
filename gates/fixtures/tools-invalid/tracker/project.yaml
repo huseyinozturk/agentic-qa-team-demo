@@ -1,6 +1,0 @@
-project: TM
-statuses: [to-do, in progress, ready for test, QA failed, ready to release, done]
-sprints: []
-tickets:
-  - { key: TM-1, type: story, summary: One, created_at: 2026-03-02T09:00:00Z, initial_status: to-do, status: to-do, description: x, acceptance_criteria: [], comments: [], history: [] }
-  - { key: TM-1, type: story, summary: Duplicate key, created_at: 2026-03-02T09:00:00Z, initial_status: to-do, status: weird, description: x, acceptance_criteria: [], comments: [], history: [] }

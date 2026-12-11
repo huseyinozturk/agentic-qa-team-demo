@@ -1,6 +1,6 @@
 // Fetch step: the ONLY code that reads the tracker and chat. Agents never touch those systems.
 // Two sources:
-//   default          the old JSON fixtures (demo.sh depends on this; unchanged behaviour)
+//   default          the old JSON fixtures (unchanged behaviour)
 //   --source yaml    the mock tools: tracker/chat YAML, the simulated clock, scenario overlays
 // Keeps what changed in the window, redacts secrets, maps tickets to flows and case
 // documents, flags instruction-like text, writes one JSON file.

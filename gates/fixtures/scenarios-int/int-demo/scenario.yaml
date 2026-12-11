@@ -1,9 +1,0 @@
-name: int-demo
-description: "Gate fixture - integration modes set through the scenario"
-clock: "2026-03-05T08:00:00Z"
-backend:
-  modes: []
-  bugs: []
-integrations:
-  payment: { mode: decline }
-  sellers: { mode: stale-feed }

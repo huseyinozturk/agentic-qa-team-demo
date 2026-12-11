@@ -22,5 +22,5 @@ const problems = [];
 for (const k of Object.keys(expected)) if (sums[k] !== expected[k]) problems.push(`changed or missing: gates/${k}`);
 for (const k of Object.keys(sums)) if (!(k in expected)) problems.push(`added: gates/${k}`);
 problems.forEach((p) => console.error(p));
-console.log(problems.length ? 'GATES WERE EDITED. Undo your changes under gates/. Report any suspected gate bug in docs/mock-project-questions.md instead.' : 'gates intact');
+console.log(problems.length ? 'GATES WERE EDITED. Undo your changes under gates/. Ask the repository owner instead.' : 'gates intact');
 process.exit(problems.length ? 1 : 0);

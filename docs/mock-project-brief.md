@@ -1,5 +1,11 @@
 # Build brief: a controllable mock project for the QA agent team
 
+> **Historical.** This is the original build brief of the TokenMart test bench,
+> kept as the bench's design record. The v1 planning notes, phase files, phase
+> gates, decision and question logs it names were removed from the repository
+> when it became v2-focused; they remain in the git history. For running the
+> bench today, read [`try-the-bench.md`](try-the-bench.md).
+
 **For:** the engineer (human or model) who will build it.
 **From:** the project owner.
 **Read first:** `docs/mock-project-plan.md` (owner's planning notes, with decisions and open questions), then `README.md`, `docs/design.md` and `docs/safety.md`.

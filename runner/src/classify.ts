@@ -1,4 +1,4 @@
-// Suggests a failure class from an error message. A human confirms it (see docs/design.md).
+// Suggests a failure class from an error message. A human confirms it.
 // Playwright rules first (they are the most specific), then the Maestro rules.
 import type { FailureClass } from './lib.ts';
 

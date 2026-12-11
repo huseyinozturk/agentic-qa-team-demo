@@ -38,8 +38,8 @@ const DAY16_DOCS = [
 const PORTFOLIO_FILES = [...new Set([...ADR_FILES, ...DAY16_DOCS])];
 
 const REPO_ROOTS = new Set([
-  '.github', 'answer-key', 'app', 'be', 'bugs', 'control', 'docs', 'e2e', 'fixtures', 'gates', 'integrations', 'mobile',
-  'mock-backend', 'mock-tools', 'runner', 'samples', 'scenarios', 'scripts', 'v2', 'web',
+  '.github', 'answer-key', 'be', 'bugs', 'control', 'docs', 'e2e', 'fixtures', 'gates', 'integrations', 'mobile',
+  'mock-tools', 'runner', 'scenarios', 'scripts', 'v2', 'web',
 ]);
 
 /** A `:12` or `:10-20` line suffix, and a `#L12` or `#L10-L20` anchor. */

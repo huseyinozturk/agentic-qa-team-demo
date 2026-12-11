@@ -1,5 +1,0 @@
-name: ov-planted
-description: "gate fixture ov-planted"
-clock: "2026-03-16T08:00:00Z"
-backend: { modes: [], bugs: [] }
-designs: overlays/designs

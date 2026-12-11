@@ -160,6 +160,15 @@ one is still open and one is unchanged:
   2 work, documented in
   `docs/adr/tool-agnostic-qa-core-and-surface-adapters.md`; it is not solved
   today.
+- **The v1 team runtime is still in the tree.** The repository is v2-focused:
+  on 11 Dec 2026 the owner removed the v1 classic demo (`app/`,
+  `mock-backend/`, `samples/`), the v1 demo scripts, the v1 build documents and
+  the phase gates; the test bench stays. The v1 team runtime
+  (`.claude/agents/`, `scripts/run-agent.sh`, `scripts/workspace.ts`,
+  `scripts/bench/`, `control/ui/`, `docs/qa-team/`) is still woven into the
+  bench's answer-key and scoring tools (`scripts/arena.ts`,
+  `scripts/answer-key.ts` and the scorer tests). Removing it is a separate
+  refactor.
 - **Linux local parity.** The 8 Linux backend cases in
   `v2/test/jail-contract.test.ts` are skipped on macOS. CI has a separate Linux
   job; a local Linux run is not part of this baseline.
