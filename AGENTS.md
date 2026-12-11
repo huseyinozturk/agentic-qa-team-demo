@@ -11,6 +11,7 @@ Load heavier docs **only on demand**:
 - Live runs / held-out / evaluation reports: `v2/EVAL-PROTOCOL.md` and only the relevant day section of `docs/roadmap-agentic-qa.md`.
 - Security / sandbox / broker / connectors: `v2/THREAT-MODEL.md`, `v2/CONNECTORS.md`.
 - Portfolio / demo / architecture: `docs/architecture-v2.md`, `docs/case-study-v2.md`, `docs/demo-script.md`, and only the specific `docs/adr/*.md` file needed.
+- Real-world use / CI/CD / bench-only vs real: `docs/real-world-adoption.md`.
 
 ## 2. Language & Output
 - Chat with the owner in **Turkish**.
@@ -29,3 +30,7 @@ Load heavier docs **only on demand**:
 - **Forbidden reads:** Never open `~/qa-workspace/`, `~/qa-v2-benchmark/results/`, `scenarios/*/expected.yaml`, `answer-key/`, `~/.local/share/opencode/opencode.db`, or read the `~/leantime/lt` script (executing `~/leantime/lt` for Project 8 is allowed; space RPC calls at least 8 seconds apart).
 - **Frozen / protected paths:** Never edit `gates/`, `.claude/`, `bugs/`, `scenarios/`, `be/`, `web/`, `integrations/`, `e2e/`, `v2/prompts.ts` lines 2–7 and target-app lines 66/104/153/175, or pre-existing untracked local docs (`docs/*.html`, `docs/v2-interview-guide.md`).
 - **Privacy check:** Every edit must pass `./scripts/privacy-check.sh` (no home-dir usernames, no numbered decision-record tags, no two-digit delta codes, no unallowlisted URLs or secrets).
+
+## 5. Decision Records (project-based, not model-based)
+- Owner decisions are recorded in this repository, so every model and agent working here shares them. Never keep a decision only in one model's private memory; write it to the relevant repo doc (`docs/real-world-adoption.md` for real-world use and CI/CD, or a `docs/adr/<slug>.md`).
+- Label every mechanism as **bench-only** (exists to measure the QA team) or **real** (how the team works at a company).

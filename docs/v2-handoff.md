@@ -8,6 +8,58 @@ then `docs/roadmap-agentic-qa.md` §3 and §4, then `v2/CONTRACTS.md`.
 
 Chat with the owner in Turkish. Repo text, code and prompts are in English.
 
+## Session of 10 Dec 2026: real-world adoption review
+
+A side topic, not a roadmap day. Read this section first if you continue it.
+The "State on 7 Dec 2026" section below is older; the current roadmap state is
+in `v2/BASELINE.md` and `git log`.
+
+What happened:
+- Carbon (read-only) wrote a CTO-style list of 39 questions on fitting the QA
+  team into a company's CI/CD process (triggers, suites, gates, human
+  decisions, cost, test data, security, rollout), with a top 10 for a first
+  pilot. The list itself is not in the repo; its substance and the owner's
+  answers are.
+- The owner answered the top 10 and the follow-ups. The decisions, the
+  bench-only vs real table and the gaps in the current code are in
+  `docs/real-world-adoption.md`.
+- `AGENTS.md` §5 (new): owner decisions are recorded in the repo, never only
+  in one model's private memory, and every mechanism is labelled bench-only or
+  real. Claude's private memory notes for these decisions were removed.
+
+Uncommitted:
+- This session's work: `AGENTS.md` (modified), `docs/real-world-adoption.md`
+  (new) and this section of `docs/v2-handoff.md`.
+- Not this session's work, never stage it: `docs/visual/index.html`
+  (modified), the untracked `docs/*.html` files, `docs/visual/deep-dive.html`
+  and `docs/v2-interview-guide*.md`.
+
+Why it is not committed: `./scripts/privacy-check.sh` passed, but
+`./scripts/ci.sh` exited 1. Four tests failed because a long-running
+`node be/server.ts` held port 4010; these tests need 4010, 4021 to 4023 and 5173
+free. The four: the old checkout with no shipping service, one run at a time,
+a busy shared port exits 3, and cleanup on a forced failure. A docs-only change
+cannot affect them.
+
+Next steps:
+1. `lsof -nP -iTCP:4010 -sTCP:LISTEN`. If `be/server.ts` still holds the port,
+   ask the owner before stopping it; it may be theirs.
+2. Rerun `./scripts/ci.sh` until it exits 0.
+3. Commit only `AGENTS.md`, `docs/real-world-adoption.md` and
+   `docs/v2-handoff.md` in one commit. Never push.
+4. Leantime project 8: one Done ticket for the decision record, with a short
+   comment.
+
+Open questions for the owner (asked, not answered yet):
+- Open Leantime tickets for the gaps in `docs/real-world-adoption.md` §3?
+- Move the older rules that live only in Claude's private memory into the
+  repo (for example the test-type rules, "the engineer automates every ready
+  case" and the plan-limit rounds), as `AGENTS.md` §5 now asks?
+
+Deferred by the owner, do not reopen unless the owner does: cost (no figure is
+promised; whether to mention cost at all is open) and the AI-model usage policy
+(flexible per project and company).
+
 ## Roles in the session
 
 - **Owner:** decides scope, approves every model spend and every outward
