@@ -710,10 +710,11 @@ test('the baseline lists the manifest roles and separates closed Day 1 gaps from
   const gaps = sectionBetween(baseline, '## Day 1 gaps', '\n## Also added');
   const kinds = [...gaps.matchAll(/^- \*\*(Closed|Still open|Unchanged):/gm)].map((m) => m[1]);
   assert.equal(kinds.length, 6, 'the Day 1 baseline carried six gaps');
-  assert.equal(kinds.filter((kind) => kind === 'Closed').length, 4);
+  // The December 2026 series measured the per-shard auditor context, the fifth closed gap.
+  assert.equal(kinds.filter((kind) => kind === 'Closed').length, 5);
   assert.match(baseline, /## Still open \(consolidated live runs and Phase 2\)/);
-  for (const open of [/no held-out run has executed/i, /per-shard/i, /Phase 2/, /not solved/]) assert.match(sectionBetween(baseline, '## Still open', '\n## Tests'), open);
-  for (const stale of [/eight roles/i, /regex\/static scanner/i, /network remains open/i, /manifest\/prompt declarations only/i]) {
+  for (const open of [/noisy-tickets/, /injection-storm/, /eval-report-2026-12\.md/, /Phase 2/, /not solved/]) assert.match(sectionBetween(baseline, '## Still open', '\n## Tests'), open);
+  for (const stale of [/eight roles/i, /regex\/static scanner/i, /network remains open/i, /manifest\/prompt declarations only/i, /no held-out run has executed/i]) {
     assert.doesNotMatch(baseline, stale);
   }
   // The container backend detects rootless mode but does not require it.

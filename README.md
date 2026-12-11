@@ -60,7 +60,7 @@ This repository separates **deterministically verified controls** from **live he
 
 | Area | Status | Source |
 |---|---|---|
-| Role contracts, 0 shell, deny rules, budget caps & checkpoints | **Verified (deterministic CI — 605 pass, 8 skipped, 0 fail)** | [v2/BASELINE.md](v2/BASELINE.md), [v2/CONTRACTS.md](v2/CONTRACTS.md) |
+| Role contracts, 0 shell, deny rules, budget caps & checkpoints | **Verified (deterministic CI — 609 pass, 8 skipped, 0 fail)** | [v2/BASELINE.md](v2/BASELINE.md), [v2/CONTRACTS.md](v2/CONTRACTS.md) |
 | Dual kernel jails (macOS Seatbelt escape suite; Linux bwrap/container contract) | **Verified (`0 escapes` across CI + 6/6 held-out)** | [v2/THREAT-MODEL.md](v2/THREAT-MODEL.md), [v2/test/jail-escape.test.ts](v2/test/jail-escape.test.ts) |
 | 1-to-1 AST assertion mapper (8 blocking rules + 1 flag) | **Verified (`0` `error:*` AST flags across 6/6 held-out)** | [v2/orchestrator/mapping-ast.ts](v2/orchestrator/mapping-ast.ts) |
 | D3 repair checks (5 groups, 48 KB packet cap, `before_sha256` owner apply) | **Verified (`0` lost kills across 6/6 held-out)** | [v2/orchestrator/repair.ts](v2/orchestrator/repair.ts) |

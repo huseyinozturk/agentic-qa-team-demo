@@ -77,8 +77,9 @@ proposes owner-approved repairs and cannot edit or run a spec.
 
 ## Day 1 gaps: what closed and what did not
 
-The Day 1 baseline carried six gaps from roadmap section 1.1. Four are closed,
-one is still open and one is unchanged:
+The Day 1 baseline carried six gaps from roadmap section 1.1. Five are closed
+(the per-shard auditor context by the December 2026 measurement) and one is
+unchanged:
 
 - **Closed: regex-only mapping.** The legacy text scanner is no longer the only
   assertion mapper; the AST scanner is primary and the text scanner is the
@@ -101,8 +102,12 @@ one is still open and one is unchanged:
   macOS Seatbelt profile, and `v2/adapters/sandbox-backend.ts` applies the same
   scope on the bwrap and container backends (`v2/test/jail-escape.test.ts`,
   `v2/test/jail-contract.test.ts`).
-- **Still open: the per-shard auditor context.** The per-shard token count is
-  still an expectation, not a run measurement; see the open items below.
+- **Closed: the per-shard auditor context.** Measured in the December 2026
+  series: across the 8 measured v2 runs (2 development, 6 held-out) the
+  per-shard auditor cumulative peak was 623,651 to 1,238,065 tokens, against
+  the 3.83M cumulative tokens of the monolithic baseline in
+  `v2/LESSONS-LEARNED.md` section 5, with 0 context-exhaustion failures
+  (`docs/eval-report-2026-12.md` section 5).
 - **Unchanged: the brief's external sources.** The roadmap's external source
   references are still not independently verified here; the portfolio documents
   do not cite them.
@@ -143,20 +148,14 @@ one is still open and one is unchanged:
 
 ## Still open (consolidated live runs and Phase 2)
 
-- **Live Day 11, Day 13, Day 14 and Day 15 runs.** No held-out run has executed.
-  `v2/EVAL-PROTOCOL.md` section 8 marks every planned run pending and the frozen
-  commit as a placeholder. The held-out bug counts, false bug drafts, cost per
-  verified case, kill rate, kappa and auditor recall/precision are all
-  `[measured in consolidated live run]`.
-- **Judge temperature deviation.** The pinned Anthropic judge models answer
-  HTTP 400 to a non-default `temperature`, so the temperature-0 rule in
-  `v2/EVAL-PROTOCOL.md` section 6.2 cannot be met as written.
-  `v2/evals/live-judge.ts` refuses a live call until the deviation is recorded
-  and `--omit-temperature` is passed; this is an owner decision before the
-  first live judge call.
-- **The measured per-shard auditor peak.** `v2/LESSONS-LEARNED.md` section 5 has
-  the 605,619-token monolithic baseline and the 10.8% substance forensics, but
-  the per-shard peak token count is still unmeasured.
+- **The rest of the held-out series.** The primary held-out series ran on the
+  frozen commit `e6ab0b0` (6 of 6 runs, 10 and 11 Dec 2026), together with the
+  Day 13 judge calibration and planted audit defects; every measured value and
+  every recorded deviation (including the judge run without `temperature: 0`)
+  is in `docs/eval-report-2026-12.md`. Still open: the secondary
+  `noisy-tickets` series (0 of 3 runs, deferred when the OpenCode Go weekly
+  quota ran out; report section 6, deviation 4) and the `injection-storm`
+  control, which this series did not run.
 - **Project-tracker ticket `#203`: MCP Code Mode check.** The broker tools are
   typed MCP tools; the Code Mode compatibility check remains an open follow-up.
 - **Project-tracker tickets `#206`–`#208`: Linux follow-ups.** The bwrap and

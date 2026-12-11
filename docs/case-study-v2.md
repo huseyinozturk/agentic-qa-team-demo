@@ -1,5 +1,12 @@
 # v2 case study: an agentic QA system with deterministic controls
 
+> **Status note (12 Dec 2026).** This case study was written on 9 Dec 2026,
+> before the December held-out series, and is kept as written then. The
+> primary held-out series has since run (6 of 6 runs on frozen commit
+> `e6ab0b0`); its measured values are in
+> [eval-report-2026-12.md](eval-report-2026-12.md). The bracketed values below
+> are the pre-run placeholders.
+
 This case study follows the claim checklist in the roadmap. Every deterministic
 statement names its source, commit, date and `n`; every statement that needs the
 consolidated live run stays bracketed. No held-out result is claimed because no

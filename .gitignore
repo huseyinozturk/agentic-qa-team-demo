@@ -1,12 +1,10 @@
 results/
-e2e/flows/*/*.yaml
 node_modules/
 .mock-state/
 web/dist/
 .DS_Store
 .expo/
 .privacy-terms.local
-!e2e/flows/.gitkeep
 
 # generated native projects (expo prebuild); the builds are made locally
 mobile/ios/

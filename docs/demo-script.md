@@ -1,5 +1,11 @@
 # Demo script: 10 minutes
 
+> **Status note (12 Dec 2026).** This script was written and dry-run on
+> 9 Dec 2026, before the December held-out series. The primary held-out series
+> has since run (6 of 6 runs); quote measured values only from
+> [eval-report-2026-12.md](eval-report-2026-12.md), and read the "Not run live
+> yet" line below as the 9 Dec state.
+
 Audience: a VP of Engineering or a Head of QA. Goal: show an agentic QA system
 where nine narrow model roles do the judgement and deterministic code owns
 control flow, execution, validation and evidence. The v2 proof uses only `$0`

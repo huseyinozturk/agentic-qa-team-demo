@@ -1,5 +1,5 @@
 // Shared helper for the web tests: start the real backend (and a payment service
-// instance) on free ports, like gates/lib.ts does, but written small for this folder.
+// instance) on free ports, written small for this folder.
 import { after } from 'node:test';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';

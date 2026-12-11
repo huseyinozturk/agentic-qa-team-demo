@@ -1,5 +1,14 @@
 # QA takımı için skill planı
 
+> **Historical note (v1, 25–26 Nov 2026).** This is the v1-era skills plan,
+> kept in Turkish as it was written. It describes the v1 Claude Code team
+> (`run-agent.sh`, `.claude/agents/`, the phase gates), which is no longer in
+> this repository, so files it names, such as `gates/phase-6c.test.ts` and
+> `scripts/lead-check.ts`, are gone. Its verified facts are cited by
+> [adr/pinned-context-vs-agent-skills.md](adr/pinned-context-vs-agent-skills.md):
+> v2 pins each role's context in the orchestrator and denies the skill tool to
+> every role instead of loading skills.
+
 Kaynak: sahibin Uber yazısından (23 Kasım 2026, "How Uber Evals 1 Million Agent Skill Invocations a Month") çıkardığı kurallar, takımın beş rol dosyası ve 2026-11-25'teki dört gerçek koşu. Sahip 2026-11-25'te sırayı onayladı.
 
 ## İlke

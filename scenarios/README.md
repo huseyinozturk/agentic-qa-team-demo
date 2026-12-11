@@ -22,10 +22,10 @@ docs: overlays/docs          # .md files; prd.md/api-spec.md/design-notes.md rep
 Rules: only `.md` files directly in the overlay folder (no sub-folders, no
 symlinks); the path must stay inside the scenario folder. A design overlay
 listing testids the app does not have must start with
-`Planted: missing-testids` right after the title. The marker is for the source checks only: the arena
-(`scripts/arena.ts`) drops the line from the team's copy and the `planted`
-field from its `inputs/sources.json`, so no agent reads it as a hint or as a
-rule for other scenarios.
+`Planted: missing-testids` right after the title. The marker is for the source checks only: the v2
+workspace (`node v2/cli.ts init`) drops the line from the team's copy and the
+`planted` field from its `inputs/sources.json`, so no agent reads it as a hint
+or as a rule for other scenarios.
 
 Write the effective sources for the agents with:
 
@@ -115,13 +115,13 @@ strategy:
 ```
 
 One group per input group the owner expects; every `matches` item must exist
-in the scenario's effective sources and tracker (`node scripts/strategy.ts
-check-key <scenario>` checks that). Five scenarios carry the block
+in the scenario's effective sources and tracker (`node control/cli.ts expected
+check <scenario>` checks that). Five scenarios carry the block
 (`baseline-clean`, `conflicting-specs`, `noisy-tickets`, `missing-testids`,
 `sprint-boundary`); a key without it is not graded on the strategy. A keyed
-scenario's bundle is graded only when it holds a `strategy.json`: the bench
-pipeline never asks the lead for one, so a bench bundle without the file
-scores exactly as before. A `strategy.json` that cannot be read or has no
+scenario's bundle is graded only when it holds a `strategy.json` (`node v2/cli.ts
+export` copies the strategist's `work/strategy.json` there); a bundle without the
+file scores exactly as before. A `strategy.json` that cannot be read or has no
 groups is applicable and earns 0.
 
 ## Changes in a scenario (phase 7D-1)
