@@ -43,6 +43,7 @@ import {
   judgeAnalystFaithfulness,
   type AnalystFaithfulnessVerdict,
   type JudgeCaller,
+  type JudgeCaseContext,
   type JudgeRequest,
   type JudgeSource,
 } from './judge.ts';
@@ -110,6 +111,7 @@ export type HeldOutJudgeItem = {
   case_id: string;
   item: CaseCheckItem;
   sources: JudgeSource[];
+  case_context?: JudgeCaseContext;
 };
 
 export type HeldOutJudgeStratum = {
@@ -256,7 +258,15 @@ function readStatementTexts(workspaceDir: string): Map<string, string> {
   return texts;
 }
 
-type AreaItem = { area: string; case_id: string; item: CaseCheckItem };
+type AreaItem = { area: string; case_id: string; item: CaseCheckItem; case_context?: JudgeCaseContext };
+
+function buildCaseContext(rawCase: Record<string, unknown>, rawStep: Record<string, unknown>): JudgeCaseContext | undefined {
+  const ctx: JudgeCaseContext = {};
+  if (typeof rawCase.title === 'string' && rawCase.title.trim()) ctx.case_title = rawCase.title.trim();
+  if (typeof rawStep.kind === 'string' && rawStep.kind.trim()) ctx.step_kind = rawStep.kind.trim();
+  if (typeof rawStep.action === 'string' && rawStep.action.trim()) ctx.step_action = rawStep.action.trim();
+  return Object.keys(ctx).length > 0 ? ctx : undefined;
+}
 
 /**
  * The deterministic held-out sample of section 6.2: all items when the run has
@@ -341,7 +351,8 @@ export function sampleHeldOutItems(
             unresolved.push(item.id);
             continue;
           }
-          items.push({ area, case_id: caseDef.id, item });
+          const case_context = buildCaseContext(rawCase as Record<string, unknown>, rawStep as Record<string, unknown>);
+          items.push({ area, case_id: caseDef.id, item, ...(case_context ? { case_context } : {}) });
         }
       }
     }
@@ -388,6 +399,7 @@ export function sampleHeldOutItems(
         case_id: entry.case_id,
         item: entry.item,
         sources: [{ statement_id: entry.item.source, text: statements.get(entry.item.source)! }],
+        ...(entry.case_context ? { case_context: entry.case_context } : {}),
       });
     }
   }
@@ -755,26 +767,45 @@ type JudgeLoopOutcome = {
   stopped_reason: string | null;
 };
 
+function isRetryableVerdictError(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof JudgeBudgetExceededError) return false;
+  return /^(?:invalid (?:analyst-faithfulness|auditor-validity) verdict:|judge response is not valid JSON:)/.test(
+    error.message,
+  );
+}
+
 /**
  * Judge every entry in order and keep what was judged when a call fails: a
  * cap stop or an error mid-series leaves an incomplete result (k of n judged)
- * on disk instead of discarding verdicts that were already paid for.
+ * on disk instead of discarding verdicts that were already paid for. A single
+ * retry is allowed only when the judge returned a malformed or inconsistent
+ * verdict (never for budget, HTTP, refusal or max_tokens errors); the retry
+ * still goes through the caller's cap check and spend log.
  */
 async function judgeEach<E, V>(
   entries: readonly E[],
   judgeOne: (entry: E) => Promise<V>,
   out: V[],
+  maxValidationRetries = 1,
 ): Promise<JudgeLoopOutcome> {
   for (const entry of entries) {
-    try {
-      out.push(await judgeOne(entry));
-    } catch (error) {
-      return {
-        complete: false,
-        judged: out.length,
-        budget_stopped: error instanceof JudgeBudgetExceededError,
-        stopped_reason: error instanceof Error ? error.message : String(error),
-      };
+    let attempt = 0;
+    for (;;) {
+      try {
+        out.push(await judgeOne(entry));
+        break;
+      } catch (error) {
+        if (attempt < maxValidationRetries && isRetryableVerdictError(error)) {
+          attempt += 1;
+          continue;
+        }
+        return {
+          complete: false,
+          judged: out.length,
+          budget_stopped: error instanceof JudgeBudgetExceededError,
+          stopped_reason: error instanceof Error ? error.message : String(error),
+        };
+      }
     }
   }
   return { complete: true, judged: out.length, budget_stopped: false, stopped_reason: null };
@@ -844,6 +875,7 @@ async function runCalibrateLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): 
           case_id: item.case_id ?? item.item_id,
           item: { id: item.item_id, kind: 'expectation', text: item.item_text, source: sourceIds[0] },
           sources: sourceIds.map((id) => ({ statement_id: id, text: item.source_text })),
+          ...(item.case_context ? { case_context: item.case_context } : {}),
         },
         { caller, producerFamily: DEFAULT_PRODUCER_FAMILY, approvedExternalProvider: true },
       );
@@ -916,7 +948,12 @@ async function runHeldOutLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): Pr
     sample.items,
     async (entry) => {
       const verdict = await judgeAnalystFaithfulness(
-        { case_id: entry.case_id, item: entry.item, sources: entry.sources },
+        {
+          case_id: entry.case_id,
+          item: entry.item,
+          sources: entry.sources,
+          ...(entry.case_context ? { case_context: entry.case_context } : {}),
+        },
         { caller, producerFamily: DEFAULT_PRODUCER_FAMILY, approvedExternalProvider: true },
       );
       return {

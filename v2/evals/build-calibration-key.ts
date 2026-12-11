@@ -27,6 +27,7 @@ import {
   seededShuffle,
   type CalibrationItem,
 } from './calibrate.ts';
+import type { JudgeCaseContext } from './judge.ts';
 
 export const DEFAULT_CALIBRATION_CANDIDATE_COUNT = 80;
 
@@ -49,7 +50,16 @@ type RealCandidate = {
   case_id: string;
   item: CaseCheckItem;
   source_text: string;
+  case_context?: JudgeCaseContext;
 };
+
+function buildCaseContext(rawCase: Record<string, unknown>, rawStep: Record<string, unknown>): JudgeCaseContext | undefined {
+  const ctx: JudgeCaseContext = {};
+  if (typeof rawCase.title === 'string' && rawCase.title.trim()) ctx.case_title = rawCase.title.trim();
+  if (typeof rawStep.kind === 'string' && rawStep.kind.trim()) ctx.step_kind = rawStep.kind.trim();
+  if (typeof rawStep.action === 'string' && rawStep.action.trim()) ctx.step_action = rawStep.action.trim();
+  return Object.keys(ctx).length > 0 ? ctx : undefined;
+}
 
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -131,7 +141,14 @@ function collectRealCandidates(
             unresolved.push(item.id);
             continue;
           }
-          candidates.push({ area, case_id: caseDef.id, item, source_text: sourceText });
+          const case_context = buildCaseContext(rawCase as Record<string, unknown>, rawStep as Record<string, unknown>);
+          candidates.push({
+            area,
+            case_id: caseDef.id,
+            item,
+            source_text: sourceText,
+            ...(case_context ? { case_context } : {}),
+          });
         }
       }
     }
@@ -219,6 +236,7 @@ function syntheticUnsupported(
     item_text: candidate.item.text,
     source_ids: [candidate.item.source],
     case_id: candidate.case_id,
+    ...(candidate.case_context ? { case_context: candidate.case_context } : {}),
   };
   if (rule === 'mismatched-source') {
     const other = mismatchSource(candidate, statements, seed);
@@ -296,6 +314,7 @@ export function buildCalibrationCandidates(
       item_text: candidate.item.text,
       source_ids: [candidate.item.source],
       case_id: candidate.case_id,
+      ...(candidate.case_context ? { case_context: candidate.case_context } : {}),
       note: `extracted from work/cases/${candidate.area}.json; owner must review the label before calibration`,
     }));
 

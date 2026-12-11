@@ -20,6 +20,7 @@ import {
   assertModelMatchesFamily,
   normalizeModelFamily,
   runJudgeTask,
+  type JudgeCaseContext,
   type JudgeRunOptions,
   type JudgeVerdict,
 } from './judge.ts';
@@ -46,6 +47,8 @@ export type CalibrationItem = {
   item_text: string;
   source_ids?: string[];
   case_id?: string;
+  /** Optional scenario condition (case title + step action) under which the check item is evaluated. */
+  case_context?: JudgeCaseContext;
   /** Where the item came from and, for a synthetic item, the exact perturbation rule. */
   note?: string;
 };

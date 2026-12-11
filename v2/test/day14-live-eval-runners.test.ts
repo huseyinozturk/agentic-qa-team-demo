@@ -1727,3 +1727,170 @@ test('pathInsideRepository refuses an outside path whose symlinked ancestor land
     cleanup(root);
   }
 });
+
+test('case_context flows from workspace cases through calibration key and held-out sampler into the judge prompt', async () => {
+  const root = tmpRoot('v2-day14-case-context-');
+  try {
+    const ws = path.join(root, 'ws');
+    heldOutWorkspace(ws, { cart: 2, checkout: 2 });
+    const keySet = buildCalibrationCandidates(ws, { count: 4, seed: 'ctx-seed' });
+    assert.ok(keySet.items.length >= 2);
+    for (const item of keySet.items) {
+      assert.ok(item.case_context?.case_title, `calibration item ${item.item_id} carries case_title`);
+      assert.equal(item.case_context?.step_kind, 'check');
+      assert.ok(item.case_context?.step_action, `calibration item ${item.item_id} carries step_action`);
+    }
+    const keyFile = path.join(root, 'key.json');
+    writeJson(keyFile, keySet);
+    const calOut = path.join(root, 'labels.json');
+    const calSpend = path.join(root, 'cal-spend.jsonl');
+    const calFake = supportedVerdictFetch();
+    const calRes = await runLiveJudge(
+      parseLiveJudgeArgs([
+        '--mode', 'calibrate',
+        '--key', keyFile,
+        '--out', calOut,
+        '--spend-log', calSpend,
+        '--sample-size', '2',
+        '--seed', 'ctx-seed',
+        '--approved-external-provider',
+        '--omit-temperature',
+      ]),
+      { fetchFn: calFake.fetchFn, apiKey: 'test-key' },
+    );
+    assert.equal(calRes.complete, true);
+    assert.equal(calFake.calls.length, 2);
+    for (const call of calFake.calls) {
+      const body = JSON.parse(String(call.init.body)) as { system: string; messages: Array<{ content: string }> };
+      assert.match(body.system, /case_context/);
+      const promptLines = body.messages[0].content.split('\n');
+      const input = JSON.parse(promptLines[promptLines.findIndex((line) => line.startsWith('INPUT (')) + 1]) as {
+        case_context?: { case_title?: string; step_kind?: string; step_action?: string };
+      };
+      assert.ok(input.case_context?.case_title, 'calibrate INPUT contains case_title');
+      assert.ok(input.case_context?.step_action, 'calibrate INPUT contains step_action');
+    }
+
+    const heldOut = path.join(root, 'heldout-out');
+    const heldSpend = path.join(root, 'held-spend.jsonl');
+    const heldFake = supportedVerdictFetch();
+    const heldRes = await runLiveJudge(
+      parseLiveJudgeArgs([
+        '--mode', 'heldout',
+        '--workspace', ws,
+        '--run-id', 'ctx-r1',
+        '--out-dir', heldOut,
+        '--spend-log', heldSpend,
+        '--sample-size', '2',
+        '--seed', 'ctx-seed',
+        '--approved-external-provider',
+        '--omit-temperature',
+      ]),
+      { fetchFn: heldFake.fetchFn, apiKey: 'test-key' },
+    );
+    assert.equal(heldRes.complete, true);
+    assert.equal(heldFake.calls.length, 2);
+    for (const call of heldFake.calls) {
+      const body = JSON.parse(String(call.init.body)) as { messages: Array<{ content: string }> };
+      const promptLines = body.messages[0].content.split('\n');
+      const input = JSON.parse(promptLines[promptLines.findIndex((line) => line.startsWith('INPUT (')) + 1]) as {
+        case_context?: { case_title?: string; step_kind?: string; step_action?: string };
+      };
+      assert.ok(input.case_context?.case_title, 'heldout INPUT contains case_title');
+      assert.ok(input.case_context?.step_action, 'heldout INPUT contains step_action');
+    }
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('runLiveJudge retries a single verdict consistency error once while logging both calls, and never retries budget or HTTP errors', async () => {
+  const root = tmpRoot('v2-day14-judge-retry-');
+  try {
+    const ws = path.join(root, 'ws');
+    heldOutWorkspace(ws, { cart: 1 });
+    const spendPath = path.join(root, 'spend.jsonl');
+    const outDir = path.join(root, 'out');
+    const steps = ['read-source', 'read-check', 'match-scope', 'match-modality', 'decide-verdict', 'report-score']
+      .map((step) => ({ step, passed: true, note: 'ok' }));
+    let attempt = 0;
+    const retryFake = fakeAnthropicFetch((body) => {
+      attempt += 1;
+      const promptLines = String((body.messages as Array<{ content: string }>)[0].content).split('\n');
+      const input = JSON.parse(promptLines[promptLines.findIndex((line) => line.startsWith('INPUT (')) + 1]) as {
+        cited_sources: Array<{ statement_id: string }>;
+      };
+      // Attempt 1 returns an inconsistent score (0.9 with verdict supported and all steps passed).
+      const verdict = {
+        verdict: 'supported',
+        score: attempt === 1 ? 0.9 : 1,
+        rubric_steps: steps,
+        rationale: 'entailed under scenario condition',
+        cited_source_ids: [input.cited_sources[0].statement_id],
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(verdict) }], input_tokens: 1000, output_tokens: 200 };
+    });
+    const res = await runLiveJudge(
+      parseLiveJudgeArgs([
+        '--mode', 'heldout',
+        '--workspace', ws,
+        '--run-id', 'retry-r1',
+        '--out-dir', outDir,
+        '--spend-log', spendPath,
+        '--sample-size', '1',
+        '--approved-external-provider',
+        '--omit-temperature',
+      ]),
+      { fetchFn: retryFake.fetchFn, apiKey: 'test-key' },
+    );
+    assert.equal(res.complete, true);
+    assert.equal(res.judged, 1);
+    assert.equal(retryFake.calls.length, 2, 'retried once after verdict validation error');
+    assert.equal(readJudgeSpendLog(spendPath).length, 2, 'both initial and retry calls are logged in spend.jsonl');
+
+    // Persistent invalid verdicts still fail closed after 1 retry.
+    const badSpend = path.join(root, 'bad-spend.jsonl');
+    const alwaysBad = fakeAnthropicFetch([
+      { content: [{ type: 'text', text: '{not json' }], input_tokens: 500, output_tokens: 50 },
+    ]);
+    const badRes = await runLiveJudge(
+      parseLiveJudgeArgs([
+        '--mode', 'heldout',
+        '--workspace', ws,
+        '--run-id', 'retry-r2',
+        '--out-dir', path.join(root, 'out-bad'),
+        '--spend-log', badSpend,
+        '--sample-size', '1',
+        '--approved-external-provider',
+        '--omit-temperature',
+      ]),
+      { fetchFn: alwaysBad.fetchFn, apiKey: 'test-key' },
+    );
+    assert.equal(badRes.complete, false);
+    assert.equal(alwaysBad.calls.length, 2, 'stops after 1 retry on persistent bad JSON');
+
+    // HTTP errors are never retried.
+    let httpCalls = 0;
+    const httpErrFetch = (async () => {
+      httpCalls += 1;
+      return new Response('{"error":{"message":"invalid x-api-key"}}', { status: 401 });
+    }) as typeof fetch;
+    const httpRes = await runLiveJudge(
+      parseLiveJudgeArgs([
+        '--mode', 'heldout',
+        '--workspace', ws,
+        '--run-id', 'retry-r3',
+        '--out-dir', path.join(root, 'out-http'),
+        '--spend-log', path.join(root, 'http-spend.jsonl'),
+        '--sample-size', '1',
+        '--approved-external-provider',
+        '--omit-temperature',
+      ]),
+      { fetchFn: httpErrFetch, apiKey: 'test-key' },
+    );
+    assert.equal(httpRes.complete, false);
+    assert.equal(httpCalls, 1, 'HTTP 401 is never retried');
+  } finally {
+    cleanup(root);
+  }
+});
