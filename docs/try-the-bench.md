@@ -41,17 +41,7 @@ Run the full no-model verification suite first to confirm your environment is cl
 
 ---
 
-## 2. Start the Local Stack (Control UI or CLI)
-
-### Option A — Visual Control UI (easiest)
-
-```bash
-node control/cli.ts ui
-```
-
-From the browser UI you can switch scenarios, start/stop the 5 local services, inspect active bug flags and integration modes, initialize a workspace, and score outputs.
-
-### Option B — CLI
+## 2. Start the Local Stack (CLI)
 
 ```bash
 # 1. Pick and apply a scenario
