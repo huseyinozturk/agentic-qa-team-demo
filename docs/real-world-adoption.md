@@ -1,0 +1,153 @@
+# Real-world adoption decisions
+
+This file records the owner's decisions on how the agentic QA team works inside
+a real company's delivery process: what triggers it, which suite runs when, what
+can block a merge, how test data is handled, and where the bench ends and real
+use begins. It is a project record, not any model's memory: every model and
+agent working in this repository reads it and adds to it here.
+
+The bench exists to test the QA team, so some of its choices exist only for
+measurement. Every mechanism is labelled **bench-only** (built to measure the
+team) or **real** (how the team works at a company). Section 2 lists the
+current bench-only mechanisms and their real counterparts.
+
+Decided with the owner on 2026-12-10, after a CTO-style question review of the
+v2 architecture ([architecture](architecture-v2.md), [baseline](../v2/BASELINE.md)).
+
+## 1. Decisions (real)
+
+### Triggers
+- No change that affects product behaviour happens without a reason. It comes
+  with a ticket, a document change or an equivalent work item, and the Watcher
+  already watches those sources. There is no "code-only" trigger path.
+- A pull request names its ticket (branch name or title). The execution loop
+  uses that link to find the flows the ticket touches. A pull request without a
+  ticket is flagged.
+
+### Two loops
+- **Authoring loop** (Watcher → Strategist → Analyst → Testability →
+  Automation): runs when a ticket or document changes, off the pull request's
+  critical path. Its result is specs proposed to the application repository.
+- **Execution loop** (run, evidence, triage): runs on repository events. It runs
+  existing specs without model calls; agents wake only when a test fails
+  (triage drafts, repair proposals).
+- This split is the standard for most projects.
+
+### Roles are modular
+- Every role can be called on its own. Example: call only the Strategist and the
+  Analyst to analyse a document and read the cases now, then turn them into
+  scripts a week later.
+- One role starting never forces the others to run. A role's output is a
+  deliverable in its own right, not only the next stage's input.
+- Output contracts stay as strict as they are today.
+- A role that consumes an older output first checks that its sources have not
+  changed since. Stale inputs are reported, never used silently.
+
+### Suites
+| Event | Suite |
+|---|---|
+| Merge to the test environment | Smoke + the tests of the flows the ticket touches (a basket change runs add, edit and delete basket) |
+| Nightly | Full regression (first choice; project and cost may change it) |
+| Release candidate | Hard gate |
+
+About 90% of cases are expected to belong to a flow, so flow membership is the
+basis of suite selection.
+
+### Gates and human decisions
+- Exit-code contract: `0` green, `1` real failure, `2` waiting for a human
+  decision, `3` infrastructure problem or paused run. The CI system turns a
+  non-zero code into a red required check, and branch protection blocks the
+  merge.
+- How hard a pending decision blocks depends on how much of a blocker the case
+  is. A pending decision tied to smoke stops the pipeline. Beyond that, blocking
+  is a per-project policy, not a fixed rule.
+- Decisions reach people where they already work (pull request checks, chat,
+  tracker), and a decision resumes the waiting run.
+
+### CI system
+- The core stays CI-agnostic: one CLI command, the exit-code contract, a
+  JUnit-style report and a pull request comment. Each CI system (GitHub Actions,
+  GitLab CI, Jenkins, Azure DevOps) gets a thin adapter.
+- The authoring loop does not have to run inside CI. It runs on a long-lived QA
+  host next to the Watcher, the broker and the sandbox.
+
+### Specs
+- Approved specs live in the application repository, versioned with the code
+  they test and reviewed like code.
+
+### Test data
+Test data is a data-management topic (fixtures). It comes in three kinds:
+- **Reusable:** set up once and never changed by tests (catalog, fixed users).
+- **Ephemeral:** created when a test starts and removed when it ends (a basket
+  item, a one-time coupon).
+- **Created and kept:** created when a test starts and used by later cases (a new
+  account, an order that a refund flow uses).
+
+Which data a case needs, and of which kind, is decided after the cases are
+written, project by project. The environment is reset only where a case truly
+needs a clean state; cases inside a flow share state. Presentations state that
+this has been considered, even though the concrete answer is project-specific.
+
+### People in the loop
+- The team is never left unattended. Depending on team size, people keep
+  checking cases with the Analyst: do we test this, do we expect this result?
+- A continuous, exploratory-style case-suggestion flow: the Analyst keeps
+  proposing cases, and people accept or reject them.
+- Unchanged: no self-healing. Test-script and environment repairs are proposals
+  a person approves ([repair proposals](adr/repair-proposals-owner-approved.md)).
+
+### Quality thresholds
+- Consistency (pass^k: the same input k times, a success only if all k are
+  right) and the false bug-draft rate are aimed high. A low first measurement is
+  a problem to find and fix, not a reason to stop a pilot.
+
+### Cost and model policy
+- No fixed cost figure is promised, and whether cost is presented at all is
+  open. The owner's view: roles on subscription quotas keep even large projects
+  cheap; the peak is onboarding onto a large, ongoing project.
+- AI-model usage follows each project's and company's own policy. No provider is
+  mandatory (OpenCode is one adapter). The team must run securely under whatever
+  policy the company sets.
+
+## 2. Bench-only mechanisms and their real counterparts
+
+| Bench-only mechanism | Why the bench has it | Real counterpart |
+|---|---|---|
+| A run starts from a scenario and a clock (`v2/cli.ts init --scenario`) | Repeatable measurement | The Watcher follows the live tracker and documents |
+| The workspace must sit outside the repository (`assertOutsideRepo`, `v2/orchestrator/workspace.ts`) | Keeps agents away from scenario and answer files in the repository | Specs go to the application repository through a pull request |
+| One spec per case, backend data reset before every spec (`runner/src/webrun.ts`) | Each case is scored on its own | Flow-based specs; test data managed per project (section 1) |
+| Stage 6 always runs the full regression suite (`v2/orchestrator/runner.ts`) | Every bench run measures the same thing | Smoke + flows on merge, nightly regression, release hard gate |
+| The target app never changes; the Stage 6 checkpoint ignores the app build (`hashSpecInputs`, `hashFlagInputs` in `v2/orchestrator/engine.ts`) | The app is frozen | The application build is part of a run's identity |
+| Requirements are read only from tagged lines such as `§1.2` (`extractStatementInventory`) | We wrote and tagged the sources | Free-text documents and tickets |
+| The Decision Inbox is a local JSON file (`v2/inbox.ts`) | One person, one machine | Pull request checks, chat and tracker connectors |
+| The runner reaches only loopback | Everything runs on one machine | A remote test environment with an allowlisted network |
+| `--auto-accept-strategy` | Unattended bench runs | None; a person approves the strategy |
+| Seeded bugs, kill matrix, answer key | Measuring the team | None; these are measurement tools |
+
+**Real, kept as is:** nine narrow roles with strict output contracts; handoffs as
+a file plus a deterministic gate; human gates (strategy approval, findings
+inbox) with a configurable blocking policy; no self-healing; an Auditor from a
+different model family than the spec writers; isolated reruns of failing tests
+with evidence packets and an intermittent class; every case names its source; a
+sandbox and broker (their form may change per company).
+
+## 3. Gaps in the current code
+
+These are what the decisions above need and the code does not do yet.
+
+- **Stage-limited runs:** `v2/cli.ts` offers only `run` and `resume`; the
+  pipeline pauses on its own only at the strategy gate.
+- **Suite selection:** Stage 6 always passes `--suite regression`; cases carry no
+  flow tag.
+- **Exit codes:** `v2/cli.ts` exits `1` only on `failed`; runs waiting for a
+  decision and paused runs exit `0`.
+- **Run identity:** the Stage 6 checkpoint does not include the application
+  build.
+- **Decision delivery:** the Decision Inbox has no pull request, chat or tracker
+  connector, and a decision does not resume a run by itself.
+- **Specs in the application repository:** no path writes approved specs back.
+- **Test data:** the case schema has no data-kind field; every spec resets the
+  backend.
+- **Case suggestions:** no continuous case-suggestion flow; the Analyst runs
+  only inside the pipeline.
+- **Requirements intake:** only tagged statements are read.

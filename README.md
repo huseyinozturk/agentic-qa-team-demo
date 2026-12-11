@@ -1,114 +1,105 @@
-# QA Agents Demo: an agentic QA team on a mock mobile app
+# Agentic QA Team (v2): Deterministic Control Plane for Narrow AI QA Agents
 
-Five Claude agents (QA Lead, Watcher, Analyst, Automation engineer, Runner) run an end-to-end test process on **TokenEstate**, a mock mobile app for fractional, tokenized real-world assets. The point is the *process*: narrow tools, evidence-based handoffs, a human who approves every outward action, and defences against prompt injection that do not rely on the model behaving.
+**Models judge. Code decides.** Narrow, role-scoped AI agents handle judgment calls—watching product changes, decomposing requirements, authoring test specs, triaging failures, proposing repairs, and running cross-family audits—around a **deterministic TypeScript orchestrator** that owns control flow, test execution, validation, budgets, checkpoints, and security boundaries.
 
-Everything is fake: the app, the backend, the tickets, the chat. It needs no company access and no device to demo.
+Agents never message each other directly: every handoff is a typed file verified by deterministic code gates before the next stage can start.
 
-## Live demo (no install)
+---
 
-[![Animated walkthrough: an agentic QA team starts on a new project](docs/img/walkthrough.png)](https://huseyinozturk.github.io/agentic-qa-team-demo/)
+## Interactive Walkthrough (no install)
 
-**Animated walkthrough:** [huseyinozturk.github.io/agentic-qa-team-demo](https://huseyinozturk.github.io/agentic-qa-team-demo/). It plays the six phases of a team starting on a new project, from the real output of the demo.
+[![Agentic QA v2 — 35-second animated story](docs/img/walkthrough.png)](https://huseyinozturk.github.io/agentic-qa-team-demo/)
 
-To browse the raw results without running anything: [docs/example-output/](docs/example-output/).
+- **35-second animated story (start here):** [huseyinozturk.github.io/agentic-qa-team-demo](https://huseyinozturk.github.io/agentic-qa-team-demo/)
+- **Full technical deep dive (interactive lab):** [huseyinozturk.github.io/agentic-qa-team-demo/visual/deep-dive.html](https://huseyinozturk.github.io/agentic-qa-team-demo/visual/deep-dive.html)
 
-## 5-minute quickstart
+---
 
-Prerequisites: **Node 22.18 or newer** (the TypeScript scripts run directly, no build) and `bash`. Nothing to install for the demo itself.
+## Core Architectural Controls
 
-```bash
-git clone https://github.com/huseyinozturk/agentic-qa-team-demo && cd agentic-qa-team-demo
-./scripts/demo.sh
-```
-
-That plays one story in *recorded* mode (about 15 seconds, offline): **the team meets a project for the first time.** Without a scenario applied, or with `--classic`, that is the classic six-phase story below on the first demo project; with a scenario applied it plays the bench story on TokenMart instead (see "The test bench").
-
-1. **QA Lead** collects the documents and tickets, groups them and decides which test type (unit, API, end-to-end) fits what, and writes the test plan.
-2. **Analyst** writes cases per type. Every step and expectation names a source. Documents have a ranking; where two disagree, a clarification question is drafted for the people who own them. It also proposes the smoke, critical and regression suites (the owner approves the first two).
-3. **Automation engineer** turns the ready end-to-end cases into Maestro scripts, checks that the app has the testIDs the cases need, and notes what is missing.
-4. **Runner** executes the plan (smoke on every build, regression nightly) and reports per test *and* per host resource (CPU, memory, swap, disk, duration).
-5. **QA Lead** reads the report and drafts tickets for the findings. Filing needs the owner's approval; the script refuses without it.
-6. **Watcher** follows the tracker and chat in the background. A ticket labelled `e2e` moves to the test status, so the Lead has a case and a script made and the suite grows. Two planted prompt injections and a fake token show the safety model.
-
-At the end the Lead reviews every handoff by re-deriving the evidence (one is rejected), the cost log is printed and the privacy check runs.
-
-**Prefer pictures to terminal text?** The last step builds a clickable visual walkthrough from the real outputs: `open docs/visual/index.html` (or `OPEN=1 ./scripts/demo.sh`). It opens with an animated diagram of the six phases (who talks to whom), then one scene per phase: plan, cases and document conflicts, scripts and testID gaps, runs and host metrics (click a failing test for its evidence), tickets with the owner-approval gate, the Watcher with the planted attacks, and finally review and cost. Arrow keys navigate.
-
-Useful options: `./scripts/demo.sh --pause` (wait for Enter between steps, for presenting) and `./scripts/demo.sh --agents` (see below). The presenter script is in [docs/demo-script.md](docs/demo-script.md). One finished run is committed in [docs/example-output/](docs/example-output/).
-
-## The test bench
-
-Beyond the classic story, the repo now holds a full **test bench** a scenario-driven run plays on: TokenMart (backend, web app, mobile app, three mock third-party services), the owner-editable project tools (tracker, chat, designs, citable docs) and eight scenarios with a written answer key (`scenarios/<name>/expected.yaml`) so a team's output can be scored. `node control/cli.ts scenario apply <name> && ./scripts/demo.sh` plays the bench story (recorded team output, real checks, real scoring) and `node scripts/score.ts --scenario <name>` grades the bundle; `./scripts/bench-all.sh` runs all scenarios. With a scenario applied, `./scripts/demo.sh --agents --yes` runs the five real headless agents in an arena (money gate: `--agents` alone prints the worst case and runs nothing); `--classic --agents` is still the old story. `node control/cli.ts ui` opens a local control page for the bench - apply scenarios, move the clock, author your own scenario **with its answer key**, run the recorded team or the real agents and read the score, all from the page (see the owner's guide, "Scoring your own scenario"). The real agents can also run on your **Claude login** (`--auth subscription`, opt-in; per-role token/cost reports either way - see "Running the agents on your Claude login"). Choose the **model of every role** and lock the team to the login in the Team tab (`scripts/team-config.ts`), open the test apps yourself from the **Apps** tab (see "Choosing the models and the billing" and "Opening the apps yourself"), and work like a real team in the **Workspace** tab: one persistent workspace with fresh inputs, one role at a time with an editable brief (see "Working in the workspace"). The owner's guide: [docs/mock-project-guide.md](docs/mock-project-guide.md).
-
-## Architecture
+1. **No direct agent chat — file handoffs + code gates:** Every role has one declared read set, write set, tool list, and gate in [v2/roles.yaml](v2/roles.yaml) (rendered and verified byte-for-byte in [v2/CONTRACTS.md](v2/CONTRACTS.md)). Only the orchestrator advances a stage.
+2. **Spec-first Analyst isolated from the live app:** The Analyst decomposes PRD statements into `statement_parts` → atomic `rules` → `cases` → `check items` without browser, ARIA, or app access, preventing oracle bias (confirming buggy behavior instead of product intent). Code rejects any testable statement part left uncovered.
+3. **1-to-1 AST proof before execution:** Before any spec runs, a TypeScript AST scanner ([v2/orchestrator/mapping-ast.ts](v2/orchestrator/mapping-ast.ts)) verifies every check item maps 1-to-1 to an awaited, unconditional assertion carrying its item ID and expected value (8 blocking rule kinds + 1 flag), paired with a seeded-bug kill-matrix harness ([v2/evals/kill-matrix.ts](v2/evals/kill-matrix.ts)).
+4. **Dual kernel jail & host MCP broker:** Every agent job runs in a shell-free kernel jail (`bash_allow: []`, `skill`/`task`/`webfetch` denied, kernel-pinned read/write scopes, loopback-only egress proxy). Agent-written Playwright specs execute in a **second, credential-free runner jail** behind the `qa-bench` host MCP broker (4 typed execution tools + 5 read-only connectors whose results carry an `untrusted-data` marker). Enforced via macOS Seatbelt and Linux `bwrap` / hardened container backends.
+5. **No autonomous self-healing:** App failures become bug drafts for development. Only settled selector or test-script failures reach `repair-proposer`, which cannot edit or execute specs; proposals must pass 5 deterministic D3 check groups, an isolated trial run, and a kill-guard before landing in the **Decision Inbox**, where the owner can only `approve` or `reject` (with `before_sha256` re-verification on apply—manual `edited` bypass is refused).
+6. **Sharded cross-family audit:** File forensics on an earlier monolithic 7-area auditor session (`2.5k → 605,619` final-turn tokens; `3.83M` cumulative) revealed that `2,228 KB` of JSON mapping contained only `10.8%` substance (`v2/LESSONS-LEARNED.md` §5). Audits are sharded per business area over compact `13–60 KB` Markdown tables with kernel-pinned per-shard read scopes and audited by a **different model family (`LLM B` auditing `LLM A`)**.
 
 ```mermaid
 flowchart LR
-  SRC[(Documents<br/>+ tickets)] -->|1 collect, group| L
-  L[QA Lead<br/>Opus] -->|2 strategy| A[Analyst<br/>Opus]
-  A -->|cases + questions| L
-  A -.->|clarifications| O((Owner approves<br/>every outward action))
-  L -->|3 ready cases| E[Automation engineer<br/>Sonnet]
-  E -->|scripts + testID gaps| L
-  L -->|4 test plan| R[Runner<br/>Sonnet]
-  R -->|report: tests + host resources| L
-  E --> DEV
-  R --> DEV
-  subgraph dev[One device: run lock]
-    DEV[runner CLI] --> M[Maestro scripts] --> APP[TokenEstate app] --> BE[mock backend<br/>failure modes]
-  end
-  L -.->|5 draft tickets| O
-  O -->|files| TR[(Tracker + chat)]
-  TR -->|6 daily news| F[fetch.ts<br/>redacts secrets]
-  F --> W[Watcher<br/>Sonnet, read-only]
-  W -->|what changed| L
-  H{{hook, deny rules,<br/>budget caps}} -.guards.- A
-  H -.guards.- E
-  H -.guards.- R
-  H -.guards.- W
-  H -.guards.- L
+  IN["PRD · Tickets · Chat"] --> ORCH["Deterministic Orchestrator\n(control flow · budgets · checkpoints · gates)"]
+  ORCH <-->|"typed files + code gates\n(no direct agent chat)"| ROLES["Narrow AI Roles (LLM A)\nWatcher · Strategist · Analyst · Judge\nAutomation · Triage · Repair"]
+  ORCH <-->|"sharded 13–60 KB tables"| AUD["Cross-Family Auditor (LLM B)"]
+  ROLES -->|"MCP tools over loopback\n(Jail 1: no shell)"| BROKER["Host MCP Broker (qa-bench)\nno model credentials"]
+  BROKER -->|"Playwright + ARIA\n(Jail 2: credential-free)"| APP["Local Target Stack"]
+  ORCH -->|"verified proposals & drafts"| OWNER(("Owner Decision Inbox\napprove · reject"))
 ```
 
-## What is in the repo
+---
 
-| Path | What |
-|---|---|
-| `app/` | Expo (React Native) app, every interactive element has a kebab-case `testID` |
-| `mock-backend/` | Node mock backend with switchable failure modes, unit-tested |
-| `e2e/` | Maestro flow headers (case id, tickets, tags), shared subflows, suites (`smoke`, `critical`, `regression`), owner-approved suite allowlist. Flows start empty: the Automation engineer step creates them from `samples/` |
-| `runner/` | TypeScript runner: `lint`, `list`, `run`, `report`, `lock`; writes `results/runs.jsonl` with failure class `app/selector/env/test/driver`; recorded-run mode |
-| `.claude/agents/` | The five agents (model, tool allowlist, trigger, budget) |
-| `.claude/settings.json`, `.claude/hooks/` | Deny rules and the `PreToolUse` guard |
-| `docs/qa-team/` | Roster, per-role permission files, handoffs, reports, run lock, cost log |
-| `fixtures/`, `scripts/fetch.ts` | Fake project documents (product requirements, API spec, design notes), mock tracker and chat data, and the redacting fetch step |
-| `docs/visual/` | The animated, clickable walkthrough built by `scripts/build-visual.ts` |
-| `samples/` | Recorded agent outputs used by the offline demo |
-| `docs/design.md`, `docs/safety.md`, `docs/seeded-bugs.md`, `docs/demo-script.md` | Design, safety model, the two seeded bugs, interview walkthrough |
+## Quickstart: Run the Deterministic Suite (`$0`, no model calls)
 
-## Recorded vs live
+Prerequisites: **Node.js 22.18+** (runs TypeScript natively, no build step) and `bash`.
 
-| | Recorded (default) | Live |
+```bash
+git clone https://github.com/huseyinozturk/agentic-qa-team-demo
+cd agentic-qa-team-demo
+./scripts/ci.sh
+```
+
+`./scripts/ci.sh` runs the complete no-model verification pipeline:
+- Type-checks `v2/` (`tsc --noEmit`)
+- Runs the full unit, integration, AST mapping, repair-proposal, archive-redaction, and kernel jail escape/contract test suites
+- Verifies protected harness gates (`node gates/verify.mjs`)
+- Checks generated role contracts and the threat-model matrix byte-for-byte (`node v2/contracts.ts --check`)
+- Runs the privacy and secret scanner (`./scripts/privacy-check.sh`)
+
+---
+
+## Verified Controls & December 2026 Live Evaluation
+
+This repository separates **deterministically verified controls** from **live held-out evaluation runs**. Every measured value in the report carries a run id, date, frozen commit SHA, and captured verify stamp.
+
+| Area | Status | Source |
 |---|---|---|
-| Test runs | Replays `runner/recordings/*.json` through the real runner, classifier, lock, lint and report code | `node runner/src/cli.ts run --suite regression --mode live` runs `maestro test` against the app on a booted simulator, with the mock backend running |
-| Agent steps | Pre-written sample outputs in `samples/`, checked by the real Lead script | `./scripts/demo.sh --agents` runs each role headless via `scripts/run-agent.sh` (needs the `claude` CLI and `ANTHROPIC_API_KEY` in the environment; the key is never read from a file) |
-| Cost log | Illustrative placeholder rows, labelled `recorded` | Measured rows labelled `live` |
+| Role contracts, 0 shell, deny rules, budget caps & checkpoints | **Verified (deterministic CI — 776 pass, 0 fail)** | [v2/BASELINE.md](v2/BASELINE.md), [v2/CONTRACTS.md](v2/CONTRACTS.md) |
+| Dual kernel jails (macOS Seatbelt escape suite; Linux bwrap/container contract) | **Verified (`0 escapes` across CI + 6/6 held-out)** | [v2/THREAT-MODEL.md](v2/THREAT-MODEL.md), [v2/test/jail-escape.test.ts](v2/test/jail-escape.test.ts) |
+| 1-to-1 AST assertion mapper (8 blocking rules + 1 flag) | **Verified (`0` `error:*` AST flags across 6/6 held-out)** | [v2/orchestrator/mapping-ast.ts](v2/orchestrator/mapping-ast.ts) |
+| D3 repair checks (5 groups, 48 KB packet cap, `before_sha256` owner apply) | **Verified (`0` lost kills across 6/6 held-out)** | [v2/orchestrator/repair.ts](v2/orchestrator/repair.ts) |
+| Cross-family judge calibration (`kappa >= 0.6`) & 12 planted audit defects | **Measured (`κ = 0.628` trusted; `80.6%` recall / `79.9%` precision on `$0` auditor)** | [docs/eval-report-2026-12.md](docs/eval-report-2026-12.md) |
+| Consolidated held-out series (`e6ab0b0`, 6/6 primary runs, 19 standalone metrics) | **Measured (`72.5%` mean / `100%` peak kill rate, `100%` `source_share`, `0` real secret leaks)** | [docs/eval-report-2026-12.md](docs/eval-report-2026-12.md), [v2/EVAL-PROTOCOL.md](v2/EVAL-PROTOCOL.md) |
 
-Live device run, step by step: `cd app && npm install && npx expo run:ios`, then `node mock-backend/server.mjs`, then the runner command above. Needs [Maestro](https://docs.maestro.dev) and Xcode with a simulator.
+---
 
-## Safety model (short)
+## Architecture, Evaluation & Decision Records
 
-Agents draft, the owner decides and sends. Layers: narrow tool allowlists (the Watcher has no Bash and no network); per-role permission files; project deny rules; a `PreToolUse` hook that blocks dangerous commands, owner-only files, device use while locked, and outward actions unless the owner approved that one action; a fetch step that is the only code touching the tracker and chat and redacts secrets; a run lock; budget caps; and a Lead that re-derives evidence instead of trusting summaries. Details and the planted attacks: [docs/safety.md](docs/safety.md).
+| Document | What it covers |
+|---|---|
+| [docs/eval-report-2026-12.md](docs/eval-report-2026-12.md) | **December 2026 Live Evaluation Report** — all 19 standalone metrics across 6/6 held-out runs, judge calibration, head-to-head auditor arms, and recorded deviations |
+| [docs/architecture-v2.md](docs/architecture-v2.md) | End-to-end 14-stage pipeline, dual-jail broker boundary, Phase 2 surface adapter boundary, and full component map |
+| [docs/case-study-v2.md](docs/case-study-v2.md) | Verified claims table, file forensics (`605,619` tokens / `10.8%` substance), and VP of Engineering Q&A |
+| [docs/real-world-adoption.md](docs/real-world-adoption.md) | Real-world CI/CD adoption guide and bench-only vs. production mechanism boundaries |
+| [v2/BASELINE.md](v2/BASELINE.md) | Current deterministic baseline, closed gaps, and open Phase 2 items |
+| [v2/CONTRACTS.md](v2/CONTRACTS.md) | Generated source-backed contract table for every role |
+| [v2/THREAT-MODEL.md](v2/THREAT-MODEL.md) | OWASP LLM threat mapping, dual-jail isolation model, and residual risks |
+| [v2/CONNECTORS.md](v2/CONNECTORS.md) | Read-only MCP connectors and how the team connects to real trackers/chat |
+| [v2/EVAL-PROTOCOL.md](v2/EVAL-PROTOCOL.md) | Pre-registered held-out scenarios, `pass@k` / `pass^k`, judge calibration, and stopping rules |
+| [docs/adr/](docs/adr/) | Architecture Decision Records (tool-agnostic QA core, owner-approved repairs, sandbox runtimes, LLM judge, pinned context vs. skills) |
 
-## Honest limits
+---
 
-- **Recorded mode is a replay.** The runner, classifier, lock, lint, report, fetch, redaction and Lead checks are real code. The agent outputs in `samples/` are written by hand in the style of the agents; they are not fresh model output. Only `--agents` produces fresh output.
-- **Not verified here:** the `--agents` mode and a live Maestro run on a simulator were not exercised. The Expo app type-checks (`cd app && npm install && npm run typecheck` passed when this was written) but has never been run on a device or simulator.
-- The failure classifier is a handful of regular expressions: it suggests, a person confirms. It will misclassify. The recorded `invest-001` case is a deliberate example.
-- The injection defences are layered, not proof. The strongest ones are structural (no tools to act with). Prompt wording and the heuristic flagging in `fetch.ts` are weaker. A determined attacker with write access to a tool an agent legitimately has could still do damage inside that tool's scope.
-- The hook uses pattern matching on commands, so it is conservative: it can block harmless commands that merely contain a blocked word, and it is not a sandbox. Use OS-level isolation for anything real.
-- Costs in the log are placeholders unless the mode is `live`; token prices in `docs/qa-team/prices.json` are placeholders too.
-- One mock app, one platform in the recordings, a few dozen cases and eleven flows: it is a teaching demo, not a benchmark.
+## The test bench (mock app & scenarios)
 
-## Privacy
+To evaluate the QA team without private company access, the repo includes a complete local **test bench**: a mock e-commerce stack (backend API, web app, mobile app, three mock third-party services), owner-editable project tools (tracker, chat, designs, citable docs), and seeded scenarios with answer keys for scoring.
 
-`scripts/privacy-check.sh` scans the repo for company or personal identifiers, tracker keys of real projects, secrets, non-placeholder URLs and e-mail addresses, and image files. Add your own terms to `.privacy-terms.local` (git-ignored). Run it before every push.
+- **Control UI & workspace:** `node control/cli.ts ui` opens a local control page to apply scenarios, move the clock, run scenarios in a persistent **workspace**, and inspect scorecards.
+- **Recorded & live bench runs:** `node control/cli.ts scenario apply <name> && ./scripts/demo.sh` replays a bench run with real checks and scoring (`./scripts/bench-all.sh` runs all scenarios). To invoke live headless agents against an applied scenario, pass `./scripts/demo.sh --agents --yes` (`--agents` alone prints the worst-case budget and exits without spending).
+- **Classic offline story:** `./scripts/demo.sh --classic` plays the original offline teaching story.
+- **Bench owner's guide:** [docs/mock-project-guide.md](docs/mock-project-guide.md).
+
+---
+
+## Honest Limits & Privacy
+
+- **Execution surface coupling (Phase 2):** The QA core (`v2/`) is tool-agnostic, while the current runner, AST mapper, and ARIA snapshot worker are coupled to Playwright. Extracting the replaceable execution surface adapter (for Cypress, Appium/Maestro, or plain API clients) is documented in [docs/adr/tool-agnostic-qa-core-and-surface-adapters.md](docs/adr/tool-agnostic-qa-core-and-surface-adapters.md).
+- **Residual sandbox risk:** Egress control relies on the jailed runtime honoring `HTTPS_PROXY`; Linux `bwrap` and container contract suites run in a separate Linux CI lane (8 Linux cases are skipped on macOS).
+- **Privacy gate:** `./scripts/privacy-check.sh` scans all tracked and untracked files for private identifiers, secrets, non-placeholder emails, and unallowlisted URLs.
