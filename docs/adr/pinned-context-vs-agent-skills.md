@@ -7,8 +7,8 @@ context. That is useful for a general coding assistant. For a QA pipeline it is
 a control problem: a role can load a skill the orchestrator did not select, and
 the role's declared `reads:` no longer describes what the model actually saw.
 
-The v1 team measured this on Claude Code 2.1.330 on 2026-11-25
-(`docs/skills-plan.md`). The runs were small Haiku trials, but they settled the
+The v1 team measured this on Claude Code 2.1.330 on 2026-11-25 (the v1
+skills trials). The runs were small Haiku trials, but they settled the
 behaviour questions this decision depends on:
 
 - The allow list in a v1 role's Claude Code permission file did not restrict
@@ -27,8 +27,8 @@ behaviour questions this decision depends on:
 
 A second source of context is the model's own tool use. In the v2 pipeline a
 role may ask a broker tool for a source document, but it may not decide which
-files it starts from. The owner decision of 7 December (`docs/roadmap-agentic-qa.md`
-section 8, decision 5) keeps that rule: no role discovers skills by itself.
+files it starts from. The owner decision of 7 December (v2 plan, decision 5)
+keeps that rule: no role discovers skills by itself.
 
 ## Decision
 

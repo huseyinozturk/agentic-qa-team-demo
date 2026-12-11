@@ -165,8 +165,8 @@ node --test v2/test/jail-escape.test.ts
 
 ## 3. Scenario partition
 
-The tuning and held-out sets are disjoint. They are copied from the roadmap's
-scenario split (`docs/roadmap-agentic-qa.md`, section 3). A scenario name
+The tuning and held-out sets are disjoint. They are copied from the v2 plan's
+scenario split (`v2/SCORECARD.md`, "Scenario split"). A scenario name
 appears in exactly one table below and is never reclassified after a result is
 seen.
 
@@ -223,7 +223,7 @@ its runs, never after a result from another scenario.
 
 ### Out-of-series scenarios
 
-The remaining folders in `scenarios/` are not part of the roadmap's split and
+The remaining folders in `scenarios/` are not part of the plan's split and
 are not run in this series; no result from them is reported as held-out
 evidence:
 
@@ -255,7 +255,7 @@ evidence:
 ## 4. Pre-registered metrics and thresholds
 
 Every row below is the exact Scorecard definition from
-`docs/roadmap-agentic-qa.md`, section 6; the Producer column names the code
+`v2/SCORECARD.md`, "Scorecard"; the Producer column names the code
 and output field that measures it. The table is fixed before the first
 held-out run.
 
@@ -445,7 +445,7 @@ analyst faithfulness; it does not substitute an uncalibrated judge and it does
 not infer a pass.
 
 Owner approval #179 is the owner's decision on sending case content to a judge
-model of another provider. The roadmap recommends limiting it to the
+model of another provider. The v2 plan recommends limiting it to the
 calibration sample and the planted audit defects. Analyst faithfulness on a
 held-out workspace sends held-out case content to the judge, so metric 16 is
 measured only if the recorded #179 decision covers held-out content;

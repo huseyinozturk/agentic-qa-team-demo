@@ -2,8 +2,8 @@
 
 ## Context
 
-Roadmap decision D5 (`docs/roadmap-agentic-qa.md`, "Evaluation: deterministic
-checks first, judges only after calibration") allows LLM judges for exactly two
+Design decision D5 of the v2 plan ("Evaluation: deterministic checks first,
+judges only after calibration") allows LLM judges for exactly two
 questions: analyst faithfulness (does the cited source text support a check
 item?) and auditor validity (is a flagged disagreement grounded in its
 target?). A judge is trusted only after it agrees with the human key: Cohen's
@@ -11,7 +11,7 @@ kappa at least 0.6 on a stratified sample of at least 60 keyed check items. The
 judge's model family must differ from the family that produced the work, and
 workspace content may leave the machine only after the owner approves the
 external provider. That approval is the owner's open decision on sending case
-content to a judge model of another provider (Leantime ticket #179). Day 13
+content to a judge model of another provider (owner approval #179). Day 13
 builds the $0 code path first; live judge calls happen in the consolidated
 live phase after that approval.
 

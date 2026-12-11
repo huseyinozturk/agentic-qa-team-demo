@@ -128,5 +128,5 @@ node v2/evals/audit-defects/run-live.ts --arm primary --work-dir ../audit-ws --o
 
 - **Full December 2026 evaluation report (19 standalone metrics):** [docs/eval-report-2026-12.md](eval-report-2026-12.md)
 - **Pre-registered held-out protocol:** [v2/EVAL-PROTOCOL.md](../v2/EVAL-PROTOCOL.md)
-- **Detailed bench owner's guide (custom scenarios & answer keys):** [docs/mock-project-guide.md](mock-project-guide.md)
+- **Detailed bench owner's guide (custom scenarios & answer keys):** [docs/test-bench-guide.md](test-bench-guide.md)
 - **Real-world CI/CD adoption boundaries (bench-only vs. real):** [docs/real-world-adoption.md](real-world-adoption.md)

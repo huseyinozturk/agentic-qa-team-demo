@@ -1,4 +1,4 @@
-# The owner's guide to the test bench
+# Test bench guide
 
 A short guide to running and scoring the TokenMart test bench. The bench is a
 fake e-commerce project (backend, web and mobile app, three third-party

@@ -91,7 +91,7 @@ tool-agnostic; the adapter supplies exactly four things:
    first-party versus third-party items, sign-in helpers, service-mode helpers
    and forbidden routes. Today these facts are still hardcoded in four
    `v2/prompts.ts` lines (66, 104, 153 and 175), and the runner's localhost
-   stack ports are a follow-up in the project tracker, ticket `#208`.
+   stack ports are an open follow-up.
 
 The target profile is the honest gap. It is app knowledge, not QA logic, and it
 must move out of the prompt before a second surface can reuse the core.

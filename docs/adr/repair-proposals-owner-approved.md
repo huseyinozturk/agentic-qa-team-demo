@@ -8,7 +8,7 @@ if the app changed, the test is doing its job; if the test is wrong, a human
 should see the change and decide. A self-healing test cannot tell those cases
 apart reliably, so it hides regressions behind a green run.
 
-Roadmap delta D3 (`docs/roadmap-agentic-qa.md` section 2) draws the line:
+Design delta D3 of the v2 plan draws the line:
 
 - an app failure goes to development as a bug;
 - an environment failure is an environment note;

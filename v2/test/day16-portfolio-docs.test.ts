@@ -24,15 +24,15 @@ const ADR_FILES = [
   'docs/adr/repair-proposals-owner-approved.md',
 ].sort();
 
-// The seven documents Day 16 writes; the two earlier decision records are only path- and privacy-checked.
+// The five Day 16 documents still in the repository (the case study and the demo
+// script were retired once the December series ran); the two earlier decision
+// records are only path- and privacy-checked.
 const DAY16_DOCS = [
   'docs/adr/pinned-context-vs-agent-skills.md',
   'docs/adr/tool-agnostic-qa-core-and-surface-adapters.md',
   'docs/adr/repair-proposals-owner-approved.md',
   'docs/architecture-v2.md',
-  'docs/case-study-v2.md',
   'v2/BASELINE.md',
-  'docs/demo-script.md',
 ];
 
 const PORTFOLIO_FILES = [...new Set([...ADR_FILES, ...DAY16_DOCS])];
@@ -141,11 +141,8 @@ function fabricatedClaims(text: string): string[] {
   return FABRICATION_PATTERNS.filter(([, pattern]) => pattern.test(text)).map(([name]) => name);
 }
 
-const STATUSES = ['Measured (deterministic)', 'Measured (earlier live run)', 'Pending (consolidated live run)'];
-const MONTH_DATE = /(?<![\p{N}])\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4}(?![\p{N}])/u;
 /** A cited commit: "commit `abc1234`" or "committed in `abc1234`", so an unrelated hex string is not taken for one. */
 const COMMIT_CITATION = /\bcommit(?:ted in)?\s+`([0-9a-f]{7,40})`/g;
-const COMMIT = new RegExp(COMMIT_CITATION.source);
 
 function sectionBetween(text: string, startHeading: string, endHeading: string): string {
   const start = text.indexOf(startHeading);
@@ -164,40 +161,6 @@ function tableRows(section: string): string[][] {
     .map((line) => line.replace(/^\|\s*/, '').replace(/\s*\|\s*$/, '').split(/\s\|\s/));
 }
 
-/** §7.3 checklist: number with source, commit or run, date and n; measured or pending; what it does not prove; the command. */
-function claimRowProblems(cells: string[]): string[] {
-  const label = (cells[0] ?? '').slice(0, 50);
-  if (cells.length !== 5) return [`${label}: ${cells.length} cells, expected 5`];
-  const [, source, status, notProve, reproduce] = cells;
-  const problems: string[] = [];
-  const parts = status.split(';').map((part) => part.trim());
-  if (!parts.every((part) => STATUSES.some((allowed) => part.startsWith(allowed)))) problems.push(`${label}: unknown status "${status}"`);
-  const measured = parts.some((part) => part.startsWith('Measured'));
-  if (measured && !COMMIT.test(source)) problems.push(`${label}: a measured claim names no commit`);
-  if (!measured && !/no run id/.test(source)) problems.push(`${label}: a pending claim must say it has no run id`);
-  if (!MONTH_DATE.test(source)) problems.push(`${label}: no date`);
-  if (!/`n = \d+`/.test(source)) problems.push(`${label}: no n`);
-  if (notProve.trim().length < 20) problems.push(`${label}: does not say what it does not prove`);
-  if (!/`(?:node |\.\/)[^`]+`/.test(reproduce)) problems.push(`${label}: no reproducing command`);
-  return problems;
-}
-
-/** Demo sections: contiguous [m:ss–m:ss] slots from 0:00 to 10:00. */
-function timingProblems(demo: string): string[] {
-  const slots = [...demo.matchAll(/^## .*\[(\d+):(\d{2})[–-](\d+):(\d{2})\]\s*$/gm)].map((m) => ({
-    start: Number(m[1]) * 60 + Number(m[2]),
-    end: Number(m[3]) * 60 + Number(m[4]),
-  }));
-  const problems: string[] = [];
-  if (slots.length === 0) return ['no timed sections'];
-  if (slots[0].start !== 0) problems.push('the first timed section does not start at 0:00');
-  slots.forEach((slot, index) => {
-    if (slot.end <= slot.start) problems.push(`section ${index}: ends before it starts`);
-    if (index > 0 && slot.start !== slots[index - 1].end) problems.push(`section ${index}: starts at ${slot.start}s, previous ends at ${slots[index - 1].end}s`);
-  });
-  if (slots.at(-1)!.end !== 600) problems.push(`the last section ends at ${slots.at(-1)!.end}s, not 10:00`);
-  return problems;
-}
 
 /** Mermaid that GitHub and the Mermaid CLI render: flowchart TD/LR, quoted labels, plain edge labels, no HTML. */
 function mermaidProblems(markdown: string, expected: number): string[] {
@@ -248,6 +211,10 @@ function unknownIdentifiers(markdown: string, corpus: string): string[] {
   return codeIdentifiers(markdown).filter((id) => !new RegExp(`(?<![\\w$])${id.replace(/\$/g, '\\$')}(?![\\w$])`).test(corpus));
 }
 
+/** Names from outside this repository that a document quotes as code: `dontAsk`
+ * is a Claude Code permission mode from the v1 Agent Skills trials. */
+const EXTERNAL_NAMES = ['dontAsk'];
+
 let corpusCache: string | null = null;
 /** The code, manifest and CI files the documents describe; never the documents themselves or this test. */
 function sourceCorpus(): string {
@@ -270,8 +237,7 @@ function sourceCorpus(): string {
     if (exts.has(path.extname(relative)) && relative.split(path.sep).join('/') !== SELF) parts.push(fs.readFileSync(full, 'utf8'));
   };
   for (const root of ['v2', 'runner/src', 'control', 'e2e/web', 'scripts', '.github/workflows']) walk(root);
-  // The one cited measurement source that is prose: the v1 Agent Skills trials.
-  parts.push(read('docs/skills-plan.md'));
+  parts.push(EXTERNAL_NAMES.join('\n'));
   corpusCache = parts.join('\n');
   return corpusCache;
 }
@@ -410,39 +376,9 @@ test('the checkers catch seeded defects and accept the honest wording', () => {
     assert.deepEqual(fabricatedClaims(honest), [], `false alarm: ${honest}`);
   }
 
-  // Claims-table rows missing one checklist element.
-  const good = ['A claim', '[a](b); commit `e92298a`; 9 Dec 2026; `n = 3` runs.', 'Measured (deterministic)', 'Does not prove anything beyond this row.', '`node --test v2/test/x.test.ts`'];
-  assert.deepEqual(claimRowProblems(good), []);
-  const pending = ['A claim', '[a](b); no run id (pending); 9 Dec 2026; `n = 0` runs.', 'Pending (consolidated live run)', 'There is no held-out evidence yet.', '`node v2/cli.ts report --workspace <w>`'];
-  assert.deepEqual(claimRowProblems(pending), []);
-  const seededRows: Array<[number, string]> = [
-    [1, '[a](b); 9 Dec 2026; `n = 3` runs.'],
-    [1, '[a](b); commit `e92298a`; `n = 3` runs.'],
-    [1, '[a](b); commit `e92298a`; 9 Dec 2026.'],
-    [2, 'Estimated (from file sizes)'],
-    [3, 'n/a'],
-    [4, 'see the report'],
-  ];
-  for (const [cell, value] of seededRows) {
-    const row = [...good];
-    row[cell] = value;
-    assert.ok(claimRowProblems(row).length > 0, `not caught: cell ${cell} = ${value}`);
-  }
-  assert.ok(claimRowProblems([...pending.slice(0, 1), '[a](b); 9 Dec 2026; `n = 0` runs.', ...pending.slice(2)]).length > 0, 'pending row without "no run id"');
-  assert.ok(claimRowProblems(good.slice(0, 4)).length > 0, 'a row with a missing cell');
-  // A hex string that is not cited as a commit does not satisfy the commit field.
-  assert.ok(claimRowProblems([good[0], '[a](b); digest `deadbeef`; 9 Dec 2026; `n = 3` runs.', ...good.slice(2)]).length > 0, 'a non-commit hex string');
-  assert.deepEqual(claimRowProblems([good[0], '[a](b); committed in `9175237` on 4 Dec 2026; `n = 1` run.', ...good.slice(2)]), []);
-
   // Table parsing: alignment separators are skipped, data rows are kept.
   const table = '| A | B |\n| ---: | :--- |\n|:-:|---|\n| 1 | x |\n| 2 | y |';
   assert.deepEqual(tableRows(table), [['1', 'x'], ['2', 'y']]);
-
-  // Demo timing that does not add up to 10:00.
-  const demo = read('docs/demo-script.md');
-  assert.deepEqual(timingProblems(demo), []);
-  assert.ok(timingProblems(demo.replace('[9:20–10:00]', '[9:20–10:30]')).length > 0, 'over-long demo');
-  assert.ok(timingProblems(demo.replace('[1:40–2:55]', '[1:45–2:55]')).length > 0, 'a gap between sections');
 
   // Mermaid that breaks a strict renderer.
   const ok = '```mermaid\nflowchart LR\n  subgraph G["A: b (c)"]\n    A["x/y: z"]\n  end\n  A -->|plain label| B["w"]\n```\n';
@@ -549,20 +485,16 @@ test('the four target-app lines come from the prompts.ts header and every docume
     'docs/adr/tool-agnostic-qa-core-and-surface-adapters.md',
     'docs/architecture-v2.md',
     'v2/BASELINE.md',
-    'docs/demo-script.md',
   ].flatMap((file) => targetLineDocProblems(file, read(file), lines));
   assert.deepEqual(failures, []);
 });
 
 test('the pinned-context decision cites its sources and claims no measured multiplier', () => {
   const adr = read('docs/adr/pinned-context-vs-agent-skills.md');
-  const skillsPlan = read('docs/skills-plan.md');
   const lessons = read('v2/LESSONS-LEARNED.md');
   const manifest = loadRolesManifest();
 
-  assert.match(adr, /docs\/skills-plan\.md/);
   for (const fact of ['2.1.330', '2026-11-25', '2026-11-26', 'dontAsk']) {
-    assert.ok(skillsPlan.includes(fact), `docs/skills-plan.md lacks ${fact}`);
     assert.ok(adr.includes(fact), `the decision record lacks ${fact}`);
   }
   // reads: env-capabilities for both automation roles and the triage drafter, from the manifest.
@@ -614,10 +546,8 @@ test('the tool-agnostic decision and the architecture name the core, the four ad
   const toolName = (line: number): string | undefined => toolLines.slice(0, line).reverse().map((text) => /^\s*name: '([a-z_]+)'/.exec(text)?.[1]).find(Boolean);
   assert.equal(toolName(58), 'spec_lint');
   assert.equal(toolName(74), 'aria_snapshot');
-  for (const text of [adr, read('docs/demo-script.md')]) {
-    assert.match(squash(text), /upstream core schemas[^.]*surface-free/i, 'the surface-free claim is limited to the upstream core schemas');
-    assert.doesNotMatch(squash(text), /core schemas (?:stay|stayed) clean because they never mention Playwright/i);
-  }
+  assert.match(squash(adr), /upstream core schemas[^.]*surface-free/i, 'the surface-free claim is limited to the upstream core schemas');
+  assert.doesNotMatch(squash(adr), /core schemas (?:stay|stayed) clean because they never mention Playwright/i);
 
   // The backend chooser the architecture describes.
   const backends = read('v2/adapters/sandbox-backend.ts');
@@ -628,49 +558,6 @@ test('the tool-agnostic decision and the architecture name the core, the four ad
   for (const text of [architecture, read('v2/BASELINE.md')]) {
     assert.match(squash(text), /Seatbelt on macOS allows any loopback port/);
   }
-});
-
-test('the case study keeps unmeasured placeholders, meets the four-part checklist on every claim and answers nine questions', () => {
-  const text = read('docs/case-study-v2.md');
-  for (const placeholder of ['[N of M]', '[3]', '[F]', '[$X]', '[K%]', '[measured in consolidated live run]']) {
-    assert.ok(text.includes(placeholder), `missing placeholder ${placeholder}`);
-  }
-  for (const heading of ['## 7.1 Executive summary', '## 7.2 The three highlights', '## 7.3 Verified Claims Table', '## 7.4 Questions a VP']) {
-    assert.ok(text.includes(heading), `missing section ${heading}`);
-  }
-  assert.deepEqual(fabricatedClaims(text), []);
-
-  const claims = tableRows(sectionBetween(text, '## 7.3', '## 7.4'));
-  assert.ok(claims.length >= 10, `only ${claims.length} claim rows`);
-  assert.deepEqual(claims.flatMap(claimRowProblems), []);
-  const statuses = claims.map((row) => row[2]);
-  assert.ok(statuses.some((status) => status.startsWith('Measured (deterministic)')));
-  assert.ok(statuses.some((status) => status.startsWith('Pending (consolidated live run)')));
-
-  // Numbers the claims quote, against the code that defines them.
-  const repair = read('v2/orchestrator/repair.ts');
-  assert.match(repair, /DEFAULT_REPAIR_PACKET_MAX_BYTES = 48_000;/);
-  assert.match(text, /48,000 bytes/);
-  const astSource = read('v2/orchestrator/mapping-ast.ts');
-  const ruleUnion = astSource.slice(astSource.indexOf('export type AstRuleId ='), astSource.indexOf(';', astSource.indexOf('export type AstRuleId =')));
-  const astRules = [...ruleUnion.matchAll(/\| '([a-z-]+)'/g)].map((m) => m[1]);
-  assert.ok(astRules.includes('soft-assertion'), 'AstRuleId no longer has the soft-assertion flag');
-  assert.equal(astRules.filter((rule) => rule !== 'soft-assertion').length, 8, 'AST blocking rule count changed');
-  assert.match(text, /8 blocking rule kinds and 1 flag/);
-  const specs = fs.readdirSync(path.join(ROOT, 'e2e', 'web')).filter((name) => name.endsWith('.spec.ts'));
-  assert.ok(text.includes(`all ${specs.length} repository web specs`), `the case study does not say all ${specs.length} specs`);
-  const calibrate = read('v2/evals/calibrate.ts');
-  assert.match(calibrate, /MIN_CALIBRATED_KAPPA = 0\.6;/);
-  assert.match(calibrate, /DEFAULT_CALIBRATION_SAMPLE_SIZE = 60;/);
-
-  const questions = tableRows(sectionBetween(text, '## 7.4', '\nThe metrics a VP'));
-  assert.deepEqual(questions.map((row) => row[0]), ['1', '2', '3', '4', '5', '6', '7', '8', '9']);
-  for (const row of questions) assert.match(row[2] ?? '', /\]\(\.\.\//, `question ${row[0]} cites no repository evidence`);
-  const askedFor = [/Why not one agent/, /generated tests test anything/, /non-deterministic system/, /injected product description/, /change tests until they pass/, /What does a run cost/, /every requirement is tested/, /Jira and Slack/, /What failed/];
-  askedFor.forEach((question, index) => assert.match(questions[index]?.[1] ?? '', question));
-  // CONNECTORS.md has no write connector; the answer must not invent one.
-  assert.doesNotMatch(read('v2/CONNECTORS.md'), /write connector|writes only through/i);
-  assert.match(questions[7]?.[2] ?? '', /no write connector/i);
 });
 
 test('the commits the documents cite exist when the history is available', (t) => {
@@ -701,11 +588,7 @@ test('the baseline lists the manifest roles and separates closed Day 1 gaps from
   const baseline = read('v2/BASELINE.md');
   assert.deepEqual(baselineRoleProblems(baseline, roles), []);
   const word = NUMBER_WORDS[roles.length];
-  for (const file of ['docs/architecture-v2.md', 'docs/case-study-v2.md', 'docs/demo-script.md']) {
-    assert.match(read(file), new RegExp(`\\b${word}\\s+(?:narrow\\s+)?(?:model\\s+)?roles\\b`, 'i'), `${file} does not say ${word} roles`);
-  }
-  const demo = read('docs/demo-script.md');
-  for (const role of roles) assert.ok(demo.includes(`\`${role}\``), `the demo omits ${role}`);
+  assert.match(read('docs/architecture-v2.md'), new RegExp(`\\b${word}\\s+(?:narrow\\s+)?(?:model\\s+)?roles\\b`, 'i'), `docs/architecture-v2.md does not say ${word} roles`);
 
   const gaps = sectionBetween(baseline, '## Day 1 gaps', '\n## Also added');
   const kinds = [...gaps.matchAll(/^- \*\*(Closed|Still open|Unchanged):/gm)].map((m) => m[1]);
@@ -817,19 +700,12 @@ test('every command the documents give runs a real file, subcommand and flag, an
   }
   assert.deepEqual(failures, []);
   t.diagnostic(`${checked} commands checked`);
-  assert.ok(checked >= 20, `only ${checked} commands checked`);
+  assert.ok(checked >= 5, `only ${checked} commands checked`);
 
-  const demo = read('docs/demo-script.md');
-  const demoCommands = [...demo.matchAll(SHELL_BLOCK)].flatMap((m) => m[1].split(/\r?\n/).map((line) => squash(line).trim()).filter(Boolean));
-  assert.ok(demoCommands.includes('./scripts/ci.sh'));
-  // The stack tests build web/ with its own lockfile: a clean clone needs that install too.
+  // The stack tests build web/ with its own lockfile: CI needs that install too.
   if (exists('web/package-lock.json')) {
-    assert.ok(demoCommands.includes('npm ci --prefix web'), 'the clean-clone setup misses the web/ install');
     assert.match(read('.github/workflows/ci.yml'), /run:\s*npm ci --prefix web/, 'CI workflow misses the web/ install');
   }
-  assert.ok(demoCommands.filter((line) => line.startsWith('node --test ')).length >= 6, 'the demo runs the proof suites');
-  assert.doesNotMatch(demo, /qa-workspace/, 'the demo must not touch the frozen benchmark workspace');
-  for (const match of demo.matchAll(/v2\/cli\.ts\s+([a-z][a-z-]*)/g)) assert.ok(cliFlags.has(match[1]), `unknown CLI command: ${match[1]}`);
 
   // CONNECTORS.md locked role matrix must stay in lockstep with v2/roles.yaml (all 9 roles and mcp_tools).
   const connectorsMatrix = tableRows(sectionBetween(read('v2/CONNECTORS.md'), '## Locked role matrix', '\nNo agent role'));
@@ -838,22 +714,6 @@ test('every command the documents give runs a real file, subcommand and flag, an
     role.mcp_tools.length ? role.mcp_tools.map((tool) => `\`${tool}\``).join(', ') : 'none',
   ]);
   assert.deepEqual(connectorsMatrix, expectedMatrix, 'v2/CONNECTORS.md locked role matrix drifted from v2/roles.yaml');
-});
-
-test('the demo adds up to ten minutes and states what has not run live before any claim', () => {
-  const demo = read('docs/demo-script.md');
-  assert.deepEqual(timingProblems(demo), []);
-  const firstTimed = demo.search(/^## .*\[0:00[–-]/m);
-  const untimed = demo.indexOf('## Before the audience joins (not timed)');
-  assert.ok(untimed >= 0 && untimed < firstTimed, 'setup and the full CI run happen before the timed demo');
-  const heading = demo.slice(firstTimed, demo.indexOf('\n', firstTimed));
-  const opening = sectionBetween(demo, heading, '\n## ').slice(heading.length);
-  const notLive = /^- Not run live yet:([\s\S]*?)(?=^- |\n\n)/m.exec(opening)?.[1] ?? '';
-  for (const limit of [/held-out run has executed/, /\[N of M\]/, /\[\$X\]/, /\[K%\]/, /kappa/, /per-shard/, /Linux/]) {
-    assert.match(squash(notLive), limit, `the opening's "Not run live yet" item does not state ${limit}`);
-  }
-  assert.match(opening, /^- Not built:.*Phase 2/m, 'the opening does not say the Phase 2 adapters are not built');
-  assert.deepEqual(fabricatedClaims(demo), []);
 });
 
 test('the Day 16 documents and tests pass the privacy rules', () => {

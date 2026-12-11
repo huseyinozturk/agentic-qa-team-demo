@@ -60,7 +60,7 @@ This repository separates **deterministically verified controls** from **live he
 
 | Area | Status | Source |
 |---|---|---|
-| Role contracts, 0 shell, deny rules, budget caps & checkpoints | **Verified (deterministic CI — 609 pass, 8 skipped, 0 fail)** | [v2/BASELINE.md](v2/BASELINE.md), [v2/CONTRACTS.md](v2/CONTRACTS.md) |
+| Role contracts, 0 shell, deny rules, budget caps & checkpoints | **Verified (deterministic CI — 607 pass, 8 skipped, 0 fail)** | [v2/BASELINE.md](v2/BASELINE.md), [v2/CONTRACTS.md](v2/CONTRACTS.md) |
 | Dual kernel jails (macOS Seatbelt escape suite; Linux bwrap/container contract) | **Verified (`0 escapes` across CI + 6/6 held-out)** | [v2/THREAT-MODEL.md](v2/THREAT-MODEL.md), [v2/test/jail-escape.test.ts](v2/test/jail-escape.test.ts) |
 | 1-to-1 AST assertion mapper (8 blocking rules + 1 flag) | **Verified (`0` `error:*` AST flags across 6/6 held-out)** | [v2/orchestrator/mapping-ast.ts](v2/orchestrator/mapping-ast.ts) |
 | D3 repair checks (5 groups, 48 KB packet cap, `before_sha256` owner apply) | **Verified (`0` lost kills across 6/6 held-out)** | [v2/orchestrator/repair.ts](v2/orchestrator/repair.ts) |
@@ -75,13 +75,13 @@ This repository separates **deterministically verified controls** from **live he
 |---|---|
 | [docs/eval-report-2026-12.md](docs/eval-report-2026-12.md) | **December 2026 Live Evaluation Report** — all 19 standalone metrics across 6/6 held-out runs, judge calibration, head-to-head auditor arms, and recorded deviations |
 | [docs/architecture-v2.md](docs/architecture-v2.md) | End-to-end 14-stage pipeline, dual-jail broker boundary, Phase 2 surface adapter boundary, and full component map |
-| [docs/case-study-v2.md](docs/case-study-v2.md) | Verified claims table, file forensics (`605,619` tokens / `10.8%` substance), and VP of Engineering Q&A |
 | [docs/real-world-adoption.md](docs/real-world-adoption.md) | Real-world CI/CD adoption guide and bench-only vs. production mechanism boundaries |
 | [v2/BASELINE.md](v2/BASELINE.md) | Current deterministic baseline, closed gaps, and open Phase 2 items |
 | [v2/CONTRACTS.md](v2/CONTRACTS.md) | Generated source-backed contract table for every role |
 | [v2/THREAT-MODEL.md](v2/THREAT-MODEL.md) | OWASP LLM threat mapping, dual-jail isolation model, and residual risks |
 | [v2/CONNECTORS.md](v2/CONNECTORS.md) | Read-only MCP connectors and how the team connects to real trackers/chat |
 | [v2/EVAL-PROTOCOL.md](v2/EVAL-PROTOCOL.md) | Pre-registered held-out scenarios, `pass@k` / `pass^k`, judge calibration, and stopping rules |
+| [v2/SCORECARD.md](v2/SCORECARD.md) | The evaluation plan's scenario split and its 19-metric scorecard |
 | [docs/adr/](docs/adr/) | Architecture Decision Records (tool-agnostic QA core, owner-approved repairs, sandbox runtimes, LLM judge, pinned context vs. skills) |
 
 ---
@@ -94,7 +94,7 @@ To evaluate any AI QA agent without private company access, the repo includes a 
 - **Local stack:** `node control/cli.ts scenario apply <name>` picks a scenario and `node control/cli.ts stack start` starts the backend, web app and three mock services.
 - **Isolated workspace:** `node v2/cli.ts init --scenario <name> --workspace ../my-qa-run` builds a hint-free workspace outside the repository for your agent or the v2 orchestrator.
 - **Bug-catching power:** `node v2/evals/kill-matrix.ts --workspace ../my-qa-run --surfaces be,web --repeat-clean 3` runs a suite against all 17 seeded bugs.
-- **Bench owner's guide:** [docs/mock-project-guide.md](docs/mock-project-guide.md).
+- **Test bench guide:** [docs/test-bench-guide.md](docs/test-bench-guide.md).
 
 ---
 

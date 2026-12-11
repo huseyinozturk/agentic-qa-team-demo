@@ -1,5 +1,5 @@
 # be/
 
-Backend of the mock shop (REST, SQLite storage, OpenAPI spec). Filled in phase 1B
-(bugs and failure modes) and 1C (checkout, payment webhooks). Described in
-docs/mock-project-brief.md sections 3, 4 and 5. Started with `node be/server.ts`.
+Backend of the mock shop (REST, SQLite storage, OpenAPI spec), with its bug
+flags, failure modes, checkout and payment webhooks. The bench as a whole is
+described in `docs/test-bench-guide.md`. Started with `node be/server.ts`.

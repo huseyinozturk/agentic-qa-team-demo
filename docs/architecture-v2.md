@@ -1,13 +1,12 @@
 # v2 architecture
 
-This is the architecture a VP of Engineering or Head of QA needs in order to
-ask three questions: what does the model decide, what does code decide, and what
-is still coupled to one test tool? The short answer is that nine narrow model
+This document answers three questions about v2: what does the model decide,
+what does code decide, and what is still coupled to one test tool? The short answer is that nine narrow model
 roles make judgement calls, deterministic code owns control flow, execution,
 validation and evidence, and the current execution surface is Playwright.
 
-The measured claims and their limits are in
-[the case study](case-study-v2.md). The current deterministic baseline is
+The measured results and their limits are in
+[the December 2026 evaluation report](eval-report-2026-12.md). The current deterministic baseline is
 [v2/BASELINE.md](../v2/BASELINE.md). Decision records are in
 [docs/adr/](adr/).
 
@@ -137,7 +136,7 @@ flowchart LR
 The adapter supplies four things: the runner, the static assertion mapper and
 linter, the snapshot and locator provider, and the target profile. The target
 profile is still hardcoded in four `v2/prompts.ts` lines (66, 104, 153 and 175)
-and the runner's localhost stack ports are project-tracker ticket `#208`. The
+and the runner's localhost stack ports are an open follow-up. The
 upstream role schemas in `v2/schemas.ts` are surface-free, but the repair
 proposal schema still fixes the `e2e/web/` spec path and the Playwright locator
 pattern, and the `spec_lint` and `aria_snapshot` input schemas in

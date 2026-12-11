@@ -8,9 +8,9 @@ Keep every new session lean. Do not scan or bulk-read docs up front.
 - `git log --oneline -n 5 && git status -s` — current local commit and working tree.
 
 Load heavier docs **only on demand**:
-- Live runs / held-out / evaluation reports: `v2/EVAL-PROTOCOL.md` and only the relevant day section of `docs/roadmap-agentic-qa.md`.
+- Live runs / held-out / evaluation reports: `v2/EVAL-PROTOCOL.md`, `v2/SCORECARD.md` and `docs/eval-report-2026-12.md`.
 - Security / sandbox / broker / connectors: `v2/THREAT-MODEL.md`, `v2/CONNECTORS.md`.
-- Portfolio / demo / architecture: `docs/architecture-v2.md`, `docs/case-study-v2.md`, `docs/demo-script.md`, and only the specific `docs/adr/*.md` file needed.
+- Architecture: `docs/architecture-v2.md` and only the specific `docs/adr/*.md` file needed.
 - Real-world use / CI/CD / bench-only vs real: `docs/real-world-adoption.md`.
 
 ## 2. Language & Output

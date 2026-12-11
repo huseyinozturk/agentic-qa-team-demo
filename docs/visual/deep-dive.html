@@ -1245,7 +1245,7 @@ footer{border-top:1px solid var(--line);padding:48px 0 64px;background:var(--pap
     </div>
 
     <div class="qa reveal">
-      <div class="sub-h" style="margin-top:56px"><span class="label">VP Q&amp;A</span><h3>6 questions a VP of Engineering will ask</h3><button class="btn" id="qaAll" style="margin-left:auto">Expand all</button></div>
+      <div class="sub-h" style="margin-top:56px"><span class="label">Q&amp;A</span><h3>6 questions an engineering leader will ask</h3><button class="btn" id="qaAll" style="margin-left:auto">Expand all</button></div>
       <div id="qaList">
         <details class="q"><summary><span class="qn">Q1</span><span>Why not one agent that does everything?</span><span class="pm"></span></summary><div class="qa-b"><p>A monolithic agent mixes judgement with control flow, so one bad turn can skip a check, and its context grows until it fails: the 605,619-token (3.83M cumulative) auditor session in Act 06. v2 gives each narrow role one job, one write scope and one gate; only the orchestrator advances a stage—and sharding cut peak auditor context 3.1×–5.4× on held-out runs with 0 retries.</p><small>v2/LESSONS-LEARNED.md §1 · v2/orchestrator/engine.ts · docs/eval-report-2026-12.md</small></div></details>
         <details class="q"><summary><span class="qn">Q2</span><span>How do you know the generated tests test anything?</span><span class="pm"></span></summary><div class="qa-b"><p>Before anything runs, the AST mapper checks that every check item has an awaited, unconditional assertion carrying its id and, where stated, its expected value. Across 6 unseen held-out runs: 0 blocking AST errors, 100% PRD-part coverage (2,206/2,206), and 72.5% mean bug-kill rate across 17 frozen bugs (peak 17/17 = 100%). On the stricter calibrated single-source faithfulness judge (κ = 0.628), check items scored 54.5% vs. 15.5% for setup items—making multi-source citations our top v3 improvement.</p><small>v2/orchestrator/mapping-ast.ts · v2/evals/kill-matrix.ts · docs/eval-report-2026-12.md</small></div></details>
@@ -1278,7 +1278,7 @@ footer{border-top:1px solid var(--line);padding:48px 0 64px;background:var(--pap
   <div class="wrap foot">
     <div>
       <h3>Agentic QA v2</h3>
-      <p>Every figure on this page comes from the repository: <code>v2/roles.yaml</code>, <code>v2/LESSONS-LEARNED.md</code> §5, <code>docs/eval-report-2026-12.md</code>, <code>docs/case-study-v2.md</code> and the jail, AST and repair test suites.</p>
+      <p>Every figure on this page comes from the repository: <code>v2/roles.yaml</code>, <code>v2/LESSONS-LEARNED.md</code> §5, <code>docs/eval-report-2026-12.md</code> and the jail, AST and repair test suites.</p>
       <a class="repo" href="https://github.com/huseyinozturk/agentic-qa-team-demo" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>View the repository on GitHub</a>
     </div>
     <ul>

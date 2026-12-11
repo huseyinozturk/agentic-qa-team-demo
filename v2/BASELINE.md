@@ -77,7 +77,7 @@ proposes owner-approved repairs and cannot edit or run a spec.
 
 ## Day 1 gaps: what closed and what did not
 
-The Day 1 baseline carried six gaps from roadmap section 1.1. Five are closed
+The Day 1 baseline carried six gaps from the v2 plan's first review. Five are closed
 (the per-shard auditor context by the December 2026 measurement) and one is
 unchanged:
 
@@ -108,8 +108,8 @@ unchanged:
   the 3.83M cumulative tokens of the monolithic baseline in
   `v2/LESSONS-LEARNED.md` section 5, with 0 context-exhaustion failures
   (`docs/eval-report-2026-12.md` section 5).
-- **Unchanged: the brief's external sources.** The roadmap's external source
-  references are still not independently verified here; the portfolio documents
+- **Unchanged: the brief's external sources.** The v2 plan's external source
+  references are still not independently verified here; the published documents
   do not cite them.
 
 ## Also added since Day 1

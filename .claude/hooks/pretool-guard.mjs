@@ -11,7 +11,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const OK = { block: false };
 const no = (reason) => ({ block: true, reason });
 
-const PROTECTED_WRITES = [/(^|\/)\.env/, /(^|\/)\.claude\//, /e2e\/smoke-allowlist\.json$/, /e2e\/e2e\.config\.json$/, /known-findings\.md$/, /docs\/qa-team\/team\.json$/];
+const PROTECTED_WRITES = [/(^|\/)\.env/, /(^|\/)\.claude\//, /e2e\/smoke-allowlist\.json$/, /e2e\/e2e\.config\.json$/, /known-findings\.md$/];
 const OUTWARD_VERBS = /(send|post|write|create|update|edit|comment|transition|delete|add|reply|publish|merge)/i;
 
 export function decide(call, env = process.env, lockOwner = readLockOwner()) {
@@ -49,8 +49,10 @@ export function decide(call, env = process.env, lockOwner = readLockOwner()) {
   return OK;
 }
 
+// the runner's lock (runner/src/lib.ts LOCK_FILE): MOCK_LOCK_FILE, else results/run.lock
 function readLockOwner() {
-  try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'docs/qa-team/run.lock'), 'utf8')).owner; } catch { return null; }
+  const lockFile = path.resolve(ROOT, process.env.MOCK_LOCK_FILE ?? 'results/run.lock');
+  try { return JSON.parse(fs.readFileSync(lockFile, 'utf8')).owner; } catch { return null; }
 }
 
 function selfTest() {
@@ -66,7 +68,7 @@ function selfTest() {
     [{ tool_name: 'Bash', tool_input: { command: 'cat .env' } }, true],
     [{ tool_name: 'Bash', tool_input: { command: 'node runner/src/cli.ts lint' } }, false],
     [{ tool_name: 'Write', tool_input: { file_path: '/x/e2e/smoke-allowlist.json' } }, true],
-    [{ tool_name: 'Write', tool_input: { file_path: '/x/docs/qa-team/watch/2025-03-14.md' } }, false],
+    [{ tool_name: 'Write', tool_input: { file_path: '/x/results/watch/2025-03-14.md' } }, false],
     [{ tool_name: 'mcp__tracker__add_comment', tool_input: {} }, true],
     [{ tool_name: 'mcp__tracker__get_ticket', tool_input: {} }, false],
   ];

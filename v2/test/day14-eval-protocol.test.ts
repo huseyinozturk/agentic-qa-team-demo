@@ -1,11 +1,11 @@
 // Day 14 pre-registration integrity test.
 //
-// This test keeps v2/EVAL-PROTOCOL.md honest against the code and the roadmap,
-// not against a second hand-written copy of the protocol:
+// This test keeps v2/EVAL-PROTOCOL.md honest against the code and the
+// evaluation plan, not against a second hand-written copy of the protocol:
 //   - the 19 metric rows are compared with the Scorecard table parsed from
-//     docs/roadmap-agentic-qa.md (section 6);
-//   - the scenario partition is compared with the roadmap's scenario split
-//     (section 3) and with the folder names in scenarios/ (names only; no
+//     v2/SCORECARD.md;
+//   - the scenario partition is compared with the plan's scenario split
+//     (v2/SCORECARD.md) and with the folder names in scenarios/ (names only; no
 //     scenario key file is opened);
 //   - every cap, model and constant is rendered from roles.yaml and the
 //     exported code constants;
@@ -62,7 +62,7 @@ const THIS_TEST_PATH = fileURLToPath(import.meta.url);
 
 const BASELINE_COMMIT = '458077167576dec8dc6928bf226a48c0a8d41bc9';
 
-/** Outputs the roadmap schedules for later days; they may not exist yet. */
+/** Outputs the evaluation plan schedules for later days; they may not exist yet. */
 const FUTURE_OUTPUTS = ['docs/eval-report-2026-12.md'] as const;
 
 function readRepo(rel: string): string {
@@ -199,14 +199,14 @@ function metricRows(text: string): string[][] {
   return tableRows(section(text, '## 4. Pre-registered metrics and thresholds', '## 5. Statistical rules'));
 }
 
-function roadmapScorecard(): string[][] {
-  const roadmap = readRepo('docs/roadmap-agentic-qa.md');
-  return tableRows(section(roadmap, '## 6. Scorecard', '## 7. Portfolio packaging'));
+const PLAN_FILE = 'v2/SCORECARD.md';
+
+function planScorecard(): string[][] {
+  return tableRows(section(readRepo(PLAN_FILE), '## Scorecard', '## Related documents'));
 }
 
-function roadmapSplit(): Map<string, string[]> {
-  const roadmap = readRepo('docs/roadmap-agentic-qa.md');
-  const block = section(roadmap, '**Scenario split.**', '**Other rules:**');
+function planSplit(): Map<string, string[]> {
+  const block = section(readRepo(PLAN_FILE), '## Scenario split', '## Scorecard');
   const out = new Map<string, string[]>();
   for (const [set, scenarios] of tableRows(block)) out.set(set, backticked(scenarios));
   return out;
@@ -275,20 +275,20 @@ test('protocol and this test pass the rules of scripts/privacy-check.sh', () => 
   }
 });
 
-test('the 19 metric rows match the roadmap Scorecard exactly, with no composite score', () => {
+test('the 19 metric rows match the plan Scorecard exactly, with no composite score', () => {
   const text = readProtocol();
-  const scorecard = roadmapScorecard();
+  const scorecard = planScorecard();
   const rows = metricRows(text);
 
-  assert.equal(scorecard.length, 19, `roadmap Scorecard has ${scorecard.length} rows, expected 19`);
-  assert.equal(rows.length, scorecard.length, `protocol has ${rows.length} metric rows, roadmap has ${scorecard.length}`);
+  assert.equal(scorecard.length, 19, `plan Scorecard has ${scorecard.length} rows, expected 19`);
+  assert.equal(rows.length, scorecard.length, `protocol has ${rows.length} metric rows, plan has ${scorecard.length}`);
   for (const [index, [metric, , kind, bar]] of scorecard.entries()) {
     const row = rows[index];
     assert.equal(row.length, 5, `metric row ${index + 1} must have five cells`);
     assert.equal(row[0], String(index + 1), `metric row ${index + 1} has the wrong number`);
-    assert.equal(row[1], metric, `metric ${index + 1} label drifted from the roadmap`);
-    assert.equal(row[3], kind, `metric ${index + 1} kind drifted from the roadmap`);
-    assert.equal(row[4], bar, `metric ${index + 1} bar drifted from the roadmap`);
+    assert.equal(row[1], metric, `metric ${index + 1} label drifted from the plan`);
+    assert.equal(row[3], kind, `metric ${index + 1} kind drifted from the plan`);
+    assert.equal(row[4], bar, `metric ${index + 1} bar drifted from the plan`);
 
     // Every producer names at least one real file of this repository.
     const files = backticked(row[2])
@@ -300,8 +300,7 @@ test('the 19 metric rows match the roadmap Scorecard exactly, with no composite 
   // The judge row's threshold is the code's threshold.
   assert.equal(rows[15][3], `judge (κ ≥ ${MIN_CALIBRATED_KAPPA})`);
 
-  const roadmap = readRepo('docs/roadmap-agentic-qa.md');
-  assert.match(section(roadmap, '## 6. Scorecard', '## 7. Portfolio packaging'), /There is no total score/);
+  assert.match(section(readRepo(PLAN_FILE), '## Scorecard', '## Related documents'), /There is no total score/);
   assert.match(text, /no weighted total score/i);
   assert.match(text, /no composite grade/i);
   assert.match(text, /no single\s+aggregate/i);
@@ -312,25 +311,25 @@ test('the 19 metric rows match the roadmap Scorecard exactly, with no composite 
   assert.match(text, /weighted `score` and a `verdict`[\s\S]{0,80}neither is reported as a held-out metric/);
 });
 
-test('scenario partition matches the roadmap split and covers every scenario folder once', () => {
+test('scenario partition matches the plan split and covers every scenario folder once', () => {
   const text = readProtocol();
-  const split = roadmapSplit();
-  const roadmapDev = split.get('Development');
-  const roadmapHeldOut = split.get('Held-out');
-  const roadmapFrozen = split.get('Frozen');
-  assert.ok(roadmapDev && roadmapDev.length > 0, 'roadmap split has no Development row');
-  assert.ok(roadmapHeldOut && roadmapHeldOut.length > 0, 'roadmap split has no Held-out row');
-  assert.ok(roadmapFrozen && roadmapFrozen.length > 0, 'roadmap split has no Frozen row');
+  const split = planSplit();
+  const planDev = split.get('Development');
+  const planHeldOut = split.get('Held-out');
+  const planFrozen = split.get('Frozen');
+  assert.ok(planDev && planDev.length > 0, 'plan split has no Development row');
+  assert.ok(planHeldOut && planHeldOut.length > 0, 'plan split has no Held-out row');
+  assert.ok(planFrozen && planFrozen.length > 0, 'plan split has no Frozen row');
 
   const tuning = firstColumnNames(section(text, '### Dev / tuning scenarios', '### Held-out scenarios'));
   const heldOutBlock = section(text, '### Held-out scenarios', '### Out-of-series scenarios');
   const heldOut = firstColumnNames(heldOutBlock);
   const outOfSeries = firstColumnNames(section(text, '### Out-of-series scenarios', '### Cross-scenario rules'));
 
-  assert.deepEqual([...tuning].sort(), [...roadmapDev].sort(), 'tuning set differs from the roadmap Development set');
-  assert.deepEqual([...heldOut].sort(), [...roadmapHeldOut].sort(), 'held-out set differs from the roadmap Held-out set');
+  assert.deepEqual([...tuning].sort(), [...planDev].sort(), 'tuning set differs from the plan Development set');
+  assert.deepEqual([...heldOut].sort(), [...planHeldOut].sort(), 'held-out set differs from the plan Held-out set');
   // The frozen row names a range that starts in this repository.
-  assert.ok(outOfSeries.includes(roadmapFrozen[0]), `${roadmapFrozen[0]} (frozen) must be listed out of series`);
+  assert.ok(outOfSeries.includes(planFrozen[0]), `${planFrozen[0]} (frozen) must be listed out of series`);
 
   // Each folder in scenarios/ is classified exactly once; folder names only.
   const folders = fs
@@ -940,7 +939,7 @@ test('run sequence freezes the measurement before any findings decision and pins
 
 test('every repo path referenced by the protocol exists on disk', () => {
   const text = readProtocol();
-  const roadmap = readRepo('docs/roadmap-agentic-qa.md');
+  const plan = readRepo(PLAN_FILE);
 
   // A repo path starts a word: `$WS.control/...` or `<dir>/docs/...` are
   // workspace paths, not repository paths.
@@ -961,14 +960,14 @@ test('every repo path referenced by the protocol exists on disk', () => {
     // file: the v2 workspace writes work/cases/.
     if (relative === 'docs/cases/') continue;
     if ((FUTURE_OUTPUTS as readonly string[]).includes(relative)) {
-      // A later day's deliverable: it must be the roadmap's path, not an invented one.
-      assert.ok(roadmap.includes(`\`${relative}\``), `${relative} is not a roadmap deliverable`);
+      // A later day's deliverable: it must be the plan's path, not an invented one.
+      assert.ok(plan.includes(`\`${relative}\``), `${relative} is not a plan deliverable`);
       continue;
     }
     assert.equal(fs.existsSync(path.join(ROOT, relative)), true, `protocol references a path that does not exist: ${relative}`);
   }
   assert.ok(text.includes('`v2/test/day14-eval-protocol.test.ts`'), 'protocol must name its integrity test');
-  assert.ok(roadmap.includes('`v2/EVAL-PROTOCOL.md`'), 'the roadmap must name this protocol file');
+  assert.ok(plan.includes('`v2/EVAL-PROTOCOL.md`'), 'the plan must name this protocol file');
 });
 
 test('the held-out commit and results are pending, with no fabricated numbers', () => {

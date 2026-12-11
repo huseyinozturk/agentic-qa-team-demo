@@ -3,7 +3,7 @@
 ## Context
 
 The execution broker needs a jail for Playwright and for spec loading. The
-contract from the roadmap (D2) is stricter than the OpenCode jail: a runner
+contract from the v2 plan (D2) is stricter than the OpenCode jail: a runner
 must not read `$HOME`, the auth home, the control directory, the repository,
 or another job's temporary directory; it may write only its own temporary
 directory, runner output, and standard device nodes; it must not inherit host
