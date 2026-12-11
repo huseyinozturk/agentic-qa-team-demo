@@ -97,16 +97,6 @@ if (cmd === 'clock') {
   else if (sub === 'status') process.exit(await stackStatus());
   else if (sub === 'stop') process.exit(await stackStop());
   else fail('usage: control/cli.ts stack start | status | stop');
-} else if (cmd === 'ui') {
-  // the control UI (phase 6A): a local page for the owner. Its first stdout
-  // line is the URL; it stays in the foreground until SIGINT/SIGTERM.
-  const portIdx = rest.indexOf('--port');
-  const port = portIdx >= 0 ? Number(rest[portIdx + 1]) : 4030;
-  if (rest.length > 2 || (portIdx >= 0 && (!Number.isInteger(port) || port < 0 || port > 65535))) {
-    fail('usage: control/cli.ts ui [--port <n>]   (default 4030; --port 0 picks a free port)');
-  }
-  const { startUi } = await import('./ui/server.ts');
-  process.exit(await startUi(port));
 } else if (cmd === 'sources') {
   const sub = rest[0];
   if (sub === 'check') {
@@ -183,5 +173,5 @@ if (cmd === 'clock') {
   }
   console.log(`registry OK: ${entries.length} entries`);
 } else {
-  fail('usage: control/cli.ts <clock|scenario|stack|tracker|registry|sources|expected|ui> ...');
+  fail('usage: control/cli.ts <clock|scenario|stack|tracker|registry|sources|expected> ...');
 }

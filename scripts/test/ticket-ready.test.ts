@@ -39,7 +39,6 @@ const walk = (d: string): string[] => fs.readdirSync(d, { withFileTypes: true })
 
 test('the key passes, and names a ticket that is not ready, lacks a text, or a text the app never shows', () => {
   assert.equal(node(['control/cli.ts', 'expected', 'check', NAME]).status, 0);
-  assert.equal(node(['scripts/strategy.ts', 'check-key', NAME]).status, 0);
   const bad = (name: string, keyEdit: (t: string) => string, trackerEdit: (t: string) => string = (t) => t) => {
     const local = tmp();
     const d = path.join(local, name);

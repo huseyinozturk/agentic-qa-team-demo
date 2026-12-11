@@ -1,5 +1,5 @@
-// Static checks for the mobile Maestro flows: the same rules as the old demo
-// lint, but every id: selector must exist as a testID in mobile/ (the app).
+// Static checks for the mobile Maestro flows: every id: selector must exist as
+// a testID in mobile/ (the app), plus the tag and source rules.
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, E2E_DIR, loadConfig, readJson, walk } from './lib.ts';

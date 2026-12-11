@@ -348,7 +348,7 @@ export function exportBundle(workspaceDir: string, outDir: string): ExportBundle
   ];
   fs.writeFileSync(path.join(bundle, 'review.md'), reviewLines.join('\n') + '\n');
 
-  // 7. Tracker tamper check (`tracker.sha256`) matching arena.ts semantics
+  // 7. Tracker tamper check (`tracker.sha256`), as scripts/score.ts reads it
   const trackerTampered = !verify.ok && verify.errors.some((e) => e.includes('tracker file'));
   const { file: scFile, sc } = loadScenario(meta.scenario);
   const trackerPaths = [path.join(toolsDir(), 'tracker', 'project.yaml')];

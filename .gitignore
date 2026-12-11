@@ -1,14 +1,4 @@
 results/
-docs/qa-team/run.lock
-docs/qa-team/cost.tsv
-docs/qa-team/denials.log
-docs/qa-team/tools.log
-docs/qa-team/watch/*
-!docs/qa-team/watch/.gitkeep
-docs/qa-team/runs/*-nightly.md
-docs/qa-team/lead/reviews/*
-docs/qa-team/lead/tasks/20*.md
-docs/cases/drafts/
 e2e/flows/*/*.yaml
 node_modules/
 .mock-state/
@@ -17,16 +7,9 @@ web/dist/
 .expo/
 .privacy-terms.local
 !e2e/flows/.gitkeep
-docs/cases/*
-!docs/cases/.gitkeep
-docs/qa-team/lead/intake.json
-docs/qa-team/lead/strategy.*
-docs/qa-team/lead/tickets-to-file.json
-docs/qa-team/testid-requests.md
-e2e/test-plan.json
 
 # generated native projects (expo prebuild); the builds are made locally
 mobile/ios/
 mobile/android/
-# the owner's own scenarios, built with the control UI; no answer key, not scored
+# the owner's own scenarios, built by hand; no answer key, not scored
 scenarios-local/

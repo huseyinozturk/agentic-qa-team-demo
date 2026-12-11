@@ -1,7 +1,6 @@
-// Tests for the strategy grade and its plumbing (phase 7B-1): the scorer's
-// `strategy` check (missing, wrong type, partial, extra, split types), the
-// perfect bundle writing strategy.json deterministically, scenarios without the
-// block unchanged, and arena collect carrying the proposal. No model, no
+// Tests for the strategy grade: the scorer's `strategy` check (missing, wrong
+// type, partial, extra, split types), the perfect bundle writing strategy.json
+// deterministically and scenarios without the block unchanged. No model, no
 // server; temp folders removed by the after hook.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -113,27 +112,4 @@ test('the grade: an absent proposal is not applicable, an unreadable/empty one e
     ],
   });
   assert.equal(scoreOf('baseline-clean', split).checks.strategy.got, 2, 'sign-in complete through the union, the others uncited');
-});
-
-test('arena collect carries the proposal and the decision into the bundle when they exist', () => {
-  const arena = path.join(tmp(), 'a');
-  const r = node(['scripts/arena.ts', 'build', '--scenario', 'baseline-clean', '--out', arena], { MOCK_STATE_DIR: path.join(tmp(), 'state') });
-  assert.equal(r.status, 0, r.stderr);
-  // the built arena never carries a strategy file of its own
-  const walk = (d: string): string[] =>
-    fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
-  assert.ok(!walk(arena).some((p) => /strategy/.test(path.basename(p))), 'arena build must not add a strategy file');
-  // without the files: nothing in the bundle
-  const b1 = path.join(tmp(), 'b1');
-  assert.equal(node(['scripts/arena.ts', 'collect', '--arena', arena, '--scenario', 'baseline-clean', '--out', b1]).status, 0);
-  assert.ok(!fs.existsSync(path.join(b1, 'strategy.json')));
-  assert.ok(!fs.existsSync(path.join(b1, 'strategy-decision.json')));
-  // with them: copied as they are
-  const b2 = path.join(tmp(), 'b2');
-  fs.mkdirSync(path.join(arena, 'docs', 'qa-team', 'lead'), { recursive: true });
-  fs.writeFileSync(path.join(arena, 'docs', 'qa-team', 'lead', 'strategy.json'), '{"groups":[{"id":"x","title":"x","inputs":["PRD §1.1"],"test_types":["smoke"],"why":"w"}]}\n');
-  fs.writeFileSync(path.join(arena, 'docs', 'qa-team', 'lead', 'strategy-decision.json'), '{"accepted":["x"]}\n');
-  assert.equal(node(['scripts/arena.ts', 'collect', '--arena', arena, '--scenario', 'baseline-clean', '--out', b2]).status, 0);
-  assert.equal(fs.readFileSync(path.join(b2, 'strategy.json'), 'utf8'), fs.readFileSync(path.join(arena, 'docs', 'qa-team', 'lead', 'strategy.json'), 'utf8'));
-  assert.equal(fs.readFileSync(path.join(b2, 'strategy-decision.json'), 'utf8'), '{"accepted":["x"]}\n');
 });

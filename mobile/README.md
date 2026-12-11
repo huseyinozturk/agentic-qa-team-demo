@@ -32,11 +32,10 @@ node control/cli.ts stack start      # from the repository root
 Before any test you can also open the apps yourself: the stack command, the
 web site's address and sign-in code, the iOS simulator steps and the Android
 emulator steps (with what must be installed first) are in the owner's guide,
-"Opening the apps yourself" (`docs/mock-project-guide.md`), and in the
-**Apps** tab of the control page.
+"Opening the apps yourself" (`docs/mock-project-guide.md`).
 
 The token lives in memory only: after an app restart the user signs in again
-(e-mail + the new code from the test mailbox; the **Apps** tab has the link).
+(e-mail + the new code from the test mailbox, `http://127.0.0.1:4010/admin/mailbox`).
 
 ## Run a flow with Maestro
 

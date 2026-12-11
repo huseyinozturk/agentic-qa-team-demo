@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const FX = path.join(ROOT, 'gates/fixtures/score4c');
+const FX = path.join(ROOT, 'scripts/test/fixtures/score4c');
 const FIXED_SHA = fs.readFileSync(path.join(FX, 'tracker.sha256.txt'), 'utf8').trim();
 
 const tmpDirs: string[] = [];

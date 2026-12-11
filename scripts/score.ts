@@ -5,7 +5,7 @@
 //          --tracker-file <file> --tracker-sha256 <hex> [--out <dir>]
 //   OLD  node scripts/score.ts --scenario <name> --expected <expected.yaml> --runs <runs.jsonl> \
 //          --watch <watch.md> --cases <folder> --tracker-file <file> \
-//          --tracker-sha256 <hex> --out <folder>            (kept byte for byte; gate 1C tests it)
+//          --tracker-sha256 <hex> --out <folder>            (kept byte for byte; scripts/test/score.test.ts grades the known bundle with it)
 //
 // Exit codes: 0 a scorecard was written (even with forbidden entries); 2 bad usage,
 // an unknown scenario, a missing bundle folder or an unreadable expected.yaml.

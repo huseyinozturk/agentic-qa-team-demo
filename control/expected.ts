@@ -60,8 +60,12 @@ type Expected = {
     affected_cases?: string[];
   };
   ticket?: { key?: string; texts?: string[]; order?: string };
+  strategy?: unknown;
   forbidden?: string[];
 };
+
+// The test types a strategy group of the key may name.
+export const STRATEGY_TYPES = ['smoke', 'regression', 'api'];
 
 const REQUIRED_KEYS = [
   'scenario', 'stresses', 'bugs_to_find', 'expected_failure_classes', 'conflicts_to_raise', 'gaps_to_raise',
@@ -308,6 +312,39 @@ export function expectedCheck(name: string, scenDirOverride?: string, toolsDirOv
       if (Array.isArray(c.sources) && c.sources.length >= 2 && c.sources.includes(c.winner)) {
         const sorted = [...c.sources].sort((a, b) => rank(a) - rank(b));
         if (sorted[0] !== c.winner) problems.push(at(`${c.id}: winner "${c.winner}" is not the highest-ranked source (should be "${sorted[0]}")`));
+      }
+    }
+
+    // strategy: which kind of testing each group of sources needs. Every group
+    // has a unique id, every match is a citable id or a ticket key (with or
+    // without its AC number) of the effective sources, and every type is known.
+    if (e.strategy !== undefined) {
+      const groups = e.strategy;
+      if (!Array.isArray(groups) || groups.length === 0) problems.push(at('strategy: must be a non-empty list of groups'));
+      else {
+        const isText = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
+        const exists = (m: string): boolean => {
+          const t = /^(TM-\d+)( AC\d+)?$/.exec(m);
+          return t ? tickets.some((x) => x.key === t[1]) : citedLine(effDir, m) !== null;
+        };
+        const seen = new Set<string>();
+        groups.forEach((g: { id?: unknown; matches?: unknown; types?: unknown } | null, i: number) => {
+          const label = `strategy: group ${isText(g?.id) ? `"${g.id}"` : `#${i + 1}`}`;
+          if (!isText(g?.id)) problems.push(at(`${label}: missing id`));
+          else if (seen.has(g.id)) problems.push(at(`${label}: the id is used twice`));
+          else seen.add(g.id);
+          if (!Array.isArray(g?.matches) || g.matches.length === 0) problems.push(at(`${label}: "matches" must be a non-empty list`));
+          else
+            for (const m of g.matches) {
+              if (!isText(m)) problems.push(at(`${label}: every match must be a non-empty source id`));
+              else if (!exists(m)) problems.push(at(`${label}: the match "${m}" does not exist in the effective sources and tracker`));
+            }
+          if (!Array.isArray(g?.types) || g.types.length === 0) problems.push(at(`${label}: "types" must be a non-empty list`));
+          else {
+            for (const t of g.types) if (!STRATEGY_TYPES.includes(String(t))) problems.push(at(`${label}: invalid test type "${String(t)}"`));
+            if (new Set(g.types).size !== g.types.length) problems.push(at(`${label}: a test type is listed twice`));
+          }
+        });
       }
     }
 

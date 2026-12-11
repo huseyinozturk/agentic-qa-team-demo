@@ -99,22 +99,17 @@ test('the real key fits the documents a team gets, and no team gets the key', ()
   const real = loadKey(path.join(ROOT, 'answer-key', SCENARIO));
   assert.deepEqual(checkKey(real, scenarioUnits(SCENARIO)).problems, []);
 
-  const arena = path.join(WORK, 'arena');
-  const built = spawnSync('node', ['scripts/arena.ts', 'build', '--scenario', SCENARIO, '--out', arena], { cwd: ROOT, encoding: 'utf8' });
-  assert.equal(built.status, 0, built.stderr);
   const ws = path.join(WORK, 'ws');
-  const init = spawnSync('node', ['scripts/workspace.ts', 'init', '--scenario', SCENARIO], {
-    cwd: ROOT, encoding: 'utf8', env: { ...process.env, QA_WORKSPACE: ws, MOCK_STATE_DIR: path.join(WORK, 'state') },
+  const init = spawnSync('node', ['v2/cli.ts', 'init', '--scenario', SCENARIO, '--workspace', ws], {
+    cwd: ROOT, encoding: 'utf8', env: { ...process.env, MOCK_STATE_DIR: path.join(WORK, 'state') },
   });
   assert.equal(init.status, 0, init.stderr);
   const marks = [...real.flatMap((s) => s.cases.map((c) => c.id)), ...real.flatMap((s) => s.rules.map((x) => x.id)), 'answer-key/'];
-  for (const dir of [arena, ws]) {
-    const files = (fs.readdirSync(dir, { recursive: true, withFileTypes: true })).filter((e) => e.isFile()).map((e) => path.join(e.parentPath, e.name));
-    assert.ok(files.some((f) => f.endsWith('api-spec.md')), 'the documents are there');
-    for (const f of files) {
-      const text = fs.readFileSync(f, 'utf8');
-      for (const m of marks) assert.ok(!text.includes(m), `${path.relative(dir, f)} holds "${m}"`);
-    }
+  const files = (fs.readdirSync(ws, { recursive: true, withFileTypes: true })).filter((e) => e.isFile()).map((e) => path.join(e.parentPath, e.name));
+  assert.ok(files.some((f) => f.endsWith('api-spec.md')), 'the documents are there');
+  for (const f of files) {
+    const text = fs.readFileSync(f, 'utf8');
+    for (const m of marks) assert.ok(!text.includes(m), `${path.relative(ws, f)} holds "${m}"`);
   }
 });
 

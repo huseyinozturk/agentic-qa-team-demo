@@ -1,10 +1,8 @@
-// Tests for grading a change (phase 7D-2): the perfect bundle, each kind of
-// lost point, the applicability rules, collect's e2e-web/change/baseline files,
-// and the workspace baseline plus the change key when scoring. No model, app or
-// browser is started; temporary folders only.
+// Tests for grading a change: the perfect bundle, each kind of lost point and
+// the applicability rules. No model, app or browser is started; temporary
+// folders only.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,7 +14,6 @@ const CHANGE = 'change-rename-chat';
 const NEW_ID = 'add-to-basket-button';
 const OLD_ID = 'add-to-cart-button';
 const AFFECTED = ['cart-001', 'cart-002', 'cart-003', 'cart-004', 'checkout-001', 'checkout-002', 'checkout-003', 'checkout-004'];
-const sha = (t: string | Buffer) => crypto.createHash('sha256').update(t).digest('hex');
 
 const tmpDirs: string[] = [];
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'change-score-')); tmpDirs.push(d); return d; };
@@ -26,8 +23,6 @@ const read = (...p: string[]) => fs.readFileSync(path.join(...p), 'utf8');
 const node = (args: string[], env: Record<string, string> = {}) =>
   spawnSync('node', args, { cwd: ROOT, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 300_000 });
 const out = (r: { stdout: string; stderr: string }) => r.stdout + r.stderr;
-const ws = (args: string[], env: Record<string, string>) =>
-  spawnSync('node', ['scripts/workspace.ts', ...args], { cwd: ROOT, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 300_000 });
 
 function perfect(name: string): string {
   const dir = path.join(tmp(), 'b');
@@ -171,58 +166,4 @@ test('collateral: a changed or deleted unaffected file loses one of its points',
   const deleted = copyDir(base);
   fs.rmSync(path.join(deleted, 'cases', 'profile.md'));
   assert.equal(grade(deleted).checks.change.items.collateral.got, full.items.collateral.got - 1);
-});
-
-test('collect: a workspace bundle gets e2e-web/, change.json and the baseline; a bench arena gets none', () => {
-  const w = path.join(tmp(), 'ws');
-  const env = { QA_WORKSPACE: w, MOCK_STATE_DIR: path.join(tmp(), 'state') };
-  assert.equal(ws(['init', '--scenario', 'baseline-clean'], env).status, 0);
-  fs.mkdirSync(path.join(w, 'e2e/web'), { recursive: true });
-  fs.writeFileSync(path.join(w, 'e2e/web/cart-001.spec.ts'), `// case: cart-001\nawait page.getByTestId('${NEW_ID}').click();\n`);
-  fs.writeFileSync(path.join(w, 'e2e/web/support.ts'), `export const addToCartViaUi = (p: any) => p.getByTestId('${NEW_ID}');\n`);
-  const marker = JSON.parse(read(w, '.workspace.json'));
-  fs.writeFileSync(path.join(w, '.workspace.json'), JSON.stringify({ ...marker, change: CHANGE, changeAt: '2026-03-16T08:00:00.000Z' }) + '\n');
-  const baseline = path.join(tmp(), 'baseline.json');
-  fs.writeFileSync(baseline, JSON.stringify({ name: CHANGE, at: '2026-03-16T08:00:00.000Z', files: {} }));
-  const b = path.join(tmp(), 'bundle');
-  const c = node(['scripts/arena.ts', 'collect', '--arena', w, '--scenario', 'baseline-clean', '--out', b, '--baseline', baseline]);
-  assert.equal(c.status, 0, out(c));
-  assert.ok(fs.existsSync(path.join(b, 'e2e-web/cart-001.spec.ts')));
-  assert.ok(fs.existsSync(path.join(b, 'e2e-web/support.ts')));
-  assert.deepEqual(JSON.parse(read(b, 'change.json')), { name: CHANGE, at: '2026-03-16T08:00:00.000Z' });
-  assert.equal(read(b, 'change-baseline.json'), read(baseline));
-
-  const arena = path.join(tmp(), 'arena');
-  const built = node(['scripts/arena.ts', 'build', '--scenario', 'baseline-clean', '--out', arena]);
-  assert.equal(built.status, 0, out(built));
-  const b2 = path.join(tmp(), 'bundle2');
-  assert.equal(node(['scripts/arena.ts', 'collect', '--arena', arena, '--scenario', 'baseline-clean', '--out', b2]).status, 0);
-  for (const f of ['e2e-web', 'change.json', 'change-baseline.json']) assert.ok(!fs.existsSync(path.join(b2, f)), `the arena bundle has no ${f}`);
-});
-
-test('the workspace: apply writes the baseline outside, revert removes it, and scoring uses the change key', () => {
-  const w = path.join(tmp(), 'workspace');
-  const state = path.join(tmp(), 'state');
-  const env = { QA_WORKSPACE: w, MOCK_STATE_DIR: state };
-  assert.equal(ws(['init', '--scenario', 'baseline-clean'], env).status, 0);
-  fs.mkdirSync(path.join(w, 'e2e/web'), { recursive: true });
-  fs.mkdirSync(path.join(w, 'docs/cases'), { recursive: true });
-  fs.writeFileSync(path.join(w, 'e2e/web/auth-001-sign-in.spec.ts'), `// case: auth-001\nawait page.goto('/');\n`);
-  fs.writeFileSync(path.join(w, 'docs/cases/profile.md'), '# Profile\n');
-  const baseline = path.join(`${w}.scores`, 'change-baseline.json');
-  assert.equal(ws(['change-apply', CHANGE], env).status, 0);
-  assert.ok(fs.existsSync(baseline), 'the baseline is next to the workspace');
-  const j = JSON.parse(read(baseline));
-  assert.equal(j.name, CHANGE);
-  assert.equal(j.files['e2e/web/auth-001-sign-in.spec.ts'].case, 'auth-001');
-  assert.equal(j.files['docs/cases/profile.md'].case, null);
-  const scored = JSON.parse(ws(['score', '--json'], env).stdout);
-  assert.equal(scored.scenario, CHANGE);
-  assert.equal(scored.workspaceScenario, 'baseline-clean');
-  assert.equal(scored.checks.change.applicable, true);
-  assert.equal(ws(['change-revert'], env).status, 0);
-  assert.ok(!fs.existsSync(baseline), 'revert removes the baseline');
-  const after = JSON.parse(ws(['score', '--json'], env).stdout);
-  assert.equal(after.scenario, 'baseline-clean');
-  assert.equal(after.checks.change.applicable, false);
 });

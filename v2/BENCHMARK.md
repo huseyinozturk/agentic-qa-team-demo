@@ -1,14 +1,16 @@
 # v1 vs. v2 Benchmark Protocol
 
-This document defines how the **v2 agentic QA architecture** (`v2/`) is compared
-against the **v1 five-role team** (`scripts/bench/`, `.claude/agents/`) on the
-same TokenMart test bench, with zero edits to v1 or locked `gates/`.
+This document defines how the **v2 agentic QA architecture** (`v2/`) was
+compared against the **v1 five-role team** on the same TokenMart test bench.
+The v1 team is historical: its five Claude agents and shell scripts were removed
+from the tree on 11 Dec 2026 and remain in the git history, so this protocol is
+the record of the comparison, not a runnable v1 setup.
 
 ## Architectural Differences Under Test
 
 | Dimension | v1 (Baseline) | v2 (Challenger) |
 |---|---|---|
-| Role topology | 5 monolithic roles (`qa-lead`, `watcher`, `analyst`, `automation-engineer`, `runner`) | Deterministic orchestrator + 8 narrow roles; `runner` execution moved to code |
+| Role topology | 5 monolithic roles (`qa-lead`, `watcher`, `analyst`, `automation-engineer`, `runner`) | Deterministic orchestrator + 8 narrow roles at the time (`repair-proposer` later made it 9); `runner` execution moved to code |
 | Scoping | Single session for all 182 statements / 130+ specs | Area-sharded map-reduce (`analyst`, `automation-api`, `automation-web`) |
 | Handoff format | Free-form Markdown parsed by regex | Schema-validated JSON contracts; Markdown generated deterministically |
 | Failure handling | Single-pass waterfall; rate limit drops unfinished work | Mechanical gates + bounded retry (max 2) + atomic checkpoint/resume |
@@ -31,7 +33,7 @@ Both systems are evaluated on identical scenarios and live stack state:
 
 ## Shared Metrics
 
-Every run is compared across six metrics via `node v2/compare.ts`:
+Every run is compared across six metrics via `node v2/cli.ts compare`:
 
 1. **Scorer Grade (`scripts/score.ts`)**: weighted score (0-100), verdict (`PASS`/`FAIL`), and per-check breakdown.
 2. **Rule Coverage (`scripts/answer-key.ts compare`)**: statements linked and `full / partial / missing` on the 220 split checks (on `baseline-clean`).
@@ -42,8 +44,8 @@ Every run is compared across six metrics via `node v2/compare.ts`:
 
 ## Fair-Comparison Rules
 
-- **Budget accounting is explicit:** USD caps count only non-skipped
-  `api-capped` roles, and role token caps count input, output, and cache-creation
+- **Budget accounting is explicit:** USD caps count only `api-capped`
+  roles (a job skipped in a later execution still counts what it spent earlier), and role token caps count input, output, and cache-creation
   tokens but exclude `cacheReadTokens`. Caps are checked before and after each
   attempt; an in-flight attempt or already-started concurrent shard may exceed
   a cap by up to one attempt, and execution stops before the next attempt.

@@ -1,7 +1,0 @@
-{
-  "permissions": {
-    "defaultMode": "dontAsk",
-    "allow": ["Read(./**)", "Grep(./**)", "Glob(./**)", "Edit(docs/qa-team/watch/**)", "Write(docs/qa-team/watch/**)", "Edit(docs/qa-team/papercuts.md)", "Write(docs/qa-team/papercuts.md)"],
-    "deny": ["Bash", "WebFetch", "WebSearch", "mcp__*", "Skill(dataviz)", "Skill(update-config)", "Skill(keybindings-help)", "Skill(code-review)", "Skill(simplify)", "Skill(ship-local)", "Skill(steward)", "Skill(fewer-permission-prompts)", "Skill(loop)", "Skill(schedule)", "Skill(claude-api)", "Skill(run)", "Skill(plugin-authoring)", "Skill(init)", "Skill(security-review)", "Read(./node_modules/**)", "Read(./.env*)", "Read(~/.ssh/**)"]
-  }
-}

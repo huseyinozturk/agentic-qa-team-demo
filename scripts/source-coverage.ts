@@ -1,25 +1,31 @@
 // Do the test cases cover the sources? The score checks the other direction
 // (every step has a source). Two parts, neither calls a model nor the network:
 //
-//   node scripts/source-coverage.ts table                 each statement, its cases and their last run
-//   node scripts/source-coverage.ts pack [--out DIR]      a self-contained file for another model, plus
-//                                                         a frozen snapshot of the same inputs
+//   node scripts/source-coverage.ts table --workspace DIR       each statement, its cases and their last run
+//   node scripts/source-coverage.ts pack --workspace DIR [--out DIR]
+//                                                               a self-contained file for another model, plus
+//                                                               a frozen snapshot of the same inputs
 //   node scripts/source-coverage.ts check SNAPSHOT ANSWER [ANSWER...]
-//                                                         check each model's answer against the snapshot,
-//                                                         and list the statements where the models differ
+//                                                               check each model's answer against the snapshot,
+//                                                               and list the statements where the models differ
 //
-// The table works on citations: a cited statement can still hold an untested
-// rule. The pack asks a model to split each statement into rules; `check` then
-// proves that no statement was left out, that every word is quoted and that
-// every quote and step exists. A quote of the whole statement passes the word
-// check whatever was left out, so `check` lists those. It cannot prove that a step really tests its rule, or
-// that a rule was split finely enough: compare models and review the result.
+// DIR is a v2 workspace: its inputs/ holds the sources and its work/strategy.json
+// says what the Strategist left out. The table works on citations: a cited
+// statement can still hold an untested rule. The pack asks a model to split each
+// statement into rules; `check` then proves that no statement was left out, that
+// every word is quoted and that every quote and step exists. A quote of the
+// whole statement passes the word check whatever was left out, so `check` lists
+// those. It cannot prove that a step really tests its rule, or that a rule was
+// split finely enough: compare models and review the result.
 // The pack never holds the answer key, the run results or this table.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 import { lastLiveRun } from '../runner/src/coverage.ts';
+import { getApprovedStrategy } from '../v2/inbox.ts';
+import { controlDirFor, loadWorkspaceMeta } from '../v2/orchestrator/workspace.ts';
 
 export type Unit = { id: string; source: string; text: string; cite: boolean };
 export type Step = { id: string; text: string; cites: string[] };
@@ -202,9 +208,11 @@ function loadV2JsonCases(folder: string): Case[] {
 }
 
 export function loadCases(dir: string): Case[] {
-  const v1Folder = path.join(dir, 'docs/cases');
-  if (mdFiles(v1Folder).some((n) => !/clarifications|README/.test(n))) {
-    return loadMarkdownCases(v1Folder, 'docs/cases');
+  // a markdown cases folder (a v2 export bundle uses cases/; the docs/cases
+  // layout is the older markdown workspace)
+  const mdFolder = path.join(dir, 'docs/cases');
+  if (mdFiles(mdFolder).some((n) => !/clarifications|README/.test(n))) {
+    return loadMarkdownCases(mdFolder, 'docs/cases');
   }
   const v2JsonFolder = path.join(dir, 'work/cases');
   if (jsonFiles(v2JsonFolder).length) {
@@ -217,17 +225,25 @@ export function loadCases(dir: string): Case[] {
   return [];
 }
 
+/** The owner's approved or edited strategy of a v2 workspace; never creates an inbox. */
+function approvedStrategy(dir: string): ReturnType<typeof getApprovedStrategy> {
+  const ctrl = controlDirFor(dir);
+  return fs.existsSync(path.join(ctrl, 'decisions.json')) ? getApprovedStrategy(ctrl) : null;
+}
+
 export function snapshot(dir: string, scenario: string): Snapshot {
   const units = loadUnits(dir);
   const cases = loadCases(dir);
   if (!units.length) throw new Error('the workspace has no sources (inputs/)');
-  const lead = (f: string) => {
-    const p = path.join(dir, 'docs/qa-team/lead', f);
-    return fs.existsSync(p) ? (JSON.parse(read(p)) as { groups?: { inputs?: string[] }[]; excluded?: { input?: string; why?: string }[] }) : {};
-  };
-  // the proposal lists what is left out; a group the owner accepted wins over it
-  const excluded = new Map((lead('strategy.json').excluded ?? []).map((x) => [x.input ?? '', x.why ?? '']));
-  const inScope = new Set((lead('strategy-decision.json').groups ?? []).flatMap((g) => g.inputs ?? []));
+  // What is left out: the strategy the owner approved or edited in the Decision
+  // Inbox (<workspace>.control/decisions.json) wins over the Strategist's
+  // proposal (work/strategy.json); a grouped input wins over an excluded one.
+  type Strategy = { groups?: { inputs?: string[] }[]; excluded?: { input?: string; why?: string }[] };
+  const proposalFile = path.join(dir, 'work/strategy.json');
+  const proposal: Strategy = fs.existsSync(proposalFile) ? (JSON.parse(read(proposalFile)) as Strategy) : {};
+  const strategy = approvedStrategy(dir) ?? proposal;
+  const excluded = new Map((strategy.excluded ?? []).map((x) => [x.input ?? '', x.why ?? '']));
+  const inScope = new Set((strategy.groups ?? []).flatMap((g) => g.inputs ?? []));
   const leftOut: Record<string, string> = {};
   for (const u of units) {
     const ticket = u.source === 'Tickets' ? u.id.split(' ')[0] : '';
@@ -384,7 +400,7 @@ export function packText(s: Snapshot, dir: string): string {
 /** Writes the pack and its snapshot; the same inputs always give the same names. */
 export function writePack(dir: string, scenario: string, out: string): { pack: string; snapshot: string; text: string; name: string } {
   const s = snapshot(dir, scenario);
-  if (!s.cases.length) throw new Error('the workspace has no test cases yet (docs/cases/)');
+  if (!s.cases.length) throw new Error('the workspace has no test cases yet (work/cases/)');
   const text = packText(s, dir);
   const name = `coverage-${scenario}-${s.packId}`;
   fs.mkdirSync(out, { recursive: true });
@@ -568,18 +584,36 @@ async function main(argv: string[]): Promise<number> {
     }
     return all.some((a) => a.checked.problems.length) ? 1 : 0;
   }
-  const outDir = cmd === 'pack' && rest[0] === '--out' && rest.length === 2 ? rest[1] : null;
-  if (!((cmd === 'table' && !rest.length) || (cmd === 'pack' && (!rest.length || outDir)))) {
-    console.error('usage: node scripts/source-coverage.ts table | pack [--out DIR] | check SNAPSHOT ANSWER [ANSWER...]');
+  const usage = () => {
+    console.error('usage: node scripts/source-coverage.ts table --workspace DIR\n       node scripts/source-coverage.ts pack --workspace DIR [--out DIR]\n       node scripts/source-coverage.ts check SNAPSHOT ANSWER [ANSWER...]');
     return 2;
+  };
+  if (cmd !== 'table' && cmd !== 'pack') return usage();
+  let dir: string | undefined;
+  let outDir: string | undefined;
+  try {
+    const { values } = parseArgs({
+      args: rest,
+      strict: true,
+      allowPositionals: false,
+      options: { workspace: { type: 'string' }, ...(cmd === 'pack' ? { out: { type: 'string' } } : {}) },
+    });
+    dir = values.workspace as string | undefined;
+    outDir = values.out as string | undefined;
+  } catch {
+    return usage();
   }
-  const { workspacePath, readMarker } = await import('./workspace.ts');
-  const dir = workspacePath();
-  const marker = readMarker(dir);
-  if (!marker) throw new Error('no workspace yet: run init first');
-  if (cmd === 'table') printTable(snapshot(dir, marker.scenario));
+  // a flag name is never a folder: `--workspace --out x` must not read "--out" as the workspace
+  if (!dir || dir.startsWith('--') || outDir?.startsWith('--')) return usage();
+  let scenario: string;
+  try {
+    scenario = loadWorkspaceMeta(dir).scenario;
+  } catch {
+    throw new Error(`no v2 workspace at ${dir}: run node v2/cli.ts init first`);
+  }
+  if (cmd === 'table') printTable(snapshot(dir, scenario));
   else {
-    const p = writePack(dir, marker.scenario, path.resolve(outDir ?? `${dir}.coverage`));
+    const p = writePack(dir, scenario, path.resolve(outDir ?? `${dir}.coverage`));
     console.log(`give this file to the other model: ${p.pack}\nkeep this one for the check:       ${p.snapshot}`);
   }
   return 0;

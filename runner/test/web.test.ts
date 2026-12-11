@@ -291,7 +291,7 @@ test('loadWebFlows: the real specs parse with the required case ids', () => {
 
 test('recorded replay of a web recording writes web records and exits 0', () => {
   const dir = tmp();
-  const rec = path.join(ROOT, 'gates/fixtures/web-recording-min.json');
+  const rec = path.join(ROOT, 'runner/test/fixtures/web-recording-min.json');
   const r = spawnSync(
     'node',
     ['runner/src/cli.ts', 'run', '--surface', 'web', '--mode', 'recorded', '--flow', 'signin-001', '--recording', rec],
@@ -423,13 +423,6 @@ if (process.argv.slice(2).join(' ').includes('fake-001')) {
       lines.some((l) => l.startsWith('FAIL') && l.includes('fake-002') && !l.includes('context:')),
       `a case without a snapshot has no context path:\n${rep.stdout}`,
     );
-
-    const out = path.join(dir, 'nightly.md');
-    const nightly = await cli(['report', '--nightly', '--out', out]);
-    assert.equal(nightly.status, 0, nightly.stdout + nightly.stderr);
-    const text = fs.readFileSync(out, 'utf8');
-    assert.equal(text.match(/Integration modes/g)?.length, 1, 'the modes are listed once');
-    assert.match(text, /payment `timeout`, sellers `none`, shipping `unknown`/);
   } finally {
     await new Promise<void>((resolve) => backend.close(() => resolve()));
     await new Promise<void>((resolve) => payment.server.close(() => resolve()));
@@ -544,7 +537,7 @@ test('the run lock covers the browser: a held lock refuses with the owner name',
   fs.writeFileSync(lockFile, JSON.stringify({ owner: 'automation-engineer', startedAt: new Date().toISOString(), pid: process.pid }));
   const r = spawnSync(
     'node',
-    ['runner/src/cli.ts', 'run', '--surface', 'web', '--mode', 'recorded', '--flow', 'signin-001', '--recording', path.join(ROOT, 'gates/fixtures/web-recording-min.json')],
+    ['runner/src/cli.ts', 'run', '--surface', 'web', '--mode', 'recorded', '--flow', 'signin-001', '--recording', path.join(ROOT, 'runner/test/fixtures/web-recording-min.json')],
     { cwd: ROOT, env: { ...process.env, MOCK_RESULTS_DIR: path.join(dir, 'results'), MOCK_LOCK_FILE: lockFile }, encoding: 'utf8', timeout: 60000 },
   );
   assert.equal(r.status, 3);

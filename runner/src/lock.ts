@@ -1,4 +1,4 @@
-// Run lock for the one-device rule: whoever drives the simulator holds docs/qa-team/run.lock.
+// Run lock for the one-device rule: whoever drives the simulator holds results/run.lock.
 import fs from 'node:fs';
 import path from 'node:path';
 import { LOCK_FILE } from './lib.ts';

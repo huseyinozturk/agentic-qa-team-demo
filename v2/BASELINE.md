@@ -62,6 +62,15 @@ proposes owner-approved repairs and cannot edit or run a spec.
   verdict validation. `v2/evals/calibrate.ts` owns the stratified sample,
   Cohen's kappa and the `kappa >= 0.6` gate. The audit-defect harness defines 12
   planted defects of 4 kinds on 3 pre-selected shards.
+- **Bench tools without v1 code.** The repository is v2-focused (owner
+  decision, 11 Dec 2026): the v1 team, its demo and its build documents are gone
+  from the tree and remain in the git history. `scripts/answer-key.ts` and
+  `scripts/source-coverage.ts` read a v2 workspace directly, and
+  `scripts/score.ts` grades the bundle that `node v2/cli.ts export` writes. The
+  TokenMart bench
+  (`be/`, `web/`, `mobile/`, `integrations/`, `mock-tools/`, `bugs/`,
+  `scenarios/`, `answer-key/`, `runner/` and the `control/` CLI) stays, and the
+  source hierarchy is `docs/source-hierarchy.md`.
 - **Pre-registered evaluation.** `v2/EVAL-PROTOCOL.md` fixes the held-out
   scenarios, metrics, thresholds, minimum `n = 3`, pass@k/pass^k reporting,
   judge rules, caps and stopping rules before the first held-out run.
@@ -160,15 +169,6 @@ one is still open and one is unchanged:
   2 work, documented in
   `docs/adr/tool-agnostic-qa-core-and-surface-adapters.md`; it is not solved
   today.
-- **The v1 team runtime is still in the tree.** The repository is v2-focused:
-  on 11 Dec 2026 the owner removed the v1 classic demo (`app/`,
-  `mock-backend/`, `samples/`), the v1 demo scripts, the v1 build documents and
-  the phase gates; the test bench stays. The v1 team runtime
-  (`.claude/agents/`, `scripts/run-agent.sh`, `scripts/workspace.ts`,
-  `scripts/bench/`, `control/ui/`, `docs/qa-team/`) is still woven into the
-  bench's answer-key and scoring tools (`scripts/arena.ts`,
-  `scripts/answer-key.ts` and the scorer tests). Removing it is a separate
-  refactor.
 - **Linux local parity.** The 8 Linux backend cases in
   `v2/test/jail-contract.test.ts` are skipped on macOS. CI has a separate Linux
   job; a local Linux run is not part of this baseline.
@@ -182,12 +182,11 @@ the test runner output. Run the no-model CI checks with:
 ./scripts/ci.sh
 ```
 
-The CI script type-checks `v2/`, runs the project tests, verifies the protected
-gates, checks the generated role contracts and the threat-model matrix, runs the
-privacy check, and runs the local benchmark checker when that optional tool is
-installed. At the current checkout the result is 0 fail, 0 todo; on macOS the
-only skips are the 8 Linux backend cases. The command prints the exact test
-count.
+The CI script type-checks `v2/`, runs the project tests, checks the generated
+role contracts and the threat-model matrix, runs the privacy check, and runs the
+local benchmark checker when that optional tool is installed. At the current
+checkout the result is 0 fail, 0 todo; on macOS the only skips are the 8 Linux
+backend cases. The command prints the exact test count.
 
 ## Deterministically enforced today
 

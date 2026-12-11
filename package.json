@@ -8,7 +8,6 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "report": "node runner/src/cli.ts report",
     "test": "node --test \"runner/test/*.test.ts\" \"control/test/*.test.ts\" \"be/test/*.test.ts\" \"integrations/payment/test/*.test.ts\" \"integrations/sellers/test/*.test.ts\" \"integrations/shipping/test/*.test.ts\" \"scripts/test/*.test.ts\" \"web/test/*.test.ts\" \"v2/test/*.test.ts\"",
     "privacy": "./scripts/privacy-check.sh"
   },

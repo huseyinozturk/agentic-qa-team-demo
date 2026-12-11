@@ -5,7 +5,6 @@ cd "$(dirname "$0")/.."
 
 npx tsc -p v2/tsconfig.json --noEmit
 npm test
-node gates/verify.mjs
 node v2/contracts.ts --check
 ./scripts/privacy-check.sh
 

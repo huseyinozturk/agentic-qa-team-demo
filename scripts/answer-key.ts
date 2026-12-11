@@ -31,12 +31,12 @@
 // rule (and value) has a step, and that quotes and links are real. It cannot
 // prove that the split is fine enough, that a step really tests its rule or
 // that a no_rule reason is right: other models and the owner review those.
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ROOT, loadYaml } from '../control/lib.ts';
+import { initWorkspace } from '../v2/orchestrator/workspace.ts';
 import { links, loadCases, loadUnits, type Case } from './source-coverage.ts';
 
 type Link = { source: string; quotes: string[] };
@@ -75,15 +75,18 @@ const FIELDS = {
 const squash = (s: string) => s.replace(/\s+/g, ' ').trim();
 const isText = (x: unknown): x is string => typeof x === 'string' && x.trim() !== '';
 
-/** The statements a team gets for the scenario, as the workspace would hold them. */
+/** The statements a team gets for the scenario, as a v2 workspace would hold them. */
 export function scenarioUnits(scenario: string): Map<string, string> {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'answer-key-'));
+  const ws = path.join(tmp, 'ws');
   try {
-    const r = spawnSync('node', ['scripts/arena.ts', 'build', '--scenario', scenario, '--out', path.join(tmp, 'a')], { cwd: ROOT, encoding: 'utf8' });
-    if (r.status !== 0) throw new Error(`the sources of ${scenario} cannot be built: ${(r.stderr || r.stdout).trim().split('\n').at(-1)}`);
-    return new Map(loadUnits(path.join(tmp, 'a')).map((u) => [u.id, squash(u.text)]));
+    initWorkspace(scenario, ws);
+    return new Map(loadUnits(ws).map((u) => [u.id, squash(u.text)]));
+  } catch (e) {
+    throw new Error(`the sources of ${scenario} cannot be built: ${(e as Error).message}`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(`${ws}.control`, { recursive: true, force: true });
   }
 }
 

@@ -9,7 +9,7 @@ export const E2E_DIR = path.join(ROOT, 'e2e');
 const fromRoot = (p: string) => (path.isAbsolute(p) ? p : path.join(ROOT, p));
 export const RESULTS_DIR = fromRoot(process.env.MOCK_RESULTS_DIR ?? 'results');
 export const RUNS_FILE = path.join(RESULTS_DIR, 'runs.jsonl');
-export const LOCK_FILE = fromRoot(process.env.MOCK_LOCK_FILE ?? 'docs/qa-team/run.lock');
+export const LOCK_FILE = fromRoot(process.env.MOCK_LOCK_FILE ?? 'results/run.lock');
 
 export const FAILURE_CLASSES = ['app', 'selector', 'env', 'test', 'driver'] as const;
 export type FailureClass = (typeof FAILURE_CLASSES)[number];
@@ -114,13 +114,6 @@ export function loadRuns(): RunRecord[] {
 export function appendRun(r: RunRecord) {
   fs.mkdirSync(RESULTS_DIR, { recursive: true });
   fs.appendFileSync(RUNS_FILE, JSON.stringify(r) + '\n');
-}
-
-export function suiteFlows(suite: string): Flow[] {
-  const cfg = loadConfig();
-  const def = cfg.suites[suite];
-  if (!def) throw new Error(`unknown suite "${suite}" (have: ${Object.keys(cfg.suites).join(', ')})`);
-  return loadFlows().filter((f) => f.tags.some((t) => def.tags.includes(t)));
 }
 
 export const arg = (args: string[], name: string): string | undefined => {

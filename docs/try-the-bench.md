@@ -67,10 +67,13 @@ node v2/cli.ts init --scenario baseline-clean --workspace ../my-qa-run
 ```
 
 Inside `../my-qa-run/inputs/` your agent gets:
-- `docs/` — PRD, API spec, design notes, and `statement-inventory.json`
-- `tracker/` — sprint tickets and acceptance criteria
-- `chat/` — team discussions
-- `environment.json` — localhost URLs and service health signals
+- `docs/` — PRD, API spec and design notes; `designs/` — one design per screen
+- `statement-inventory.json` — every citable statement of those sources
+- `tracker/` — sprint tickets and acceptance criteria; `chat/` — team discussions
+- `source-hierarchy.md` — which source wins when two disagree
+- `environment.json` and `env-capabilities.json` — service health and modes, and what the test environment can do
+
+The localhost URLs and the web test ids are in `../my-qa-run/app-facts/`.
 
 You can either:
 - **Run your own agent/framework** against `../my-qa-run/inputs/` and `localhost:4010` / `localhost:5173`, writing Playwright API/Web specs under `../my-qa-run/e2e/web/`, **or**

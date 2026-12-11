@@ -39,8 +39,7 @@ put('inputs/tracker/all-tickets.json', JSON.stringify({
     { key: 'T-2', summary: 'Later', status: 'to-do', sprint: null, acceptance_criteria: ['AC1: later', 'AC2: much later'] },
   ],
 }));
-put('docs/qa-team/lead/strategy.json', JSON.stringify({ excluded: [{ input: 'T-2', why: 'backlog' }, { input: 'API §1.1', why: 'setup' }] }));
-put('docs/qa-team/lead/strategy-decision.json', JSON.stringify({ groups: [{ inputs: ['PRD §1.1', 'T-2 AC2'] }] }));
+put('work/strategy.json', JSON.stringify({ groups: [{ inputs: ['PRD §1.1'] }], excluded: [{ input: 'T-2', why: 'backlog' }, { input: 'API §1.1', why: 'setup' }] }));
 put('docs/cases/cart.md', `# Cases
 ## cart-001: Limit
 type: regression | status: ready
@@ -95,9 +94,32 @@ test('the table: what ran, what did not, and what the Lead left out', () => {
     ['API §1.1', 'left out', 0], ['API §1.10', 'no case', 0],
     ['DESIGN cart element line-${productId}', 'run', 1], ['DESIGN cart element badge', 'no case', 0], ['DESIGN cart D1', 'no case', 0],
     ['T-1 AC1', 'run', 1], ['T-2 AC1', 'left out', 0],
-    ['T-2 AC2', 'no case', 0], // the owner accepted it, whatever the proposal left out
+    ['T-2 AC2', 'left out', 0], // the proposal leaves the whole ticket out
   ]);
   assert.equal(table({ ...s, runs: { 'cart-001': false } })[0].state, 'failed');
+});
+
+test('the owner\'s approved or edited strategy in the Decision Inbox wins over the proposal', () => {
+  const ctrl = path.join(WORK, 'ws.control');
+  const inbox = path.join(ctrl, 'decisions.json');
+  const write = (status: string) => fs.writeFileSync(inbox, JSON.stringify({ version: 2, items: [{
+    id: 'dec-strategy', stage: 'strategy', kind: 'strategy', status,
+    payload: { groups: [{ inputs: ['PRD §1.1', 'T-2 AC2'] }], excluded: [{ input: 'T-2', why: 'backlog' }, { input: 'API §1.1', why: 'setup' }] },
+  }] }));
+  const states = () => Object.fromEntries(table(snapshot(DIR, 'demo')).map((r) => [r.id, r.state]));
+  fs.mkdirSync(ctrl, { recursive: true });
+  try {
+    write('edited');
+    assert.equal(states()['T-2 AC2'], 'no case', 'the owner put T-2 AC2 in a group, whatever the proposal left out');
+    assert.equal(states()['T-2 AC1'], 'left out');
+    write('pending');
+    assert.equal(states()['T-2 AC2'], 'left out', 'an undecided strategy does not override the proposal');
+  } finally {
+    fs.rmSync(inbox, { force: true });
+  }
+  assert.ok(!fs.existsSync(inbox), 'reading the strategy never creates an inbox');
+  assert.equal(states()['T-2 AC2'], 'left out');
+  assert.ok(!fs.existsSync(inbox), 'reading the strategy never creates an inbox');
 });
 
 test('the pack is complete, stable and holds no comment, run result or answer key', () => {
@@ -128,8 +150,8 @@ test('a complete answer passes; the run comes from our records, not from the mod
   a.units[0].rules = PRD11;
   const c = checkAnswer(s, JSON.stringify(a));
   assert.deepEqual(c.problems, []);
-  assert.deepEqual(c.counts, { 'covered, passed': 1, 'covered, not run': 1, missing: 7, out_of_scope: 2 });
-  assert.equal(c.gaps.length, 8);
+  assert.deepEqual(c.counts, { 'covered, passed': 1, 'covered, not run': 1, missing: 6, out_of_scope: 3 });
+  assert.equal(c.gaps.length, 7);
   assert.equal(c.states['PRD §1.1'], '2 covered');
   assert.deepEqual([c.stepProblems.length, c.sourceProblems.length], [1, 1]);
   // alternatives: one that ran is enough; steps of one alternative are all needed
@@ -203,7 +225,21 @@ test('the command checks two answers and lists where they differ', () => {
   assert.equal(bad.status, 1);
   assert.match(bad.stdout, /NOT ACCEPTED: 10 problems/);
   assert.equal(run('check', snap).status, 2);
-  assert.match(run('table').stderr, /no workspace yet/);
+  assert.equal(run('table').status, 2, 'table needs --workspace DIR');
+  fs.mkdirSync(path.join(WORK, 'ws.control'), { recursive: true });
+  fs.writeFileSync(path.join(WORK, 'ws.control/meta.json'), JSON.stringify({ scenario: 'demo' }));
+  const tableOut = run('table', '--workspace', DIR);
+  assert.equal(tableOut.status, 0, tableOut.stderr);
+  assert.match(tableOut.stdout, /source \| units \|/);
+  assert.equal(run('table', '--workspace', path.join(WORK, 'none')).stderr.includes('no v2 workspace'), true);
+  assert.equal(run('table', '--workspace', '--out', DIR).status, 2, 'a flag name is never the workspace');
+  assert.equal(run('table', '--workspace', DIR, '--out', path.join(WORK, 'x')).status, 2, 'table takes no --out');
+  assert.equal(run('pack', '--workspace', DIR, 'extra').status, 2, 'no stray arguments');
+  const packOut = path.join(WORK, 'pack-out');
+  const packed = run('pack', '--workspace', DIR, '--out', packOut);
+  assert.equal(packed.status, 0, packed.stderr);
+  assert.match(packed.stdout, /give this file to the other model: .*coverage-demo-[0-9a-f]{12}/);
+  assert.ok(fs.readdirSync(packOut).some((f) => f.endsWith('.snapshot.json')), packed.stdout);
 });
 
 test('loadCases supports v2 work/cases/*.json and v2 bundle cases/*.md without mangling item citations', () => {

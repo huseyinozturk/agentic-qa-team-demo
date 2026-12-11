@@ -1,5 +1,5 @@
 // Mobile flow loading: Maestro flows in E2E_MOBILE_DIR (default e2e/mobile),
-// same header format as the old demo flows (parseFlow from lib.ts).
+// with the YAML flow header format that parseFlow reads (lib.ts).
 import path from 'node:path';
 import { ROOT, loadConfig, walk, parseFlow, type Flow } from './lib.ts';
 

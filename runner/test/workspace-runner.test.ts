@@ -1,7 +1,8 @@
-// Tests for the runner inside a workspace (phase 7C-1): the app-facts fallback
-// for the web test ids, lint/list/recorded run inside a temporary workspace, and
-// the lint refusals. No app, no browser, no model; the node_modules link is made
-// by hand for the runner and removed here (as run-role does around a call).
+// Tests for the runner inside a v2 workspace (`node v2/cli.ts init` copies
+// runner/src and app-facts there, and v2 runs the copied runner): the app-facts
+// fallback for the web test ids, lint/list/recorded run inside a temporary
+// workspace, and the lint refusals. No app, no browser, no model; the
+// node_modules link is made by hand for the runner and removed here.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -33,9 +34,9 @@ after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: tr
 
 function newWs() {
   const dir = path.join(tmp(), 'ws');
-  const r = spawnSync('node', ['scripts/workspace.ts', 'init', '--scenario', 'baseline-clean'], {
+  const r = spawnSync('node', ['v2/cli.ts', 'init', '--scenario', 'baseline-clean', '--workspace', dir], {
     cwd: ROOT,
-    env: { ...process.env, QA_WORKSPACE: dir },
+    env: { ...process.env, MOCK_STATE_DIR: path.join(path.dirname(dir), 'state') },
     encoding: 'utf8',
     timeout: 300_000,
   });

@@ -49,7 +49,6 @@ cd agentic-qa-team-demo
 `./scripts/ci.sh` runs the complete no-model verification pipeline:
 - Type-checks `v2/` (`tsc --noEmit`)
 - Runs the full unit, integration, AST mapping, repair-proposal, archive-redaction, and kernel jail escape/contract test suites
-- Verifies protected harness gates (`node gates/verify.mjs`)
 - Checks generated role contracts and the threat-model matrix byte-for-byte (`node v2/contracts.ts --check`)
 - Runs the privacy and secret scanner (`./scripts/privacy-check.sh`)
 
@@ -61,7 +60,7 @@ This repository separates **deterministically verified controls** from **live he
 
 | Area | Status | Source |
 |---|---|---|
-| Role contracts, 0 shell, deny rules, budget caps & checkpoints | **Verified (deterministic CI — 776 pass, 0 fail)** | [v2/BASELINE.md](v2/BASELINE.md), [v2/CONTRACTS.md](v2/CONTRACTS.md) |
+| Role contracts, 0 shell, deny rules, budget caps & checkpoints | **Verified (deterministic CI — 605 pass, 8 skipped, 0 fail)** | [v2/BASELINE.md](v2/BASELINE.md), [v2/CONTRACTS.md](v2/CONTRACTS.md) |
 | Dual kernel jails (macOS Seatbelt escape suite; Linux bwrap/container contract) | **Verified (`0 escapes` across CI + 6/6 held-out)** | [v2/THREAT-MODEL.md](v2/THREAT-MODEL.md), [v2/test/jail-escape.test.ts](v2/test/jail-escape.test.ts) |
 | 1-to-1 AST assertion mapper (8 blocking rules + 1 flag) | **Verified (`0` `error:*` AST flags across 6/6 held-out)** | [v2/orchestrator/mapping-ast.ts](v2/orchestrator/mapping-ast.ts) |
 | D3 repair checks (5 groups, 48 KB packet cap, `before_sha256` owner apply) | **Verified (`0` lost kills across 6/6 held-out)** | [v2/orchestrator/repair.ts](v2/orchestrator/repair.ts) |

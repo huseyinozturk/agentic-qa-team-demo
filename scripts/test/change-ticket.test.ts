@@ -1,6 +1,5 @@
-// Tests for the ticket-driven change (phase 7D-3): the scenario and its key,
-// the watch window, the order point (perfect, every way to lose it), collect's
-// role-runs.json and a workspace run through the tracker flow. No model, app or
+// Tests for the ticket-driven change: the scenario and its key, the watch
+// window and the order point (perfect, every way to lose it). No model, app or
 // browser is started; temporary folders only.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -24,8 +23,6 @@ const read = (...p: string[]) => fs.readFileSync(path.join(...p), 'utf8');
 const node = (args: string[], env: Record<string, string> = {}) =>
   spawnSync('node', args, { cwd: ROOT, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 300_000 });
 const out = (r: { stdout: string; stderr: string }) => r.stdout + r.stderr;
-const ws = (args: string[], env: Record<string, string>) =>
-  spawnSync('node', ['scripts/workspace.ts', ...args], { cwd: ROOT, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 300_000 });
 const perfect = (name: string) => {
   const dir = path.join(tmp(), 'b');
   const r = node(['scripts/record-perfect.ts', name, '--out', dir]);
@@ -46,7 +43,6 @@ test('the scenario files, the key checks and the named problems for a bad order 
   assert.ok(!fs.existsSync(path.join(DIR, 'overlays/chat.yaml')), 'no chat overlay');
   assert.ok(!/^chat:/m.test(read(DIR, 'scenario.yaml')));
   assert.equal(node(['control/cli.ts', 'expected', 'check', TICKET]).status, 0);
-  assert.equal(node(['scripts/strategy.ts', 'check-key', TICKET]).status, 0);
   const tr = read(DIR, 'overlays/tracker.yaml');
   const t240 = tr.slice(tr.indexOf('key: TM-240'), tr.indexOf('key: TM-241'));
   for (const s of ['Add to cart', 'Add to basket', 'add-to-basket-button', 'AC1', 'AC2', 'ready for test', 'created_at: 2026-03-15T14:00:00Z']) assert.ok(t240.includes(s), s);
@@ -127,92 +123,4 @@ test('the order point is lost for a wrong order, a missing role, a run before th
   const ok = copyDir(base);
   writeRuns(ok, [{ role: 'analyst', step: null, startedAt: '2020-01-01T00:00:00.000Z' }, ...roleRuns(ok), { role: 'analyst', step: null, startedAt: '2030-01-01T00:00:00.000Z' }]);
   assert.equal(grade(ok).checks.change.items.order, 1);
-});
-
-test('collect writes role-runs.json only from real run records, sorted and with nothing else', () => {
-  const w = path.join(tmp(), 'ws');
-  const env = { QA_WORKSPACE: w, MOCK_STATE_DIR: path.join(tmp(), 'state') };
-  assert.equal(ws(['init', '--scenario', 'baseline-clean'], env).status, 0);
-  fs.mkdirSync(path.join(w, '.runs'), { recursive: true });
-  const at = (n: number) => new Date(Date.parse('2026-03-16T09:00:00Z') + n * 60_000).toISOString();
-  fs.writeFileSync(path.join(w, '.runs', 'b.json'), JSON.stringify({ id: 'b', role: 'runner', status: 'done', startedAt: at(2), finishedAt: at(3), auth: 'subscription', model: 'x', usd: 0, turns: 1, durationMs: 1, exitCode: 0 }));
-  fs.writeFileSync(path.join(w, '.runs', 'a.json'), JSON.stringify({ id: 'a', role: 'analyst', step: 'strategy', status: 'done', startedAt: at(1), finishedAt: at(1), auth: 'subscription', model: 'x', usd: 0, turns: 1, durationMs: 1, exitCode: 0 }));
-  const b = path.join(tmp(), 'bundle');
-  assert.equal(node(['scripts/arena.ts', 'collect', '--arena', w, '--scenario', 'baseline-clean', '--out', b]).status, 0);
-  const runs = roleRuns(b);
-  assert.deepEqual(runs.map((r) => r.role), ['analyst', 'runner'], 'sorted by start time');
-  assert.deepEqual(Object.keys(runs[0]).sort(), ['role', 'startedAt', 'step']);
-  assert.equal(runs[0].step, 'strategy');
-  assert.equal(runs[1].step, null);
-
-  const w2 = path.join(tmp(), 'ws');
-  const env2 = { QA_WORKSPACE: w2, MOCK_STATE_DIR: path.join(tmp(), 'state') };
-  assert.equal(ws(['init', '--scenario', 'baseline-clean'], env2).status, 0);
-  const b2 = path.join(tmp(), 'bundle2');
-  assert.equal(node(['scripts/arena.ts', 'collect', '--arena', w2, '--scenario', 'baseline-clean', '--out', b2]).status, 0);
-  assert.ok(!fs.existsSync(path.join(b2, 'role-runs.json')), 'no runs, no file');
-  const arena = path.join(tmp(), 'arena');
-  assert.equal(node(['scripts/arena.ts', 'build', '--scenario', 'baseline-clean', '--out', arena]).status, 0);
-  const b3 = path.join(tmp(), 'bundle3');
-  assert.equal(node(['scripts/arena.ts', 'collect', '--arena', arena, '--scenario', 'baseline-clean', '--out', b3]).status, 0);
-  assert.ok(!fs.existsSync(path.join(b3, 'role-runs.json')), 'the bench arena has no role runs');
-});
-
-test('a workspace through the ticket flow scores the order; the wrong order loses exactly it; chat and ticket switch through a revert', () => {
-  const b = perfect(TICKET);
-  const w = path.join(tmp(), 'workspace');
-  const env = { QA_WORKSPACE: w, MOCK_STATE_DIR: path.join(tmp(), 'state') };
-  assert.equal(ws(['init', '--scenario', 'baseline-clean'], env).status, 0);
-  const listed = JSON.parse(ws(['changes', '--json'], env).stdout).changes.map((c: any) => c.name);
-  assert.ok(listed.includes(TICKET) && listed.includes(CHAT));
-  assert.equal(ws(['change-apply', CHAT], env).status, 0);
-  const second = ws(['change-apply', TICKET], env);
-  assert.equal(second.status, 2);
-  assert.match(out(second), /already applied/);
-  assert.equal(ws(['change-revert'], env).status, 0);
-  assert.equal(ws(['change-apply', TICKET], env).status, 0);
-  assert.ok(read(w, 'inputs/tracker/all-tickets.json').includes('TM-240'));
-  assert.ok(!read(w, 'inputs/tracker/all-tickets.json').includes('TM-241'));
-  const at = JSON.parse(read(w, '.workspace.json')).changeAt as string;
-  const put = (from: string, to: string) => {
-    fs.mkdirSync(path.dirname(path.join(w, to)), { recursive: true });
-    fs.copyFileSync(path.join(b, from), path.join(w, to));
-  };
-  const fill = (order: string[]) => {
-    put('watch.md', 'docs/qa-team/watch/2026-11-23.md');
-    put('review.md', 'docs/qa-team/lead/reviews/2026-11-23-review.md');
-    put(`cases/${TICKET}.md`, `docs/cases/${TICKET}.md`);
-    for (const f of fs.readdirSync(path.join(b, 'e2e-web')).filter((f) => !/auth-001/.test(f))) put(`e2e-web/${f}`, `e2e/web/${f}`);
-    const rec = (n: number) => new Date(Date.parse(at) + n * 60_000).toISOString();
-    fs.mkdirSync(path.join(w, 'results'), { recursive: true });
-    fs.writeFileSync(path.join(w, 'results/runs.jsonl'), read(b, 'runs.jsonl').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.mode === 'live').map((r) => JSON.stringify({ ...r, startedAt: rec(30) })).join('\n') + '\n');
-    fs.rmSync(path.join(w, '.runs'), { recursive: true, force: true });
-    fs.mkdirSync(path.join(w, '.runs'), { recursive: true });
-    order.forEach((role, i) => fs.writeFileSync(path.join(w, '.runs', `run-${i}-${role}.json`), JSON.stringify({ id: `run-${i}`, role, startedAt: rec(i + 1), status: 'done', model: 'x', auth: 'subscription', usd: 0, turns: 1, durationMs: 1, exitCode: 0 })));
-  };
-  fill(['watcher', 'qa-lead', 'analyst', 'automation-engineer', 'runner']);
-  const good = JSON.parse(ws(['score', '--json'], env).stdout);
-  assert.equal(good.scenario, TICKET);
-  assert.equal(good.checks.change.items.order, 1);
-  assert.equal(good.checks.change.items.watch, 1);
-  fill(['watcher', 'qa-lead', 'automation-engineer', 'analyst', 'runner']);
-  const bad = JSON.parse(ws(['score', '--json'], env).stdout);
-  assert.equal(bad.checks.change.items.order, 0);
-  assert.equal(good.checks.change.got - bad.checks.change.got, 1);
-  assert.ok(bad.score <= good.score);
-});
-
-test('a bundle collected from the workspace lists the runs in start order', () => {
-  const w = path.join(tmp(), 'workspace');
-  const env = { QA_WORKSPACE: w, MOCK_STATE_DIR: path.join(tmp(), 'state') };
-  assert.equal(ws(['init', '--scenario', 'baseline-clean'], env).status, 0);
-  fs.mkdirSync(path.join(w, '.runs'), { recursive: true });
-  const rec = (role: string, n: number) => fs.writeFileSync(path.join(w, '.runs', `${role}.json`), JSON.stringify({ id: role, role, startedAt: new Date(Date.parse('2026-03-16T09:00:00Z') + n * 60_000).toISOString(), status: 'done' }));
-  rec('runner', 3);
-  rec('analyst', 1);
-  rec('automation-engineer', 2);
-  const b = path.join(tmp(), 'bundle');
-  assert.equal(node(['scripts/arena.ts', 'collect', '--arena', w, '--scenario', 'baseline-clean', '--out', b]).status, 0);
-  assert.deepEqual(roleRuns(b).map((r) => r.role), ['analyst', 'automation-engineer', 'runner']);
-  assert.deepEqual(Object.keys(roleRuns(b)[0]).sort(), ['role', 'startedAt', 'step']);
 });

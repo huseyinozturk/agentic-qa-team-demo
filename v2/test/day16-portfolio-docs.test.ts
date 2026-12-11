@@ -38,7 +38,7 @@ const DAY16_DOCS = [
 const PORTFOLIO_FILES = [...new Set([...ADR_FILES, ...DAY16_DOCS])];
 
 const REPO_ROOTS = new Set([
-  '.github', 'answer-key', 'be', 'bugs', 'control', 'docs', 'e2e', 'fixtures', 'gates', 'integrations', 'mobile',
+  '.github', 'answer-key', 'be', 'bugs', 'control', 'docs', 'e2e', 'integrations', 'mobile',
   'mock-tools', 'runner', 'scenarios', 'scripts', 'v2', 'web',
 ]);
 

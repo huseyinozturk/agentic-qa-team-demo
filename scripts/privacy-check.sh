@@ -35,7 +35,7 @@ if [ -f .privacy-terms.local ]; then
   done < .privacy-terms.local
 fi
 
-# 2. secrets (the one fake JWT in fixtures/tracker.json is planted on purpose and allowed)
+# 2. secrets (fixtures and docs hold fake values only, and none is a real-looking secret)
 for re in "${SECRET_TERMS[@]}"; do
   hits=$(files | xargs grep -I -n -E -- "$re" 2>/dev/null | grep -v '^scripts/privacy-check.sh:' | head -3)
   [ -n "$hits" ] && { echo "$hits"; report "secret-like value: $re"; }

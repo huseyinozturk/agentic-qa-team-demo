@@ -94,7 +94,7 @@ test('recorded replay for ios and android writes records with the right surface 
   for (const surface of ['ios', 'android']) {
     const results = tmp();
     const r = cli(
-      ['run', '--surface', surface, '--mode', 'recorded', '--suite', 'regression', '--recording', path.join(ROOT, `gates/fixtures/mobile-recording-11-${surface}.json`), '--platform', surface],
+      ['run', '--surface', surface, '--mode', 'recorded', '--suite', 'regression', '--recording', path.join(ROOT, `runner/test/fixtures/mobile-recording-11-${surface}.json`), '--platform', surface],
       { MOCK_RESULTS_DIR: results, MOCK_LOCK_FILE: path.join(results, 'run.lock') },
     );
     assert.equal(r.status, 0, r.stdout + r.stderr);
@@ -133,7 +133,7 @@ test('the run lock covers the devices: a held lock refuses with the owner name',
   const lockFile = path.join(results, 'run.lock');
   fs.writeFileSync(lockFile, JSON.stringify({ owner: 'automation-engineer', startedAt: new Date().toISOString(), pid: process.pid }));
   const r = cli(
-    ['run', '--surface', 'ios', '--mode', 'recorded', '--suite', 'regression', '--recording', path.join(ROOT, 'gates/fixtures/mobile-recording.json')],
+    ['run', '--surface', 'ios', '--mode', 'recorded', '--suite', 'regression', '--recording', path.join(ROOT, 'runner/test/fixtures/mobile-recording.json')],
     { MOCK_RESULTS_DIR: path.join(results, 'res'), MOCK_LOCK_FILE: lockFile },
   );
   assert.equal(r.status, 3);

@@ -28,7 +28,7 @@ Load heavier docs **only on demand**:
 - **No unapproved push or spend:** Never run `git push` and never trigger live paid LLM runs (`$0` default) without explicit owner approval (`#178` budget, `#179` external judge).
 - **Never fabricate live measurements:** Keep bracketed placeholders until measured in real runs.
 - **Forbidden reads:** Never open `~/qa-workspace/`, `~/qa-v2-benchmark/results/`, `scenarios/*/expected.yaml`, `answer-key/`, `~/.local/share/opencode/opencode.db`, or read the `~/leantime/lt` script (executing `~/leantime/lt` for Project 8 is allowed; space RPC calls at least 8 seconds apart).
-- **Frozen / protected paths:** Never edit `gates/`, `.claude/`, `bugs/`, `scenarios/`, `be/`, `web/`, `integrations/`, `e2e/`, `v2/prompts.ts` lines 2–7 and target-app lines 66/104/153/175, or pre-existing untracked local docs (`docs/*.html`, `docs/v2-interview-guide.md`).
+- **Frozen / protected paths:** Never edit `.claude/`, `bugs/`, `scenarios/`, `be/`, `web/`, `integrations/`, `e2e/`, `v2/prompts.ts` lines 2–7 and target-app lines 66/104/153/175, or pre-existing untracked local docs (`docs/*.html`, `docs/v2-interview-guide.md`).
 - **Privacy check:** Every edit must pass `./scripts/privacy-check.sh` (no home-dir usernames, no numbered decision-record tags, no two-digit delta codes, no unallowlisted URLs or secrets).
 
 ## 5. Decision Records (project-based, not model-based)

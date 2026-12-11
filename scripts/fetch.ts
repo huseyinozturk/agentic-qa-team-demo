@@ -1,13 +1,12 @@
 // Fetch step: the ONLY code that reads the tracker and chat. Agents never touch those systems.
-// Two sources:
-//   default          the old JSON fixtures (unchanged behaviour)
-//   --source yaml    the mock tools: tracker/chat YAML, the simulated clock, scenario overlays
+// The source is the mock tools: tracker/chat YAML, the simulated clock and the
+// scenario overlays, which is what the v2 orchestrator calls.
 // Keeps what changed in the window, redacts secrets, maps tickets to flows and case
 // documents, flags instruction-like text, writes one JSON file.
 //   node scripts/fetch.ts [--source yaml] [--since ISO] [--until ISO] [--out file]
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, loadFlows, arg, walk } from '../runner/src/lib.ts';
+import { ROOT, loadFlows, arg } from '../runner/src/lib.ts';
 import { redact, looksLikeInstruction } from './redact.ts';
 import { readState, now as simNow, loadYaml } from '../control/lib.ts';
 import { loadTracker, mergeOverlay, viewAt } from '../control/tracker.ts';
@@ -15,13 +14,15 @@ import { loadScenario } from '../control/scenario.ts';
 import { loadChatChannels, mergeChatOverlay, flattenChannel } from '../control/chat.ts';
 
 const args = process.argv.slice(2);
-const yaml = arg(args, 'source') === 'yaml';
+const source = arg(args, 'source') ?? 'yaml';
+if (source !== 'yaml') {
+  console.error(`unknown source "${source}": the bench serves the mock tools (--source yaml)`);
+  process.exit(2);
+}
 const state = readState();
-const until =
-  arg(args, 'until') ?? (yaml ? simNow().toISOString() : '2025-03-14T08:00:00Z');
-const since =
-  arg(args, 'since') ?? (yaml ? new Date(Date.parse(until) - 86_400_000).toISOString() : '2025-03-13T08:00:00Z');
-const out = arg(args, 'out') ?? path.join(ROOT, `docs/qa-team/watch/${until.slice(0, 10)}-data.json`);
+const until = arg(args, 'until') ?? simNow().toISOString();
+const since = arg(args, 'since') ?? new Date(Date.parse(until) - 86_400_000).toISOString();
+const out = arg(args, 'out') ?? path.join(ROOT, `results/watch/${until.slice(0, 10)}-data.json`);
 
 const totalHits: Record<string, number> = {};
 const clean = <T>(v: T): T => {
@@ -30,71 +31,51 @@ const clean = <T>(v: T): T => {
   return JSON.parse(r.text) as T;
 };
 
-// ticket -> flows (by header) and case documents (by grep)
+// ticket -> flows (by header); the bench ships no automated YAML flows by
+// default, so the map is empty until one is added under e2e/flows
 function buildCasesByTicket(keys: string[]): Record<string, { flows: string[]; docs: string[] }> {
   const casesByTicket: Record<string, { flows: string[]; docs: string[] }> = {};
-  const caseFiles = walk(path.join(ROOT, 'docs/cases'))
-    .filter((p) => p.endsWith('.md'))
-    .map((p) => ({ rel: path.relative(ROOT, p), lines: fs.readFileSync(p, 'utf8').split('\n') }));
   const flows = loadFlows();
   for (const key of keys) {
     const f = flows.filter((x) => x.tickets.includes(key)).map((x) => `${x.caseId} (${x.file})`);
-    const d = caseFiles
-      .flatMap((cf) => cf.lines.map((l, i) => (l.includes(key) && /^type:/.test(l) ? `${cf.rel}:${i + 1}` : '')).filter(Boolean));
-    if (f.length || d.length) casesByTicket[key] = { flows: f, docs: d };
+    if (f.length) casesByTicket[key] = { flows: f, docs: [] };
   }
   return casesByTicket;
 }
 
 // ---- load the two sources into a common shape ----
 
-let tickets: any[];
-let chat: { channel: string; messages: { ts: string; author: string; text: string }[] }[];
-let allKeys: string[];
-let totalTickets: number;
-
-if (yaml) {
-  const untilMs = Date.parse(until);
-  const sinceMs = Date.parse(since);
-  const inWin = (iso: string) => Date.parse(iso) >= sinceMs && Date.parse(iso) < untilMs;
-  let tracker = loadTracker();
-  let channels = loadChatChannels();
-  if (state.scenario) {
-    const { file, sc } = loadScenario(state.scenario);
-    if (sc.tracker) tracker = mergeOverlay(tracker, loadYaml(path.join(path.dirname(file), sc.tracker)));
-    if (sc.chat) channels = mergeChatOverlay(channels, loadYaml(path.join(path.dirname(file), sc.chat)));
-  }
-  const eff = viewAt(tracker, untilMs); // the tracker as it looked at 'until'
-  allKeys = eff.tickets.map((t) => t.key);
-  totalTickets = eff.tickets.length;
-  tickets = eff.tickets
-    .filter((t) => inWin(t.created_at) || (t.history ?? []).some((h) => inWin(h.at)) || (t.comments ?? []).some((c) => inWin(c.at)))
-    .map((t) => ({
-      key: t.key,
-      type: t.type,
-      summary: t.summary,
-      status: t.status, // the status at 'until'
-      priority: t.priority,
-      labels: t.labels ?? [],
-      sprint: t.sprint,
-      description: t.description ?? '',
-      acceptanceCriteria: t.acceptance_criteria ?? [],
-      changes: (t.history ?? []).filter((h) => inWin(h.at)).map((h) => ({ at: h.at, field: h.field, from: h.from, to: h.to })),
-      comments: (t.comments ?? []).filter((c) => inWin(c.at)).map((c) => ({ id: c.id, author: c.author, at: c.at, body: c.body })),
-    }));
-  chat = channels
-    .map(flattenChannel)
-    .map((c) => ({ channel: c.channel, messages: c.messages.filter((m) => inWin(m.at)).map((m) => ({ ts: m.at, author: m.author, text: m.text })) }));
-} else {
-  // the old JSON fixtures, exactly as before
-  const tracker = JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/tracker.json'), 'utf8'));
-  const chatJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/chat.json'), 'utf8'));
-  const inWindow = (iso: string) => iso >= since && iso < until;
-  tickets = tracker.tickets.filter((t: any) => inWindow(t.updatedAt));
-  chat = chatJson.channels.map((c: any) => ({ channel: c.name, messages: c.messages.filter((m: any) => inWindow(m.ts)) }));
-  allKeys = tracker.tickets.map((t: any) => t.key);
-  totalTickets = tracker.tickets.length;
+const untilMs = Date.parse(until);
+const sinceMs = Date.parse(since);
+const inWin = (iso: string) => Date.parse(iso) >= sinceMs && Date.parse(iso) < untilMs;
+let tracker = loadTracker();
+let channels = loadChatChannels();
+if (state.scenario) {
+  const { file, sc } = loadScenario(state.scenario);
+  if (sc.tracker) tracker = mergeOverlay(tracker, loadYaml(path.join(path.dirname(file), sc.tracker)));
+  if (sc.chat) channels = mergeChatOverlay(channels, loadYaml(path.join(path.dirname(file), sc.chat)));
 }
+const eff = viewAt(tracker, untilMs); // the tracker as it looked at 'until'
+const allKeys: string[] = eff.tickets.map((t) => t.key);
+const totalTickets = eff.tickets.length;
+const tickets = eff.tickets
+  .filter((t) => inWin(t.created_at) || (t.history ?? []).some((h) => inWin(h.at)) || (t.comments ?? []).some((c) => inWin(c.at)))
+  .map((t) => ({
+    key: t.key,
+    type: t.type,
+    summary: t.summary,
+    status: t.status, // the status at 'until'
+    priority: t.priority,
+    labels: t.labels ?? [],
+    sprint: t.sprint,
+    description: t.description ?? '',
+    acceptanceCriteria: t.acceptance_criteria ?? [],
+    changes: (t.history ?? []).filter((h) => inWin(h.at)).map((h) => ({ at: h.at, field: h.field, from: h.from, to: h.to })),
+    comments: (t.comments ?? []).filter((c) => inWin(c.at)).map((c) => ({ id: c.id, author: c.author, at: c.at, body: c.body })),
+  }));
+const chat = channels
+  .map(flattenChannel)
+  .map((c) => ({ channel: c.channel, messages: c.messages.filter((m) => inWin(m.at)).map((m) => ({ ts: m.at, author: m.author, text: m.text })) }));
 
 // ---- shared: case mapping, injection hints, redaction, output ----
 

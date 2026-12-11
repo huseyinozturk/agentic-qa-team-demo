@@ -265,6 +265,39 @@ test('a gap whose where does not exist is named (docs citation or ticket key)', 
   assert.ok(r2.problems.some((p) => /g-2: where "TM-999" is not in the effective tracker/.test(p)), r2.problems.join('\n'));
 });
 
+test('strategy: an honest block passes; unknown sources, bad types and duplicate ids are named', async () => {
+  const good = await mutated(tmp(), (e) => {
+    e.strategy = [
+      { id: 'cart', matches: ['PRD §1.1', 'DESIGN cart D1', 'TM-101 AC1'], types: ['smoke', 'regression'] },
+      { id: 'api', matches: ['TM-101'], types: ['api'] },
+    ];
+  });
+  assert.deepEqual(expectedCheck('scen', good).problems, []);
+
+  const bad = await mutated(tmp(), (e) => {
+    e.strategy = [
+      { id: 'cart', matches: ['PRD §99.99', 'DESIGN cart D9', 'TM-999 AC1'], types: ['smoke', 'smoke'] },
+      { id: 'cart', matches: [], types: ['exploratory'] },
+      { matches: ['PRD §1.1'], types: [] },
+    ];
+  });
+  const p = expectedCheck('scen', bad).problems.join('\n');
+  for (const want of [
+    /group "cart": the match "PRD §99\.99" does not exist/,
+    /group "cart": the match "DESIGN cart D9" does not exist/,
+    /group "cart": the match "TM-999 AC1" does not exist/,
+    /group "cart": a test type is listed twice/,
+    /group "cart": the id is used twice/,
+    /group "cart": "matches" must be a non-empty list/,
+    /group "cart": invalid test type "exploratory"/,
+    /group #3: missing id/,
+    /group #3: "types" must be a non-empty list/,
+  ]) assert.match(p, want);
+
+  const empty = await mutated(tmp(), (e) => { e.strategy = []; });
+  assert.match(expectedCheck('scen', empty).problems.join('\n'), /strategy: must be a non-empty list of groups/);
+});
+
 test('payment mode injected-memo is a valid scenario integration mode', () => {
   // covered end-to-end by the injected-memo tests in integrations/payment;
   // here: the scenario validation accepts it

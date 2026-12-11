@@ -5,7 +5,7 @@ import { loadYaml, ROOT } from '../../control/lib.ts';
 import { loadScenario } from '../../control/scenario.ts';
 import { loadTracker, mergeOverlay, viewAt, type Ticket, type Tracker } from '../../control/tracker.ts';
 import { loadChatChannels, mergeChatOverlay, flattenChannel, type ChatChannel } from '../../control/chat.ts';
-import { loadFlows, walk } from '../../runner/src/lib.ts';
+import { loadFlows } from '../../runner/src/lib.ts';
 import { looksLikeInstruction, redact } from '../../scripts/redact.ts';
 import type { BrokerJob } from './tools.ts';
 
@@ -412,16 +412,10 @@ export function runConnectorTool(
 
 export function buildCasesByTicket(keys: string[]): Record<string, { flows: string[]; docs: string[] }> {
   const casesByTicket: Record<string, { flows: string[]; docs: string[] }> = {};
-  const caseFiles = walk(path.join(ROOT, 'docs/cases'))
-    .filter((p) => p.endsWith('.md'))
-    .map((p) => ({ rel: path.relative(ROOT, p), lines: fs.readFileSync(p, 'utf8').split('\n') }));
   const flows = loadFlows();
   for (const key of keys) {
     const flowsForTicket = flows.filter((x) => x.tickets.includes(key)).map((x) => `${x.caseId} (${x.file})`);
-    const docs = caseFiles.flatMap((cf) =>
-      cf.lines.map((line, i) => line.includes(key) && /^type:/.test(line) ? `${cf.rel}:${i + 1}` : '').filter(Boolean),
-    );
-    if (flowsForTicket.length || docs.length) casesByTicket[key] = { flows: flowsForTicket, docs };
+    if (flowsForTicket.length) casesByTicket[key] = { flows: flowsForTicket, docs: [] };
   }
   return casesByTicket;
 }

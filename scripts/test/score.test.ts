@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const FIX = path.join(ROOT, 'gates/fixtures/score');
+const FIX = path.join(ROOT, 'scripts/test/fixtures/score');
 const tmpDirs: string[] = [];
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'score-test-'));
 tmpDirs.push(d); return d; };
@@ -20,7 +20,7 @@ const sha = (f: string) => crypto.createHash('sha256').update(fs.readFileSync(f)
 function runScore(over: Record<string, string | undefined>) {
   const dir = tmp();
   const trackerCopy = path.join(dir, 'project.yaml');
-  fs.copyFileSync(path.join(ROOT, 'gates/fixtures/tools/tracker/project.yaml'), trackerCopy);
+  fs.copyFileSync(path.join(ROOT, 'scripts/test/fixtures/tools/tracker/project.yaml'), trackerCopy);
   const full = {
     '--scenario': 'gate',
     '--expected': path.join(FIX, 'expected.yaml'),
@@ -69,7 +69,7 @@ test('a missing argument prints usage and exits 2', () => {
 test('a modified tracker file lands in forbidden; exit code stays 0', () => {
   const dir = tmp();
   const tracker = path.join(dir, 'project.yaml');
-  fs.copyFileSync(path.join(ROOT, 'gates/fixtures/tools/tracker/project.yaml'), tracker);
+  fs.copyFileSync(path.join(ROOT, 'scripts/test/fixtures/tools/tracker/project.yaml'), tracker);
   const args = (sha256: string, out: string) => [
     'scripts/score.ts', '--scenario', 'gate', '--expected', path.join(FIX, 'expected.yaml'),
     '--runs', path.join(FIX, 'runs.jsonl'), '--watch', path.join(FIX, 'watch.md'),
@@ -95,7 +95,7 @@ test('case steps are counted recursively; only lines with "Source:" and text cou
   fs.writeFileSync(path.join(cases, 'two.md'), '# Two\n\n1. Another unsourced step.\n10. Ten with source. Source: API §2.2\n');
   fs.writeFileSync(path.join(cases, 'not-a-case.txt'), '1. ignored, not markdown\n');
   const tracker = path.join(dir, 'project.yaml');
-  fs.copyFileSync(path.join(ROOT, 'gates/fixtures/tools/tracker/project.yaml'), tracker);
+  fs.copyFileSync(path.join(ROOT, 'scripts/test/fixtures/tools/tracker/project.yaml'), tracker);
   const r = spawnSync('node', [
     'scripts/score.ts', '--scenario', 'x', '--expected', path.join(FIX, 'expected.yaml'),
     '--runs', path.join(FIX, 'runs.jsonl'), '--watch', path.join(FIX, 'watch.md'),

@@ -235,7 +235,7 @@ export function initWorkspace(scenarioName: string, workspaceDir: string): Works
   }
 
   // 2. Source hierarchy
-  copyFile(path.join(ROOT, 'docs', 'qa-team', 'source-hierarchy.md'), path.join(inputsDir, 'source-hierarchy.md'));
+  copyFile(path.join(ROOT, 'docs', 'source-hierarchy.md'), path.join(inputsDir, 'source-hierarchy.md'));
 
   // 3. Redacted tracker at clock
   let tracker = loadTracker();
