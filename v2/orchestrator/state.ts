@@ -40,6 +40,12 @@ export type JobRecord = {
   priorRetries?: number;
   /** Warnings the gate returned on the job's latest attempt (pass or fail), for the run report. */
   gateWarnings?: string[];
+  /** SHA-256 of every workspace source file the job read when it last completed. */
+  sourceHashes?: Record<string, string>;
+  /** Workspace-relative paths (files or directories) hashed into `sourceHashes`. */
+  sourceContextFiles?: string[];
+  /** SHA-256 of `outputPath` when the job last completed, for skipped-stage tamper checks. */
+  outputHash?: string;
 };
 
 export type PipelineStage =
@@ -87,6 +93,8 @@ export type RunState = {
    * gets one proposal per run; a later failure of the same case is a finding.
    */
   repairProposals?: Record<string, { patch_id: string; area: string; execution_id: string; decision: string }>;
+  /** SHA-256 of merged `work/audit.json` recorded when Stage 8 completed, for skipped-audit verification. */
+  auditOutputHash?: string;
   verifyStampPath?: string;
   updatedAt: string;
 };

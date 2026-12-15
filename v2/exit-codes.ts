@@ -8,7 +8,10 @@
 //
 // Precedence when several apply: a paused run is 3, a blocking pending
 // decision is 2, a failing test is 1, otherwise 0. A pipeline/gate failure
-// (`status === 'failed'`) exits 1 directly.
+// (`status === 'failed'`) exits 1 directly, except a stage-limited run that
+// stopped on stale or missing upstream inputs (`staleInputs`), which exits 3.
+// A stage-limited run that stops before Stage 9 exits 0, or 1 when it stopped
+// at or after Stage 6 with failing tests.
 //
 // Resolution is pure: it only reads workspace files and never creates the
 // decision inbox. It fails closed: a missing, unreadable or invalid inbox,
@@ -23,6 +26,7 @@ import path from 'node:path';
 import type { EngineOutcome } from './orchestrator/engine.ts';
 import { controlDirFor } from './orchestrator/workspace.ts';
 import { listRegularFiles, readJsonFile } from './orchestrator/safe-fs.ts';
+import { expectedPipelineStageFor, stageIndex } from './orchestrator/stages.ts';
 import {
   validateAreaCasesOutput,
   validateAutomationAreaOutput,
@@ -547,6 +551,9 @@ export function resolvePipelineExitCode(
   const workspaceDir = opts.workspaceDir;
 
   if (outcome.status === 'failed') {
+    if (Array.isArray(outcome.staleInputs) && outcome.staleInputs.length > 0) {
+      return resolution(EXIT_CODES.INFRA_OR_PAUSED, 'stale_inputs', policy);
+    }
     return resolution(EXIT_CODES.FAILURE, 'pipeline_failed', policy);
   }
 
@@ -559,6 +566,15 @@ export function resolvePipelineExitCode(
   }
 
   if (outcome.status === 'completed') {
+    if (outcome.stageRange?.stoppedEarly) {
+      if (outcome.stage !== expectedPipelineStageFor(outcome.stageRange.to)) {
+        return resolution(EXIT_CODES.INFRA_OR_PAUSED, 'inconsistent_stage', policy);
+      }
+      if (stageIndex(outcome.stageRange.to) >= stageIndex('execution') && failingCaseIds(outcome).failed) {
+        return resolution(EXIT_CODES.FAILURE, 'failing_tests', policy);
+      }
+      return resolution(EXIT_CODES.GREEN, 'stage_range_completed', policy);
+    }
     if (outcome.stage !== 'completed') return resolution(EXIT_CODES.INFRA_OR_PAUSED, 'inconsistent_stage', policy);
     if (failingCaseIds(outcome).failed) return resolution(EXIT_CODES.FAILURE, 'failing_tests', policy);
     return resolution(EXIT_CODES.GREEN, 'completed', policy);

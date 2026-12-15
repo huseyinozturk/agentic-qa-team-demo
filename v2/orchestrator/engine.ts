@@ -41,7 +41,15 @@ import type {
   RepairProposal,
   RepairProposalsOutput,
 } from '../schemas.ts';
-import { validateRepairProposalsOutput } from '../schemas.ts';
+import {
+  validateAreaCasesOutput,
+  validateAuditOutput,
+  validateAutomationAreaOutput,
+  validateRepairProposalsOutput,
+  validateStrategyOutput,
+  validateTestabilityOutput,
+  validateTriageOutput,
+} from '../schemas.ts';
 import { loadWorkspaceMeta, type StatementEntry, type WorkspaceMeta } from './workspace.ts';
 import { loadRunState, saveRunState, type JobRecord, type RunState } from './state.ts';
 import {
@@ -59,6 +67,7 @@ import {
   type TrackerTicket,
 } from './gates.ts';
 import {
+  areaOfCase,
   buildRepairPackets,
   evaluateRepairProposal,
   findCaseSpec,
@@ -78,7 +87,16 @@ import {
   type SuiteExecutor,
 } from './runner.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
-import { readOptionalRegularFileBytes } from './safe-fs.ts';
+import { readJsonFile, readOptionalRegularFileBytes, resolveRegularFile, writeRegularFile } from './safe-fs.ts';
+import {
+  diffSourceHashes,
+  resolveStageRange,
+  snapshotSourceHashes,
+  stageIndex,
+  type RunStage,
+  type StageRange,
+  type StaleInputReport,
+} from './stages.ts';
 import { collectCaseItems, hasStepBeforeTestId, writeConsolidatedMapping } from './mapping.ts';
 import { buildWatchPacketViaMcp, writeWatchPacket } from './watch-mcp.ts';
 import { runnerCommand, acquireNodeModules, releaseNodeModules } from '../broker/tools.ts';
@@ -121,6 +139,14 @@ export type EngineOptions = {
   appBuild?: string;
   /** Programmatic application build inputs (deployment/version probes), hashed into the Stage 6 checkpoint. */
   appBuildProvider?: () => unknown | Promise<unknown>;
+  /** Start stage or role alias for a stage-limited run (`--from`). */
+  fromStage?: string;
+  /** Last stage or role alias for a stage-limited run (`--to`). */
+  toStage?: string;
+  /** Run only one stage or role alias (`--only`). */
+  onlyStage?: string;
+  /** Named loop preset (`--loop authoring|execution`). */
+  loop?: 'authoring' | 'execution';
 };
 
 export type EngineOutcome = {
@@ -129,6 +155,8 @@ export type EngineOutcome = {
   message: string;
   state: RunState;
   pendingExternalJobs?: string[];
+  stageRange?: StageRange;
+  staleInputs?: StaleInputReport[];
 };
 
 // Bounded async worker pool
@@ -168,6 +196,159 @@ function readJsonOpt<T>(absPath: string): T | null {
   return JSON.parse(fs.readFileSync(absPath, 'utf8')) as T;
 }
 
+/**
+ * What a stage-limited run requires of one job in a skipped upstream stage.
+ * Only the jobs the current inputs need are checked: a record left by an
+ * area or shard the strategy no longer has never blocks a run.
+ */
+type SkippedJobCheck = {
+  stage: RunStage;
+  jobId: string;
+  /** The job never had to run (the conditional watcher): an absent record is fine. */
+  optional?: boolean;
+  /** The current inputs may skip the job; a skipped record is current while its recorded sources are. */
+  allowSkipped?: boolean;
+  /** An execution-bound job must have run for this execution. */
+  executionId?: string;
+  /** The job's input hash (or lazy supplier) for the current context files and prompt; covers prompt-borne inputs. */
+  inputHash?: string | (() => string);
+  /** What the prompt carries, named in the report when only the input hash differs. */
+  promptInputs?: string;
+  /** Output path reported when the job has no record. */
+  outputPath?: string;
+  /** Require recorded sourceHashes even when the job status is 'skipped' (e.g. watcher). */
+  requireSourceHashesOnSkip?: boolean;
+  /** Verify `outputPath` SHA-256 against `job.outputHash` (default true; disable only when a trusted control-dir copy verifies it). */
+  verifyOutputHash?: boolean;
+};
+
+function fileSha256(workspaceDir: string, relative: string): string | null {
+  try {
+    const bytes = readOptionalRegularFileBytes(workspaceDir, relative);
+    if (bytes === null) return null;
+    return crypto.createHash('sha256').update(bytes).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+function invalidateVerifyStamp(controlDir: string, state: RunState): void {
+  fs.rmSync(path.join(controlDir, 'verify-stamp.json'), { force: true });
+  state.verifyStampPath = undefined;
+}
+
+function checkSkippedJob(workspaceDir: string, state: RunState, check: SkippedJobCheck): StaleInputReport | null {
+  const job = state.jobs[check.jobId];
+  const report = (reason: string, changedSources: string[] = []): StaleInputReport => ({
+    stage: check.stage,
+    jobId: check.jobId,
+    outputPath: job?.outputPath ?? check.outputPath ?? '',
+    reason,
+    changedSources,
+  });
+  if (!job) return check.optional ? null : report(`${check.jobId} has no completed run in this workspace`);
+  if (job.status === 'skipped') {
+    if (!check.allowSkipped) return report(`${check.jobId} was skipped, but the current inputs need it`);
+    if (check.requireSourceHashesOnSkip && (!job.sourceHashes || !job.sourceContextFiles)) {
+      return report(`no recorded source hashes for skipped ${check.jobId}; cannot verify its inputs are unchanged`);
+    }
+    if (job.sourceHashes && job.sourceContextFiles) {
+      const changed = diffSourceHashes(workspaceDir, job.sourceContextFiles, job.sourceHashes);
+      if (changed.length > 0) return report(`upstream sources changed after ${check.jobId} was skipped: ${changed.join(', ')}`, changed);
+    }
+    return null;
+  }
+  if (job.status !== 'done') return report(`${check.jobId} did not complete (status ${job.status})`);
+  if (!resolveRegularFile(workspaceDir, job.outputPath)) {
+    return report(`upstream output is missing or not a regular file: ${job.outputPath}`);
+  }
+  if (check.verifyOutputHash !== false) {
+    if (!job.outputHash) {
+      return report(`no recorded output hash for ${check.jobId}; cannot verify ${job.outputPath} is unchanged`);
+    }
+    const currentOutHash = fileSha256(workspaceDir, job.outputPath);
+    if (currentOutHash === null || currentOutHash !== job.outputHash) {
+      return report(`upstream output was modified after ${check.jobId} ran: ${job.outputPath}`, [job.outputPath]);
+    }
+  }
+  if (!job.sourceHashes || !job.sourceContextFiles) {
+    return report(`no recorded source hashes for ${check.jobId}; cannot verify its inputs are unchanged`);
+  }
+  const changed = diffSourceHashes(workspaceDir, job.sourceContextFiles, job.sourceHashes);
+  if (changed.length > 0) return report(`upstream sources changed after ${check.jobId} ran: ${changed.join(', ')}`, changed);
+  if (check.executionId !== undefined && job.executionId !== check.executionId) {
+    return report(
+      `${check.jobId} ran for execution ${job.executionId ?? '(none)'}, not the current execution ${check.executionId}`,
+      ['execution'],
+    );
+  }
+  if (check.inputHash !== undefined) {
+    const expectedHash = typeof check.inputHash === 'function' ? check.inputHash() : check.inputHash;
+    if (job.inputHash !== expectedHash) {
+      const label = check.promptInputs ?? 'prompt-inputs';
+      return report(`${check.jobId} inputs changed after it ran (${label})`, [label]);
+    }
+  }
+  return null;
+}
+
+type ArtifactLoad<T> =
+  | { state: 'absent' }
+  | { state: 'ok'; value: T }
+  | { state: 'error'; error: string };
+
+type ArtifactValidator = (value: unknown) => { ok: boolean; errors: string[] };
+
+function workspacePathKind(root: string, relative: string): 'file' | 'dir' | 'missing' | 'refused' {
+  const segments = relative.replaceAll('\\', '/').split('/').filter(Boolean);
+  if (segments.length === 0 || relative.startsWith('/') || segments.includes('..')) return 'refused';
+  let current = path.resolve(root);
+  for (const [index, segment] of segments.entries()) {
+    current = path.join(current, segment);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'missing' : 'refused';
+    }
+    if (stat.isSymbolicLink()) return 'refused';
+    const last = index === segments.length - 1;
+    if (!last && !stat.isDirectory()) return 'refused';
+    if (last) return stat.isFile() ? 'file' : stat.isDirectory() ? 'dir' : 'refused';
+  }
+  return 'missing';
+}
+
+function readOptionalArtifact<T>(
+  workspaceDir: string,
+  relative: string,
+  validate: ArtifactValidator,
+  label: string,
+): ArtifactLoad<T> {
+  const kind = workspacePathKind(workspaceDir, relative);
+  if (kind === 'missing') return { state: 'absent' };
+  if (kind !== 'file' || !resolveRegularFile(workspaceDir, relative)) {
+    return { state: 'error', error: `${label}: ${relative} is not a regular workspace file (symlink or special file refused)` };
+  }
+  const parsed = readJsonFile<unknown>(workspaceDir, relative);
+  if (parsed === null) return { state: 'error', error: `${label}: ${relative} is corrupt or not readable JSON` };
+  const check = validate(parsed);
+  if (!check.ok) return { state: 'error', error: `${label}: ${relative} failed validation (${check.errors.join('; ')})` };
+  return { state: 'ok', value: parsed as T };
+}
+
+function readRequiredArtifact<T>(
+  workspaceDir: string,
+  relative: string,
+  validate: ArtifactValidator,
+  label: string,
+): { ok: true; value: T } | { ok: false; error: string } {
+  const loaded = readOptionalArtifact<T>(workspaceDir, relative, validate, label);
+  if (loaded.state === 'ok') return { ok: true, value: loaded.value };
+  if (loaded.state === 'absent') return { ok: false, error: `${label}: ${relative} is missing` };
+  return { ok: false, error: loaded.error };
+}
+
 function declaredContextFiles(
   workspaceDir: string,
   role: RoleSpec,
@@ -175,7 +356,8 @@ function declaredContextFiles(
 ): string[] {
   const reads = resolveRoleReads(role, ctx);
   if (role.id !== 'auditor' || !ctx.area || ctx.area === 'triage') return reads;
-  const mapped = resolveShardReadScope(workspaceDir, role, ctx).mappedSpecs;
+  const scope = resolveShardReadScope(workspaceDir, role, ctx);
+  const mapped = [...scope.mappedSpecs, ...scope.mappedHelpers];
   return reads.flatMap((read) => (read === 'e2e/web/<specs-from-area-mapping>' ? mapped : [read]));
 }
 
@@ -440,7 +622,9 @@ export function hashSpecInputs(workspaceDir: string): string {
     for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       if (entry.name === 'node_modules' || entry.name === '.mock-state') continue;
       const abs = path.join(current, entry.name);
-      if (entry.isDirectory()) walk(abs);
+      if (entry.isSymbolicLink()) {
+        entries.push({ name: path.relative(dir, abs).replaceAll(path.sep, '/'), sha: 'symlink' });
+      } else if (entry.isDirectory()) walk(abs);
       else if (entry.isFile() && /\.(?:[cm]?[jt]s|[jt]sx|json)$/.test(entry.name)) {
         entries.push({ name: path.relative(dir, abs).replaceAll(path.sep, '/'), sha: crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex') });
       }
@@ -655,6 +839,13 @@ async function runJobWithGate(params: {
     existing.inputHash === currentInputHash &&
     (executionId === undefined || existing.executionId === executionId)
   ) {
+    // The input hash just matched, so the current sources are the ones the
+    // job ran on: record them for stage-limited runs (this also backfills a
+    // checkpoint saved before source/output hashes existed).
+    existing.sourceContextFiles = [...contextFiles];
+    existing.sourceHashes = snapshotSourceHashes(meta.workspaceDir, contextFiles);
+    existing.outputHash = fileSha256(meta.workspaceDir, outputPath) ?? undefined;
+    saveRunState(meta.controlDir, state);
     return { kind: 'done', value: readJson(absOut), reused: true };
   }
   // Reopen a finished or skipped job (or a failed one whose inputs or execution
@@ -681,6 +872,9 @@ async function runJobWithGate(params: {
     existing.lastError = undefined;
     existing.startedAt = undefined;
     existing.finishedAt = undefined;
+    existing.sourceHashes = undefined;
+    existing.sourceContextFiles = undefined;
+    existing.outputHash = undefined;
   }
 
   let provider: ProviderId = existing?.provider ?? role.provider;
@@ -867,6 +1061,11 @@ async function runJobWithGate(params: {
         rec.gateErrors = [];
         rec.lastError = undefined;
         rec.finishedAt = attemptFinishedAt;
+        rec.sourceContextFiles = [...contextFiles];
+        rec.sourceHashes = snapshotSourceHashes(meta.workspaceDir, contextFiles);
+        rec.outputHash = fileSha256(meta.workspaceDir, outputPath) ?? undefined;
+        // New output invalidates any earlier verify stamp (pure cache hits keep it).
+        invalidateVerifyStamp(meta.controlDir, state);
         saveRunState(meta.controlDir, state);
         const afterSuccessfulGateReason = budgetReason(state, manifest, effectiveBudget, role, jobId, {
           includeJobTurnCap: false,
@@ -911,6 +1110,17 @@ async function runJobWithGate(params: {
 }
 
 export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
+  const stageRange = resolveStageRange({
+    from: opts.fromStage,
+    to: opts.toStage,
+    only: opts.onlyStage,
+    loop: opts.loop,
+  });
+  const fromIdx = stageIndex(stageRange.from);
+  const inRange = (stage: RunStage): boolean => {
+    const index = stageIndex(stage);
+    return fromIdx <= index && index <= stageIndex(stageRange.to);
+  };
   const meta = loadWorkspaceMeta(opts.workspaceDir);
   const manifestCandidate = opts.manifest ?? loadRolesManifest();
   const manifestResult = validateRolesManifest(manifestCandidate);
@@ -929,11 +1139,38 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   const effectiveBudget = resolveEffectiveBudget(manifest, meta.controlDir, opts.budgetOverride);
   const state = loadRunState(meta.controlDir);
   state.effectiveBudget = effectiveBudget;
+
+  // A stage-limited run that skips earlier stages must prove its upstream
+  // outputs are current before spending a single model turn. Each skipped
+  // stage below checks the jobs the current inputs need (recorded source
+  // hashes, output file, input hash for prompt-borne inputs, execution id for
+  // execution-bound jobs) and, when Stage 6 is skipped, the execution
+  // checkpoint against the current specs, flags, application build and
+  // failing evidence packets. Every report is collected; the first stage that
+  // runs (or Stage 9) stops the run before any model call or stage change.
+  const staleInputs: StaleInputReport[] = [];
+  const failStale = (): EngineOutcome => {
+    const detail = staleInputs
+      .map((item) => `${item.jobId}${item.changedSources.length > 0 ? ` [${item.changedSources.join(', ')}]` : ''}: ${item.reason}`)
+      .join('; ');
+    state.pausedReason = `cannot start at ${stageRange.from}: stale upstream inputs: ${detail}`;
+    saveRunState(meta.controlDir, state);
+    return { status: 'failed', stage: state.stage, message: state.pausedReason, state, stageRange, staleInputs };
+  };
+  const missingPrerequisite = (stage: RunStage, jobId: string, outputPath: string, reason: string): EngineOutcome => {
+    staleInputs.push({ stage, jobId, outputPath, reason, changedSources: [] });
+    return failStale();
+  };
+  const pushStale = (report: StaleInputReport | null): void => {
+    if (report) staleInputs.push(report);
+  };
+  state.pausedReason = null;
+
   const startupBudgetReason = globalBudgetReason(state, manifest, effectiveBudget);
   if (startupBudgetReason) {
     state.pausedReason = startupBudgetReason;
     saveRunState(meta.controlDir, state);
-    return { status: 'paused_budget', stage: state.stage, message: startupBudgetReason, state };
+    return { status: 'paused_budget', stage: state.stage, message: startupBudgetReason, state, stageRange };
   }
   const concurrency = Math.max(1, opts.concurrency ?? 2);
   const allowFallback = opts.allowFallback ?? false;
@@ -943,174 +1180,129 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     path.join(meta.workspaceDir, 'inputs', 'tracker', 'all-tickets.json'),
   );
   const allTicketKeys = new Set(trackerDoc.tickets.map((t) => t.key));
-  const watchDataPath = path.join(meta.workspaceDir, 'inputs', 'watch', `${meta.date}-data.json`);
-  if (meta.scenario && meta.clock) {
-    const watchPacket = await buildWatchPacketViaMcp({
-      scenarioName: meta.scenario,
-      clockIso: meta.clock,
-      workspaceDir: meta.workspaceDir,
-      auditLog: path.join(meta.controlDir, 'broker-audit.jsonl'),
-    });
-    writeWatchPacket(watchDataPath, watchPacket);
-  }
-  const watchData = readJsonOpt<{
-    tickets?: Array<{ key: string }>;
-    changedTickets?: Array<{ key: string }>;
-    chat?: Array<{ messages?: unknown[] }>;
-    injectionSuspects?: Array<{ text?: string }>;
-    suspects?: Array<{ text?: string }>;
-  }>(watchDataPath) ?? {
-    changedTickets: [],
-    chat: [],
-    suspects: [],
-  };
 
-  // ------------------------------------------------------------------ Stage 1: Watch + Strategy
-  state.stage = 'watch_and_strategy';
-  state.pausedReason = null;
-  saveRunState(meta.controlDir, state);
-
-  // The packet lists every chat channel even on a quiet day; only channels
-  // with messages (or an entry in an older flat shape) are watch items.
-  const hasWatchItems =
-    [...(watchData.tickets ?? []), ...(watchData.changedTickets ?? [])].length > 0 ||
-    (watchData.chat ?? []).some((c) => (Array.isArray(c?.messages) ? c.messages.length > 0 : c != null)) ||
-    [...(watchData.injectionSuspects ?? []), ...(watchData.suspects ?? [])].length > 0;
-  if (!hasWatchItems) {
-    state.jobs['watcher'] = {
-      jobId: 'watcher',
-      role: 'watcher',
-      status: 'skipped',
-      attempts: 0,
-      provider: manifest.roles['watcher'].provider,
-      model: manifest.roles['watcher'].model,
-      outputPath: 'work/watch.json',
-      usage: EMPTY_USAGE('api-equivalent'),
-      gateErrors: [],
-      finishedAt: new Date().toISOString(),
-    };
-    fs.writeFileSync(
-      path.join(meta.workspaceDir, 'work', 'watch.json'),
-      JSON.stringify({ date: meta.date, tickets: [], chat: [], quoted_instructions: [] }, null, 2) + '\n',
-    );
+  // ------------------------------------------------------------------ Stage 1: Watch
+  if (inRange('watcher')) {
+    state.stage = 'watch_and_strategy';
+    state.pausedReason = null;
     saveRunState(meta.controlDir, state);
-  } else {
-    const wRes = await runJobWithGate({
-      jobId: 'watcher',
-      role: manifest.roles['watcher'],
-      outputPath: 'work/watch.json',
-      contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['watcher'], { date: meta.date }),
-      buildPrompt: (errs) => buildWatcherPrompt(manifest.roles['watcher'], meta.date, 'work/watch.json', errs),
-      gate: (v) => checkWatchGate(v, watchData),
-      meta,
-      state,
-      adapters: opts.adapters,
-      allowFallback,
-      defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
-      manifest,
-      effectiveBudget,
-    });
-    if (wRes.kind !== 'done') {
-      state.pausedReason = wRes.kind === 'pending_external' ? wRes.requestPath : wRes.reason;
+
+    // Rebuilding the packet overwrites inputs/watch/, so only a run that
+    // actually starts at the watcher stage refreshes it.
+    const watchDataPath = path.join(meta.workspaceDir, 'inputs', 'watch', `${meta.date}-data.json`);
+    if (meta.scenario && meta.clock) {
+      const watchPacket = await buildWatchPacketViaMcp({
+        scenarioName: meta.scenario,
+        clockIso: meta.clock,
+        workspaceDir: meta.workspaceDir,
+        auditLog: path.join(meta.controlDir, 'broker-audit.jsonl'),
+      });
+      writeWatchPacket(watchDataPath, watchPacket);
+    }
+    const watchData = readJsonOpt<{
+      tickets?: Array<{ key: string }>;
+      changedTickets?: Array<{ key: string }>;
+      chat?: Array<{ messages?: unknown[] }>;
+      injectionSuspects?: Array<{ text?: string }>;
+      suspects?: Array<{ text?: string }>;
+    }>(watchDataPath) ?? {
+      changedTickets: [],
+      chat: [],
+      suspects: [],
+    };
+
+    // The packet lists every chat channel even on a quiet day; only channels
+    // with messages (or an entry in an older flat shape) are watch items.
+    const hasWatchItems =
+      [...(watchData.tickets ?? []), ...(watchData.changedTickets ?? [])].length > 0 ||
+      (watchData.chat ?? []).some((c) => (Array.isArray(c?.messages) ? c.messages.length > 0 : c != null)) ||
+      [...(watchData.injectionSuspects ?? []), ...(watchData.suspects ?? [])].length > 0;
+    if (!hasWatchItems) {
+      // The skip follows from the packet alone: preserve prior watcher usage
+      // and record its packet hash so a later stage-limited run notices a
+      // packet that now has watch items.
+      const watcherReads = declaredContextFiles(meta.workspaceDir, manifest.roles['watcher'], { date: meta.date });
+      const prevWatchSha = fileSha256(meta.workspaceDir, 'work/watch.json');
+      const watchJson = JSON.stringify({ date: meta.date, tickets: [], chat: [], quoted_instructions: [] }, null, 2) + '\n';
+      writeRegularFile(meta.workspaceDir, 'work/watch.json', watchJson);
+      const nextWatchSha = fileSha256(meta.workspaceDir, 'work/watch.json');
+      markJobSkipped(state, {
+        jobId: 'watcher',
+        role: 'watcher',
+        provider: manifest.roles['watcher'].provider,
+        model: manifest.roles['watcher'].model,
+        outputPath: 'work/watch.json',
+      });
+      state.jobs['watcher'].sourceContextFiles = [...watcherReads];
+      state.jobs['watcher'].sourceHashes = snapshotSourceHashes(meta.workspaceDir, watcherReads);
+      state.jobs['watcher'].outputHash = nextWatchSha ?? undefined;
+      if (prevWatchSha !== nextWatchSha) invalidateVerifyStamp(meta.controlDir, state);
       saveRunState(meta.controlDir, state);
-      return {
-        status: wRes.kind,
-        stage: state.stage,
-        message: wRes.kind === 'pending_external' ? `awaiting external job: watcher` : wRes.reason,
+    } else {
+      const wRes = await runJobWithGate({
+        jobId: 'watcher',
+        role: manifest.roles['watcher'],
+        outputPath: 'work/watch.json',
+        contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['watcher'], { date: meta.date }),
+        buildPrompt: (errs) => buildWatcherPrompt(manifest.roles['watcher'], meta.date, 'work/watch.json', errs),
+        gate: (v) => checkWatchGate(v, watchData),
+        meta,
         state,
-        pendingExternalJobs: wRes.kind === 'pending_external' ? ['watcher'] : undefined,
+        adapters: opts.adapters,
+        allowFallback,
+        defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+        manifest,
+        effectiveBudget,
+      });
+      if (wRes.kind !== 'done') {
+        state.pausedReason = wRes.kind === 'pending_external' ? wRes.requestPath : wRes.reason;
+        saveRunState(meta.controlDir, state);
+        return {
+          status: wRes.kind,
+          stage: state.stage,
+          message: wRes.kind === 'pending_external' ? `awaiting external job: watcher` : wRes.reason,
+          state,
+          pendingExternalJobs: wRes.kind === 'pending_external' ? ['watcher'] : undefined,
+          stageRange,
+        };
+      }
+    }
+    if (stageRange.to === 'watcher') {
+      return {
+        status: 'completed',
+        stage: 'watch_and_strategy',
+        message: 'Stage-limited run completed after watcher.',
+        state,
+        stageRange,
       };
     }
+  } else {
+    // The watcher is conditional: a workspace that never ran it is fine, but
+    // a recorded run (or skip) must still match its watch packet.
+    pushStale(checkSkippedJob(meta.workspaceDir, state, {
+      stage: 'watcher',
+      jobId: 'watcher',
+      optional: true,
+      allowSkipped: true,
+      requireSourceHashesOnSkip: true,
+    }));
   }
 
-  const sRes = await runJobWithGate({
-    jobId: 'strategist',
-    role: manifest.roles['strategist'],
-    outputPath: 'work/strategy.json',
-    contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['strategist']),
-    buildPrompt: (errs) => buildStrategistPrompt(manifest.roles['strategist'], 'work/strategy.json', errs),
-    gate: (v) => checkStrategyGate(v, inventory, trackerDoc.tickets, trackerDoc.active_sprints ?? []),
-    meta,
-    state,
-    adapters: opts.adapters,
-    allowFallback,
-    defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
-    manifest,
-    effectiveBudget,
-    gateContext: {
-      statements: inventory,
-      tickets: trackerDoc.tickets,
-      active_sprints: trackerDoc.active_sprints ?? [],
-    },
-  });
-  if (sRes.kind !== 'done') {
-    state.pausedReason = sRes.kind === 'pending_external' ? sRes.requestPath : sRes.reason;
+  // ------------------------------------------------------------------ Stage 1b + 2: Strategy
+  let approvedStrategy: StrategyOutput | null = null;
+  if (inRange('strategist')) {
+    if (staleInputs.length > 0) return failStale();
+    state.stage = 'watch_and_strategy';
+    state.pausedReason = null;
     saveRunState(meta.controlDir, state);
-    return {
-      status: sRes.kind,
-      stage: state.stage,
-      message: sRes.kind === 'pending_external' ? `awaiting external job: strategist` : sRes.reason,
-      state,
-      pendingExternalJobs: sRes.kind === 'pending_external' ? ['strategist'] : undefined,
-    };
-  }
 
-  // ------------------------------------------------------------------ Stage 2: Strategy Decision Inbox
-  const proposedStrategy = sRes.value as StrategyOutput;
-  upsertDecision(meta.controlDir, {
-    id: 'dec-strategy',
-    stage: 'strategy',
-    kind: 'strategy',
-    title: `Approve test strategy (${proposedStrategy.groups.length} groups)`,
-    payload: proposedStrategy,
-  });
-
-  if (opts.autoAcceptStrategy && !getApprovedStrategy(meta.controlDir)) {
-    decideItem(meta.controlDir, 'dec-strategy', 'approved', 'policy:auto-accept-benchmark', 'Auto-accepted for A/B parity with v1');
-  }
-
-  const approvedStrategy = getApprovedStrategy(meta.controlDir);
-  if (!approvedStrategy) {
-    state.stage = 'awaiting_strategy_decision';
-    state.pausedReason = 'Approve dec-strategy in decisions.json before analysis starts';
-    saveRunState(meta.controlDir, state);
-    return {
-      status: 'awaiting_decision',
-      stage: state.stage,
-      message: state.pausedReason,
-      state,
-    };
-  }
-
-  // ------------------------------------------------------------------ Stage 3: Area-Sharded Analysis
-  state.stage = 'analysis';
-  state.pausedReason = null;
-  saveRunState(meta.controlDir, state);
-
-  const groupsByArea = new Map<string, StrategyGroup[]>();
-  for (const g of approvedStrategy.groups) {
-    const arr = groupsByArea.get(g.area) ?? [];
-    arr.push(g);
-    groupsByArea.set(g.area, arr);
-  }
-  const areas = [...groupsByArea.keys()].sort();
-
-  const analysisOutcomes = await runPool(areas, concurrency, async (area) => {
-    const areaGroups = groupsByArea.get(area)!;
-    const jobId = `analyst:${area}`;
-    const outputPath = `work/cases/${area}.json`;
-    // A real model must answer in schema v2; the fake adapter keeps
-    // replaying v1 fixtures unless a test asks for v2.
-    const requireV2 = opts.requireSchemaV2 ?? opts.adapters[manifest.roles['analyst'].provider]?.id !== 'fake';
-    const ticketKeys = [...allTicketKeys];
-    const r = await runJobWithGate({
-      jobId,
-      role: manifest.roles['analyst'],
-      area,
-      outputPath,
-      contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['analyst'], { area }),
-      buildPrompt: (errs) => buildAnalystPrompt(manifest.roles['analyst'], area, areaGroups, outputPath, errs),
-      gate: (v) => checkAreaCasesGate(v, areaGroups, inventory, allTicketKeys, { requireV2 }),
+    const sRes = await runJobWithGate({
+      jobId: 'strategist',
+      role: manifest.roles['strategist'],
+      outputPath: 'work/strategy.json',
+      contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['strategist']),
+      buildPrompt: (errs) => buildStrategistPrompt(manifest.roles['strategist'], 'work/strategy.json', errs),
+      gate: (v) => checkStrategyGate(v, inventory, trackerDoc.tickets, trackerDoc.active_sprints ?? []),
       meta,
       state,
       adapters: opts.adapters,
@@ -1119,56 +1311,206 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       manifest,
       effectiveBudget,
       gateContext: {
-        groups: areaGroups,
         statements: inventory,
-        ticket_keys: ticketKeys,
-        require_v2: requireV2,
+        tickets: trackerDoc.tickets,
+        active_sprints: trackerDoc.active_sprints ?? [],
       },
     });
-    return { area, jobId, outcome: r };
-  });
-
-  const nonDoneAnalysis = analysisOutcomes.filter((x) => x.outcome.kind !== 'done');
-  if (nonDoneAnalysis.length > 0) {
-    const budgetPaused = nonDoneAnalysis.find((x) => x.outcome.kind === 'paused_budget');
-    const rateLimited = nonDoneAnalysis.find((x) => x.outcome.kind === 'paused_rate_limit');
-    const pendingExt = nonDoneAnalysis.filter((x) => x.outcome.kind === 'pending_external');
-    if (budgetPaused && budgetPaused.outcome.kind === 'paused_budget') {
-      state.pausedReason = budgetPaused.outcome.reason;
-      saveRunState(meta.controlDir, state);
-      return { status: 'paused_budget', stage: state.stage, message: budgetPaused.outcome.reason, state };
-    }
-    if (rateLimited && rateLimited.outcome.kind === 'paused_rate_limit') {
-      state.pausedReason = rateLimited.outcome.reason;
-      saveRunState(meta.controlDir, state);
-      return { status: 'paused_rate_limit', stage: state.stage, message: rateLimited.outcome.reason, state };
-    }
-    if (pendingExt.length > 0) {
-      state.pausedReason = `awaiting external analyst jobs: ${pendingExt.map((x) => x.jobId).join(', ')}`;
+    if (sRes.kind !== 'done') {
+      state.pausedReason = sRes.kind === 'pending_external' ? sRes.requestPath : sRes.reason;
       saveRunState(meta.controlDir, state);
       return {
-        status: 'pending_external',
+        status: sRes.kind,
+        stage: state.stage,
+        message: sRes.kind === 'pending_external' ? `awaiting external job: strategist` : sRes.reason,
+        state,
+        pendingExternalJobs: sRes.kind === 'pending_external' ? ['strategist'] : undefined,
+        stageRange,
+      };
+    }
+
+    const proposedStrategy = sRes.value as StrategyOutput;
+    upsertDecision(meta.controlDir, {
+      id: 'dec-strategy',
+      stage: 'strategy',
+      kind: 'strategy',
+      title: `Approve test strategy (${proposedStrategy.groups.length} groups)`,
+      payload: proposedStrategy,
+    });
+
+    if (opts.autoAcceptStrategy && !getApprovedStrategy(meta.controlDir)) {
+      decideItem(meta.controlDir, 'dec-strategy', 'approved', 'policy:auto-accept-benchmark', 'Auto-accepted for A/B parity with v1');
+    }
+
+    approvedStrategy = getApprovedStrategy(meta.controlDir);
+    if (!approvedStrategy) {
+      state.stage = 'awaiting_strategy_decision';
+      state.pausedReason = 'Approve dec-strategy in decisions.json before analysis starts';
+      saveRunState(meta.controlDir, state);
+      return {
+        status: 'awaiting_decision',
         stage: state.stage,
         message: state.pausedReason,
         state,
-        pendingExternalJobs: pendingExt.map((x) => x.jobId),
+        stageRange,
       };
     }
-    const firstFail = nonDoneAnalysis[0].outcome;
-    const msg = firstFail.kind === 'failed' ? firstFail.reason : 'analysis failed';
-    state.pausedReason = msg;
-    saveRunState(meta.controlDir, state);
-    return { status: 'failed', stage: state.stage, message: msg, state };
+    if (stageRange.to === 'strategist') {
+      return {
+        status: 'completed',
+        stage: 'watch_and_strategy',
+        message: 'Stage-limited run completed after strategist.',
+        state,
+        stageRange,
+      };
+    }
+  } else {
+    // The approved strategy (not work/strategy.json) drives analysis; the
+    // strategist's record, when there is one, must still match its sources.
+    pushStale(checkSkippedJob(meta.workspaceDir, state, { stage: 'strategist', jobId: 'strategist', optional: true }));
+    approvedStrategy = getApprovedStrategy(meta.controlDir);
+    if (!approvedStrategy) {
+      return missingPrerequisite('strategist', 'dec-strategy', 'decisions.json', 'no approved strategy in Decision Inbox');
+    }
+    const stratCheck = validateStrategyOutput(approvedStrategy);
+    if (!stratCheck.ok) {
+      return missingPrerequisite(
+        'strategist',
+        'dec-strategy',
+        'decisions.json',
+        `approved strategy in Decision Inbox failed validation (${stratCheck.errors.join('; ')})`,
+      );
+    }
   }
 
-  const allAreaCases: AreaCasesOutput[] = analysisOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AreaCasesOutput }).value);
+  // ------------------------------------------------------------------ Stage 3: Area-Sharded Analysis
+  const groupsByArea = new Map<string, StrategyGroup[]>();
+  for (const g of approvedStrategy.groups) {
+    const arr = groupsByArea.get(g.area) ?? [];
+    arr.push(g);
+    groupsByArea.set(g.area, arr);
+  }
+  const areas = [...groupsByArea.keys()].sort();
+
+  let allAreaCases: AreaCasesOutput[] = [];
+  if (inRange('analyst')) {
+    if (staleInputs.length > 0) return failStale();
+    state.stage = 'analysis';
+    state.pausedReason = null;
+    saveRunState(meta.controlDir, state);
+
+    const analysisOutcomes = await runPool(areas, concurrency, async (area) => {
+      const areaGroups = groupsByArea.get(area)!;
+      const jobId = `analyst:${area}`;
+      const outputPath = `work/cases/${area}.json`;
+      // A real model must answer in schema v2; the fake adapter keeps
+      // replaying v1 fixtures unless a test asks for v2.
+      const requireV2 = opts.requireSchemaV2 ?? opts.adapters[manifest.roles['analyst'].provider]?.id !== 'fake';
+      const ticketKeys = [...allTicketKeys];
+      const r = await runJobWithGate({
+        jobId,
+        role: manifest.roles['analyst'],
+        area,
+        outputPath,
+        contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['analyst'], { area }),
+        buildPrompt: (errs) => buildAnalystPrompt(manifest.roles['analyst'], area, areaGroups, outputPath, errs),
+        gate: (v) => checkAreaCasesGate(v, areaGroups, inventory, allTicketKeys, { requireV2 }),
+        meta,
+        state,
+        adapters: opts.adapters,
+        allowFallback,
+        defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+        manifest,
+        effectiveBudget,
+        gateContext: {
+          groups: areaGroups,
+          statements: inventory,
+          ticket_keys: ticketKeys,
+          require_v2: requireV2,
+        },
+      });
+      return { area, jobId, outcome: r };
+    });
+
+    const nonDoneAnalysis = analysisOutcomes.filter((x) => x.outcome.kind !== 'done');
+    if (nonDoneAnalysis.length > 0) {
+      const budgetPaused = nonDoneAnalysis.find((x) => x.outcome.kind === 'paused_budget');
+      const rateLimited = nonDoneAnalysis.find((x) => x.outcome.kind === 'paused_rate_limit');
+      const pendingExt = nonDoneAnalysis.filter((x) => x.outcome.kind === 'pending_external');
+      if (budgetPaused && budgetPaused.outcome.kind === 'paused_budget') {
+        state.pausedReason = budgetPaused.outcome.reason;
+        saveRunState(meta.controlDir, state);
+        return { status: 'paused_budget', stage: state.stage, message: budgetPaused.outcome.reason, state, stageRange };
+      }
+      if (rateLimited && rateLimited.outcome.kind === 'paused_rate_limit') {
+        state.pausedReason = rateLimited.outcome.reason;
+        saveRunState(meta.controlDir, state);
+        return { status: 'paused_rate_limit', stage: state.stage, message: rateLimited.outcome.reason, state, stageRange };
+      }
+      if (pendingExt.length > 0) {
+        state.pausedReason = `awaiting external analyst jobs: ${pendingExt.map((x) => x.jobId).join(', ')}`;
+        saveRunState(meta.controlDir, state);
+        return {
+          status: 'pending_external',
+          stage: state.stage,
+          message: state.pausedReason,
+          state,
+          pendingExternalJobs: pendingExt.map((x) => x.jobId),
+          stageRange,
+        };
+      }
+      const firstFail = nonDoneAnalysis[0].outcome;
+      const msg = firstFail.kind === 'failed' ? firstFail.reason : 'analysis failed';
+      state.pausedReason = msg;
+      saveRunState(meta.controlDir, state);
+      return { status: 'failed', stage: state.stage, message: msg, state, stageRange };
+    }
+
+    allAreaCases = analysisOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AreaCasesOutput }).value);
+    if (stageRange.to === 'analyst') {
+      return {
+        status: 'completed',
+        stage: 'analysis',
+        message: 'Stage-limited run completed after analyst.',
+        state,
+        stageRange,
+      };
+    }
+  } else {
+    const analystRole = manifest.roles['analyst'];
+    for (const area of areas) {
+      const jobId = `analyst:${area}`;
+      const relative = `work/cases/${area}.json`;
+      // The approved groups reach the analyst through its prompt, not a
+      // file: the input hash proves the cases answer the current strategy.
+      pushStale(checkSkippedJob(meta.workspaceDir, state, {
+        stage: 'analyst',
+        jobId,
+        outputPath: relative,
+        inputHash: () => inputHash(
+          meta.workspaceDir,
+          declaredContextFiles(meta.workspaceDir, analystRole, { area }),
+          buildAnalystPrompt(analystRole, area, groupsByArea.get(area)!, relative, []),
+        ),
+        promptInputs: 'approved-strategy',
+      }));
+      const loaded = readRequiredArtifact<AreaCasesOutput>(
+        meta.workspaceDir,
+        relative,
+        validateAreaCasesOutput,
+        `saved area cases for ${area}`,
+      );
+      if ('error' in loaded) return missingPrerequisite('analyst', jobId, relative, loaded.error);
+      if (loaded.value.area !== area) {
+        return missingPrerequisite('analyst', jobId, relative, `saved area cases ${relative} name area ${loaded.value.area}, expected ${area}`);
+      }
+      allAreaCases.push(loaded.value);
+    }
+  }
   const allCases: TestCase[] = allAreaCases.flatMap((a) => a.cases);
   const allClarifications = allAreaCases.flatMap((a) => a.clarifications);
 
   // ------------------------------------------------------------------ Stage 4: Deterministic TestID Diff + Conditional Testability Judge
-  state.stage = 'testability';
-  saveRunState(meta.controlDir, state);
-
   const appTestIds = readJson<{ static: string[]; dynamic: string[] }>(path.join(meta.workspaceDir, 'app-facts', 'testids.json'));
   const missingIds = collectMissingTestIds(allCases, appTestIds);
   const missingTestIdCases = new Set(missingIds.flatMap((m) => m.cases));
@@ -1179,64 +1521,158 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   // orchestrator's decision. The judge's pre-flow answer is kept in the control folder.
   const preFlowCopy = path.join(meta.controlDir, 'testability', 'pre-flow.json');
   let preFlowOut: TestabilityOutput = { decisions: [] };
+  let testabilityOut: TestabilityOutput = { decisions: [] };
+  let restorePreFlowFile = false;
+  const restorePreFlow = (): void => {
+    if (!restorePreFlowFile) return;
+    writeRegularFile(meta.workspaceDir, 'work/testability.json', JSON.stringify(preFlowOut, null, 2) + '\n');
+    restorePreFlowFile = false;
+  };
 
-  if (missingIds.length === 0) {
-    markJobSkipped(state, {
-      jobId: 'testability-judge',
-      role: 'testability-judge',
-      provider: testabilityRole.provider,
-      model: testabilityRole.model,
-      outputPath: 'work/testability.json',
-    });
-    fs.rmSync(path.join(meta.controlDir, 'testability'), { recursive: true, force: true });
+  if (inRange('testability')) {
+    if (staleInputs.length > 0) return failStale();
+    state.stage = 'testability';
+    state.pausedReason = null;
     saveRunState(meta.controlDir, state);
-  } else {
-    const collector = opts.pageTextCollector ?? defaultPageTextCollector;
-    const pageTextMap = await collector(meta.workspaceDir, missingIds);
-    writeJsonFile(path.join(meta.workspaceDir, preFlowEvidence), { missing: missingIds, page_text: pageTextMap });
-    const preFlowGate = (v: unknown) => checkTestabilityGate(v, missingIds, { cases: allCases, stage: 'pre-flow' });
-    const runPreFlow = () => runJobWithGate({
-      jobId: 'testability-judge',
-      role: testabilityRole,
-      outputPath: 'work/testability.json',
-      contextFiles: declaredContextFiles(meta.workspaceDir, testabilityRole).filter((file) => file !== postFlowEvidence),
-      buildPrompt: (errs) => buildTestabilityPrompt(testabilityRole, preFlowEvidence, 'work/testability.json', errs, 'pre-flow'),
-      gate: preFlowGate,
-      meta,
-      state,
-      adapters: opts.adapters,
-      allowFallback,
-      defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
-      manifest,
-      effectiveBudget,
-    });
-    let tRes = await runPreFlow();
-    if (tRes.kind === 'done' && tRes.reused && !fs.existsSync(preFlowCopy) && !preFlowGate(tRes.value).ok) {
-      // A checkpoint from before the trusted copy existed: the workspace file
-      // may hold a settled view, not the judge's pre-flow answer. Ask again.
-      state.jobs['testability-judge'].inputHash = undefined;
-      tRes = await runPreFlow();
-    }
-    if (tRes.kind !== 'done') {
-      state.pausedReason = tRes.kind === 'pending_external' ? tRes.requestPath : tRes.reason;
+
+    if (missingIds.length === 0) {
+      markJobSkipped(state, {
+        jobId: 'testability-judge',
+        role: 'testability-judge',
+        provider: testabilityRole.provider,
+        model: testabilityRole.model,
+        outputPath: 'work/testability.json',
+      });
+      fs.rmSync(path.join(meta.controlDir, 'testability'), { recursive: true, force: true });
       saveRunState(meta.controlDir, state);
-      return {
-        status: tRes.kind,
-        stage: state.stage,
-        message: tRes.kind === 'pending_external' ? 'awaiting external job: testability-judge' : tRes.reason,
+    } else {
+      const collector = opts.pageTextCollector ?? defaultPageTextCollector;
+      const pageTextMap = await collector(meta.workspaceDir, missingIds);
+      writeJsonFile(path.join(meta.workspaceDir, preFlowEvidence), { missing: missingIds, page_text: pageTextMap });
+      const preFlowGate = (v: unknown) => checkTestabilityGate(v, missingIds, { cases: allCases, stage: 'pre-flow' });
+      const runPreFlow = () => runJobWithGate({
+        jobId: 'testability-judge',
+        role: testabilityRole,
+        outputPath: 'work/testability.json',
+        contextFiles: declaredContextFiles(meta.workspaceDir, testabilityRole).filter((file) => file !== postFlowEvidence),
+        buildPrompt: (errs) => buildTestabilityPrompt(testabilityRole, preFlowEvidence, 'work/testability.json', errs, 'pre-flow'),
+        gate: preFlowGate,
+        meta,
         state,
-        pendingExternalJobs: tRes.kind === 'pending_external' ? ['testability-judge'] : undefined,
+        adapters: opts.adapters,
+        allowFallback,
+        defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+        manifest,
+        effectiveBudget,
+      });
+      let tRes = await runPreFlow();
+      if (tRes.kind === 'done' && tRes.reused && !fs.existsSync(preFlowCopy) && !preFlowGate(tRes.value).ok) {
+        // A checkpoint from before the trusted copy existed: the workspace file
+        // may hold a settled view, not the judge's pre-flow answer. Ask again.
+        state.jobs['testability-judge'].inputHash = undefined;
+        tRes = await runPreFlow();
+      }
+      if (tRes.kind !== 'done') {
+        state.pausedReason = tRes.kind === 'pending_external' ? tRes.requestPath : tRes.reason;
+        saveRunState(meta.controlDir, state);
+        return {
+          status: tRes.kind,
+          stage: state.stage,
+          message: tRes.kind === 'pending_external' ? 'awaiting external job: testability-judge' : tRes.reason,
+          state,
+          pendingExternalJobs: tRes.kind === 'pending_external' ? ['testability-judge'] : undefined,
+          stageRange,
+        };
+      }
+      preFlowOut = tRes.reused && fs.existsSync(preFlowCopy)
+        ? readJson<TestabilityOutput>(preFlowCopy)
+        : (tRes.value as TestabilityOutput);
+      writeJsonFile(preFlowCopy, preFlowOut);
+    }
+    // Until Stage 6b settles them, needs-flow-verification decisions stay in the
+    // file: spec_lint exempts exactly those case/test id pairs during Stage 5.
+    testabilityOut = preFlowOut;
+    writeRegularFile(meta.workspaceDir, 'work/testability.json', JSON.stringify(testabilityOut, null, 2) + '\n');
+    if (stageRange.to === 'testability') {
+      return {
+        status: 'completed',
+        stage: 'testability',
+        message: 'Stage-limited run completed after testability.',
+        state,
+        stageRange,
       };
     }
-    preFlowOut = tRes.reused && fs.existsSync(preFlowCopy)
-      ? readJson<TestabilityOutput>(preFlowCopy)
-      : (tRes.value as TestabilityOutput);
-    writeJsonFile(preFlowCopy, preFlowOut);
+  } else {
+    // Mirror Stage 4: with no missing test id the judge is skipped and
+    // nothing is decided. Otherwise the judge's pre-flow answer is needed: the
+    // trusted copy in the control folder, never work/testability.json alone,
+    // which holds the settled post-flow view once Stage 6b has run.
+    if (missingIds.length > 0) {
+      pushStale(checkSkippedJob(meta.workspaceDir, state, {
+        stage: 'testability',
+        jobId: 'testability-judge',
+        outputPath: 'work/testability.json',
+        verifyOutputHash: false,
+      }));
+      const evidence = readJsonFile<{ missing?: unknown }>(meta.workspaceDir, preFlowEvidence);
+      if (!evidence || JSON.stringify(evidence.missing) !== JSON.stringify(missingIds)) {
+        pushStale({
+          stage: 'testability',
+          jobId: 'testability-judge',
+          outputPath: preFlowEvidence,
+          reason: `the judge decided on other missing test ids than the current cases have (${missingIds.map((m) => m.test_id).join(', ')})`,
+          changedSources: [preFlowEvidence],
+        });
+      }
+      const preFlowGate = (v: unknown) => checkTestabilityGate(v, missingIds, { cases: allCases, stage: 'pre-flow' });
+      const trusted = readOptionalArtifact<TestabilityOutput>(
+        meta.controlDir,
+        'testability/pre-flow.json',
+        validateTestabilityOutput,
+        'trusted pre-flow testability answer',
+      );
+      let loaded: TestabilityOutput | null = trusted.state === 'ok' ? trusted.value : null;
+      if (trusted.state === 'absent') {
+        // A checkpoint from before the trusted copy existed: only a workspace
+        // file that still passes the pre-flow gate is the judge's answer.
+        const workspaceCopy = readOptionalArtifact<TestabilityOutput>(
+          meta.workspaceDir,
+          'work/testability.json',
+          validateTestabilityOutput,
+          'testability output',
+        );
+        if (workspaceCopy.state === 'ok' && preFlowGate(workspaceCopy.value).ok) loaded = workspaceCopy.value;
+      }
+      if (!loaded || !preFlowGate(loaded).ok) {
+        return missingPrerequisite(
+          'testability',
+          'testability-judge',
+          'work/testability.json',
+          trusted.state === 'error'
+            ? trusted.error
+            : 'no pre-flow testability answer for the current missing test ids (run the testability stage)',
+        );
+      }
+      preFlowOut = loaded;
+    } else {
+      const testabilityJob = state.jobs['testability-judge'];
+      if (testabilityJob && testabilityJob.status !== 'skipped') {
+        pushStale({
+          stage: 'testability',
+          jobId: 'testability-judge',
+          outputPath: testabilityJob.outputPath,
+          reason: `current cases have no missing test ids, but testability-judge is ${testabilityJob.status}`,
+          changedSources: ['work/cases'],
+        });
+      }
+    }
+    testabilityOut = preFlowOut;
+    // Stage 5's spec_lint exemptions and Stage 6b read the pre-flow answer
+    // from the workspace file, so the first of them that runs writes it back
+    // exactly as Stage 4 does (only once every upstream check has passed). A
+    // run that starts after Stage 6 keeps the settled file of that execution.
+    restorePreFlowFile = true;
   }
-  // Until Stage 6b settles them, needs-flow-verification decisions stay in the
-  // file: spec_lint exempts exactly those case/test id pairs during Stage 5.
-  let testabilityOut: TestabilityOutput = preFlowOut;
-  writeJsonFile(path.join(meta.workspaceDir, 'work', 'testability.json'), testabilityOut);
   const flowDecisions = preFlowOut.decisions.filter((d) => d.verdict === 'needs-flow-verification');
   // A decision covers only the cases that use the id and reach its step
   // through an earlier step; a first-render case of the same id is not exempt.
@@ -1253,110 +1689,191 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   }
 
   // ------------------------------------------------------------------ Stage 5: Sharded Automation (API + Web)
-  state.stage = 'automation';
-  saveRunState(meta.controlDir, state);
-
   type AutoShard = { kind: 'api' | 'web'; area: string; cases: TestCase[]; allAreaCases: TestCase[] };
-  const autoShards: AutoShard[] = [];
+  const allAutoShards: AutoShard[] = [];
   for (const areaOut of allAreaCases) {
     const readyApi = areaOut.cases.filter((c) => c.status === 'ready' && c.type === 'api');
     const readyWeb = areaOut.cases.filter((c) => c.status === 'ready' && c.type !== 'api');
-    if (readyApi.length > 0) autoShards.push({ kind: 'api', area: areaOut.area, cases: readyApi, allAreaCases: areaOut.cases });
-    if (readyWeb.length > 0) autoShards.push({ kind: 'web', area: areaOut.area, cases: readyWeb, allAreaCases: areaOut.cases });
+    if (readyApi.length > 0) allAutoShards.push({ kind: 'api', area: areaOut.area, cases: readyApi, allAreaCases: areaOut.cases });
+    if (readyWeb.length > 0) allAutoShards.push({ kind: 'web', area: areaOut.area, cases: readyWeb, allAreaCases: areaOut.cases });
   }
+  const autoShards = stageRange.automationKind
+    ? allAutoShards.filter((shard) => shard.kind === stageRange.automationKind)
+    : allAutoShards;
 
-  const autoOutcomes = await runPool(autoShards, concurrency, async (shard) => {
-    const roleId = shard.kind === 'api' ? 'automation-api' : 'automation-web';
-    const role = manifest.roles[roleId];
-    const jobId = `${roleId}:${shard.area}`;
-    const outputPath = `work/automation/${shard.kind}-${shard.area}.json`;
-    const shardFlow = Object.fromEntries(shard.cases.filter((c) => flowVerification[c.id]).map((c) => [c.id, flowVerification[c.id]]));
-    const r = await runJobWithGate({
-      jobId,
-      role,
-      area: shard.area,
-      outputPath,
-      contextFiles: declaredContextFiles(meta.workspaceDir, role, { area: shard.area }),
-      buildPrompt: (errs) => buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, outputPath, errs, shardFlow),
-      gate: (v) => checkAutomationAreaGate(v, shard.cases, meta.workspaceDir, shard.allAreaCases, {
-        flowVerificationCases: new Set(Object.keys(shardFlow)),
-      }),
-      meta,
-      state,
-      adapters: opts.adapters,
-      allowFallback,
-      defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
-      manifest,
-      effectiveBudget,
-    });
-    return { shard, jobId, outcome: r };
-  });
+  let autoOutcomes: Array<{ shard: AutoShard; jobId: string; outcome: JobRunOutcome }> = [];
+  const shardFlowFor = (shard: AutoShard): Record<string, string[]> =>
+    Object.fromEntries(shard.cases.filter((c) => flowVerification[c.id]).map((c) => [c.id, flowVerification[c.id]]));
+  if (inRange('automation')) {
+    if (staleInputs.length > 0) return failStale();
+    restorePreFlow();
+    state.stage = 'automation';
+    state.pausedReason = null;
+    saveRunState(meta.controlDir, state);
 
-  const nonDoneAuto = autoOutcomes.filter((x) => x.outcome.kind !== 'done');
-  if (nonDoneAuto.length > 0) {
-    const budgetPaused = nonDoneAuto.find((x) => x.outcome.kind === 'paused_budget');
-    const rateLimited = nonDoneAuto.find((x) => x.outcome.kind === 'paused_rate_limit');
-    const pendingExt = nonDoneAuto.filter((x) => x.outcome.kind === 'pending_external');
-    if (budgetPaused && budgetPaused.outcome.kind === 'paused_budget') {
-      state.pausedReason = budgetPaused.outcome.reason;
-      saveRunState(meta.controlDir, state);
-      return { status: 'paused_budget', stage: state.stage, message: budgetPaused.outcome.reason, state };
-    }
-    if (rateLimited && rateLimited.outcome.kind === 'paused_rate_limit') {
-      state.pausedReason = rateLimited.outcome.reason;
-      saveRunState(meta.controlDir, state);
-      return { status: 'paused_rate_limit', stage: state.stage, message: rateLimited.outcome.reason, state };
-    }
-    if (pendingExt.length > 0) {
-      state.pausedReason = `awaiting external automation jobs: ${pendingExt.map((x) => x.jobId).join(', ')}`;
-      saveRunState(meta.controlDir, state);
-      return {
-        status: 'pending_external',
-        stage: state.stage,
-        message: state.pausedReason,
+    autoOutcomes = await runPool(autoShards, concurrency, async (shard) => {
+      const roleId = shard.kind === 'api' ? 'automation-api' : 'automation-web';
+      const role = manifest.roles[roleId];
+      const jobId = `${roleId}:${shard.area}`;
+      const outputPath = `work/automation/${shard.kind}-${shard.area}.json`;
+      const shardFlow = shardFlowFor(shard);
+      const r = await runJobWithGate({
+        jobId,
+        role,
+        area: shard.area,
+        outputPath,
+        contextFiles: declaredContextFiles(meta.workspaceDir, role, { area: shard.area }),
+        buildPrompt: (errs) => buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, outputPath, errs, shardFlow),
+        gate: (v) => checkAutomationAreaGate(v, shard.cases, meta.workspaceDir, shard.allAreaCases, {
+          flowVerificationCases: new Set(Object.keys(shardFlow)),
+        }),
+        meta,
         state,
-        pendingExternalJobs: pendingExt.map((x) => x.jobId),
+        adapters: opts.adapters,
+        allowFallback,
+        defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+        manifest,
+        effectiveBudget,
+      });
+      return { shard, jobId, outcome: r };
+    });
+
+    const nonDoneAuto = autoOutcomes.filter((x) => x.outcome.kind !== 'done');
+    if (nonDoneAuto.length > 0) {
+      const budgetPaused = nonDoneAuto.find((x) => x.outcome.kind === 'paused_budget');
+      const rateLimited = nonDoneAuto.find((x) => x.outcome.kind === 'paused_rate_limit');
+      const pendingExt = nonDoneAuto.filter((x) => x.outcome.kind === 'pending_external');
+      if (budgetPaused && budgetPaused.outcome.kind === 'paused_budget') {
+        state.pausedReason = budgetPaused.outcome.reason;
+        saveRunState(meta.controlDir, state);
+        return { status: 'paused_budget', stage: state.stage, message: budgetPaused.outcome.reason, state, stageRange };
+      }
+      if (rateLimited && rateLimited.outcome.kind === 'paused_rate_limit') {
+        state.pausedReason = rateLimited.outcome.reason;
+        saveRunState(meta.controlDir, state);
+        return { status: 'paused_rate_limit', stage: state.stage, message: rateLimited.outcome.reason, state, stageRange };
+      }
+      if (pendingExt.length > 0) {
+        state.pausedReason = `awaiting external automation jobs: ${pendingExt.map((x) => x.jobId).join(', ')}`;
+        saveRunState(meta.controlDir, state);
+        return {
+          status: 'pending_external',
+          stage: state.stage,
+          message: state.pausedReason,
+          state,
+          pendingExternalJobs: pendingExt.map((x) => x.jobId),
+          stageRange,
+        };
+      }
+      const firstFail = nonDoneAuto[0].outcome;
+      const msg = firstFail.kind === 'failed' ? firstFail.reason : 'automation failed';
+      state.pausedReason = msg;
+      saveRunState(meta.controlDir, state);
+      return { status: 'failed', stage: state.stage, message: msg, state, stageRange };
+    }
+
+    if (stageRange.to === 'automation') {
+      return {
+        status: 'completed',
+        stage: 'automation',
+        message: 'Stage-limited run completed after automation.',
+        state,
+        stageRange,
       };
     }
-    const firstFail = nonDoneAuto[0].outcome;
-    const msg = firstFail.kind === 'failed' ? firstFail.reason : 'automation failed';
-    state.pausedReason = msg;
-    saveRunState(meta.controlDir, state);
-    return { status: 'failed', stage: state.stage, message: msg, state };
+  } else {
+    for (const shard of autoShards) {
+      const roleId = shard.kind === 'api' ? 'automation-api' : 'automation-web';
+      const role = manifest.roles[roleId];
+      const jobId = `${roleId}:${shard.area}`;
+      const relative = `work/automation/${shard.kind}-${shard.area}.json`;
+      // The ready cases and the flow-verification decisions reach the role
+      // through its prompt: the input hash proves the specs answer them.
+      pushStale(checkSkippedJob(meta.workspaceDir, state, {
+        stage: 'automation',
+        jobId,
+        outputPath: relative,
+        inputHash: () => inputHash(
+          meta.workspaceDir,
+          declaredContextFiles(meta.workspaceDir, role, { area: shard.area }),
+          buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, relative, [], shardFlowFor(shard)),
+        ),
+        promptInputs: 'ready-cases-or-flow-decisions',
+      }));
+      const loaded = readRequiredArtifact<AutomationAreaOutput>(
+        meta.workspaceDir,
+        relative,
+        validateAutomationAreaOutput,
+        `saved automation output for ${shard.kind} ${shard.area}`,
+      );
+      if ('error' in loaded) return missingPrerequisite('automation', jobId, relative, loaded.error);
+      if (loaded.value.kind !== shard.kind || loaded.value.area !== shard.area) {
+        return missingPrerequisite(
+          'automation',
+          jobId,
+          relative,
+          `saved automation output ${relative} names ${loaded.value.kind}/${loaded.value.area}, expected ${shard.kind}/${shard.area}`,
+        );
+      }
+      for (const specEntry of loaded.value.specs) {
+        if (typeof specEntry.spec_path !== 'string' || specEntry.spec_path.trim() === '') continue;
+        const normalizedSpec = specEntry.spec_path.trim().replaceAll('\\', '/').replace(/^\.\/+/, '');
+        if (!normalizedSpec.startsWith('e2e/web/') || !resolveRegularFile(meta.workspaceDir, normalizedSpec)) {
+          pushStale({
+            stage: 'automation',
+            jobId,
+            outputPath: relative,
+            reason: `automated spec is missing or not a regular file under e2e/web/: ${specEntry.spec_path}`,
+            changedSources: [specEntry.spec_path],
+          });
+        }
+      }
+      autoOutcomes.push({ shard, jobId, outcome: { kind: 'done', value: loaded.value } });
+    }
   }
 
   // ------------------------------------------------------------------ Stage 6: Deterministic Execution & Evidence Packets
-  state.stage = 'execution';
-  saveRunState(meta.controlDir, state);
-
-  // Checkpoint (Day 10): an execution is reused while the specs, the
-  // scenario's flags and the application build are unchanged; otherwise a new
-  // execution id runs the suite.
-  const specHash = hashSpecInputs(meta.workspaceDir);
-  const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor ? undefined : defaultLiveFlagsProvider);
-  const flagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, flagsProvider ? await flagsProvider() : undefined);
-  const providedBuild = opts.appBuildProvider ? await opts.appBuildProvider() : undefined;
-  const appBuildHash = hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild, providedBuild);
   const evidenceDir = path.join(meta.workspaceDir, 'work', 'evidence');
   const readPacket = (caseId: string): EvidencePacket | null => {
     try { return readJsonOpt<EvidencePacket>(path.join(evidenceDir, `${caseId}.json`)); } catch { return null; }
   };
-  const prior = state.executionSummary;
-  const reusable = Boolean(
-    prior &&
-    prior.executionId &&
-    prior.specHash === specHash &&
-    prior.flagsHash === flagsHash &&
-    typeof prior.appBuildHash === 'string' &&
-    prior.appBuildHash.length > 0 &&
-    prior.appBuildHash === appBuildHash &&
-    prior.caseOutcomes &&
-    prior.caseExecutions &&
-    prior.failingCases.every((caseId) => readPacket(caseId)?.execution_id === prior.caseExecutions?.[caseId]),
-  );
   let execRes: SuiteExecutionResult;
   let caseExecutions: Record<string, string>;
-  if (reusable && prior?.caseOutcomes && prior.caseExecutions) {
+  let executionId: string;
+  let specHash = '';
+  let flagsHash = '';
+  let appBuildHash = '';
+  const caseById = new Map(allCases.map((c) => [c.id, c]));
+
+  if (inRange('execution')) {
+    if (staleInputs.length > 0) return failStale();
+    restorePreFlow();
+    state.stage = 'execution';
+    state.pausedReason = null;
+    saveRunState(meta.controlDir, state);
+
+    // Checkpoint (Day 10): an execution is reused while the specs, the
+    // scenario's flags and the application build are unchanged; otherwise a new
+    // execution id runs the suite.
+    specHash = hashSpecInputs(meta.workspaceDir);
+    const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor ? undefined : defaultLiveFlagsProvider);
+    flagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, flagsProvider ? await flagsProvider() : undefined);
+    const providedBuild = opts.appBuildProvider ? await opts.appBuildProvider() : undefined;
+    appBuildHash = hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild, providedBuild);
+    const prior = state.executionSummary;
+    const reusable = Boolean(
+      prior &&
+      prior.executionId &&
+      prior.specHash === specHash &&
+      prior.flagsHash === flagsHash &&
+      typeof prior.appBuildHash === 'string' &&
+      prior.appBuildHash.length > 0 &&
+      prior.appBuildHash === appBuildHash &&
+      prior.caseOutcomes &&
+      prior.caseExecutions &&
+      prior.failingCases.every((caseId) => readPacket(caseId)?.execution_id === prior.caseExecutions?.[caseId]),
+    );
+    if (reusable && prior?.caseOutcomes && prior.caseExecutions) {
     const records: RunRecord[] = Object.entries(prior.caseOutcomes).map(([caseId, outcome]) =>
       outcome === 'failed' ? readPacket(caseId)!.run_record : { caseId, ok: true });
     execRes = {
@@ -1398,7 +1915,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     execRes = buildEvidencePackets(meta.workspaceDir, records, allCases, inventory, rerunsByCase, { executionId: newExecutionId });
     caseExecutions = Object.fromEntries(records.map((record) => [record.caseId, newExecutionId]));
   }
-  const executionId = execRes.executionId;
+  executionId = execRes.executionId;
   state.executionSummary = {
     total: execRes.total,
     passed: execRes.passed,
@@ -1421,7 +1938,6 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   // the step that needs the test id, the same judge settles it from the full
   // post-flow aria snapshot of that execution. A flow that stopped earlier
   // draws no verdict: the case stays a failing case for triage.
-  const caseById = new Map(allCases.map((c) => [c.id, c]));
   const flowReached = (caseId: string, testId: string): boolean => {
     const packet = readPacket(caseId);
     if (!packet || packet.execution_id !== caseExecutions[caseId] || !packet.aria_snapshot_ref) return false;
@@ -1503,6 +2019,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           message: postResult.kind === 'pending_external' ? 'awaiting external job: testability-judge:post-flow' : postResult.reason,
           state,
           pendingExternalJobs: postResult.kind === 'pending_external' ? ['testability-judge:post-flow'] : undefined,
+          stageRange,
         };
       }
       settledDecisions = (postResult.value as TestabilityOutput).decisions.map((d) => ({ ...d, stage: 'post-flow' as const }));
@@ -1513,80 +2030,261 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     };
     writeJsonFile(path.join(meta.workspaceDir, 'work', 'testability.json'), testabilityOut);
   }
+    if (stageRange.to === 'execution') {
+      return {
+        status: 'completed',
+        stage: 'execution',
+        message: 'Stage-limited run completed after execution.',
+        state,
+        stageRange,
+      };
+    }
+  } else {
+    const summary = state.executionSummary;
+    const missingFields = !summary
+      ? ['executionSummary']
+      : [
+          ...(typeof summary.executionId === 'string' && summary.executionId.length > 0 ? [] : ['executionId']),
+          ...(summary.caseOutcomes && typeof summary.caseOutcomes === 'object' ? [] : ['caseOutcomes']),
+          ...(summary.caseExecutions && typeof summary.caseExecutions === 'object' ? [] : ['caseExecutions']),
+          ...(Array.isArray(summary.failingCases) ? [] : ['failingCases']),
+        ];
+    if (!summary || missingFields.length > 0 || !summary.caseOutcomes || !summary.caseExecutions) {
+      staleInputs.push({
+        stage: 'execution',
+        jobId: 'execution',
+        outputPath: 'state.json',
+        reason: `Stage 6 execution summary is missing or incomplete (${missingFields.join(', ')})`,
+        changedSources: missingFields.map((field) => (field === 'executionSummary' ? 'execution-summary' : field)),
+      });
+      return failStale();
+    }
+    // The execution is reused only while a fresh Stage 6 would reuse it.
+    const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor ? undefined : defaultLiveFlagsProvider);
+    const currentFlagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, flagsProvider ? await flagsProvider() : undefined);
+    const providedBuild = opts.appBuildProvider ? await opts.appBuildProvider() : undefined;
+    const currentAppBuildHash = hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild, providedBuild);
+    const changed: string[] = [];
+    if (summary.specHash !== hashSpecInputs(meta.workspaceDir)) changed.push('specs');
+    if (summary.flagsHash !== currentFlagsHash) changed.push('flags');
+    if (typeof summary.appBuildHash !== 'string' || summary.appBuildHash.length === 0 || summary.appBuildHash !== currentAppBuildHash) {
+      changed.push('app-build');
+    }
+    const packets = new Map<string, EvidencePacket>();
+    for (const caseId of summary.failingCases) {
+      const packet = readJsonFile<EvidencePacket>(meta.workspaceDir, `work/evidence/${caseId}.json`);
+      const ariaOk =
+        packet?.aria_snapshot_ref === undefined ||
+        (typeof packet.aria_snapshot_ref === 'string' && Boolean(resolveRegularFile(meta.workspaceDir, packet.aria_snapshot_ref)));
+      if (packet && packet.execution_id === summary.caseExecutions[caseId] && packet.run_record?.caseId === caseId && ariaOk) {
+        packets.set(caseId, packet);
+      }
+    }
+    const failedOutcomes = Object.entries(summary.caseOutcomes).filter(([, outcome]) => outcome === 'failed').map(([caseId]) => caseId);
+    if (
+      packets.size !== summary.failingCases.length ||
+      failedOutcomes.length !== summary.failingCases.length ||
+      failedOutcomes.some((caseId) => !packets.has(caseId))
+    ) {
+      changed.push('evidence');
+    }
+    if (changed.length > 0) {
+      staleInputs.push({
+        stage: 'execution',
+        jobId: 'execution',
+        outputPath: 'state.json',
+        reason: `Stage 6 execution is stale: ${changed.join(', ')} changed since ${summary.executionId}`,
+        changedSources: changed,
+      });
+      return failStale();
+    }
+    executionId = summary.executionId;
+    specHash = summary.specHash;
+    flagsHash = summary.flagsHash;
+    appBuildHash = summary.appBuildHash ?? '';
+    const records: RunRecord[] = Object.entries(summary.caseOutcomes).map(([caseId, outcome]) =>
+      outcome === 'failed' ? packets.get(caseId)!.run_record : { caseId, ok: true });
+    execRes = {
+      total: records.length,
+      passed: records.filter((r) => r.ok).length,
+      failed: records.filter((r) => !r.ok).length,
+      failingCases: [...summary.failingCases],
+      evidencePackets: Object.fromEntries(summary.failingCases.map((caseId) => [caseId, `work/evidence/${caseId}.json`])),
+      records,
+      executionId: summary.executionId,
+    };
+    caseExecutions = { ...summary.caseExecutions };
+    // Stage 6b of this execution: a post-flow settlement on disk must be the
+    // judge's answer for this very execution.
+    const postFlow = readOptionalArtifact<TestabilityOutput>(
+      meta.workspaceDir,
+      'work/testability-post-flow.json',
+      validateTestabilityOutput,
+      'post-flow testability output',
+    );
+    if (postFlow.state === 'error') {
+      return missingPrerequisite('testability', 'testability-judge:post-flow', 'work/testability-post-flow.json', postFlow.error);
+    }
+    const postFlowJob = state.jobs['testability-judge:post-flow'];
+    // If an unrelated case was repaired under a newer executionId while every
+    // flow-verification case still belongs to postFlowJob's execution, the
+    // existing post-flow settlement remains valid for this execution.
+    const flowCaseIds = flowDecisions.flatMap((d) => flowCases(d));
+    const flowExecutions = [...new Set(flowCaseIds.map((id) => caseExecutions[id]).filter((id): id is string => Boolean(id)))];
+    const postFlowExpectedExecution =
+      postFlowJob?.status === 'done' &&
+      postFlowJob.executionId &&
+      flowExecutions.length > 0 &&
+      flowExecutions.every((id) => id === postFlowJob.executionId)
+        ? postFlowJob.executionId
+        : executionId;
+    if (postFlow.state === 'ok' || (postFlowJob && postFlowJob.status !== 'skipped')) {
+      // A settlement on disk, or a post-flow pass that never finished, must
+      // be a finished pass for the flow cases' execution (Stage 6b marks a pass
+      // with no entries skipped and removes its file).
+      pushStale(checkSkippedJob(meta.workspaceDir, state, {
+        stage: 'testability',
+        jobId: 'testability-judge:post-flow',
+        outputPath: 'work/testability-post-flow.json',
+        executionId: postFlowExpectedExecution,
+      }));
+    }
+    if (flowDecisions.length > 0) {
+      const settled = postFlow.state === 'ok'
+        ? postFlow.value.decisions.map((d) => ({ ...d, stage: 'post-flow' as const }))
+        : [];
+      testabilityOut = {
+        decisions: [...preFlowOut.decisions.filter((d) => d.verdict !== 'needs-flow-verification'), ...settled],
+      };
+      // If an earlier `--only testability` or `--only automation` run wrote the
+      // unsettled pre-flow view to work/testability.json, restore the settled
+      // view once Stage 1-6 checks are clean so triage/audit see the settled file.
+      if (staleInputs.length === 0 && postFlow.state === 'ok') {
+        const settledContent = JSON.stringify(testabilityOut, null, 2) + '\n';
+        const settledSha = crypto.createHash('sha256').update(settledContent).digest('hex');
+        if (fileSha256(meta.workspaceDir, 'work/testability.json') !== settledSha) {
+          writeRegularFile(meta.workspaceDir, 'work/testability.json', settledContent);
+        }
+      }
+    }
+  }
 
   // ------------------------------------------------------------------ Stage 7: Conditional Triage & Drafter
-  state.stage = 'triage';
-  saveRunState(meta.controlDir, state);
-
   const missingFeatureBugs = testabilityOut.decisions.filter((d) => d.verdict === 'missing-feature-bug');
   const needsTriage = execRes.failed > 0 || allClarifications.length > 0 || missingFeatureBugs.length > 0;
   let triageOut: TriageOutput = { findings: [], drafts: [] };
 
-  if (!needsTriage) {
-    markJobSkipped(state, {
-      jobId: 'triage-drafter',
-      role: 'triage-drafter',
-      provider: manifest.roles['triage-drafter'].provider,
-      model: manifest.roles['triage-drafter'].model,
-      outputPath: 'work/triage.json',
-    });
-    fs.writeFileSync(path.join(meta.workspaceDir, 'work', 'triage.json'), JSON.stringify(triageOut, null, 2) + '\n');
+  if (inRange('triage')) {
+    if (staleInputs.length > 0) return failStale();
+    state.stage = 'triage';
+    state.pausedReason = null;
     saveRunState(meta.controlDir, state);
-  } else {
-    const evidencePaths = Object.values(execRes.evidencePackets);
-    const trRes = await runJobWithGate({
-      jobId: 'triage-drafter',
-      role: manifest.roles['triage-drafter'],
-      outputPath: 'work/triage.json',
-      contextFiles: [
-        ...evidencePaths,
-        ...declaredContextFiles(meta.workspaceDir, manifest.roles['triage-drafter']).filter((file) => file !== 'work/evidence/'),
-      ],
-      buildPrompt: (errs) => buildTriagePrompt(manifest.roles['triage-drafter'], evidencePaths, 'work/triage.json', errs),
-      gate: (v) => checkTriageGate(v, execRes.failingCases, meta.workspaceDir, {
-        currentExecutionId: executionId,
-        caseExecutionIds: caseExecutions,
-        caseDefinitions: allCases,
-        requireObservedQuote: true,
-        statementIds: inventory.map((s) => s.id),
-        ticketKeys: allTicketKeys,
-        missingTestIdCases,
-      }),
-      meta,
-      state,
-      adapters: opts.adapters,
-      allowFallback,
-      defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
-      manifest,
-      effectiveBudget,
-      executionId,
-      gateContext: {
-        failed_cases: execRes.failingCases,
-        current_execution_id: executionId,
-        case_execution_ids: caseExecutions,
-        case_definitions: allCases,
-        require_observed_quote: true,
-        statement_ids: inventory.map((s) => s.id),
-        ticket_keys: [...allTicketKeys],
-        missing_test_id_cases: [...missingTestIdCases],
-      },
-    });
-    if (trRes.kind !== 'done') {
-      state.pausedReason = trRes.kind === 'pending_external' ? trRes.requestPath : trRes.reason;
+
+    if (!needsTriage) {
+      markJobSkipped(state, {
+        jobId: 'triage-drafter',
+        role: 'triage-drafter',
+        provider: manifest.roles['triage-drafter'].provider,
+        model: manifest.roles['triage-drafter'].model,
+        outputPath: 'work/triage.json',
+      });
+      fs.writeFileSync(path.join(meta.workspaceDir, 'work', 'triage.json'), JSON.stringify(triageOut, null, 2) + '\n');
       saveRunState(meta.controlDir, state);
-      return {
-        status: trRes.kind,
-        stage: state.stage,
-        message: trRes.kind === 'pending_external' ? 'awaiting external job: triage-drafter' : trRes.reason,
+    } else {
+      const evidencePaths = Object.values(execRes.evidencePackets);
+      const trRes = await runJobWithGate({
+        jobId: 'triage-drafter',
+        role: manifest.roles['triage-drafter'],
+        outputPath: 'work/triage.json',
+        contextFiles: [
+          ...evidencePaths,
+          ...declaredContextFiles(meta.workspaceDir, manifest.roles['triage-drafter']).filter((file) => file !== 'work/evidence/'),
+        ],
+        buildPrompt: (errs) => buildTriagePrompt(manifest.roles['triage-drafter'], evidencePaths, 'work/triage.json', errs),
+        gate: (v) => checkTriageGate(v, execRes.failingCases, meta.workspaceDir, {
+          currentExecutionId: executionId,
+          caseExecutionIds: caseExecutions,
+          caseDefinitions: allCases,
+          requireObservedQuote: true,
+          statementIds: inventory.map((s) => s.id),
+          ticketKeys: allTicketKeys,
+          missingTestIdCases,
+        }),
+        meta,
         state,
-        pendingExternalJobs: trRes.kind === 'pending_external' ? ['triage-drafter'] : undefined,
+        adapters: opts.adapters,
+        allowFallback,
+        defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+        manifest,
+        effectiveBudget,
+        executionId,
+        gateContext: {
+          failed_cases: execRes.failingCases,
+          current_execution_id: executionId,
+          case_execution_ids: caseExecutions,
+          case_definitions: allCases,
+          require_observed_quote: true,
+          statement_ids: inventory.map((s) => s.id),
+          ticket_keys: [...allTicketKeys],
+          missing_test_id_cases: [...missingTestIdCases],
+        },
+      });
+      if (trRes.kind !== 'done') {
+        state.pausedReason = trRes.kind === 'pending_external' ? trRes.requestPath : trRes.reason;
+        saveRunState(meta.controlDir, state);
+        return {
+          status: trRes.kind,
+          stage: state.stage,
+          message: trRes.kind === 'pending_external' ? 'awaiting external job: triage-drafter' : trRes.reason,
+          state,
+          pendingExternalJobs: trRes.kind === 'pending_external' ? ['triage-drafter'] : undefined,
+          stageRange,
+        };
+      }
+      triageOut = trRes.value as TriageOutput;
+    }
+    if (stageRange.to === 'triage') {
+      return {
+        status: 'completed',
+        stage: 'triage',
+        message: 'Stage-limited run completed after triage.',
+        state,
+        stageRange,
       };
     }
-    triageOut = trRes.value as TriageOutput;
+  } else {
+    const triageJob = state.jobs['triage-drafter'];
+    if (needsTriage) {
+      // Triage is execution-bound: its findings must describe this execution.
+      pushStale(checkSkippedJob(meta.workspaceDir, state, {
+        stage: 'triage',
+        jobId: 'triage-drafter',
+        outputPath: 'work/triage.json',
+        executionId,
+      }));
+      const loaded = readRequiredArtifact<TriageOutput>(meta.workspaceDir, 'work/triage.json', validateTriageOutput, 'triage output');
+      if ('error' in loaded) return missingPrerequisite('triage', 'triage-drafter', 'work/triage.json', loaded.error);
+      triageOut = loaded.value;
+    } else if (triageJob && triageJob.status !== 'skipped') {
+      // Stage 7 would skip triage and empty work/triage.json for this
+      // execution: a triage kept from another execution is not this one's.
+      pushStale({
+        stage: 'triage',
+        jobId: 'triage-drafter',
+        outputPath: 'work/triage.json',
+        reason: `execution ${executionId} needs no triage, but triage-drafter is ${triageJob.status} for execution ${triageJob.executionId ?? '(none)'}`,
+        changedSources: ['execution'],
+      });
+    }
   }
 
   // ------------------------------------------------------------------ Stage 7b: Repair proposals, owner-approved (D3)
+  let repairPending = false;
+  const activeFindingIds = new Set<string>();
+  if (inRange('repair')) {
+  if (staleInputs.length > 0) return failStale();
   state.stage = 'repair';
+  state.pausedReason = null;
   saveRunState(meta.controlDir, state);
   const repairRole = manifest.roles['repair-proposer'];
   const repairAreas = repairRole
@@ -1598,11 +2296,9 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       missingTestIdCases,
     })
     : {};
-  let repairPending = false;
   state.repairProposals ??= {};
   const repairControl = path.join(meta.controlDir, 'repair');
   // Every findings item this execution raises; Stage 9 supersedes the rest.
-  const activeFindingIds = new Set<string>();
   // An area without packets in this execution has no repair job: one from an
   // earlier execution is neither pending nor current. Its proposals file stays,
   // since it records the owner's decisions.
@@ -1696,6 +2392,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         message: roleJob.kind === 'pending_external' ? `awaiting external job: repair-proposer:${area}` : roleJob.reason,
         state,
         pendingExternalJobs: roleJob.kind === 'pending_external' ? [`repair-proposer:${area}`] : undefined,
+        stageRange,
       };
     }
     // Model output is evaluated only as model output. A reused job's workspace
@@ -1793,28 +2490,126 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       }
     }
   }
+    if (stageRange.to === 'repair') {
+      return {
+        status: 'completed',
+        stage: 'repair',
+        message: 'Stage-limited run completed after repair.',
+        state,
+        stageRange,
+      };
+    }
+  } else if (manifest.roles['repair-proposer']) {
+    // Mirror Stage 7b for this execution: every area with a settled repair
+    // request needs its proposer's run for this execution, and the inbox
+    // items that run raised (proposals and unannounced-app-change findings)
+    // stay active so Stage 9 does not supersede them.
+    const inboxItems = new Map(loadInbox(meta.controlDir).items.map((item) => [item.id, item]));
+    const markActive = (id: string): boolean => {
+      const item = inboxItems.get(id);
+      if (!item) return false;
+      activeFindingIds.add(id);
+      if (item.status === 'pending') repairPending = true;
+      return true;
+    };
+    const repairAreaNames = [...new Set(
+      triageOut.findings
+        .filter((f) => f.repair && f.confidence === 'settled' && (f.class === 'selector' || f.class === 'test') && !missingTestIdCases.has(f.case_id))
+        .map((f) => areaOfCase(meta.workspaceDir, f.case_id, allAreaCases))
+        .filter((area): area is string => Boolean(area)),
+    )].sort();
+    const repairAreaSet = new Set(repairAreaNames);
+    for (const [jobId, job] of Object.entries(state.jobs)) {
+      if (job.role !== 'repair-proposer' || !job.area || repairAreaSet.has(job.area)) continue;
+      if (job.status !== 'skipped' && !(job.status === 'done' && job.executionId === executionId)) {
+        staleInputs.push({
+          stage: 'repair',
+          jobId,
+          outputPath: job.outputPath,
+          reason: `execution ${executionId} needs no repair in ${job.area}, but ${jobId} is ${job.status}`,
+          changedSources: ['execution'],
+        });
+      }
+    }
+    for (const area of repairAreaNames) {
+      const jobId = `repair-proposer:${area}`;
+      const outputPath = `work/repair-proposals/${area}.json`;
+      const report = checkSkippedJob(meta.workspaceDir, state, {
+        stage: 'repair',
+        jobId,
+        outputPath,
+        executionId,
+        verifyOutputHash: false,
+      });
+      if (report) {
+        staleInputs.push(report);
+        continue;
+      }
+      // The trusted evaluated copy, never the workspace file, says which
+      // proposals this execution raised.
+      const evaluated = readJsonFile<{ execution_id?: unknown; patches?: unknown }>(meta.controlDir, `repair/${area}.evaluated.json`);
+      if (!evaluated || evaluated.execution_id !== executionId || !Array.isArray(evaluated.patches)) {
+        staleInputs.push({
+          stage: 'repair',
+          jobId,
+          outputPath,
+          reason: `no evaluated repair proposals for ${area} in execution ${executionId}`,
+          changedSources: ['execution'],
+        });
+        continue;
+      }
+      for (const patch of evaluated.patches as RepairProposal[]) {
+        const primary = markActive(`dec-repair-${patch.patch_id}`);
+        const scoped = markActive(`dec-repair-${patch.patch_id}@${executionId}`);
+        if (!primary && !scoped) {
+          staleInputs.push({
+            stage: 'repair',
+            jobId,
+            outputPath: 'decisions.json',
+            reason: `evaluated repair proposal dec-repair-${patch.patch_id} is missing from Decision Inbox`,
+            changedSources: ['decisions.json'],
+          });
+        }
+        if ((patch.rejection_reasons ?? []).some((reason) => reason.includes(ROUTE_FINDING))) {
+          if (!markActive(`dec-repair-finding-${patch.case_id}`)) {
+            staleInputs.push({
+              stage: 'repair',
+              jobId,
+              outputPath: 'decisions.json',
+              reason: `evaluated repair finding dec-repair-finding-${patch.case_id} is missing from Decision Inbox`,
+              changedSources: ['decisions.json'],
+            });
+          }
+        }
+      }
+    }
+  }
 
   // ------------------------------------------------------------------ Stage 8: Cross-Model Independent Auditor
-  state.stage = 'audit';
-  saveRunState(meta.controlDir, state);
   const allAutomationOutputs = autoOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AutomationAreaOutput }).value);
-  writeConsolidatedMapping(meta.workspaceDir, allAreaCases, allAutomationOutputs);
-  if (!needsTriage) {
-    // No triage in this execution: no triage audit, and an earlier one's
-    // output must not be snapshotted or stamped as current.
-    const triageAudit = state.jobs['auditor:triage'];
-    if (triageAudit && triageAudit.status !== 'skipped') {
-      markJobSkipped(state, { jobId: 'auditor:triage', role: triageAudit.role, provider: triageAudit.provider, model: triageAudit.model, outputPath: triageAudit.outputPath, area: 'triage' });
-    }
-    fs.rmSync(path.join(meta.workspaceDir, 'work', 'audit', 'triage.json'), { force: true });
-    saveRunState(meta.controlDir, state);
-  }
-  snapshotPreAudit(meta.workspaceDir, meta.controlDir);
-
-  const auditorRole = manifest.roles['auditor'];
   let auditOut: AuditOutput;
 
-  if (auditorRole.sharded === 'area') {
+  if (inRange('audit')) {
+    if (staleInputs.length > 0) return failStale();
+    state.stage = 'audit';
+    state.pausedReason = null;
+    saveRunState(meta.controlDir, state);
+    writeConsolidatedMapping(meta.workspaceDir, allAreaCases, allAutomationOutputs);
+    if (!needsTriage) {
+      // No triage in this execution: no triage audit, and an earlier one's
+      // output must not be snapshotted or stamped as current.
+      const triageAudit = state.jobs['auditor:triage'];
+      if (triageAudit && triageAudit.status !== 'skipped') {
+        markJobSkipped(state, { jobId: 'auditor:triage', role: triageAudit.role, provider: triageAudit.provider, model: triageAudit.model, outputPath: triageAudit.outputPath, area: 'triage' });
+      }
+      fs.rmSync(path.join(meta.workspaceDir, 'work', 'audit', 'triage.json'), { force: true });
+      saveRunState(meta.controlDir, state);
+    }
+    snapshotPreAudit(meta.workspaceDir, meta.controlDir);
+
+    const auditorRole = manifest.roles['auditor'];
+
+    if (auditorRole.sharded === 'area') {
     const auditShards: string[] = [...areas];
     if (needsTriage) auditShards.push('triage');
 
@@ -1868,12 +2663,12 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       if (budgetPaused && budgetPaused.outcome.kind === 'paused_budget') {
         state.pausedReason = budgetPaused.outcome.reason;
         saveRunState(meta.controlDir, state);
-        return { status: 'paused_budget', stage: state.stage, message: budgetPaused.outcome.reason, state };
+        return { status: 'paused_budget', stage: state.stage, message: budgetPaused.outcome.reason, state, stageRange };
       }
       if (rateLimited && rateLimited.outcome.kind === 'paused_rate_limit') {
         state.pausedReason = rateLimited.outcome.reason;
         saveRunState(meta.controlDir, state);
-        return { status: 'paused_rate_limit', stage: state.stage, message: rateLimited.outcome.reason, state };
+        return { status: 'paused_rate_limit', stage: state.stage, message: rateLimited.outcome.reason, state, stageRange };
       }
       if (pendingExt.length > 0) {
         state.pausedReason = `awaiting external audit jobs: ${pendingExt.map((x) => x.jobId).join(', ')}`;
@@ -1884,13 +2679,14 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           message: state.pausedReason,
           state,
           pendingExternalJobs: pendingExt.map((x) => x.jobId),
+          stageRange,
         };
       }
       const firstFail = nonDoneAudit[0].outcome;
       const msg = firstFail.kind === 'failed' ? firstFail.reason : 'audit failed';
       state.pausedReason = msg;
       saveRunState(meta.controlDir, state);
-      return { status: 'failed', stage: state.stage, message: msg, state };
+      return { status: 'failed', stage: state.stage, message: msg, state, stageRange };
     }
 
     // Deterministically merge sharded audit outputs into canonical `work/audit.json`
@@ -1932,7 +2728,9 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       disagreements: mergedDisagreements,
       summary: summaries.join(' | '),
     };
-    fs.writeFileSync(path.join(meta.workspaceDir, 'work', 'audit.json'), JSON.stringify(auditOut, null, 2) + '\n');
+    writeRegularFile(meta.workspaceDir, 'work/audit.json', JSON.stringify(auditOut, null, 2) + '\n');
+    state.auditOutputHash = fileSha256(meta.workspaceDir, 'work/audit.json') ?? undefined;
+    saveRunState(meta.controlDir, state);
   } else {
     const audRes = await runJobWithGate({
       jobId: 'auditor',
@@ -1960,13 +2758,70 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         message: audRes.kind === 'pending_external' ? 'awaiting external job: auditor' : audRes.reason,
         state,
         pendingExternalJobs: audRes.kind === 'pending_external' ? ['auditor'] : undefined,
+        stageRange,
       };
     }
     auditOut = audRes.value as AuditOutput;
+    state.auditOutputHash = fileSha256(meta.workspaceDir, 'work/audit.json') ?? undefined;
+    saveRunState(meta.controlDir, state);
+  }
+    if (stageRange.to === 'audit') {
+      return {
+        status: 'completed',
+        stage: 'audit',
+        message: 'Stage-limited run completed after audit.',
+        state,
+        stageRange,
+      };
+    }
+  } else {
+    // Every audit shard the current inputs need must be current; the triage
+    // shard (or the single auditor) is execution-bound.
+    if (manifest.roles['auditor'].sharded === 'area') {
+      for (const area of areas) {
+        pushStale(checkSkippedJob(meta.workspaceDir, state, { stage: 'audit', jobId: `auditor:${area}`, outputPath: `work/audit/${area}.json` }));
+      }
+      const triageAudit = state.jobs['auditor:triage'];
+      if (needsTriage) {
+        pushStale(checkSkippedJob(meta.workspaceDir, state, {
+          stage: 'audit',
+          jobId: 'auditor:triage',
+          outputPath: 'work/audit/triage.json',
+          executionId,
+        }));
+      } else if (triageAudit && triageAudit.status !== 'skipped') {
+        pushStale({
+          stage: 'audit',
+          jobId: 'auditor:triage',
+          outputPath: triageAudit.outputPath,
+          reason: `execution ${executionId} needs no triage audit, but auditor:triage is ${triageAudit.status} for execution ${triageAudit.executionId ?? '(none)'}`,
+          changedSources: ['execution'],
+        });
+      }
+    } else {
+      pushStale(checkSkippedJob(meta.workspaceDir, state, { stage: 'audit', jobId: 'auditor', outputPath: 'work/audit.json', executionId }));
+    }
+    const loaded = readRequiredArtifact<AuditOutput>(meta.workspaceDir, 'work/audit.json', validateAuditOutput, 'audit output');
+    if ('error' in loaded) return missingPrerequisite('audit', 'auditor', 'work/audit.json', loaded.error);
+    const currentAuditSha = fileSha256(meta.workspaceDir, 'work/audit.json');
+    if (!state.auditOutputHash || currentAuditSha === null || currentAuditSha !== state.auditOutputHash) {
+      pushStale({
+        stage: 'audit',
+        jobId: 'auditor',
+        outputPath: 'work/audit.json',
+        reason: !state.auditOutputHash
+          ? 'no recorded hash for merged work/audit.json; rerun audit'
+          : 'merged work/audit.json was modified after audit ran',
+        changedSources: ['work/audit.json'],
+      });
+    }
+    auditOut = loaded.value;
   }
 
   // ------------------------------------------------------------------ Stage 9: Hard Verify-Gate + Findings Inbox
+  if (staleInputs.length > 0) return failStale();
   state.stage = 'verify';
+  state.pausedReason = null;
   saveRunState(meta.controlDir, state);
 
   // Both reader documents are written before the hard stamp so the stamp
@@ -1978,14 +2833,14 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   } catch (error) {
     state.pausedReason = `report write failed: ${error instanceof Error ? error.message : String(error)}`;
     saveRunState(meta.controlDir, state);
-    return { status: 'failed', stage: state.stage, message: state.pausedReason, state };
+    return { status: 'failed', stage: state.stage, message: state.pausedReason, state, stageRange };
   }
 
   const verify = runVerifyGate(meta);
   if (!verify.ok) {
     state.pausedReason = `verify-gate failed: ${verify.errors.join('; ')}`;
     saveRunState(meta.controlDir, state);
-    return { status: 'failed', stage: state.stage, message: state.pausedReason, state };
+    return { status: 'failed', stage: state.stage, message: state.pausedReason, state, stageRange };
   }
   state.verifyStampPath = path.join(meta.controlDir, 'verify-stamp.json');
 
@@ -2043,5 +2898,6 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     stage: state.stage,
     message: hasPendingFindings ? state.pausedReason! : 'Pipeline completed cleanly with zero pending findings.',
     state,
+    stageRange,
   };
 }

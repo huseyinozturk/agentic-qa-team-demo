@@ -31,6 +31,14 @@ v2 architecture ([architecture](architecture-v2.md), [baseline](../v2/BASELINE.m
 - **Execution loop** (run, evidence, triage): runs on repository events. It runs
   existing specs without model calls; agents wake only when a test fails
   (triage drafts, repair proposals).
+- Both loops are available as stage-limited CLI runs: `--loop authoring` stops
+  after Stage 5 and `--loop execution` starts at Stage 6 (`execution..verify`);
+  the first `--loop execution` run after authoring runs the area `auditor`
+  shards on the new specs, while subsequent green runs on unchanged specs and
+  cases reuse those checkpoints with zero model calls (use `--only execution`
+  to run specs alone with zero model calls). Any single stage or role can be
+  bounded with `--only`, `--from` and `--to` on `run` and `resume`
+  (`v2/orchestrator/stages.ts`).
 - This split is the standard for most projects.
 
 ### Roles are modular
@@ -39,9 +47,27 @@ v2 architecture ([architecture](architecture-v2.md), [baseline](../v2/BASELINE.m
   scripts a week later.
 - One role starting never forces the others to run. A role's output is a
   deliverable in its own right, not only the next stage's input.
+- The CLI exposes these selectors through `--only <stage-or-role>`,
+  `--from <stage>` and `--to <stage>`; `--only automation-api` and
+  `--only automation-web` restrict Stage 5 to one automation role, while plain
+  `automation` runs both. A range that continues past Stage 5 needs both
+  automation roles, so one automation role is accepted only in a range that
+  ends at Stage 5.
 - Output contracts stay as strict as they are today.
 - A role that consumes an older output first checks that its sources have not
-  changed since. Stale inputs are reported, never used silently.
+  changed since. Stale inputs are reported, never used silently. A run that
+  starts after the Watcher checks, for each skipped stage, the jobs the current
+  inputs need (a record left by an area the strategy no longer has is
+  ignored): the job finished, its output file exists, its recorded source
+  hashes (`sourceHashes` over `sourceContextFiles`) still match, the Analyst
+  and Automation input hashes still match the approved strategy and the
+  flow-verification decisions their prompts carry, and triage, repair, the
+  triage audit and the post-flow testability pass ran for the current
+  execution. A symlink or special file anywhere in a source directory counts
+  as a change. A run that skips Stage 6 Execution also verifies the execution
+  checkpoint against the current spec, flag and application-build hashes and
+  its failing evidence packets. Stale inputs or missing prerequisites stop the
+  run before any model turn or stage change with `staleInputs` reports.
 
 ### Suites
 | Event | Suite |
@@ -139,8 +165,21 @@ sandbox and broker (their form may change per company).
 
 These are what the decisions above need and the code does not do yet.
 
-- **Stage-limited runs:** `v2/cli.ts` offers only `run` and `resume`; the
-  pipeline pauses on its own only at the strategy gate.
+- **Closed — Stage-limited runs:** `v2/orchestrator/stages.ts` defines the
+  ordered stages, role aliases (`--only`, `--from`, `--to`), the
+  `--loop authoring|execution` presets and fail-closed range validation;
+  `v2/cli.ts` forwards them to `v2/orchestrator/engine.ts` on `run` and
+  `resume`. A run that stops before Stage 9 returns `completed` at its matching
+  pipeline stage and exits `0` (`stage_range_completed`), or `1` when it
+  stopped at or after Stage 6 with failing tests. Skipping earlier stages
+  checks each skipped job the current inputs need (finished, output present,
+  source hashes, prompt input hash, execution id), and skipping Stage 6
+  Execution also compares the current specs, flags, application build and
+  failing evidence packets with the execution checkpoint. Stale inputs or
+  missing prerequisites stop the run before any model call with `staleInputs`
+  reports and exit code `3` (`stale_inputs`). A full run that reuses a
+  checkpoint records its source hashes, so an older workspace becomes usable
+  for stage-limited runs after one full run.
 - **Suite selection:** Stage 6 always passes `--suite regression`; cases carry no
   flow tag.
 - **Closed — Exit codes:** `v2/exit-codes.ts` resolves the exit-code contract

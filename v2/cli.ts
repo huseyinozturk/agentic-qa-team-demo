@@ -2,8 +2,8 @@
 //
 // Usage:
 //   node v2/cli.ts init --scenario <name> --workspace <dir>
-//   node v2/cli.ts run --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]
-//   node v2/cli.ts resume --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]
+//   node v2/cli.ts run --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution]
+//   node v2/cli.ts resume --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution]
 //   node v2/cli.ts status --workspace <dir> [--json]
 //   node v2/cli.ts inbox --workspace <dir> [--json]
 //   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]
@@ -27,6 +27,7 @@ import { createDefaultAdapters, type AdapterRegistry } from './adapters/index.ts
 import { initWorkspace, loadWorkspaceMeta, controlDirFor } from './orchestrator/workspace.ts';
 import { loadRunState, saveRunState, summarizeCosts } from './orchestrator/state.ts';
 import { runPipeline, type EngineOptions, type EngineOutcome } from './orchestrator/engine.ts';
+import { resolveStageRange } from './orchestrator/stages.ts';
 import {
   EXIT_CODES,
   parseDecisionBlockingPolicy,
@@ -59,6 +60,10 @@ function parseFlags(args: string[], command: string) {
     'job-turn-cap',
     'role-usd-cap',
     'block-on-decision',
+    'from',
+    'to',
+    'only',
+    'loop',
     'id',
     'status',
     'by',
@@ -82,6 +87,10 @@ function parseFlags(args: string[], command: string) {
       'block-on-decision',
       'auto-accept-strategy',
       'allow-fallback',
+      'from',
+      'to',
+      'only',
+      'loop',
       'help',
     ],
     resume: [
@@ -95,6 +104,10 @@ function parseFlags(args: string[], command: string) {
       'block-on-decision',
       'auto-accept-strategy',
       'allow-fallback',
+      'from',
+      'to',
+      'only',
+      'loop',
       'help',
     ],
     status: ['workspace', 'json', 'help'],
@@ -152,8 +165,8 @@ function usage(): void {
     [
       'usage: node v2/cli.ts <command> [options]',
       '  init    --scenario <name> --workspace <dir>',
-      '  run     --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]',
-      '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]',
+      '  run     --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution]',
+      '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution]',
       '  status  --workspace <dir> [--json]',
       '  inbox   --workspace <dir> [--json]',
       '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]',
@@ -204,6 +217,12 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     try {
       policy = parseDecisionBlockingPolicy(f.get('block-on-decision'));
       appBuild = resolveCliAppBuild(f.get('app-build'));
+      resolveStageRange({
+        from: f.get('from'),
+        to: f.get('to'),
+        only: f.get('only'),
+        loop: f.get('loop'),
+      });
       const concurrency = Number(f.get('concurrency') ?? '2');
       const roleUsdCaps: Record<string, number> = {};
       for (const raw of f.getAll('role-usd-cap')) {
@@ -226,6 +245,10 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
         allowFallback: f.has('allow-fallback'),
         budgetOverride: Object.keys(budgetOverride).length > 0 ? budgetOverride : undefined,
         appBuild,
+        fromStage: f.get('from'),
+        toStage: f.get('to'),
+        onlyStage: f.get('only'),
+        loop: f.get('loop') as 'authoring' | 'execution' | undefined,
       });
     } catch (error) {
       console.error(`v2 error: ${(error as Error).message}`);
@@ -244,6 +267,12 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     console.log(`message: ${out.message}`);
     if (out.pendingExternalJobs?.length) {
       console.log(`pending external jobs: ${out.pendingExternalJobs.join(', ')}`);
+    }
+    if (out.staleInputs?.length) {
+      for (const stale of out.staleInputs) {
+        const changed = stale.changedSources.length > 0 ? ` changed=${stale.changedSources.join(',')}` : '';
+        console.error(`stale input: stage=${stale.stage} job=${stale.jobId} output=${stale.outputPath}${changed} reason=${stale.reason}`);
+      }
     }
     let exit: ExitCodeResolution;
     try {
@@ -615,7 +644,27 @@ export function reopenRepairTransition(
   if (areaCases.length > 0) writeConsolidatedMapping(workspaceDir, areaCases, automation);
 
   // Jobs whose inputs changed for this case reopen; other areas keep theirs.
-  const affected = new Set(['triage-drafter', `repair-proposer:${area}`, `auditor:${area}`, 'auditor:triage', 'auditor', 'testability-judge:post-flow']);
+  // Only reopen post-flow testability when this repaired case belongs to a
+  // needs-flow-verification decision; an unrelated repair does not invalidate
+  // another case's post-flow settlement.
+  const preFlowTestability = readJsonFile<{ decisions?: Array<{ verdict?: string; blocks_cases?: string[] }> }>(
+    path.join(controlDir, 'testability', 'pre-flow.json'),
+  ) ?? readJsonFile<{ decisions?: Array<{ verdict?: string; blocks_cases?: string[] }> }>(
+    path.join(workspaceDir, 'work', 'testability.json'),
+  );
+  const affectsPostFlow = Boolean(
+    preFlowTestability?.decisions?.some(
+      (decision) => decision.verdict === 'needs-flow-verification' && Array.isArray(decision.blocks_cases) && decision.blocks_cases.includes(caseId),
+    ),
+  );
+  const affected = new Set([
+    'triage-drafter',
+    `repair-proposer:${area}`,
+    `auditor:${area}`,
+    'auditor:triage',
+    'auditor',
+    ...(affectsPostFlow ? ['testability-judge:post-flow'] : []),
+  ]);
   for (const [jobId, job] of Object.entries(state.jobs)) {
     if (!affected.has(jobId) || job.status === 'skipped') continue;
     // Only a finished job reopens: a second approval before the resume finds
@@ -628,6 +677,9 @@ export function reopenRepairTransition(
     job.priorRetries = (job.priorRetries ?? 0) + Math.max(0, job.attempts - 1);
     job.attempts = 0;
     job.inputHash = undefined;
+    job.sourceHashes = undefined;
+    job.sourceContextFiles = undefined;
+    job.outputHash = undefined;
     job.gateErrors = [];
     job.gateWarnings = [];
     job.lastError = undefined;
@@ -637,6 +689,7 @@ export function reopenRepairTransition(
   // the pre-audit snapshot: Stage 8 takes a new one for this execution.
   fs.rmSync(path.join(controlDir, 'verify-stamp.json'), { force: true });
   fs.rmSync(path.join(controlDir, 'snapshots', 'pre-audit'), { recursive: true, force: true });
+  state.auditOutputHash = undefined;
   state.verifyStampPath = undefined;
   state.stage = 'triage';
   state.pausedReason = `repair applied for ${caseId}; resume the run to re-triage execution ${executionId}`;
