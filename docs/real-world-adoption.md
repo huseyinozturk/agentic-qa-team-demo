@@ -57,7 +57,11 @@ basis of suite selection.
 - Exit-code contract: `0` green, `1` real failure, `2` waiting for a human
   decision, `3` infrastructure problem or paused run. The CI system turns a
   non-zero code into a red required check, and branch protection blocks the
-  merge.
+  merge. The contract is implemented in `v2/exit-codes.ts` and wired into
+  `v2/cli.ts` (`run` and `resume` accept `--block-on-decision all|smoke-only`,
+  defaulting to `all`). A pipeline or gate failure exits `1` directly; when
+  several run outcomes apply, a paused or infrastructure problem wins (`3`),
+  then a blocking decision (`2`), then a failing test (`1`).
 - How hard a pending decision blocks depends on how much of a blocker the case
   is. A pending decision tied to smoke stops the pipeline. Beyond that, blocking
   is a per-project policy, not a fixed rule.
@@ -139,8 +143,17 @@ These are what the decisions above need and the code does not do yet.
   pipeline pauses on its own only at the strategy gate.
 - **Suite selection:** Stage 6 always passes `--suite regression`; cases carry no
   flow tag.
-- **Exit codes:** `v2/cli.ts` exits `1` only on `failed`; runs waiting for a
-  decision and paused runs exit `0`.
+- **Closed — Exit codes:** `v2/exit-codes.ts` resolves the exit-code contract
+  and `v2/cli.ts` returns it for `run` and `resume`, with
+  `--block-on-decision all|smoke-only` selecting the per-project
+  decision-blocking policy. Under `smoke-only`, strategy decisions always block
+  and a pending findings decision lets the run through only when every reference
+  it carries (case, item, spec, area, draft, clarification or source) resolves
+  cleanly to known non-smoke metadata; a smoke reference, an unresolved
+  reference, or an unreadable strategy, case, automation, triage or inbox file
+  blocks. A failing test still exits `1` unless an actionable non-blocking
+  pending decision (not an `audit-flag` or `stopped-by-checks` repair) covers
+  it. A broken invocation or thrown infrastructure error exits `3`, never `2`.
 - **Run identity:** the Stage 6 checkpoint does not include the application
   build.
 - **Decision delivery:** the Decision Inbox has no pull request, chat or tracker

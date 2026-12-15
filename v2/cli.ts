@@ -2,8 +2,8 @@
 //
 // Usage:
 //   node v2/cli.ts init --scenario <name> --workspace <dir>
-//   node v2/cli.ts run --workspace <dir> [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback]
-//   node v2/cli.ts resume --workspace <dir> [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback]
+//   node v2/cli.ts run --workspace <dir> [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]
+//   node v2/cli.ts resume --workspace <dir> [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]
 //   node v2/cli.ts status --workspace <dir> [--json]
 //   node v2/cli.ts inbox --workspace <dir> [--json]
 //   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]
@@ -12,6 +12,9 @@
 //   node v2/cli.ts report --workspace <dir> [--out <file.md>] [--json]
 //   node v2/cli.ts prd-analysis --workspace <dir> [--out <file.md>] [--json]
 //   node v2/cli.ts compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]
+//
+// Exit codes for run/resume: 0 green, 1 real failure, 2 waiting for a human
+// decision, 3 infrastructure problem or paused run (v2/exit-codes.ts).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,10 +23,17 @@ import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { ROOT } from '../control/lib.ts';
-import { createDefaultAdapters } from './adapters/index.ts';
+import { createDefaultAdapters, type AdapterRegistry } from './adapters/index.ts';
 import { initWorkspace, loadWorkspaceMeta, controlDirFor } from './orchestrator/workspace.ts';
 import { loadRunState, saveRunState, summarizeCosts } from './orchestrator/state.ts';
-import { runPipeline } from './orchestrator/engine.ts';
+import { runPipeline, type EngineOptions, type EngineOutcome } from './orchestrator/engine.ts';
+import {
+  EXIT_CODES,
+  parseDecisionBlockingPolicy,
+  resolvePipelineExitCode,
+  type DecisionBlockingPolicy,
+  type ExitCodeResolution,
+} from './exit-codes.ts';
 import { loadRolesManifest } from './roles.ts';
 import type { BudgetOverride } from './roles.ts';
 import { decideItem, loadInbox, renderInboxMarkdown } from './inbox.ts';
@@ -47,6 +57,7 @@ function parseFlags(args: string[], command: string) {
     'role-token-cap',
     'job-turn-cap',
     'role-usd-cap',
+    'block-on-decision',
     'id',
     'status',
     'by',
@@ -66,6 +77,7 @@ function parseFlags(args: string[], command: string) {
       'role-token-cap',
       'job-turn-cap',
       'role-usd-cap',
+      'block-on-decision',
       'auto-accept-strategy',
       'allow-fallback',
       'help',
@@ -77,6 +89,7 @@ function parseFlags(args: string[], command: string) {
       'role-token-cap',
       'job-turn-cap',
       'role-usd-cap',
+      'block-on-decision',
       'auto-accept-strategy',
       'allow-fallback',
       'help',
@@ -120,8 +133,8 @@ function usage(): void {
     [
       'usage: node v2/cli.ts <command> [options]',
       '  init    --scenario <name> --workspace <dir>',
-      '  run     --workspace <dir> [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback]',
-      '  resume  --workspace <dir> [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback]',
+      '  run     --workspace <dir> [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]',
+      '  resume  --workspace <dir> [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]',
       '  status  --workspace <dir> [--json]',
       '  inbox   --workspace <dir> [--json]',
       '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]',
@@ -135,13 +148,95 @@ function usage(): void {
   );
 }
 
-export async function main(argv: string[]): Promise<number> {
+export type CliDeps = {
+  runPipeline?: (opts: EngineOptions) => Promise<EngineOutcome>;
+  createDefaultAdapters?: () => AdapterRegistry;
+};
+
+export async function main(argv: string[], deps: CliDeps = {}): Promise<number> {
   const [cmd, ...rest] = argv;
 
   if (!cmd || cmd === '--help' || cmd === '-h') {
     usage();
     return 0;
   }
+
+  if (cmd === 'run' || cmd === 'resume') {
+    let f: ReturnType<typeof parseFlags>;
+    try {
+      f = parseFlags(rest, cmd);
+    } catch (error) {
+      // A broken invocation is infrastructure, never "waiting for a person".
+      console.error(`v2 error: ${(error as Error).message}`);
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    if (f.has('help')) {
+      usage();
+      return 0;
+    }
+    const ws = f.get('workspace');
+    if (!ws) {
+      usage();
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    let policy: DecisionBlockingPolicy;
+    let out: EngineOutcome;
+    try {
+      policy = parseDecisionBlockingPolicy(f.get('block-on-decision'));
+      const concurrency = Number(f.get('concurrency') ?? '2');
+      const roleUsdCaps: Record<string, number> = {};
+      for (const raw of f.getAll('role-usd-cap')) {
+        const equals = raw.indexOf('=');
+        if (equals <= 0 || equals === raw.length - 1) throw new Error('--role-usd-cap must use role=N');
+        roleUsdCaps[raw.slice(0, equals)] = Number(raw.slice(equals + 1));
+      }
+      const budgetOverride: BudgetOverride = {};
+      if (f.get('run-usd-cap') !== undefined) budgetOverride.run_usd_cap = Number(f.get('run-usd-cap'));
+      if (f.get('role-token-cap') !== undefined) budgetOverride.role_token_cap = Number(f.get('role-token-cap'));
+      if (f.get('job-turn-cap') !== undefined) budgetOverride.job_turn_cap = Number(f.get('job-turn-cap'));
+      if (Object.keys(roleUsdCaps).length > 0) budgetOverride.role_usd_caps = roleUsdCaps;
+      const adapters = (deps.createDefaultAdapters ?? createDefaultAdapters)();
+      const pipeline = deps.runPipeline ?? runPipeline;
+      out = await pipeline({
+        workspaceDir: ws,
+        adapters,
+        concurrency: Number.isFinite(concurrency) && concurrency >= 1 ? concurrency : 2,
+        autoAcceptStrategy: f.has('auto-accept-strategy'),
+        allowFallback: f.has('allow-fallback'),
+        budgetOverride: Object.keys(budgetOverride).length > 0 ? budgetOverride : undefined,
+      });
+    } catch (error) {
+      console.error(`v2 error: ${(error as Error).message}`);
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    console.log(`v2 ${cmd}: status=${out.status} stage=${out.stage}`);
+    if (out.status === 'paused_budget') {
+      console.log(
+        'paused for budget; raise caps in <controlDir>/budget.json or with --run-usd-cap, --role-token-cap, --job-turn-cap, or --role-usd-cap before resuming (no roles.yaml edit needed)',
+      );
+    }
+    console.log(`message: ${out.message}`);
+    if (out.pendingExternalJobs?.length) {
+      console.log(`pending external jobs: ${out.pendingExternalJobs.join(', ')}`);
+    }
+    let exit: ExitCodeResolution;
+    try {
+      exit = resolvePipelineExitCode(out, { workspaceDir: ws, policy });
+    } catch (error) {
+      // Resolving the code must never surface as a real failure (1).
+      console.error(`v2 error: exit-code resolution failed: ${(error as Error).message}`);
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    if (exit.code === EXIT_CODES.AWAITING_DECISION && exit.blockingDecisions.length > 0) {
+      console.log(`blocking pending decisions (policy=${exit.policy}): ${exit.blockingDecisions.join(', ')}`);
+    }
+    if (exit.nonBlockingDecisions.length > 0 && exit.code === EXIT_CODES.GREEN) {
+      console.log(`non-blocking pending decisions (policy=${exit.policy}): ${exit.nonBlockingDecisions.join(', ')}`);
+    }
+    console.log(`exit code: ${exit.code} (${exit.reason})`);
+    return exit.code;
+  }
+
   const f = parseFlags(rest, cmd);
   if (f.has('help')) {
     usage();
@@ -160,46 +255,6 @@ export async function main(argv: string[]): Promise<number> {
     console.log(`control directory (outside agent scope): ${meta.controlDir}`);
     console.log(`scenario: ${meta.scenario} | clock: ${meta.clock}`);
     return 0;
-  }
-
-  if (cmd === 'run' || cmd === 'resume') {
-    const ws = f.get('workspace');
-    if (!ws) {
-      usage();
-      return 2;
-    }
-    const concurrency = Number(f.get('concurrency') ?? '2');
-    const roleUsdCaps: Record<string, number> = {};
-    for (const raw of f.getAll('role-usd-cap')) {
-      const equals = raw.indexOf('=');
-      if (equals <= 0 || equals === raw.length - 1) throw new Error('--role-usd-cap must use role=N');
-      roleUsdCaps[raw.slice(0, equals)] = Number(raw.slice(equals + 1));
-    }
-    const budgetOverride: BudgetOverride = {};
-    if (f.get('run-usd-cap') !== undefined) budgetOverride.run_usd_cap = Number(f.get('run-usd-cap'));
-    if (f.get('role-token-cap') !== undefined) budgetOverride.role_token_cap = Number(f.get('role-token-cap'));
-    if (f.get('job-turn-cap') !== undefined) budgetOverride.job_turn_cap = Number(f.get('job-turn-cap'));
-    if (Object.keys(roleUsdCaps).length > 0) budgetOverride.role_usd_caps = roleUsdCaps;
-    const adapters = createDefaultAdapters();
-    const out = await runPipeline({
-      workspaceDir: ws,
-      adapters,
-      concurrency: Number.isFinite(concurrency) && concurrency >= 1 ? concurrency : 2,
-      autoAcceptStrategy: f.has('auto-accept-strategy'),
-      allowFallback: f.has('allow-fallback'),
-      budgetOverride: Object.keys(budgetOverride).length > 0 ? budgetOverride : undefined,
-    });
-    console.log(`v2 ${cmd}: status=${out.status} stage=${out.stage}`);
-    if (out.status === 'paused_budget') {
-      console.log(
-        'paused for budget; raise caps in <controlDir>/budget.json or with --run-usd-cap, --role-token-cap, --job-turn-cap, or --role-usd-cap before resuming (no roles.yaml edit needed)',
-      );
-    }
-    console.log(`message: ${out.message}`);
-    if (out.pendingExternalJobs?.length) {
-      console.log(`pending external jobs: ${out.pendingExternalJobs.join(', ')}`);
-    }
-    return out.status === 'failed' ? 1 : 0;
   }
 
   if (cmd === 'status') {
@@ -585,10 +640,13 @@ export async function retestCases(
 
 const isMain = process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  main(process.argv.slice(2))
+  const argv = process.argv.slice(2);
+  main(argv)
     .then((code) => process.exit(code))
     .catch((err) => {
       console.error(`v2 error: ${(err as Error).message}`);
-      process.exit(1);
+      // run/resume follow the exit-code contract: a thrown error is
+      // infrastructure (3), never a real failure (1).
+      process.exit(argv[0] === 'run' || argv[0] === 'resume' ? EXIT_CODES.INFRA_OR_PAUSED : 1);
     });
 }
