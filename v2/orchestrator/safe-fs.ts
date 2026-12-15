@@ -64,6 +64,72 @@ export function resolveRegularFile(root: string, relative: string): string | nul
   }
 }
 
+/**
+ * Read an optional workspace file and fail closed on everything except a
+ * plain absence. `null` means a path segment does not exist (ENOENT). A
+ * symlink in any segment (even one whose target lacks the file), a
+ * non-directory parent, a non-regular file or any other stat or read error
+ * throws. The final open uses O_NOFOLLOW and O_NONBLOCK and the open
+ * descriptor is checked again, so a link or FIFO swapped in after the walk is
+ * refused instead of followed or blocked on.
+ */
+export function readOptionalRegularFileBytes(
+  root: string,
+  relative: string,
+  opts: { maxBytes?: number } = {},
+): Buffer | null {
+  const lexicalRoot = path.resolve(root);
+  const canonicalRoot = realRoot(lexicalRoot);
+  const abs = lexicalTarget(lexicalRoot, relative);
+  if (!abs) throw new Error(`${relative}: unsafe path`);
+  const segments = path.relative(lexicalRoot, abs).split(path.sep).filter(Boolean);
+  let current = lexicalRoot;
+  let target: fs.Stats | null = null;
+  for (const [index, segment] of segments.entries()) {
+    current = path.join(current, segment);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw new Error(`${relative}: ${(error as Error).message}`);
+    }
+    const last = index === segments.length - 1;
+    if (stat.isSymbolicLink()) throw new Error(`${relative}: a symlink in the path is refused`);
+    if (!last && !stat.isDirectory()) throw new Error(`${relative}: a parent segment is not a directory`);
+    if (last && !stat.isFile()) throw new Error(`${relative}: not a regular file`);
+    if (last) target = stat;
+  }
+  if (!target) throw new Error(`${relative}: unsafe path`);
+  let fd: number;
+  try {
+    fd = fs.openSync(abs, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    throw new Error(`${relative}: ${(error as Error).message}`);
+  }
+  try {
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== target.dev || opened.ino !== target.ino) {
+      throw new Error(`${relative}: changed while it was read`);
+    }
+    if (!noSymlinkSegments(lexicalRoot, abs) || !inside(canonicalRoot, fs.realpathSync(abs))) {
+      throw new Error(`${relative}: path escapes the workspace`);
+    }
+    if (opts.maxBytes !== undefined && opened.size > opts.maxBytes) {
+      throw new Error(`${relative}: exceeds ${opts.maxBytes} byte limit`);
+    }
+    const bytes = fs.readFileSync(fd);
+    if (opts.maxBytes !== undefined && bytes.byteLength > opts.maxBytes) {
+      throw new Error(`${relative}: exceeds ${opts.maxBytes} byte limit`);
+    }
+    return bytes;
+  } catch (error) {
+    throw new Error((error as Error).message.startsWith(`${relative}:`) ? (error as Error).message : `${relative}: ${(error as Error).message}`);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function readRegularFile(root: string, relative: string): string | null {
   const abs = resolveRegularFile(root, relative);
   if (!abs) return null;

@@ -2,8 +2,8 @@
 //
 // Usage:
 //   node v2/cli.ts init --scenario <name> --workspace <dir>
-//   node v2/cli.ts run --workspace <dir> [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]
-//   node v2/cli.ts resume --workspace <dir> [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]
+//   node v2/cli.ts run --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]
+//   node v2/cli.ts resume --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]
 //   node v2/cli.ts status --workspace <dir> [--json]
 //   node v2/cli.ts inbox --workspace <dir> [--json]
 //   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]
@@ -37,7 +37,7 @@ import {
 import { loadRolesManifest } from './roles.ts';
 import type { BudgetOverride } from './roles.ts';
 import { decideItem, loadInbox, renderInboxMarkdown } from './inbox.ts';
-import { hashSpecInputs } from './orchestrator/engine.ts';
+import { hashSpecInputs, validateAppBuild } from './orchestrator/engine.ts';
 import { applyApprovedRepairProposal, areaOfCase, recordRepairDecision } from './orchestrator/repair.ts';
 import { buildEvidencePackets, executeIsolatedWebCase, type RunRecord } from './orchestrator/runner.ts';
 import { writeConsolidatedMapping } from './orchestrator/mapping.ts';
@@ -52,6 +52,7 @@ function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
     'scenario',
     'workspace',
+    'app-build',
     'concurrency',
     'run-usd-cap',
     'role-token-cap',
@@ -72,6 +73,7 @@ function parseFlags(args: string[], command: string) {
     init: ['scenario', 'workspace', 'help'],
     run: [
       'workspace',
+      'app-build',
       'concurrency',
       'run-usd-cap',
       'role-token-cap',
@@ -84,6 +86,7 @@ function parseFlags(args: string[], command: string) {
     ],
     resume: [
       'workspace',
+      'app-build',
       'concurrency',
       'run-usd-cap',
       'role-token-cap',
@@ -128,13 +131,29 @@ function parseFlags(args: string[], command: string) {
   return { get, getAll, has };
 }
 
+/**
+ * Resolve the application build identifier for `run` and `resume`: an explicit
+ * `--app-build` value (even an empty one) is validated as supplied; otherwise
+ * a non-blank `QA_APP_BUILD` is validated, and a missing or blank one is ignored.
+ */
+export function resolveCliAppBuild(
+  flagValue: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (flagValue !== undefined) return validateAppBuild(flagValue, '--app-build');
+  const envValue = env?.QA_APP_BUILD;
+  if (envValue === undefined) return undefined;
+  if (typeof envValue === 'string' && envValue.trim() === '') return undefined;
+  return validateAppBuild(envValue, 'QA_APP_BUILD');
+}
+
 function usage(): void {
   console.error(
     [
       'usage: node v2/cli.ts <command> [options]',
       '  init    --scenario <name> --workspace <dir>',
-      '  run     --workspace <dir> [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]',
-      '  resume  --workspace <dir> [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]',
+      '  run     --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]',
+      '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only]',
       '  status  --workspace <dir> [--json]',
       '  inbox   --workspace <dir> [--json]',
       '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]',
@@ -181,8 +200,10 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     }
     let policy: DecisionBlockingPolicy;
     let out: EngineOutcome;
+    let appBuild: string | undefined;
     try {
       policy = parseDecisionBlockingPolicy(f.get('block-on-decision'));
+      appBuild = resolveCliAppBuild(f.get('app-build'));
       const concurrency = Number(f.get('concurrency') ?? '2');
       const roleUsdCaps: Record<string, number> = {};
       for (const raw of f.getAll('role-usd-cap')) {
@@ -204,12 +225,17 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
         autoAcceptStrategy: f.has('auto-accept-strategy'),
         allowFallback: f.has('allow-fallback'),
         budgetOverride: Object.keys(budgetOverride).length > 0 ? budgetOverride : undefined,
+        appBuild,
       });
     } catch (error) {
       console.error(`v2 error: ${(error as Error).message}`);
       return EXIT_CODES.INFRA_OR_PAUSED;
     }
     console.log(`v2 ${cmd}: status=${out.status} stage=${out.stage}`);
+    // The build this invocation was given. The stored summary is not printed
+    // here: a run that stops before Stage 6 still carries an older
+    // execution's build, which would misreport what this run used.
+    if (appBuild !== undefined) console.log(`app build: ${appBuild}`);
     if (out.status === 'paused_budget') {
       console.log(
         'paused for budget; raise caps in <controlDir>/budget.json or with --run-usd-cap, --role-token-cap, --job-turn-cap, or --role-usd-cap before resuming (no roles.yaml edit needed)',
@@ -276,6 +302,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       return 0;
     }
     console.log(`scenario: ${meta.scenario} | clock: ${meta.clock} | stage: ${state.stage}`);
+    if (state.executionSummary?.appBuild) console.log(`app build: ${state.executionSummary.appBuild}`);
     if (state.pausedReason) console.log(`paused: ${state.pausedReason}`);
     if (state.effectiveBudget) {
       console.log(
@@ -575,6 +602,8 @@ export function reopenRepairTransition(
     // summary from before per-case outcomes existed cannot be reused.
     specHash: prior?.caseOutcomes ? hashSpecInputs(workspaceDir) : '',
     flagsHash: prior?.flagsHash ?? '',
+    appBuildHash: prior?.appBuildHash ?? '',
+    ...(prior?.appBuild !== undefined ? { appBuild: prior.appBuild } : {}),
     caseOutcomes,
     caseExecutions,
     ranAt: new Date().toISOString(),

@@ -121,7 +121,7 @@ this has been considered, even though the concrete answer is project-specific.
 | The workspace must sit outside the repository (`assertOutsideRepo`, `v2/orchestrator/workspace.ts`) | Keeps agents away from scenario and answer files in the repository | Specs go to the application repository through a pull request |
 | One spec per case, backend data reset before every spec (`runner/src/webrun.ts`) | Each case is scored on its own | Flow-based specs; test data managed per project (section 1) |
 | Stage 6 always runs the full regression suite (`v2/orchestrator/runner.ts`) | Every bench run measures the same thing | Smoke + flows on merge, nightly regression, release hard gate |
-| The target app never changes; the Stage 6 checkpoint ignores the app build (`hashSpecInputs`, `hashFlagInputs` in `v2/orchestrator/engine.ts`) | The app is frozen | The application build is part of a run's identity |
+| The target app never changes, so bench runs pass no build identifier and the Stage 6 checkpoint's `appBuildHash` stays constant (`hashAppBuildInputs` in `v2/orchestrator/engine.ts`) | The app is frozen | CI names the deployed build with `--app-build` or `QA_APP_BUILD` (optionally `inputs/app-build.json`, or the engine's `appBuildProvider` option); a changed build reruns Stage 6 |
 | Requirements are read only from tagged lines such as `§1.2` (`extractStatementInventory`) | We wrote and tagged the sources | Free-text documents and tickets |
 | The Decision Inbox is a local JSON file (`v2/inbox.ts`) | One person, one machine | Pull request checks, chat and tracker connectors |
 | The runner reaches only loopback | Everything runs on one machine | A remote test environment with an allowlisted network |
@@ -154,8 +154,24 @@ These are what the decisions above need and the code does not do yet.
   blocks. A failing test still exits `1` unless an actionable non-blocking
   pending decision (not an `audit-flag` or `stopped-by-checks` repair) covers
   it. A broken invocation or thrown infrastructure error exits `3`, never `2`.
-- **Run identity:** the Stage 6 checkpoint does not include the application
-  build.
+- **Closed — Run identity:** Stage 6 computes `appBuildHash` with
+  `hashAppBuildInputs` over the validated `appBuild` identifier (`--app-build`
+  or `QA_APP_BUILD` on `run`/`resume`; control, invisible formatting and
+  line-separator characters are refused), the raw bytes of an optional
+  `inputs/app-build.json` (it must be a regular UTF-8 JSON file; a symlink in
+  any path segment, a non-regular file or corrupt content fails the run) and
+  canonicalized `appBuildProvider` output. The identifier and the file are
+  checked when the run starts, before any model turn. A checkpoint is reused
+  only when `appBuildHash`, `specHash` and `flagsHash` match and the stored
+  hash is non-empty, so a legacy summary without `appBuildHash` is never
+  reused. A resume must name the same build: an omitted build is a different
+  identity, never assumed to be the earlier one. A changed build runs a new
+  `executionId`, clears old evidence and reopens `executionId`-keyed jobs
+  while unchanged area jobs stay cached. `run`/`resume` print the build they
+  were given and `status` prints the build of the last Stage 6 execution. A
+  repair approval preserves `appBuild` and `appBuildHash`, so a resume on the
+  same build reuses the single-case rerun while a new build, or a changed
+  `inputs/app-build.json`, reruns the full suite.
 - **Decision delivery:** the Decision Inbox has no pull request, chat or tracker
   connector, and a decision does not resume a run by itself.
 - **Specs in the application repository:** no path writes approved specs back.

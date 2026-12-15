@@ -117,10 +117,12 @@ unchanged:
 - A subscription role no longer receives the paid API credential; the isolated
   OpenCode home receives only the rows for the role's provider and billing
   (`v2/adapters/opencode-home.ts`, `v2/test/day4-egress-mcp-scopes.test.ts`).
-- An execution is checkpointed. A resume reuses it while the spec and flag
-  hashes are unchanged; a changed spec or flag starts a new `executionId`
-  (`v2/orchestrator/engine.ts`, `v2/orchestrator/state.ts`,
-  `v2/test/day10-repair-fresh-triage.test.ts`).
+- An execution is checkpointed. A resume reuses it while the spec, flag and
+  application-build hashes (`specHash`, `flagsHash`, `appBuildHash`) are
+  unchanged; a changed spec, flag or application build starts a new
+  `executionId` (`v2/orchestrator/engine.ts`, `v2/orchestrator/state.ts`,
+  `v2/test/day10-repair-fresh-triage.test.ts`,
+  `v2/test/run-identity-app-build.test.ts`).
 - Triage and audit claims are grounded by code, not accepted because a model
   asserts them (`v2/orchestrator/gates.ts`,
   `v2/test/day10-repair-fresh-triage.test.ts`,

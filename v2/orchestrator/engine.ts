@@ -78,6 +78,7 @@ import {
   type SuiteExecutor,
 } from './runner.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
+import { readOptionalRegularFileBytes } from './safe-fs.ts';
 import { collectCaseItems, hasStepBeforeTestId, writeConsolidatedMapping } from './mapping.ts';
 import { buildWatchPacketViaMcp, writeWatchPacket } from './watch-mcp.ts';
 import { runnerCommand, acquireNodeModules, releaseNodeModules } from '../broker/tools.ts';
@@ -116,6 +117,10 @@ export type EngineOptions = {
    * the backend's /flags for live runs; nothing when a suiteExecutor is injected.
    */
   flagsProvider?: () => unknown | Promise<unknown>;
+  /** Explicit application build identifier (e.g. from CLI `--app-build` or `QA_APP_BUILD`). */
+  appBuild?: string;
+  /** Programmatic application build inputs (deployment/version probes), hashed into the Stage 6 checkpoint. */
+  appBuildProvider?: () => unknown | Promise<unknown>;
 };
 
 export type EngineOutcome = {
@@ -453,6 +458,100 @@ export function hashFlagInputs(workspaceDir: string, scenario: string, provided:
   return crypto.createHash('sha256').update(JSON.stringify({ scenario, files, provided: provided ?? null })).digest('hex');
 }
 
+/** Validate an explicit application build identifier; returns the trimmed value or undefined. */
+export function validateAppBuild(raw: string | undefined, source = 'appBuild'): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') throw new Error(`${source} must be a string`);
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) throw new Error(`${source} must not be empty`);
+  // C0 and C1 controls, invisible format / default-ignorable characters (bidi
+  // overrides, zero width, variation selectors, Hangul fillers, BOM), line and
+  // paragraph separators, lone surrogates, and non-ASCII spaces: any of them
+  // would let `status` show a build id that differs from the hashed one.
+  if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|[^\S ]/u.test(trimmed)) {
+    throw new Error(`${source} must not contain control, invisible formatting, line-separator or non-ASCII space characters`);
+  }
+  if (trimmed.length > 512) throw new Error(`${source} must be at most 512 characters`);
+  return trimmed;
+}
+
+/** Canonicalize a JSON-like value: sorted object keys, undefined as null, non-JSON values rejected. */
+function canonicalJsonValue(value: unknown, pathLabel: string, ancestors: Set<object>): unknown {
+  if (value === undefined || value === null) return null;
+  const type = typeof value;
+  if (type === 'string' || type === 'boolean') return value;
+  if (type === 'number') {
+    if (!Number.isFinite(value as number)) throw new Error(`${pathLabel} must be a finite number`);
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (type === 'bigint') throw new Error(`${pathLabel} contains a BigInt, which is not JSON-serializable`);
+  if (type === 'function') throw new Error(`${pathLabel} contains a function, which is not JSON-serializable`);
+  if (type === 'symbol') throw new Error(`${pathLabel} contains a symbol, which is not JSON-serializable`);
+  if (type !== 'object') throw new Error(`${pathLabel} is not JSON-serializable`);
+  const object = value as object;
+  if (ancestors.has(object)) throw new Error(`${pathLabel} contains a circular reference`);
+  ancestors.add(object);
+  try {
+    if (Array.isArray(object)) {
+      return Array.from(object, (item, index) => canonicalJsonValue(item, `${pathLabel}[${index}]`, ancestors));
+    }
+    const proto = Object.getPrototypeOf(object);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error(`${pathLabel} contains a non-plain object, which is not JSON-serializable`);
+    }
+    const record = object as Record<string, unknown>;
+    // A null prototype keeps an own `__proto__` key (e.g. from JSON.parse) as
+    // data; on a plain `{}` the assignment would hit the prototype setter and
+    // drop the value from the hash.
+    const sorted: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    for (const key of Object.keys(record).sort()) {
+      sorted[key] = canonicalJsonValue(record[key], `${pathLabel}.${key}`, ancestors);
+    }
+    return sorted;
+  } finally {
+    ancestors.delete(object);
+  }
+}
+
+/**
+ * Hash the application build identity for the Stage 6 checkpoint: the explicit
+ * build identifier, the optional `inputs/app-build.json` file, and
+ * canonicalized provider inputs. The file is absent only when a path segment
+ * does not exist; a symlink in any segment, a non-regular file, an unreadable
+ * file or content that is not valid UTF-8 JSON fails closed. Its raw bytes are
+ * hashed, so any change to the file reruns Stage 6.
+ */
+export const MAX_APP_BUILD_FILE_BYTES = 256 * 1024;
+
+export function hashAppBuildInputs(workspaceDir: string, appBuild?: string, provided?: unknown): string {
+  const normalizedAppBuild = validateAppBuild(appBuild) ?? null;
+  const rel = 'inputs/app-build.json';
+  let bytes: Buffer | null;
+  try {
+    bytes = readOptionalRegularFileBytes(workspaceDir, rel, { maxBytes: MAX_APP_BUILD_FILE_BYTES });
+  } catch (error) {
+    throw new Error(`invalid app build input ${(error as Error).message}`);
+  }
+  let fileSha: string | null = null;
+  if (bytes !== null) {
+    try {
+      JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+    } catch (error) {
+      throw new Error(`invalid app build input ${rel}: not valid UTF-8 JSON (${(error as Error).message})`);
+    }
+    fileSha = crypto.createHash('sha256').update(bytes).digest('hex');
+  }
+  const canonicalProvided = canonicalJsonValue(provided, 'appBuildProvider value', new Set());
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({
+      appBuild: normalizedAppBuild,
+      file: fileSha ? { rel, sha: fileSha } : null,
+      provided: canonicalProvided,
+    }))
+    .digest('hex');
+}
+
 const defaultLiveFlagsProvider = async (): Promise<unknown> => {
   const apiUrl = process.env.API_URL ?? ['http:', '', `127.0.0.1:${process.env.BE_PORT ?? '4010'}`].join('/');
   try {
@@ -558,11 +657,11 @@ async function runJobWithGate(params: {
   ) {
     return { kind: 'done', value: readJson(absOut), reused: true };
   }
-  // Reopen a finished or skipped job (or a failed one whose inputs changed)
-  // with a fresh attempt budget; usage stays accumulated for the budget caps.
-  if (existing && (existing.status === 'done' || existing.status === 'skipped' || (existing.status === 'failed' && existing.inputHash !== currentInputHash))) {
-    const inputChanged = existing.inputHash !== currentInputHash;
-    const executionChanged = executionId !== undefined && existing.executionId !== executionId;
+  // Reopen a finished or skipped job (or a failed one whose inputs or execution
+  // changed) with a fresh attempt budget; usage stays accumulated for the budget caps.
+  const inputChanged = existing !== undefined && existing.inputHash !== currentInputHash;
+  const executionChanged = existing !== undefined && executionId !== undefined && existing.executionId !== executionId;
+  if (existing && (existing.status === 'done' || existing.status === 'skipped' || (existing.status === 'failed' && (inputChanged || executionChanged)))) {
     // D6 counts a finished job that reopens because its inputs or its
     // execution changed. A job skipped from the start never finished; one that
     // ran and was later skipped keeps its input hash and counts. A failed job
@@ -819,6 +918,14 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     throw new Error(`invalid roles manifest:\n- ${manifestResult.errors.join('\n- ')}`);
   }
   const manifest = manifestResult.manifest;
+  // Fail fast, before any model turn: a bad build identifier or a broken
+  // inputs/app-build.json would otherwise surface only at Stage 6. Stage 6
+  // hashes the file again (with the provider's live value) when it runs.
+  if (opts.appBuildProvider !== undefined && typeof opts.appBuildProvider !== 'function') {
+    throw new Error('appBuildProvider must be a function');
+  }
+  const normalizedAppBuild = validateAppBuild(opts.appBuild);
+  hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild);
   const effectiveBudget = resolveEffectiveBudget(manifest, meta.controlDir, opts.budgetOverride);
   const state = loadRunState(meta.controlDir);
   state.effectiveBudget = effectiveBudget;
@@ -1222,11 +1329,14 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   state.stage = 'execution';
   saveRunState(meta.controlDir, state);
 
-  // Checkpoint (Day 10): an execution is reused while the specs and the
-  // scenario's flags are unchanged; otherwise a new execution id runs the suite.
+  // Checkpoint (Day 10): an execution is reused while the specs, the
+  // scenario's flags and the application build are unchanged; otherwise a new
+  // execution id runs the suite.
   const specHash = hashSpecInputs(meta.workspaceDir);
   const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor ? undefined : defaultLiveFlagsProvider);
   const flagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, flagsProvider ? await flagsProvider() : undefined);
+  const providedBuild = opts.appBuildProvider ? await opts.appBuildProvider() : undefined;
+  const appBuildHash = hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild, providedBuild);
   const evidenceDir = path.join(meta.workspaceDir, 'work', 'evidence');
   const readPacket = (caseId: string): EvidencePacket | null => {
     try { return readJsonOpt<EvidencePacket>(path.join(evidenceDir, `${caseId}.json`)); } catch { return null; }
@@ -1237,6 +1347,9 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     prior.executionId &&
     prior.specHash === specHash &&
     prior.flagsHash === flagsHash &&
+    typeof prior.appBuildHash === 'string' &&
+    prior.appBuildHash.length > 0 &&
+    prior.appBuildHash === appBuildHash &&
     prior.caseOutcomes &&
     prior.caseExecutions &&
     prior.failingCases.every((caseId) => readPacket(caseId)?.execution_id === prior.caseExecutions?.[caseId]),
@@ -1258,8 +1371,11 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     caseExecutions = { ...prior.caseExecutions };
   } else {
     const newExecutionId = `exec-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-    // The pre-audit snapshot described the earlier execution: Stage 8 takes a new one.
+    // The pre-audit snapshot and verify stamp described the earlier execution:
+    // Stage 8 and Stage 9 write new ones for this execution.
     fs.rmSync(path.join(meta.controlDir, 'snapshots', 'pre-audit'), { recursive: true, force: true });
+    fs.rmSync(path.join(meta.controlDir, 'verify-stamp.json'), { force: true });
+    state.verifyStampPath = undefined;
     // Packets and snapshots of an earlier execution must not be read as this one's.
     if (fs.existsSync(evidenceDir)) {
       for (const name of fs.readdirSync(evidenceDir)) {
@@ -1291,6 +1407,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     executionId,
     specHash,
     flagsHash,
+    appBuildHash,
+    ...(normalizedAppBuild !== undefined ? { appBuild: normalizedAppBuild } : {}),
     caseOutcomes: Object.fromEntries(execRes.records.map((record) => [record.caseId, record.ok ? 'passed' : 'failed'])),
     caseExecutions,
     ranAt: reusable && prior ? prior.ranAt : new Date().toISOString(),

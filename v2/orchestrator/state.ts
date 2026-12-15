@@ -72,6 +72,10 @@ export type RunState = {
     executionId: string;
     specHash: string;
     flagsHash: string;
+    /** Explicit application build identifier when supplied by CI/CLI. */
+    appBuild?: string;
+    /** SHA-256 fingerprint of the application build inputs; required to match for checkpoint reuse. */
+    appBuildHash?: string;
     /** Result of every case in its latest execution. */
     caseOutcomes?: Record<string, 'passed' | 'failed'>;
     /** Execution that produced each case's current result and evidence packet. */
