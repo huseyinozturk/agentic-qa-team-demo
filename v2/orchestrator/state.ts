@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AdapterUsage } from '../adapters/types.ts';
 import type { EffectiveBudget, ProviderId } from '../roles.ts';
+import type { SuiteMode } from './suite-selection.ts';
 
 export type JobStatus =
   | 'pending'
@@ -82,6 +83,18 @@ export type RunState = {
     appBuild?: string;
     /** SHA-256 fingerprint of the application build inputs; required to match for checkpoint reuse. */
     appBuildHash?: string;
+    /** Suite selection mode used for this execution. */
+    suiteMode?: SuiteMode;
+    /** Selected case ids for a subset suite (null means the full regression suite). */
+    selectedCases?: string[] | null;
+    /** Flows expanded for a merge run. */
+    selectedFlows?: string[];
+    /** SHA-256 of the canonical suite selection; required to match for checkpoint reuse. */
+    suiteSelectionHash?: string;
+    /** True for a release-candidate hard gate: pending decisions always block. */
+    hardGate?: boolean;
+    /** True for a merge run with no linked ticket or flow (smoke suite flagged). */
+    missingTicketLink?: boolean;
     /** Result of every case in its latest execution. */
     caseOutcomes?: Record<string, 'passed' | 'failed'>;
     /** Execution that produced each case's current result and evidence packet. */

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type { TestCase } from '../schemas.ts';
+import type { SuiteMode } from './suite-selection.ts';
 import type { StatementEntry } from './workspace.ts';
 import { ExecutionBroker } from '../broker/server.ts';
 import { runnerCommand, urlPort } from '../broker/tools.ts';
@@ -62,7 +63,17 @@ export type SuiteExecutionResult = {
   executionId: string;
 };
 
-export type SuiteExecutor = (workspaceDir: string) => Promise<RunRecord[]>;
+export type SuiteSelectionContext = {
+  mode: SuiteMode;
+  caseIds: string[] | null;
+  flows: string[];
+  hardGate: boolean;
+};
+
+export type SuiteExecutor = (
+  workspaceDir: string,
+  selection?: SuiteSelectionContext,
+) => Promise<RunRecord[]>;
 
 export function firstErrorLine(error?: string | null): string | null {
   return error?.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? null;
@@ -268,8 +279,29 @@ export const LIVE_SUITE_TIMEOUT_MS = 900_000;
 // time: a partial batch would otherwise read as a smaller, greener suite.
 export async function executeLiveWebSuite(
   workspaceDir: string,
-  opts: { controlDir?: string; apiUrl?: string; webUrl?: string; timeoutMs?: number } = {},
+  opts: {
+    controlDir?: string;
+    apiUrl?: string;
+    webUrl?: string;
+    timeoutMs?: number;
+    suite?: 'smoke' | 'regression';
+    caseIds?: string[];
+    label?: string;
+  } = {},
 ): Promise<RunRecord[]> {
+  // An explicit case list is an exact subset: an empty one is a caller error,
+  // never a silent fallback to the full regression suite.
+  if (opts.caseIds !== undefined) {
+    if (!Array.isArray(opts.caseIds) || opts.caseIds.length === 0) {
+      throw new Error('executeLiveWebSuite: caseIds must be a non-empty list (an empty selection never runs the full suite)');
+    }
+    for (const id of opts.caseIds) {
+      if (typeof id !== 'string' || id.length === 0 || id.trim() !== id || /[,\s\x00-\x1f\x7f]/.test(id)) {
+        throw new Error(`executeLiveWebSuite: invalid case id "${String(id)}"`);
+      }
+    }
+    if (opts.suite !== undefined) throw new Error('executeLiveWebSuite: caseIds and suite are mutually exclusive');
+  }
   const resultsDir = path.join(workspaceDir, 'results');
   const beforeCount = readRunsLines(resultsDir).length;
   // webrun.ts builds each spec's API_URL/WEB_URL from BE_PORT/WEB_PORT, so
@@ -280,9 +312,32 @@ export async function executeLiveWebSuite(
     WEB_URL: opts.webUrl,
     WEB_PORT: urlPort(opts.webUrl),
   };
+  const runnerArgs = opts.caseIds !== undefined
+    ? [
+        'runner/src/cli.ts',
+        'run',
+        '--surface',
+        'web',
+        '--cases',
+        opts.caseIds.join(','),
+        '--label',
+        opts.label ?? 'selected',
+        '--mode',
+        'live',
+      ]
+    : [
+        'runner/src/cli.ts',
+        'run',
+        '--surface',
+        'web',
+        '--suite',
+        opts.suite ?? 'regression',
+        '--mode',
+        'live',
+      ];
   const result = await runnerCommand(
     workspaceDir,
-    ['runner/src/cli.ts', 'run', '--surface', 'web', '--suite', 'regression', '--mode', 'live'],
+    runnerArgs,
     envOverrides,
     { controlDir: opts.controlDir, timeoutMs: opts.timeoutMs ?? LIVE_SUITE_TIMEOUT_MS },
   );
@@ -303,6 +358,19 @@ export async function executeLiveWebSuite(
   }
   if (records.length === 0) {
     throw new Error(`live runner appended no valid records to results/runs.jsonl (exit ${result.status})`);
+  }
+  if (opts.caseIds !== undefined) {
+    // A selected suite is all of its cases and nothing else.
+    const selected = new Set(opts.caseIds);
+    const seen = new Set(records.map((record) => record.caseId));
+    const missing = [...selected].filter((id) => !seen.has(id));
+    const extra = [...seen].filter((id) => !selected.has(id));
+    if (missing.length > 0 || extra.length > 0) {
+      throw new Error(
+        `live runner records do not match the selected cases (missing: ${missing.join(', ') || 'none'}; ` +
+          `unexpected: ${extra.join(', ') || 'none'}); refusing a partial suite`,
+      );
+    }
   }
   return records;
 }
@@ -336,13 +404,42 @@ export function buildEvidencePackets(
   const envFile = path.join(workspaceDir, 'inputs', 'environment.json');
   const environment = fs.existsSync(envFile) ? JSON.parse(fs.readFileSync(envFile, 'utf8')) : null;
 
-  const failing = records.filter((r) => !r.ok);
+  // Aggregate records per unique caseId so multiple specs sharing one caseId
+  // never drop a failure (fail wins over pass) or emit duplicate failingCases.
+  const grouped = new Map<string, RunRecord[]>();
+  for (const rec of records) {
+    const list = grouped.get(rec.caseId) ?? [];
+    list.push(rec);
+    grouped.set(rec.caseId, list);
+  }
+  const aggregatedRecords: RunRecord[] = [];
+  for (const [caseId, group] of grouped.entries()) {
+    const failures = group.filter((r) => !r.ok);
+    if (failures.length > 0) {
+      const primary = failures[0];
+      const mergedErrors = failures
+        .map((r) => r.error)
+        .filter((e): e is string => typeof e === 'string' && e.trim().length > 0);
+      const uniqueErrors = [...new Set(mergedErrors)];
+      aggregatedRecords.push({
+        ...primary,
+        caseId,
+        ok: false,
+        error: uniqueErrors.length > 1 ? uniqueErrors.join('\n---\n') : primary.error,
+      });
+    } else {
+      const withSnapshot = group.find((r) => r.ariaSnapshot !== undefined && r.ariaSnapshot !== null || r.ariaSnapshotPath || r.contextPath);
+      aggregatedRecords.push(withSnapshot ?? group[0]);
+    }
+  }
+
+  const failing = aggregatedRecords.filter((r) => !r.ok);
   const evidencePackets: Record<string, string> = {};
   const evDir = path.join(workspaceDir, 'work', 'evidence');
   fs.mkdirSync(evDir, { recursive: true });
   const executionId = opts.executionId ?? `exec-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
 
-  for (const rec of records) {
+  for (const rec of aggregatedRecords) {
     const c = byCase.get(rec.caseId) ?? null;
     const citedIds = new Set<string>();
     if (c) {
@@ -407,12 +504,12 @@ export function buildEvidencePackets(
   }
 
   return {
-    total: records.length,
-    passed: records.length - failing.length,
+    total: aggregatedRecords.length,
+    passed: aggregatedRecords.length - failing.length,
     failed: failing.length,
     failingCases: failing.map((r) => r.caseId),
     evidencePackets,
-    records,
+    records: aggregatedRecords,
     executionId,
   };
 }

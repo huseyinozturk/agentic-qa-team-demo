@@ -236,6 +236,8 @@ export type TestCase = {
   title: string;
   type: TestType;
   suite: 'smoke' | 'regression';
+  /** Optional flow tag (lowercase kebab-case) used by merge suite selection. */
+  flow?: string;
   group: string;
   tickets: string[];
   status: 'ready' | 'blocked';
@@ -327,6 +329,9 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
       if (!isNonEmptyStr(c.title)) errors.push(`cases[${i}].title is required`);
       if (typeof c.type !== 'string' || !TEST_TYPES.has(c.type)) errors.push(`cases[${i}].type invalid`);
       if (c.suite !== 'smoke' && c.suite !== 'regression') errors.push(`cases[${i}].suite must be smoke or regression`);
+      if (c.flow !== undefined && (typeof c.flow !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(c.flow))) {
+        errors.push(`cases[${i}].flow must be lowercase kebab-case`);
+      }
       if (!isNonEmptyStr(c.group)) errors.push(`cases[${i}].group is required`);
       if (!isStrArr(c.tickets)) errors.push(`cases[${i}].tickets must be string array`);
       if (c.status !== 'ready' && c.status !== 'blocked') errors.push(`cases[${i}].status must be ready or blocked`);

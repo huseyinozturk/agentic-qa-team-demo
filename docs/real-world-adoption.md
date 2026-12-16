@@ -146,7 +146,7 @@ this has been considered, even though the concrete answer is project-specific.
 | A run starts from a scenario and a clock (`v2/cli.ts init --scenario`) | Repeatable measurement | The Watcher follows the live tracker and documents |
 | The workspace must sit outside the repository (`assertOutsideRepo`, `v2/orchestrator/workspace.ts`) | Keeps agents away from scenario and answer files in the repository | Specs go to the application repository through a pull request |
 | One spec per case, backend data reset before every spec (`runner/src/webrun.ts`) | Each case is scored on its own | Flow-based specs; test data managed per project (section 1) |
-| Stage 6 always runs the full regression suite (`v2/orchestrator/runner.ts`) | Every bench run measures the same thing | Smoke + flows on merge, nightly regression, release hard gate |
+| Bench runs default to the full regression suite (`--suite regression`; `v2/orchestrator/suite-selection.ts`, `v2/orchestrator/runner.ts`) | Every bench run measures the same thing | `--suite` (`regression`, `smoke`, `merge`, `nightly` or `release`) selects the suite per event: merge runs smoke plus flows touched by the linked ticket/PR, nightly and the default run full regression, release is a hard gate (`v2/exit-codes.ts`) |
 | The target app never changes, so bench runs pass no build identifier and the Stage 6 checkpoint's `appBuildHash` stays constant (`hashAppBuildInputs` in `v2/orchestrator/engine.ts`) | The app is frozen | CI names the deployed build with `--app-build` or `QA_APP_BUILD` (optionally `inputs/app-build.json`, or the engine's `appBuildProvider` option); a changed build reruns Stage 6 |
 | Requirements are read only from tagged lines such as `§1.2` (`extractStatementInventory`) | We wrote and tagged the sources | Free-text documents and tickets |
 | The Decision Inbox is a local JSON file (`v2/inbox.ts`) | One person, one machine | Pull request checks, chat and tracker connectors |
@@ -180,8 +180,43 @@ These are what the decisions above need and the code does not do yet.
   reports and exit code `3` (`stale_inputs`). A full run that reuses a
   checkpoint records its source hashes, so an older workspace becomes usable
   for stage-limited runs after one full run.
-- **Suite selection:** Stage 6 always passes `--suite regression`; cases carry no
-  flow tag.
+- **Closed — Suite selection:** Cases carry an optional lowercase kebab-case
+  `flow` tag validated in `v2/schemas.ts`. `v2/orchestrator/suite-selection.ts`
+  validates `--suite regression|smoke|merge|nightly|release` (default
+  `regression`) and the merge-only selectors `--flow`, `--ticket` and
+  `--pr-ref` (rejected on any other suite; `--pr-ref` also rejects control,
+  invisible-formatting and non-ASCII space characters, as `--app-build` does).
+  `merge` runs ready smoke cases plus every ready case whose flow is touched by
+  a linked ticket or requested via `--flow`, plus any flowless ready case
+  directly linked to a matched ticket. A linked ticket is an explicit `--ticket`
+  or a key found in the PR branch/title; a PR key counts only for a project key
+  the cases, workspace tracker tickets or explicit tickets use, matched
+  case-insensitively (`feat/shop-12-basket` and `feat/shop-12_basket` link
+  `SHOP-12`, while `UTF-8` or `SHA-256` link nothing). `merge` warns when a
+  ticket matches no case or no ready case, or an explicit flow matches no ready
+  case, and flags a merge run with no linked ticket or flow
+  (`missingTicketLink`) while running smoke; `smoke` runs only ready smoke
+  cases. A subset suite (`smoke`, `merge`) keeps only cases whose spec exists
+  under `e2e/web/` and warns about each ready case left out (automation state
+  `not-in-app` or `not-automated`, which the full suite does not run either);
+  it fails closed when no runnable ready case is left. `run` and `resume` print
+  this run's selection and every warning. `regression` and `nightly` run the
+  full regression suite; `release` runs the full suite as a hard gate
+  (`hardGate`): `--suite release`, or an execution summary that records the
+  gate, forces decision policy `all` in `v2/exit-codes.ts` even under
+  `--block-on-decision smoke-only`, and the CLI prints that override. Stage 6
+  records the mode, selected cases and flows, `hardGate`, `missingTicketLink`
+  and `suiteSelectionHash` in `state.executionSummary` (`status` prints them);
+  the execution checkpoint is reused only while that hash matches (a legacy
+  summary missing the hash is accepted only for `regression`), a skipped Stage
+  6 reports `suite-selection` staleness, and a repair approval preserves the
+  suite fields. `resume` does not inherit the suite flags of the paused run:
+  like the build identifier (`--app-build` or `QA_APP_BUILD`), they are passed
+  again, and a different selection reruns Stage 6. `runner/src/webrun.ts`
+  accepts `--cases <id1,id2,...>` to run every spec carrying each listed id in
+  the given order, mutually exclusive with `--suite` and `--flow`;
+  `executeLiveWebSuite` refuses an empty list and a batch whose records differ
+  from the selected cases.
 - **Closed — Exit codes:** `v2/exit-codes.ts` resolves the exit-code contract
   and `v2/cli.ts` returns it for `run` and `resume`, with
   `--block-on-decision all|smoke-only` selecting the per-project

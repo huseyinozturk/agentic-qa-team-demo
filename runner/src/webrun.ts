@@ -208,22 +208,58 @@ async function restoreServiceUrls(base: string, urls: ServiceUrls): Promise<void
 }
 
 export async function runWeb(args: string[]): Promise<number> {
+  const hasFlag = (name: string): boolean => args.includes(`--${name}`);
   const suite = arg(args, 'suite');
   const flowName = arg(args, 'flow');
+  const casesFlag = hasFlag('cases');
+  const casesArg = arg(args, 'cases');
   const mode = (arg(args, 'mode') ?? 'live') as 'recorded' | 'live';
   const role = arg(args, 'role') ?? 'runner';
   const platform = arg(args, 'platform') ?? 'web-chromium';
   const env = arg(args, 'env') ?? 'local';
   const label = arg(args, 'label') ?? suite ?? 'adhoc';
-  if (!suite && !flowName) {
-    console.error('usage: run --surface web --suite <name> | --flow <case-id> [--mode live|recorded] [--recording file] [--save-recording file]');
-    return 2;
-  }
 
-  const flows: WebFlow[] = flowName ? loadWebFlows().filter((f) => f.caseId === flowName) : suiteWebFlows(suite!);
-  if (!flows.length) {
-    console.error(`no web specs found for ${flowName ?? suite}`);
-    return 2;
+  let flows: WebFlow[];
+  if (casesFlag) {
+    if (hasFlag('suite') || hasFlag('flow')) {
+      console.error('run --surface web: --cases cannot be combined with --suite or --flow');
+      return 2;
+    }
+    if (casesArg === undefined || casesArg.trim() === '') {
+      console.error('--cases requires a non-empty comma-separated list of case ids');
+      return 2;
+    }
+    const ids = casesArg.split(',').map((id) => id.trim());
+    if (ids.some((id) => id.length === 0)) {
+      console.error('--cases contains an empty case id');
+      return 2;
+    }
+    const duplicates = [...new Set(ids.filter((id, index) => ids.indexOf(id) !== index))];
+    if (duplicates.length > 0) {
+      console.error(`--cases contains duplicate case id(s): ${duplicates.join(', ')}`);
+      return 2;
+    }
+    // Every spec carrying a selected id runs, in the given order, exactly as
+    // --flow and --suite run every matching spec: none is dropped silently.
+    const allFlows = loadWebFlows();
+    const byCaseId = new Map<string, WebFlow[]>();
+    for (const flow of allFlows) byCaseId.set(flow.caseId, [...(byCaseId.get(flow.caseId) ?? []), flow]);
+    const unknown = ids.filter((id) => !byCaseId.has(id));
+    if (unknown.length > 0) {
+      console.error(`--cases contains unknown case id(s): ${unknown.join(', ')}`);
+      return 2;
+    }
+    flows = ids.flatMap((id) => byCaseId.get(id)!);
+  } else {
+    if (!suite && !flowName) {
+      console.error('usage: run --surface web --suite <name> | --flow <case-id> | --cases <id1,id2,...> [--mode live|recorded] [--recording file] [--save-recording file]');
+      return 2;
+    }
+    flows = flowName ? loadWebFlows().filter((f) => f.caseId === flowName) : suiteWebFlows(suite!);
+    if (!flows.length) {
+      console.error(`no web specs found for ${flowName ?? suite}`);
+      return 2;
+    }
   }
 
   const lock = acquire(role, process.pid);
@@ -262,10 +298,17 @@ export async function runWeb(args: string[]): Promise<number> {
     let ran = 0;
     if (show && process.env.QA_SHOW_SOURCE) process.on('SIGTERM', () => (stopping = true));
 
+    const caseIdTotals = new Map<string, number>();
+    for (const f of flows) caseIdTotals.set(f.caseId, (caseIdTotals.get(f.caseId) ?? 0) + 1);
+    const caseIdSeen = new Map<string, number>();
+
     for (const f of flows) {
       if (stopping) break;
       ran++;
-      const runId = `${stamp(startedAt)}_${f.caseId}_${platform}`;
+      const occurrence = (caseIdSeen.get(f.caseId) ?? 0) + 1;
+      caseIdSeen.set(f.caseId, occurrence);
+      const disambiguator = (caseIdTotals.get(f.caseId) ?? 1) > 1 ? `_s${occurrence}` : '';
+      const runId = `${stamp(startedAt)}_${f.caseId}${disambiguator}_${platform}`;
       let ok: boolean, durationMs: number, error: string | null = null;
       let context: { contextPath: string; pageText: string } | null = null;
       let errors: string[] = [];

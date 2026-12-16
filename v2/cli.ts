@@ -2,8 +2,8 @@
 //
 // Usage:
 //   node v2/cli.ts init --scenario <name> --workspace <dir>
-//   node v2/cli.ts run --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution]
-//   node v2/cli.ts resume --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution]
+//   node v2/cli.ts run --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]
+//   node v2/cli.ts resume --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]
 //   node v2/cli.ts status --workspace <dir> [--json]
 //   node v2/cli.ts inbox --workspace <dir> [--json]
 //   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]
@@ -48,6 +48,7 @@ import { exportBundle } from './export-bundle.ts';
 import { loadArmSnapshot, renderComparisonMarkdown } from './compare.ts';
 import { writeRunReport } from './report.ts';
 import { writePrdAnalysis } from './prd-analysis.ts';
+import { validateSuiteSelectionInput, type SuiteSelectionResult } from './orchestrator/suite-selection.ts';
 
 function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
@@ -64,6 +65,10 @@ function parseFlags(args: string[], command: string) {
     'to',
     'only',
     'loop',
+    'suite',
+    'flow',
+    'ticket',
+    'pr-ref',
     'id',
     'status',
     'by',
@@ -91,6 +96,10 @@ function parseFlags(args: string[], command: string) {
       'to',
       'only',
       'loop',
+      'suite',
+      'flow',
+      'ticket',
+      'pr-ref',
       'help',
     ],
     resume: [
@@ -108,6 +117,10 @@ function parseFlags(args: string[], command: string) {
       'to',
       'only',
       'loop',
+      'suite',
+      'flow',
+      'ticket',
+      'pr-ref',
       'help',
     ],
     status: ['workspace', 'json', 'help'],
@@ -126,7 +139,7 @@ function parseFlags(args: string[], command: string) {
       name,
       {
         type: stringFlags.has(name) ? 'string' : 'boolean',
-        ...(name === 'role-usd-cap' ? { multiple: true } : {}),
+        ...(name === 'role-usd-cap' || name === 'flow' || name === 'ticket' ? { multiple: true } : {}),
       },
     ]),
   ) as NonNullable<Parameters<typeof parseArgs>[0]>['options'];
@@ -165,8 +178,8 @@ function usage(): void {
     [
       'usage: node v2/cli.ts <command> [options]',
       '  init    --scenario <name> --workspace <dir>',
-      '  run     --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution]',
-      '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution]',
+      '  run     --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]',
+      '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]',
       '  status  --workspace <dir> [--json]',
       '  inbox   --workspace <dir> [--json]',
       '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]',
@@ -214,9 +227,18 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     let policy: DecisionBlockingPolicy;
     let out: EngineOutcome;
     let appBuild: string | undefined;
+    let suiteSelection: ReturnType<typeof validateSuiteSelectionInput>;
+    // This run's own selection, reported by the engine when it reaches Stage 6.
+    let selected: SuiteSelectionResult | undefined;
     try {
       policy = parseDecisionBlockingPolicy(f.get('block-on-decision'));
       appBuild = resolveCliAppBuild(f.get('app-build'));
+      suiteSelection = validateSuiteSelectionInput({
+        suite: f.get('suite'),
+        flows: f.getAll('flow'),
+        tickets: f.getAll('ticket'),
+        prRef: f.get('pr-ref'),
+      });
       resolveStageRange({
         from: f.get('from'),
         to: f.get('to'),
@@ -249,6 +271,13 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
         toStage: f.get('to'),
         onlyStage: f.get('only'),
         loop: f.get('loop') as 'authoring' | 'execution' | undefined,
+        suite: suiteSelection.mode,
+        flows: suiteSelection.flows,
+        tickets: suiteSelection.tickets,
+        prRef: suiteSelection.prRef,
+        onSuiteSelection: (selection) => {
+          selected = selection;
+        },
       });
     } catch (error) {
       console.error(`v2 error: ${(error as Error).message}`);
@@ -259,6 +288,19 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     // here: a run that stops before Stage 6 still carries an older
     // execution's build, which would misreport what this run used.
     if (appBuild !== undefined) console.log(`app build: ${appBuild}`);
+    if (suiteSelection.mode !== 'regression') {
+      console.log(`suite: ${suiteSelection.mode}`);
+    }
+    // Only this run's selection: a run that stops before Stage 6 reports none,
+    // and an older execution's flags in the stored summary are never printed.
+    if (selected) {
+      const cases = selected.selectedCaseIds === null ? 'full regression suite' : `${selected.selectedCaseIds.length} case(s)`;
+      const flows = selected.selectedFlows.length > 0 ? `; flows: ${selected.selectedFlows.join(', ')}` : '';
+      const tickets = selected.matchedTickets.length > 0 ? `; tickets: ${selected.matchedTickets.join(', ')}` : '';
+      const gate = selected.hardGate ? '; release hard gate' : '';
+      console.log(`suite selection: ${selected.mode}: ${cases}${flows}${tickets}${gate}`);
+      for (const warning of selected.warnings) console.log(`warning: ${warning}`);
+    }
     if (out.status === 'paused_budget') {
       console.log(
         'paused for budget; raise caps in <controlDir>/budget.json or with --run-usd-cap, --role-token-cap, --job-turn-cap, or --role-usd-cap before resuming (no roles.yaml edit needed)',
@@ -276,11 +318,14 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     }
     let exit: ExitCodeResolution;
     try {
-      exit = resolvePipelineExitCode(out, { workspaceDir: ws, policy });
+      exit = resolvePipelineExitCode(out, { workspaceDir: ws, policy, hardGate: suiteSelection.mode === 'release' });
     } catch (error) {
       // Resolving the code must never surface as a real failure (1).
       console.error(`v2 error: exit-code resolution failed: ${(error as Error).message}`);
       return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    if (exit.policy !== policy) {
+      console.log(`release hard gate: decision policy ${exit.policy} enforced (requested ${policy})`);
     }
     if (exit.code === EXIT_CODES.AWAITING_DECISION && exit.blockingDecisions.length > 0) {
       console.log(`blocking pending decisions (policy=${exit.policy}): ${exit.blockingDecisions.join(', ')}`);
@@ -332,6 +377,16 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     }
     console.log(`scenario: ${meta.scenario} | clock: ${meta.clock} | stage: ${state.stage}`);
     if (state.executionSummary?.appBuild) console.log(`app build: ${state.executionSummary.appBuild}`);
+    const summary = state.executionSummary;
+    if (summary?.suiteMode) {
+      const cases = Array.isArray(summary.selectedCases) ? `${summary.selectedCases.length} case(s)` : 'full regression suite';
+      const flows = Array.isArray(summary.selectedFlows) && summary.selectedFlows.length > 0
+        ? `; flows: ${summary.selectedFlows.join(', ')}`
+        : '';
+      const gate = summary.hardGate === true ? '; release hard gate' : '';
+      const missing = summary.missingTicketLink === true ? '; flagged: no linked ticket or flow' : '';
+      console.log(`last execution suite: ${summary.suiteMode}: ${cases}${flows}${gate}${missing}`);
+    }
     if (state.pausedReason) console.log(`paused: ${state.pausedReason}`);
     if (state.effectiveBudget) {
       console.log(
@@ -633,6 +688,12 @@ export function reopenRepairTransition(
     flagsHash: prior?.flagsHash ?? '',
     appBuildHash: prior?.appBuildHash ?? '',
     ...(prior?.appBuild !== undefined ? { appBuild: prior.appBuild } : {}),
+    ...(prior?.suiteMode !== undefined ? { suiteMode: prior.suiteMode } : {}),
+    ...(prior?.selectedCases !== undefined ? { selectedCases: prior.selectedCases } : {}),
+    ...(prior?.selectedFlows !== undefined ? { selectedFlows: prior.selectedFlows } : {}),
+    ...(prior?.suiteSelectionHash !== undefined ? { suiteSelectionHash: prior.suiteSelectionHash } : {}),
+    ...(prior?.hardGate !== undefined ? { hardGate: prior.hardGate } : {}),
+    ...(prior?.missingTicketLink !== undefined ? { missingTicketLink: prior.missingTicketLink } : {}),
     caseOutcomes,
     caseExecutions,
     ranAt: new Date().toISOString(),

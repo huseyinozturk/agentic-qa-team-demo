@@ -39,15 +39,40 @@ export function parseSpecHeader(text: string): SpecHeader {
   };
 }
 
+function walkWebSpecs(dir: string): string[] {
+  let rootStat: fs.Stats;
+  try {
+    rootStat = fs.lstatSync(dir);
+  } catch {
+    return [];
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
+  const out: string[] = [];
+  const visit = (current: string): void => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name === 'node_modules' || entry.name === '.mock-state' || entry.isSymbolicLink()) continue;
+      const abs = path.join(current, entry.name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(abs);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) continue;
+      if (stat.isDirectory()) visit(abs);
+      else if (stat.isFile() && entry.name.endsWith('.spec.ts')) out.push(abs);
+    }
+  };
+  visit(dir);
+  return out.sort();
+}
+
 export function loadWebFlows(): WebFlow[] {
   const dir = webDir();
-  return walk(dir)
-    .filter((p) => p.endsWith('.spec.ts'))
-    .sort()
-    .map((p) => {
-      const h = parseSpecHeader(fs.readFileSync(p, 'utf8'));
-      return { file: path.relative(ROOT, p), ...h, framework: 'playwright' as const };
-    });
+  return walkWebSpecs(dir).map((p) => {
+    const h = parseSpecHeader(fs.readFileSync(p, 'utf8'));
+    return { file: path.relative(ROOT, p), ...h, framework: 'playwright' as const };
+  });
 }
 
 // Same suite rules as Maestro: tags from e2e/e2e.config.json.

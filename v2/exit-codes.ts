@@ -21,6 +21,10 @@
 // `smoke-only` lets a pending findings decision through only when every
 // reference it carries resolves cleanly to known non-smoke metadata. A smoke
 // reference, a strategy decision, or an unresolved reference blocks.
+// A release-candidate hard gate always enforces the effective policy `all`,
+// even when the caller passed `smoke-only`: the gate holds when the caller
+// requested it (`opts.hardGate`, the CLI's `--suite release`) or when the
+// execution summary records it (`executionSummary.hardGate === true`).
 import fs from 'node:fs';
 import path from 'node:path';
 import type { EngineOutcome } from './orchestrator/engine.ts';
@@ -545,9 +549,11 @@ function failingCaseIds(outcome: EngineOutcome): { failed: boolean; cases: strin
  */
 export function resolvePipelineExitCode(
   outcome: EngineOutcome,
-  opts: { workspaceDir?: string; policy?: DecisionBlockingPolicy } = {},
+  opts: { workspaceDir?: string; policy?: DecisionBlockingPolicy; hardGate?: boolean } = {},
 ): ExitCodeResolution {
-  const policy = opts.policy ?? 'all';
+  const requestedPolicy = opts.policy ?? 'all';
+  const hardGate = opts.hardGate === true || outcome.state?.executionSummary?.hardGate === true;
+  const policy: DecisionBlockingPolicy = hardGate ? 'all' : requestedPolicy;
   const workspaceDir = opts.workspaceDir;
 
   if (outcome.status === 'failed') {

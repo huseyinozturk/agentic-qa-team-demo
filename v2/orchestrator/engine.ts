@@ -85,9 +85,17 @@ import {
   type RunRecord,
   type SuiteExecutionResult,
   type SuiteExecutor,
+  type SuiteSelectionContext,
 } from './runner.ts';
+import {
+  selectSuiteCases,
+  validateSuiteSelectionInput,
+  type SuiteMode,
+  type SuiteSelectionResult,
+} from './suite-selection.ts';
+import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
-import { readJsonFile, readOptionalRegularFileBytes, resolveRegularFile, writeRegularFile } from './safe-fs.ts';
+import { readJsonFile, readOptionalRegularFileBytes, resolveRegularFile, walkRegularFiles, writeRegularFile } from './safe-fs.ts';
 import {
   diffSourceHashes,
   resolveStageRange,
@@ -147,6 +155,20 @@ export type EngineOptions = {
   onlyStage?: string;
   /** Named loop preset (`--loop authoring|execution`). */
   loop?: 'authoring' | 'execution';
+  /** Suite selection mode (`--suite regression|smoke|merge|nightly|release`); default `regression`. */
+  suite?: SuiteMode;
+  /** Merge-only flow selectors (`--flow`). */
+  flows?: string[];
+  /** Merge-only ticket selectors (`--ticket`); a PR ref's ticket keys are extracted too. */
+  tickets?: string[];
+  /** Merge-only pull request branch/title reference (`--pr-ref`). */
+  prRef?: string;
+  /**
+   * Called once with this run's suite selection when the pipeline reaches
+   * Stage 6 (run or reused). The CLI prints the selection and its warnings
+   * from here, never from a stored summary an earlier execution wrote.
+   */
+  onSuiteSelection?: (selection: SuiteSelectionResult) => void;
 };
 
 export type EngineOutcome = {
@@ -634,6 +656,23 @@ export function hashSpecInputs(workspaceDir: string): string {
   return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
 
+/**
+ * Case ids of the specs under the workspace's `e2e/web/` (their `// case:`
+ * header), walked like `hashSpecInputs`: `node_modules`, `.mock-state` and
+ * symlinks are skipped. A subset suite runs only these ids, because the runner
+ * rejects a `--cases` id that no spec carries.
+ */
+export function workspaceSpecCaseIds(workspaceDir: string): string[] {
+  const ids = new Set<string>();
+  const files = walkRegularFiles(workspaceDir, 'e2e/web', (name) => name.endsWith('.spec.ts'));
+  for (const file of files) {
+    if (file.relative.split('/').some((seg) => seg === 'node_modules' || seg === '.mock-state')) continue;
+    const caseId = parseSpecHeader(fs.readFileSync(file.abs, 'utf8')).caseId;
+    if (caseId) ids.add(caseId);
+  }
+  return [...ids].sort();
+}
+
 /** The scenario's flags: its name, environment modes and the live bug flags. */
 export function hashFlagInputs(workspaceDir: string, scenario: string, provided: unknown): string {
   const files = ['inputs/environment.json', 'inputs/scenario-flags.json']
@@ -1110,6 +1149,14 @@ async function runJobWithGate(params: {
 }
 
 export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
+  // Fail fast, before any model turn or state change: invalid suite flags or
+  // merge-only selectors on another suite are caller errors.
+  const validatedSuite = validateSuiteSelectionInput({
+    suite: opts.suite,
+    flows: opts.flows,
+    tickets: opts.tickets,
+    prRef: opts.prRef,
+  });
   const stageRange = resolveStageRange({
     from: opts.fromStage,
     to: opts.toStage,
@@ -1844,23 +1891,49 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   let flagsHash = '';
   let appBuildHash = '';
   const caseById = new Map(allCases.map((c) => [c.id, c]));
+  const suiteSelection: SuiteSelectionResult = selectSuiteCases(allCases, validatedSuite, {
+    runnableCaseIds: workspaceSpecCaseIds(meta.workspaceDir),
+    knownTicketKeys: allTicketKeys,
+  });
+  const suiteSelectionEmpty =
+    suiteSelection.selectedCaseIds !== null && suiteSelection.selectedCaseIds.length === 0;
+  const suiteSelectionContext: SuiteSelectionContext = {
+    mode: suiteSelection.mode,
+    caseIds: suiteSelection.selectedCaseIds,
+    flows: suiteSelection.selectedFlows,
+    hardGate: suiteSelection.hardGate,
+  };
+  const failEmptySuite = (): EngineOutcome => {
+    const message = `suite selection for mode "${suiteSelection.mode}" matched zero runnable ready cases; refusing to run an empty suite`;
+    state.pausedReason = message;
+    saveRunState(meta.controlDir, state);
+    return { status: 'failed', stage: state.stage, message, state, stageRange };
+  };
 
   if (inRange('execution')) {
     if (staleInputs.length > 0) return failStale();
+    opts.onSuiteSelection?.(suiteSelection);
     restorePreFlow();
     state.stage = 'execution';
     state.pausedReason = null;
     saveRunState(meta.controlDir, state);
+    if (suiteSelectionEmpty) return failEmptySuite();
 
     // Checkpoint (Day 10): an execution is reused while the specs, the
-    // scenario's flags and the application build are unchanged; otherwise a new
-    // execution id runs the suite.
+    // scenario's flags, the application build and the suite selection are
+    // unchanged; otherwise a new execution id runs the selected suite.
     specHash = hashSpecInputs(meta.workspaceDir);
     const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor ? undefined : defaultLiveFlagsProvider);
     flagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, flagsProvider ? await flagsProvider() : undefined);
     const providedBuild = opts.appBuildProvider ? await opts.appBuildProvider() : undefined;
     appBuildHash = hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild, providedBuild);
     const prior = state.executionSummary;
+    const priorSuiteHash = prior?.suiteSelectionHash;
+    const priorSuiteSelectionOk =
+      typeof priorSuiteHash === 'string' && priorSuiteHash.length > 0
+        ? priorSuiteHash === suiteSelection.selectionHash
+        : suiteSelection.mode === 'regression' &&
+          (prior?.suiteMode === undefined || prior.suiteMode === 'regression');
     const reusable = Boolean(
       prior &&
       prior.executionId &&
@@ -1869,6 +1942,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       typeof prior.appBuildHash === 'string' &&
       prior.appBuildHash.length > 0 &&
       prior.appBuildHash === appBuildHash &&
+      priorSuiteSelectionOk &&
       prior.caseOutcomes &&
       prior.caseExecutions &&
       prior.failingCases.every((caseId) => readPacket(caseId)?.execution_id === prior.caseExecutions?.[caseId]),
@@ -1900,8 +1974,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       }
     }
     const records = opts.suiteExecutor
-      ? await opts.suiteExecutor(meta.workspaceDir)
-      : await executeLiveWebSuite(meta.workspaceDir, { controlDir: meta.controlDir });
+      ? await opts.suiteExecutor(meta.workspaceDir, suiteSelectionContext)
+      : await executeLiveWebSuite(meta.workspaceDir, {
+          controlDir: meta.controlDir,
+          ...(suiteSelection.selectedCaseIds !== null
+            ? { caseIds: suiteSelection.selectedCaseIds }
+            : { suite: 'regression' }),
+        });
     let rerunsByCase: Record<string, RerunAttempt[]> = {};
     if (records.some((record) => !record.ok) && (!opts.suiteExecutor || opts.caseRerunExecutor)) {
       // A fake suite executor is used heavily by unit tests. Do not silently
@@ -1915,6 +1994,12 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     execRes = buildEvidencePackets(meta.workspaceDir, records, allCases, inventory, rerunsByCase, { executionId: newExecutionId });
     caseExecutions = Object.fromEntries(records.map((record) => [record.caseId, newExecutionId]));
   }
+  const aggregatedCaseOutcomes: Record<string, 'passed' | 'failed'> = {};
+  for (const record of execRes.records) {
+    if (aggregatedCaseOutcomes[record.caseId] !== 'failed') {
+      aggregatedCaseOutcomes[record.caseId] = record.ok ? 'passed' : 'failed';
+    }
+  }
   executionId = execRes.executionId;
   state.executionSummary = {
     total: execRes.total,
@@ -1926,7 +2011,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     flagsHash,
     appBuildHash,
     ...(normalizedAppBuild !== undefined ? { appBuild: normalizedAppBuild } : {}),
-    caseOutcomes: Object.fromEntries(execRes.records.map((record) => [record.caseId, record.ok ? 'passed' : 'failed'])),
+    suiteMode: suiteSelection.mode,
+    selectedCases: suiteSelection.selectedCaseIds,
+    selectedFlows: suiteSelection.selectedFlows,
+    suiteSelectionHash: suiteSelection.selectionHash,
+    hardGate: suiteSelection.hardGate,
+    missingTicketLink: suiteSelection.missingTicketLink,
+    caseOutcomes: aggregatedCaseOutcomes,
     caseExecutions,
     ranAt: reusable && prior ? prior.ranAt : new Date().toISOString(),
   };
@@ -2070,6 +2161,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     if (typeof summary.appBuildHash !== 'string' || summary.appBuildHash.length === 0 || summary.appBuildHash !== currentAppBuildHash) {
       changed.push('app-build');
     }
+    const priorSuiteHash = summary.suiteSelectionHash;
+    const suiteSelectionMatches =
+      typeof priorSuiteHash === 'string' && priorSuiteHash.length > 0
+        ? priorSuiteHash === suiteSelection.selectionHash
+        : suiteSelection.mode === 'regression' &&
+          (summary.suiteMode === undefined || summary.suiteMode === 'regression');
+    if (!suiteSelectionMatches) changed.push('suite-selection');
     const packets = new Map<string, EvidencePacket>();
     for (const caseId of summary.failingCases) {
       const packet = readJsonFile<EvidencePacket>(meta.workspaceDir, `work/evidence/${caseId}.json`);
@@ -2098,6 +2196,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       });
       return failStale();
     }
+    opts.onSuiteSelection?.(suiteSelection);
     executionId = summary.executionId;
     specHash = summary.specHash;
     flagsHash = summary.flagsHash;
@@ -2346,6 +2445,18 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     const outputPath = `work/repair-proposals/${area}.json`;
     const packetPaths = repairAreas[area];
     const packetCases = new Set(packetPaths.map((p) => path.basename(p, '.json')));
+    const inboxForRepair = new Map(loadInbox(meta.controlDir).items.map((item) => [item.id, item]));
+    const earlierProposalBlocksRepair = (caseId: string, caseExecution: string): boolean => {
+      const earlier = state.repairProposals?.[caseId];
+      if (!earlier || earlier.execution_id === caseExecution) return false;
+      // An intervening subset run can supersede an undecided waiting-for-owner
+      // proposal without the owner ever deciding or trying it; that does not
+      // consume the case's one repair proposal.
+      if (earlier.decision === 'waiting-for-owner' && inboxForRepair.get(`dec-repair-${earlier.patch_id}`)?.status === 'superseded') {
+        return false;
+      }
+      return true;
+    };
     const roleJob = await runJobWithGate({
       jobId: `repair-proposer:${area}`,
       role: repairRole,
@@ -2373,10 +2484,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         triage: triageOut,
         allowed_cases: [...packetCases],
         // D3 check 5: a case proposed in an earlier execution of this run.
-        proposed_earlier: [...packetCases].filter((caseId) => {
-          const earlier = state.repairProposals?.[caseId];
-          return earlier !== undefined && earlier.execution_id !== (caseExecutions[caseId] ?? executionId);
-        }),
+        proposed_earlier: [...packetCases].filter((caseId) => earlierProposalBlocksRepair(caseId, caseExecutions[caseId] ?? executionId)),
         cases: repairGateCases(packetCases),
         app_test_ids: appTestIds,
         missing_test_ids: missingIds,
@@ -2429,7 +2537,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         // repair gives only its own case a new execution, so the other cases'
         // pending proposals are re-evaluated, not counted as second proposals.
         const caseExecution = caseExecutions[proposal.case_id] ?? executionId;
-        if (earlier && earlier.execution_id !== caseExecution) proposedThisRun.add(proposal.case_id);
+        const blockedByEarlier = earlierProposalBlocksRepair(proposal.case_id, caseExecution);
+        if (blockedByEarlier) proposedThisRun.add(proposal.case_id);
         const evaluated = await evaluateRepairProposal(meta.workspaceDir, proposal, {
           workspaceDir: meta.workspaceDir,
           triage: triageOut,
@@ -2444,7 +2553,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           watch,
         }, { trialRunner: opts.repairTrialRunner, killGuard: opts.repairKillGuard, controlDir: meta.controlDir });
         patches.push(evaluated);
-        if (!earlier) {
+        if (!earlier || !blockedByEarlier) {
           state.repairProposals[proposal.case_id] = { patch_id: evaluated.patch_id, area, execution_id: caseExecution, decision: evaluated.decision ?? 'stopped-by-checks' };
         }
       }
