@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="description" content="Agentic QA v2 — a concise 3-page product and architecture brief for engineering leaders.">
+<title>Agentic QA v2 · 3-Page Overview</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='1' y='1' width='22' height='22' rx='6' fill='%23151923'/%3E%3Cpath d='M6 12h4.2M13.8 12H18' stroke='%238EABFF' stroke-width='2' stroke-linecap='round'/%3E%3Crect x='10.2' y='7.5' width='3.6' height='9' rx='1.2' fill='none' stroke='%235DCB95' stroke-width='1.6'/%3E%3C/svg%3E">
+<style>
+:root{
+  --canvas:#F5F4EF;--paper:#FFFFFF;--paper-2:#FAF9F5;--line:#E4E0D8;--line-2:#D3CEC3;
+  --ink:#151923;--ink-2:#4B5465;--ink-3:#687285;
+  --cobalt:#2451C4;--cobalt-soft:#EBF0FC;--cobalt-line:#C5D2F1;
+  --emerald:#157A4B;--emerald-soft:#E8F4ED;--emerald-line:#B8DEC8;
+  --amber:#B45309;--amber-soft:#FBF2E7;--amber-line:#ECCEA9;
+  --crimson:#B91C1C;--crimson-soft:#FBEDED;--crimson-line:#EFC4C4;
+  --violet:#5B46B8;--violet-soft:#EFEDFA;--violet-line:#D1C9F0;
+  --sans:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",system-ui,sans-serif;
+  --mono:"SF Mono",ui-monospace,Menlo,Consolas,monospace;
+  --shadow:0 1px 0 rgba(21,25,35,.04),0 18px 40px -28px rgba(21,25,35,.22);
+  color-scheme:light;
+}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{margin:0;background:var(--canvas);color:var(--ink);font:15px/1.6 var(--sans);-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+a{color:var(--cobalt);text-decoration:none}
+a:hover{text-decoration:underline}
+code{font:12.5px/1.4 var(--mono);background:var(--paper-2);border:1px solid var(--line);border-radius:5px;padding:1px 5px;color:var(--ink)}
+
+/* top bar */
+.topbar{position:sticky;top:0;z-index:20;background:rgba(245,244,239,.92);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
+.topbar-in{max-width:920px;margin:0 auto;padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:14.5px;color:var(--ink);text-decoration:none;white-space:nowrap}
+.brand:hover{text-decoration:none}
+.brand svg{width:22px;height:22px;display:block}
+.brand .v{font:600 10.5px/1 var(--mono);padding:4px 6px;border-radius:6px;background:var(--ink);color:#fff}
+.nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.nav a,.nav button{font:600 13px/1 var(--sans);color:var(--ink-2);background:transparent;border:1px solid transparent;border-radius:999px;padding:7px 12px;cursor:pointer;text-decoration:none;transition:background .15s,border-color .15s,color .15s}
+.nav a:hover,.nav button:hover{background:var(--paper);border-color:var(--line-2);color:var(--ink);text-decoration:none}
+.nav .pri{background:var(--ink);border-color:var(--ink);color:#fff}
+.nav .pri:hover{background:#252F42;border-color:#252F42;color:#fff}
+
+/* sheets */
+.pages{max-width:920px;margin:0 auto;padding:28px 24px 64px;display:flex;flex-direction:column;gap:28px}
+.sheet{background:var(--paper);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);padding:44px 48px 40px;position:relative}
+.sheet-top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:18px;margin-bottom:26px;border-bottom:1px solid var(--line)}
+.eyebrow{font:600 11px/1.2 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3);margin:0}
+.eyebrow b{color:var(--cobalt);font-weight:700}
+.pg{font:600 11.5px/1 var(--mono);color:var(--ink-3);padding:5px 9px;border-radius:999px;background:var(--paper-2);border:1px solid var(--line)}
+
+h1{margin:0 0 12px;font-size:clamp(28px,3.6vw,38px);line-height:1.1;letter-spacing:-.03em;font-weight:760}
+h2{margin:0 0 10px;font-size:clamp(22px,2.5vw,27px);line-height:1.18;letter-spacing:-.025em;font-weight:730}
+h3{margin:0 0 5px;font-size:15px;line-height:1.3;font-weight:680}
+.lead{margin:0 0 28px;font-size:16.5px;line-height:1.6;color:var(--ink-2);max-width:68ch}
+.sub{margin:0 0 24px;font-size:15px;line-height:1.58;color:var(--ink-2);max-width:68ch}
+.sec-lbl{font:600 10.5px/1.2 var(--mono);letter-spacing:.13em;text-transform:uppercase;color:var(--ink-3);margin:28px 0 12px}
+
+/* diagrams */
+.diagram{background:var(--paper-2);border:1px solid var(--line);border-radius:14px;padding:18px 18px 14px;margin:0 0 28px}
+.diagram svg{display:block;width:100%;height:auto}
+.diagram-cap{margin:10px 0 0;font:12px/1.45 var(--sans);color:var(--ink-3);text-align:center}
+
+/* grids & cards */
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.grid4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.card{background:var(--paper-2);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.card p{margin:0;font-size:13.8px;line-height:1.55;color:var(--ink-2)}
+.card .k{display:inline-block;font:600 10px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;padding:4px 7px;border-radius:999px;margin-bottom:9px}
+.k.cob{background:var(--cobalt-soft);color:var(--cobalt);border:1px solid var(--cobalt-line)}
+.k.eme{background:var(--emerald-soft);color:var(--emerald);border:1px solid var(--emerald-line)}
+.k.amb{background:var(--amber-soft);color:var(--amber);border:1px solid var(--amber-line)}
+.k.vio{background:var(--violet-soft);color:var(--violet);border:1px solid var(--violet-line)}
+.k.cri{background:var(--crimson-soft);color:var(--crimson);border:1px solid var(--crimson-line)}
+
+/* loop cards */
+.loop{background:var(--paper);border:1px solid var(--line-2);border-radius:14px;padding:20px 22px}
+.loop.author{border-top:3px solid var(--cobalt)}
+.loop.exec{border-top:3px solid var(--emerald)}
+.loop-head{display:flex;flex-direction:column;gap:5px;margin-bottom:8px}
+.loop-when{font:600 10.5px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3)}
+.loop p{margin:0 0 12px;font-size:14px;line-height:1.55;color:var(--ink-2)}
+.loop ul{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:6px}
+.loop li{font-size:13.4px;color:var(--ink-2);padding-left:16px;position:relative;line-height:1.45}
+.loop li::before{content:"•";position:absolute;left:3px;color:var(--ink-3);font-weight:700}
+
+/* exit codes */
+.ex{background:var(--paper-2);border:1px solid var(--line);border-radius:12px;padding:13px 14px;display:flex;gap:11px;align-items:flex-start}
+.ex-n{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;font:700 14px/1 var(--mono);flex:none}
+.ex-n.n0{background:var(--emerald-soft);color:var(--emerald);border:1px solid var(--emerald-line)}
+.ex-n.n1{background:var(--crimson-soft);color:var(--crimson);border:1px solid var(--crimson-line)}
+.ex-n.n2{background:var(--amber-soft);color:var(--amber);border:1px solid var(--amber-line)}
+.ex-n.n3{background:var(--violet-soft);color:var(--violet);border:1px solid var(--violet-line)}
+.ex b{display:block;font-size:13.5px;line-height:1.25;margin-bottom:2px}
+.ex span{display:block;font-size:12.4px;line-height:1.45;color:var(--ink-2)}
+
+/* roles table */
+.tbl{width:100%;border-collapse:collapse;font-size:13.4px}
+.tbl th{text-align:left;font:600 10.5px/1.2 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--ink-3);padding:8px 10px;border-bottom:1px solid var(--line-2)}
+.tbl td{padding:8.5px 10px;border-bottom:1px solid var(--line);vertical-align:top;color:var(--ink-2)}
+.tbl tr:last-child td{border-bottom:0}
+.tbl td:first-child{font:600 12.5px/1.4 var(--mono);color:var(--ink);white-space:nowrap}
+.pill-m{display:inline-block;font:600 10.5px/1 var(--mono);padding:3px 7px;border-radius:999px;background:var(--paper-2);border:1px solid var(--line-2);color:var(--ink-2);white-space:nowrap}
+.pill-m.b{background:var(--amber-soft);border-color:var(--amber-line);color:var(--amber)}
+
+/* stats */
+.stat{background:var(--paper-2);border:1px solid var(--line);border-radius:12px;padding:15px 16px}
+.stat b{display:block;font:700 24px/1.1 var(--mono);letter-spacing:-.03em;color:var(--ink);margin-bottom:5px}
+.stat.eme b{color:var(--emerald)}
+.stat.cob b{color:var(--cobalt)}
+.stat span{display:block;font-size:12.8px;line-height:1.45;color:var(--ink-2)}
+.stat small{display:block;margin-top:6px;font:600 10px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3)}
+
+/* footer note */
+.foot-note{margin-top:24px;padding-top:18px;border-top:1px solid var(--line);display:flex;justify-content:space-between;align-items:flex-start;gap:18px;flex-wrap:wrap;font-size:13px;color:var(--ink-2)}
+.foot-note p{margin:0;max-width:60ch;line-height:1.55}
+.foot-links{display:flex;gap:14px;flex-wrap:wrap;font:600 13px/1.4 var(--sans)}
+
+@media (max-width:780px){
+  .pages{padding:16px 12px 44px;gap:18px}
+  .sheet{padding:26px 20px 24px;border-radius:14px}
+  .grid2,.grid3,.grid4{grid-template-columns:1fr}
+  .tbl td:nth-child(4),.tbl th:nth-child(4){display:none}
+  .topbar-in{padding:0 14px}
+}
+@media print{
+  @page{size:A4;margin:12mm}
+  body{background:#fff}
+  .topbar{display:none}
+  .pages{max-width:none;padding:0;gap:0}
+  .sheet{border:0;border-radius:0;box-shadow:none;padding:6mm 4mm;break-after:page;page-break-after:always}
+  .sheet:last-child{break-after:auto;page-break-after:auto}
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-in">
+    <a class="brand" href="./index.html">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="6" fill="#151923"/><path d="M6 12h4.2M13.8 12H18" stroke="#8EABFF" stroke-width="2" stroke-linecap="round"/><rect x="10.2" y="7.5" width="3.6" height="9" rx="1.2" fill="none" stroke="#5DCB95" stroke-width="1.6"/></svg>
+      <span>Agentic QA</span><span class="v">v2</span>
+    </a>
+    <nav class="nav" aria-label="Navigation">
+      <a href="./index.html">← 35s Story</a>
+      <a href="./deep-dive.html">Deep Dive →</a>
+      <a href="https://github.com/huseyinozturk/agentic-qa-team-demo" target="_blank" rel="noopener">GitHub ↗</a>
+      <button class="pri" type="button" onclick="window.print()">Print / PDF</button>
+    </nav>
+  </div>
+</header>
+
+<main class="pages">
+
+  <!-- ==================== PAGE 1 ==================== -->
+  <article class="sheet" aria-label="Page 1: Overview and core principles">
+    <div class="sheet-top">
+      <p class="eyebrow"><b>Agentic QA v2</b> · Product &amp; Architecture Brief</p>
+      <span class="pg">Page 01 / 03</span>
+    </div>
+
+    <h1>An AI QA team where models judge and code decides.</h1>
+    <p class="lead">
+      Agentic QA v2 turns product documents, designs, and issue tickets into verified end-to-end tests.
+      Nine small, focused AI roles handle reading, test design, automation, triage, and review.
+      Deterministic code controls every handoff, runs every test, and enforces security boundaries.
+    </p>
+
+    <figure class="diagram" aria-label="End-to-end flow diagram">
+      <svg viewBox="0 0 820 156" role="img" aria-label="Requirements enter the Authoring Loop, pause for human approval, run in the Execution Loop inside a credential-free jail, get audited by a second model family, and publish approved specs back to the application repository.">
+        <!-- connectors -->
+        <path d="M138 78 H164 M350 78 H376 M476 78 H502 M664 78 H690" fill="none" stroke="#B7B0A2" stroke-width="2" stroke-linecap="round"/>
+        <polygon points="164,78 157,74 157,82" fill="#8C867A"/>
+        <polygon points="376,78 369,74 369,82" fill="#8C867A"/>
+        <polygon points="502,78 495,74 495,82" fill="#8C867A"/>
+        <polygon points="690,78 683,74 683,82" fill="#8C867A"/>
+
+        <!-- Box 1: Inputs -->
+        <rect x="6" y="34" width="132" height="88" rx="12" fill="#FFFFFF" stroke="#D3CEC3" stroke-width="1.3"/>
+        <text x="20" y="57" font-size="9.5" font-weight="700" fill="#687285" font-family="SF Mono,ui-monospace,monospace" letter-spacing="1.2">INPUTS</text>
+        <text x="20" y="79" font-size="13.5" font-weight="700" fill="#151923">PRDs &amp; Designs</text>
+        <text x="20" y="98" font-size="12" fill="#4B5465">Plain Markdown,</text>
+        <text x="20" y="113" font-size="12" fill="#4B5465">text &amp; tickets</text>
+
+        <!-- Box 2: Authoring -->
+        <rect x="164" y="20" width="186" height="116" rx="12" fill="#EBF0FC" stroke="#B8C8EE" stroke-width="1.4"/>
+        <text x="178" y="42" font-size="9.5" font-weight="700" fill="#2451C4" font-family="SF Mono,ui-monospace,monospace" letter-spacing="1.2">AUTHORING LOOP</text>
+        <text x="178" y="64" font-size="14" font-weight="700" fill="#151923">Design &amp; Write Specs</text>
+        <text x="178" y="84" font-size="12" fill="#3B4760">Watcher · Strategist</text>
+        <text x="178" y="101" font-size="12" fill="#3B4760">Blind Analyst · Automation</text>
+        <text x="178" y="121" font-size="10.5" font-weight="600" fill="#2451C4" font-family="SF Mono,ui-monospace,monospace">TypeScript AST gate</text>
+
+        <!-- Box 3: Human Gate -->
+        <rect x="376" y="34" width="100" height="88" rx="12" fill="#151923"/>
+        <text x="426" y="58" text-anchor="middle" font-size="9" font-weight="700" fill="#9DB1EA" font-family="SF Mono,ui-monospace,monospace" letter-spacing="1.2">HUMAN</text>
+        <text x="426" y="80" text-anchor="middle" font-size="13.5" font-weight="700" fill="#FFFFFF">Approve</text>
+        <text x="426" y="99" text-anchor="middle" font-size="11.5" fill="#B7C1D6">Strategy &amp;</text>
+        <text x="426" y="113" text-anchor="middle" font-size="11.5" fill="#B7C1D6">Findings</text>
+
+        <!-- Box 4: Execution -->
+        <rect x="502" y="20" width="162" height="116" rx="12" fill="#E8F4ED" stroke="#B4DAC5" stroke-width="1.4"/>
+        <text x="516" y="42" font-size="9.5" font-weight="700" fill="#157A4B" font-family="SF Mono,ui-monospace,monospace" letter-spacing="1.2">EXECUTION LOOP</text>
+        <text x="516" y="64" font-size="14" font-weight="700" fill="#151923">Run &amp; Audit</text>
+        <text x="516" y="84" font-size="12" fill="#2F4A3C">Credential-free jail</text>
+        <text x="516" y="101" font-size="12" fill="#2F4A3C">Triage · Repair check</text>
+        <text x="516" y="121" font-size="10.5" font-weight="600" fill="#157A4B" font-family="SF Mono,ui-monospace,monospace">Cross-family audit</text>
+
+        <!-- Box 5: Output -->
+        <rect x="690" y="34" width="124" height="88" rx="12" fill="#FFFFFF" stroke="#D3CEC3" stroke-width="1.3"/>
+        <text x="704" y="57" font-size="9.5" font-weight="700" fill="#687285" font-family="SF Mono,ui-monospace,monospace" letter-spacing="1.2">OUTPUTS</text>
+        <text x="704" y="79" font-size="13.5" font-weight="700" fill="#151923">CI &amp; App Repo</text>
+        <text x="704" y="98" font-size="12" fill="#4B5465">Exit codes, PR</text>
+        <text x="704" y="113" font-size="12" fill="#4B5465">checks &amp; spec PR</text>
+      </svg>
+      <figcaption class="diagram-cap">Roles never message one another directly. Every handoff is a file checked by code before the next step starts.</figcaption>
+    </figure>
+
+    <p class="sec-lbl">Four common problems with AI testing — and how v2 avoids them</p>
+    <div class="grid2">
+      <div class="card">
+        <span class="k vio">No fake green tests</span>
+        <h3>Spec-first, checked by AST</h3>
+        <p>The Analyst writes test cases from requirements alone, without seeing the running app. Before any test runs, a TypeScript AST check rejects empty, unawaited, or conditional assertions.</p>
+      </div>
+      <div class="card">
+        <span class="k eme">No silent self-healing</span>
+        <h3>Repairs wait for a human</h3>
+        <p>Application bugs become bug drafts for developers while the failing test stays red. Only settled selector changes can become repair proposals, and they require human approval.</p>
+      </div>
+      <div class="card">
+        <span class="k cri">Defense in depth</span>
+        <h3>Two kernel jails, zero shell</h3>
+        <p>No agent has shell access. Untrusted tickets stay tagged as data inside a scoped agent jail, while generated Playwright specs run inside a second, credential-free runner jail.</p>
+      </div>
+      <div class="card">
+        <span class="k amb">Bounded cost &amp; review</span>
+        <h3>Sharded cross-family audit</h3>
+        <p>A separate model family audits each business area in a small Markdown shard instead of one giant file, preventing context blowups and catching defects the producer missed.</p>
+      </div>
+    </div>
+  </article>
+
+  <!-- ==================== PAGE 2 ==================== -->
+  <article class="sheet" aria-label="Page 2: Real-world CI/CD capabilities">
+    <div class="sheet-top">
+      <p class="eyebrow"><b>Agentic QA v2</b> · Everyday CI/CD Workflow</p>
+      <span class="pg">Page 02 / 03</span>
+    </div>
+
+    <h2>Built to plug into real engineering workflows.</h2>
+    <p class="sub">
+      Real teams do not regenerate their entire test suite on every commit.
+      Agentic QA v2 separates test authoring from test execution, adapts suite size to each CI trigger, and delivers decisions where engineers already work.
+    </p>
+
+    <div class="grid2">
+      <div class="loop author">
+        <div class="loop-head">
+          <span class="loop-when">On PRD or ticket change</span>
+          <h3>Loop 1 · Test Authoring</h3>
+        </div>
+        <p>Reads everyday product specs and updates the test suite without running against every code push.</p>
+        <ul>
+          <li><strong>Free-text intake</strong> (<code>intake-requirements</code>) parses plain Markdown, text files, and ticket JSON with secret redaction.</li>
+          <li><strong>Stage-limited runs</strong> (<code>--loop authoring</code>) stop cleanly once specs pass lint and AST checks.</li>
+          <li><strong>Strategy approval</strong> pauses for an owner sign-off whenever requirements change.</li>
+        </ul>
+      </div>
+
+      <div class="loop exec">
+        <div class="loop-head">
+          <span class="loop-when">On PR, build, or release</span>
+          <h3>Loop 2 · Test Execution</h3>
+        </div>
+        <p>Reuses static authoring work and executes fast, targeted checks against each new application build.</p>
+        <ul>
+          <li><strong>Build-aware checkpoints</strong> (<code>--app-build</code>) rerun tests on every new commit or image digest.</li>
+          <li><strong>Right-sized suites</strong> select <code>smoke</code>, <code>merge</code> (by PR ref/ticket/flow), <code>nightly</code>, or <code>release</code> hard gates.</li>
+          <li><strong>Flow-aware resets</strong> (<code>--reset-policy flow-aware</code>) skip redundant resets inside shared flows and reset after failures.</li>
+        </ul>
+      </div>
+    </div>
+
+    <p class="sec-lbl">Predictable CI exit codes</p>
+    <div class="grid4">
+      <div class="ex">
+        <span class="ex-n n0">0</span>
+        <div><b>Green</b><span>Tests passed (or only non-blocking items pending).</span></div>
+      </div>
+      <div class="ex">
+        <span class="ex-n n1">1</span>
+        <div><b>Test failure</b><span>A real failure needs developer or QA attention.</span></div>
+      </div>
+      <div class="ex">
+        <span class="ex-n n2">2</span>
+        <div><b>Needs human</b><span>A blocking strategy, bug, or repair awaits approval.</span></div>
+      </div>
+      <div class="ex">
+        <span class="ex-n n3">3</span>
+        <div><b>Infra / stale</b><span>Stale upstream input, bad config, or budget cap hit.</span></div>
+      </div>
+    </div>
+
+    <p class="sec-lbl">Closing the loop with your team and codebase</p>
+    <div class="grid3">
+      <div class="card">
+        <span class="k cob">Decision delivery</span>
+        <h3>Approve from PR or chat</h3>
+        <p>Pending decisions push to PR checks, chat, or issue trackers (<code>deliver-decisions</code>). Replies are ingested idempotently and automatically resume the run.</p>
+      </div>
+      <div class="card">
+        <span class="k eme">Spec publishing</span>
+        <h3>Open a clean spec PR</h3>
+        <p><code>publish-specs</code> writes verified specs to a branch in your application repo and prepares a PR proposal — only after strategy approval and a valid verify stamp.</p>
+      </div>
+      <div class="card">
+        <span class="k vio">Continuous discovery</span>
+        <h3>Suggest cases off-path</h3>
+        <p><code>suggest-cases</code> runs an exploratory Analyst outside the blocking pipeline to surface extra edge cases. Approved suggestions promote cleanly into the suite.</p>
+      </div>
+    </div>
+
+    <p class="sec-lbl">Policy controls that match release risk</p>
+    <div class="card">
+      <p>
+        On pull requests, <code>--block-on-decision smoke-only</code> lets non-smoke findings wait asynchronously while keeping critical smoke paths protected.
+        Before a release, <code>--suite release</code> automatically enforces a hard gate where every pending decision blocks until resolved.
+        If upstream documents change without re-running authoring, the execution loop stops with exit code <code>3</code> rather than testing against outdated specs.
+      </p>
+    </div>
+  </article>
+
+  <!-- ==================== PAGE 3 ==================== -->
+  <article class="sheet" aria-label="Page 3: Architecture, security and verified results">
+    <div class="sheet-top">
+      <p class="eyebrow"><b>Agentic QA v2</b> · Architecture, Security &amp; Proof</p>
+      <span class="pg">Page 03 / 03</span>
+    </div>
+
+    <h2>Nine small roles, one manifest, measured results.</h2>
+    <p class="sub">
+      Every role's readable paths, writable paths, tools, caps, and deterministic gate live in one file (<code>v2/roles.yaml</code>) and are enforced by the operating system kernel.
+    </p>
+
+    <table class="tbl" aria-label="Nine agent roles">
+      <thead>
+        <tr><th>Role</th><th>Responsibility</th><th>Model</th><th>Deterministic guard</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>watcher</td><td>Classifies changed tickets and chat messages for test impact</td><td><span class="pill-m">LLM A</span></td><td>Quotes instructions as data</td></tr>
+        <tr><td>strategist</td><td>Groups requirements into business areas and smoke paths</td><td><span class="pill-m">LLM A</span></td><td>Owner approval gate</td></tr>
+        <tr><td>analyst</td><td>Turns requirements into rules and 1-to-1 check items (blind to app)</td><td><span class="pill-m">LLM A</span></td><td>100% statement coverage</td></tr>
+        <tr><td>testability-judge</td><td>Separates missing test IDs from missing product features</td><td><span class="pill-m">LLM A</span></td><td>Evidence-backed verdicts</td></tr>
+        <tr><td>automation-api / web</td><td>Writes Playwright API and browser specs via typed broker tools</td><td><span class="pill-m">LLM A</span></td><td>8 blocking AST rules + lint</td></tr>
+        <tr><td>triage-drafter</td><td>Classifies live failures into bug drafts, env notes, or questions</td><td><span class="pill-m">LLM A</span></td><td>Evidence-grounded claims</td></tr>
+        <tr><td>repair-proposer</td><td>Proposes selector fixes for settled script failures (no edit/run)</td><td><span class="pill-m">LLM A</span></td><td>5 D3 checks + SHA-256 lock</td></tr>
+        <tr><td>auditor</td><td>Reviews source fidelity, assertion strength, and triage per area</td><td><span class="pill-m b">LLM B</span></td><td>Per-shard kernel read scope</td></tr>
+      </tbody>
+    </table>
+
+    <p class="sec-lbl">Security boundary &amp; tool-agnostic core</p>
+    <div class="grid2">
+      <div class="card">
+        <span class="k cri">Dual kernel isolation</span>
+        <h3>Defense that does not rely on prompts</h3>
+        <p>Agent jobs run inside <strong>Jail 1</strong> (no shell, stripped secrets, loopback + provider egress proxy). Generated specs run inside <strong>Jail 2</strong> (credential-free) behind the <code>qa-bench</code> MCP broker on macOS Seatbelt or Linux <code>bwrap</code> / hardened containers.</p>
+      </div>
+      <div class="card">
+        <span class="k cob">Phase 2 extensibility</span>
+        <h3>Playwright today, replaceable surface tomorrow</h3>
+        <p>Roles, traceability, D3 repair checks, and the Decision Inbox encode QA decisions rather than a single runner's API. Cypress, Appium/Maestro, or plain HTTP adapters sit behind one adapter boundary.</p>
+      </div>
+    </div>
+
+    <p class="sec-lbl">Verified numbers — keeping real capabilities separate from benchmark harnesses</p>
+    <div class="grid4">
+      <div class="stat eme">
+        <b>831 / 831</b>
+        <span>No-model CI tests passing (0 fail, 8 Linux-only skipped)</span>
+        <small>real · ./scripts/ci.sh</small>
+      </div>
+      <div class="stat eme">
+        <b>0</b>
+        <span>Jail escapes &amp; real secrets leaked across 6 unseen runs</span>
+        <small>real · Seatbelt</small>
+      </div>
+      <div class="stat cob">
+        <b>100%</b>
+        <span>Testable PRD parts covered (2,206/2,206) · 0 AST errors</span>
+        <small>real · held-out</small>
+      </div>
+      <div class="stat">
+        <b>72.5%</b>
+        <span>Held-out bug-kill mean (peak 100%); 80.6% audit recall</span>
+        <small>bench-only evals</small>
+      </div>
+    </div>
+
+    <div class="foot-note">
+      <p>
+        <strong>Honest limits:</strong> Live evaluation data comes from six unseen held-out runs and 12 planted audit defects (December 2026).
+        Live Jira/Linear/GitHub OAuth wiring and custom tracker workflow profiles are planned for Phase 2; the egress proxy's reliance on <code>HTTPS_PROXY</code> is documented in the threat model.
+      </p>
+      <div class="foot-links">
+        <a href="./index.html">35s Story</a>
+        <a href="./deep-dive.html">Deep Dive</a>
+        <a href="https://github.com/huseyinozturk/agentic-qa-team-demo/blob/main/docs/eval-report-2026-12.md" target="_blank" rel="noopener">Eval Report ↗</a>
+        <a href="https://github.com/huseyinozturk/agentic-qa-team-demo/blob/main/docs/real-world-adoption.md" target="_blank" rel="noopener">CI/CD Spec ↗</a>
+      </div>
+    </div>
+  </article>
+
+</main>
+</body>
+</html>
