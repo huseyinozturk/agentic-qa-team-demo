@@ -47,6 +47,9 @@ export type RunRecord = {
   integrationModes?: IntegrationModes; // live web batch: the modes at its start
   contextPath?: string; // failing live web case: the copied Playwright page snapshot
   pageText?: string; // the first 400 characters of that snapshot
+  resetBefore?: boolean; // whether the runner reset backend data before this spec
+  dataKind?: string; // case test data kind from the reset plan, when known
+  resetReason?: string; // why the runner did or did not reset before this spec
 };
 
 // The build a run executed against (from BUILD_ID, default "dev").

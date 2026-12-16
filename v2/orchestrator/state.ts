@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { AdapterUsage } from '../adapters/types.ts';
 import type { EffectiveBudget, ProviderId } from '../roles.ts';
 import type { SuiteMode } from './suite-selection.ts';
+import type { ResetPolicy } from './test-data.ts';
 
 export type JobStatus =
   | 'pending'
@@ -95,6 +96,10 @@ export type RunState = {
     hardGate?: boolean;
     /** True for a merge run with no linked ticket or flow (smoke suite flagged). */
     missingTicketLink?: boolean;
+    /** Test data reset policy used for this execution. */
+    resetPolicy?: ResetPolicy;
+    /** SHA-256 of the canonical test data reset plan; required to match for checkpoint reuse. */
+    resetPlanHash?: string;
     /** Result of every case in its latest execution. */
     caseOutcomes?: Record<string, 'passed' | 'failed'>;
     /** Execution that produced each case's current result and evidence packet. */

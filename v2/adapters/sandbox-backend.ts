@@ -433,6 +433,7 @@ function mountableHostPath(policy: MountPolicy, value: string, label: string): s
   if (policy.control && pathWithin(policy.control, target)) refuse('it is inside the control folder');
   if (pathWithin(policy.repo, target)) return target;
   if (policy.caches.some((cache) => pathWithin(cache, target))) return target;
+  if (policy.tmpRoots.some((tmp) => tmp !== policy.home && pathWithin(tmp, target))) return target;
   if (pathWithin(policy.home, target)) refuse('it is inside $HOME');
   // Anything else is a dedicated folder: a per-job mkdtemp folder under a
   // temp root (never the root itself, checked above) or a host tool path.

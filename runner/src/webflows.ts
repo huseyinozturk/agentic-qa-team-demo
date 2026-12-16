@@ -10,6 +10,10 @@ export type WebFlow = {
   name: string;
   tags: string[];
   framework: 'playwright';
+  flow?: string;
+  dataKind?: string;
+  needsCleanState?: boolean;
+  needsCleanStateRaw?: string;
 };
 
 // E2E_WEB_DIR (default e2e/web) is the folder with the specs; relative values resolve from the repo root.
@@ -18,9 +22,20 @@ export const webDir = (): string => {
   return path.isAbsolute(p) ? p : path.join(ROOT, p);
 };
 
-export type SpecHeader = { caseId: string; tickets: string[]; name: string; tags: string[] };
+export type SpecHeader = {
+  caseId: string;
+  tickets: string[];
+  name: string;
+  tags: string[];
+  flow?: string;
+  dataKind?: string;
+  needsCleanState?: boolean;
+  needsCleanStateRaw?: string;
+};
 
 // The first four lines of a spec: // case:, // tickets: [..], // name:, // tags: [..].
+// Optional test data comments (// flow:, // data-kind:, // needs-clean-state:)
+// may follow in the leading comment block.
 export function parseSpecHeader(text: string): SpecHeader {
   const lines = text.split('\n').map((l) => l.trim());
   const field = (n: number, re: RegExp): string => re.exec(lines[n] ?? '')?.[1]?.trim() ?? '';
@@ -31,12 +46,32 @@ export function parseSpecHeader(text: string): SpecHeader {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-  return {
+  const optionalComment = (key: string): string => {
+    const re = new RegExp(`^//\\s*${key}:\\s*(.*)$`);
+    for (const line of lines.slice(4)) {
+      if (!line.startsWith('//')) break;
+      const match = re.exec(line);
+      if (match) return match[1].trim();
+    }
+    return '';
+  };
+  const header: SpecHeader = {
     caseId: field(0, /^\/\/ case:\s*(.+)$/),
     tickets: list(field(1, /^\/\/ tickets:\s*(.+)$/)),
     name: field(2, /^\/\/ name:\s*(.+)$/),
     tags: list(field(3, /^\/\/ tags:\s*(.+)$/)),
   };
+  const flow = optionalComment('flow');
+  if (flow) header.flow = flow;
+  const dataKind = optionalComment('data-kind');
+  if (dataKind) header.dataKind = dataKind;
+  const needsCleanState = optionalComment('needs-clean-state');
+  if (needsCleanState) {
+    header.needsCleanStateRaw = needsCleanState;
+    if (needsCleanState === 'true') header.needsCleanState = true;
+    else if (needsCleanState === 'false') header.needsCleanState = false;
+  }
+  return header;
 }
 
 function walkWebSpecs(dir: string): string[] {

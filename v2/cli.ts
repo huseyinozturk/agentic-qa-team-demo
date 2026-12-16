@@ -2,8 +2,8 @@
 //
 // Usage:
 //   node v2/cli.ts init --scenario <name> --workspace <dir>
-//   node v2/cli.ts run --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]
-//   node v2/cli.ts resume --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]
+//   node v2/cli.ts run --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]
+//   node v2/cli.ts resume --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]
 //   node v2/cli.ts status --workspace <dir> [--json]
 //   node v2/cli.ts inbox --workspace <dir> [--json]
 //   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [resume run flags]
@@ -74,6 +74,7 @@ import { loadArmSnapshot, renderComparisonMarkdown } from './compare.ts';
 import { writeRunReport } from './report.ts';
 import { writePrdAnalysis } from './prd-analysis.ts';
 import { validateSuiteSelectionInput, type SuiteSelectionResult } from './orchestrator/suite-selection.ts';
+import { validateResetPolicy, type ResetPolicy, type WorkspaceTestDataPlan } from './orchestrator/test-data.ts';
 import { publishApprovedSpecs, SpecPublicationBlockedError } from './spec-publish.ts';
 
 function parseFlags(args: string[], command: string) {
@@ -95,6 +96,7 @@ function parseFlags(args: string[], command: string) {
     'flow',
     'ticket',
     'pr-ref',
+    'reset-policy',
     'id',
     'status',
     'by',
@@ -138,6 +140,7 @@ function parseFlags(args: string[], command: string) {
       'flow',
       'ticket',
       'pr-ref',
+      'reset-policy',
       'help',
     ],
     resume: [
@@ -159,6 +162,7 @@ function parseFlags(args: string[], command: string) {
       'flow',
       'ticket',
       'pr-ref',
+      'reset-policy',
       'help',
     ],
     status: ['workspace', 'json', 'help'],
@@ -177,6 +181,7 @@ function parseFlags(args: string[], command: string) {
       'flow',
       'ticket',
       'pr-ref',
+      'reset-policy',
       'from',
       'to',
       'only',
@@ -206,6 +211,7 @@ function parseFlags(args: string[], command: string) {
       'flow',
       'ticket',
       'pr-ref',
+      'reset-policy',
       'from',
       'to',
       'only',
@@ -292,13 +298,13 @@ function usage(): void {
     [
       'usage: node v2/cli.ts <command> [options]',
       '  init    --scenario <name> --workspace <dir>',
-      '  run     --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]',
-      '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]',
+      '  run     --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]',
+      '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]',
       '  status  --workspace <dir> [--json]',
       '  inbox   --workspace <dir> [--json]',
-      '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]',
+      '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]',
       '  deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]',
-      '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]',
+      '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]',
       '  publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]',
       '  retest  --workspace <dir> --cases <case-id,...>',
       '  export  --workspace <dir> --out <bundle-dir>',
@@ -330,6 +336,8 @@ function buildResumeConfig(
 ): EngineRunConfig {
   const policy = parseDecisionBlockingPolicy(f.get('block-on-decision'));
   const appBuild = resolveCliAppBuild(f.get('app-build'));
+  const resetPolicyRaw = f.get('reset-policy');
+  const resetPolicy = resetPolicyRaw === undefined ? undefined : validateResetPolicy(resetPolicyRaw);
   const suiteSelection = validateSuiteSelectionInput({
     suite: f.get('suite'),
     flows: f.getAll('flow'),
@@ -367,6 +375,7 @@ function buildResumeConfig(
       allowFallback: f.has('allow-fallback'),
       budgetOverride: Object.keys(budgetOverride).length > 0 ? budgetOverride : undefined,
       appBuild,
+      ...(resetPolicy !== undefined ? { resetPolicy } : {}),
       fromStage: f.get('from'),
       toStage: f.get('to'),
       onlyStage: f.get('only'),
@@ -436,12 +445,16 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     let policy: DecisionBlockingPolicy;
     let out: EngineOutcome;
     let appBuild: string | undefined;
+    let resetPolicy: ResetPolicy | undefined;
     let suiteSelection: ReturnType<typeof validateSuiteSelectionInput>;
     // This run's own selection, reported by the engine when it reaches Stage 6.
     let selected: SuiteSelectionResult | undefined;
+    let resetPlan: WorkspaceTestDataPlan | undefined;
     try {
       policy = parseDecisionBlockingPolicy(f.get('block-on-decision'));
       appBuild = resolveCliAppBuild(f.get('app-build'));
+      const resetPolicyRaw = f.get('reset-policy');
+      resetPolicy = resetPolicyRaw === undefined ? undefined : validateResetPolicy(resetPolicyRaw);
       suiteSelection = validateSuiteSelectionInput({
         suite: f.get('suite'),
         flows: f.getAll('flow'),
@@ -476,6 +489,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
         allowFallback: f.has('allow-fallback'),
         budgetOverride: Object.keys(budgetOverride).length > 0 ? budgetOverride : undefined,
         appBuild,
+        ...(resetPolicy !== undefined ? { resetPolicy } : {}),
         fromStage: f.get('from'),
         toStage: f.get('to'),
         onlyStage: f.get('only'),
@@ -486,6 +500,9 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
         prRef: suiteSelection.prRef,
         onSuiteSelection: (selection) => {
           selected = selection;
+        },
+        onResetPlan: (plan) => {
+          resetPlan = plan;
         },
       });
     } catch (error) {
@@ -509,6 +526,16 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       const gate = selected.hardGate ? '; release hard gate' : '';
       console.log(`suite selection: ${selected.mode}: ${cases}${flows}${tickets}${gate}`);
       for (const warning of selected.warnings) console.log(`warning: ${warning}`);
+    }
+    if (resetPlan && resetPlan.resetPolicy !== 'per-spec') {
+      console.log(
+        `reset policy: ${resetPlan.resetPolicy} (${resetPlan.resets} reset(s), ${resetPlan.sharedStateSpecs} shared-state spec(s) planned)`,
+      );
+    }
+    if (resetPlan && resetPlan.unknownConfigCaseIds.length > 0) {
+      console.log(
+        `warning: inputs/test-data.json names case(s) that match no case and are not applied: ${resetPlan.unknownConfigCaseIds.join(', ')}`,
+      );
     }
     if (out.status === 'paused_budget') {
       console.log(
@@ -601,6 +628,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     console.log(`scenario: ${meta.scenario} | clock: ${meta.clock} | stage: ${state.stage}`);
     if (state.executionSummary?.appBuild) console.log(`app build: ${state.executionSummary.appBuild}`);
     const summary = state.executionSummary;
+    if (summary?.resetPolicy) console.log(`reset policy: ${summary.resetPolicy}`);
     if (summary?.suiteMode) {
       const cases = Array.isArray(summary.selectedCases) ? `${summary.selectedCases.length} case(s)` : 'full regression suite';
       const flows = Array.isArray(summary.selectedFlows) && summary.selectedFlows.length > 0
@@ -788,7 +816,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       const resumeOnlyFlags = [
         'app-build', 'concurrency', 'run-usd-cap', 'role-token-cap', 'job-turn-cap', 'role-usd-cap',
         'block-on-decision', 'auto-accept-strategy', 'allow-fallback',
-        'from', 'to', 'only', 'loop', 'suite', 'flow', 'ticket', 'pr-ref',
+        'from', 'to', 'only', 'loop', 'suite', 'flow', 'ticket', 'pr-ref', 'reset-policy',
       ];
       let result: ApplyDecisionResult;
       if (resume) {
@@ -857,7 +885,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     const resumeOnlyFlags = [
       'app-build', 'concurrency', 'run-usd-cap', 'role-token-cap', 'job-turn-cap', 'role-usd-cap',
       'block-on-decision', 'auto-accept-strategy', 'allow-fallback',
-      'from', 'to', 'only', 'loop', 'suite', 'flow', 'ticket', 'pr-ref',
+      'from', 'to', 'only', 'loop', 'suite', 'flow', 'ticket', 'pr-ref', 'reset-policy',
     ];
     const usedResumeFlags = resumeOnlyFlags.filter((name) => f.has(name));
     if (usedResumeFlags.length > 0) {

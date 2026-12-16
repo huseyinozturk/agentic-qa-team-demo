@@ -7,6 +7,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import type { TestCase } from '../schemas.ts';
 import type { SuiteMode } from './suite-selection.ts';
+import type { ResetPolicy, SpecResetDecision } from './test-data.ts';
+import { validateResetPolicy } from './test-data.ts';
 import type { StatementEntry } from './workspace.ts';
 import { ExecutionBroker } from '../broker/server.ts';
 import { runnerCommand, urlPort } from '../broker/tools.ts';
@@ -26,6 +28,9 @@ export type RunRecord = {
   integrationModes?: Record<string, string>;
   durationMs?: number;
   mode?: string;
+  resetBefore?: boolean;
+  dataKind?: string;
+  resetReason?: string;
 };
 
 export type RerunAttempt = {
@@ -68,6 +73,8 @@ export type SuiteSelectionContext = {
   caseIds: string[] | null;
   flows: string[];
   hardGate: boolean;
+  resetPolicy?: ResetPolicy;
+  resetPlan?: SpecResetDecision[];
 };
 
 export type SuiteExecutor = (
@@ -273,6 +280,46 @@ export async function rerunFailingCases(
 // take up to 180 s in webrun.ts), so it gets far more time than one flow.
 export const LIVE_SUITE_TIMEOUT_MS = 900_000;
 
+/**
+ * The runner's --reset-plan cases: each case's test data attributes, once per
+ * case id. The runner plans the resets itself over the specs it actually runs,
+ * so the engine's predicted decisions never stand in for the real order.
+ */
+export function resetPlanCases(decisions: ReadonlyArray<SpecResetDecision>): Array<{
+  caseId: string;
+  flow?: string;
+  dataKind?: string;
+  needsCleanState?: boolean;
+}> {
+  const byCase = new Map<string, { caseId: string; flow?: string; dataKind?: string; needsCleanState?: boolean }>();
+  for (const [index, decision] of decisions.entries()) {
+    if (!decision || typeof decision.caseId !== 'string' || decision.caseId.length === 0) {
+      throw new Error(`executeLiveWebSuite: resetPlan[${index}] has no caseId`);
+    }
+    const item = {
+      caseId: decision.caseId,
+      ...(typeof decision.flow === 'string' ? { flow: decision.flow } : {}),
+      ...(typeof decision.dataKind === 'string' ? { dataKind: decision.dataKind } : {}),
+      ...(decision.needsCleanState === true ? { needsCleanState: true } : {}),
+    };
+    const prior = byCase.get(item.caseId);
+    if (prior && JSON.stringify(prior) !== JSON.stringify(item)) {
+      throw new Error(`executeLiveWebSuite: resetPlan has conflicting attributes for ${item.caseId}`);
+    }
+    byCase.set(item.caseId, item);
+  }
+  return [...byCase.values()];
+}
+
+/** The --reset-plan file content for a flow-aware live batch. */
+export function buildRunnerResetPlan(decisions: ReadonlyArray<SpecResetDecision>): {
+  version: 1;
+  policy: 'flow-aware';
+  cases: ReturnType<typeof resetPlanCases>;
+} {
+  return { version: 1, policy: 'flow-aware', cases: resetPlanCases(decisions) };
+}
+
 // Default live web suite executor: the workspace's copied runner CLI inside
 // the runner Seatbelt jail (allowlisted env, private temp, no host secrets).
 // Only the records this run appended count, and only a run that exited 0 in
@@ -287,6 +334,8 @@ export async function executeLiveWebSuite(
     suite?: 'smoke' | 'regression';
     caseIds?: string[];
     label?: string;
+    resetPolicy?: ResetPolicy;
+    resetPlan?: SpecResetDecision[];
   } = {},
 ): Promise<RunRecord[]> {
   // An explicit case list is an exact subset: an empty one is a caller error,
@@ -335,12 +384,41 @@ export async function executeLiveWebSuite(
         '--mode',
         'live',
       ];
-  const result = await runnerCommand(
-    workspaceDir,
-    runnerArgs,
-    envOverrides,
-    { controlDir: opts.controlDir, timeoutMs: opts.timeoutMs ?? LIVE_SUITE_TIMEOUT_MS },
-  );
+  const resetPolicy = opts.resetPolicy === undefined ? undefined : validateResetPolicy(opts.resetPolicy);
+  let resetPlanDir: string | null = null;
+  let result: Awaited<ReturnType<typeof runnerCommand>>;
+  try {
+    const extraRead: string[] = [];
+    if (resetPolicy === 'flow-aware') {
+      if (!Array.isArray(opts.resetPlan)) {
+        throw new Error('executeLiveWebSuite: flow-aware reset policy requires resetPlan decisions');
+      }
+      const plan = buildRunnerResetPlan(opts.resetPlan);
+      // A dedicated private folder the jail may only read: never the control
+      // folder, never the workspace (spec code could rewrite it there).
+      resetPlanDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'v2-reset-plan-')));
+      const resetPlanFile = path.join(resetPlanDir, 'reset-plan.json');
+      fs.writeFileSync(
+        resetPlanFile,
+        JSON.stringify(plan, null, 2) + '\n',
+        { flag: 'wx', mode: 0o600 },
+      );
+      runnerArgs.push('--reset-policy', 'flow-aware', '--reset-plan', resetPlanFile);
+      extraRead.push(resetPlanDir);
+    }
+    result = await runnerCommand(
+      workspaceDir,
+      runnerArgs,
+      envOverrides,
+      {
+        controlDir: opts.controlDir,
+        timeoutMs: opts.timeoutMs ?? LIVE_SUITE_TIMEOUT_MS,
+        ...(extraRead.length > 0 ? { extraRead } : {}),
+      },
+    );
+  } finally {
+    if (resetPlanDir) fs.rmSync(resetPlanDir, { recursive: true, force: true });
+  }
   const appended = readRunsLines(resultsDir).slice(beforeCount);
   const tail = (result.stderr || result.stdout).trim().slice(-400);
   if (result.timedOut || result.status !== 0) {

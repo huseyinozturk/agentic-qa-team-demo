@@ -678,12 +678,19 @@ test('runPipeline switches suites, reruns Stage 6 with exact caseIds and reuses 
     const smoke = await runPipeline(h.options({ suite: 'smoke' }));
     assert.equal(smoke.status, 'completed', smoke.message);
     assert.equal(h.suiteRuns, 1);
-    assert.deepEqual(h.selections.at(-1), {
-      mode: 'smoke',
-      caseIds: ['smoke-001', 'smoke-002'],
-      flows: [],
-      hardGate: false,
-    });
+    assert.deepEqual(
+      { ...h.selections.at(-1), resetPolicy: undefined, resetPlan: undefined },
+      {
+        mode: 'smoke',
+        caseIds: ['smoke-001', 'smoke-002'],
+        flows: [],
+        hardGate: false,
+        resetPolicy: undefined,
+        resetPlan: undefined,
+      },
+    );
+    assert.equal(h.selections.at(-1)?.resetPolicy, 'per-spec');
+    assert.equal(h.selections.at(-1)?.resetPlan?.length, 2);
     const smokeSummary = smoke.state.executionSummary!;
     assert.equal(smokeSummary.suiteMode, 'smoke');
     assert.deepEqual(smokeSummary.selectedCases, ['smoke-001', 'smoke-002']);
@@ -702,12 +709,19 @@ test('runPipeline switches suites, reruns Stage 6 with exact caseIds and reuses 
     const merge = await runPipeline(h.options({ suite: 'merge', tickets: ['SHOP-1'] }));
     assert.equal(merge.status, 'completed', merge.message);
     assert.equal(h.suiteRuns, 2, 'switching to merge reruns Stage 6');
-    assert.deepEqual(h.selections.at(-1), {
-      mode: 'merge',
-      caseIds: ['basket-001', 'basket-002', 'basket-003', 'smoke-001', 'smoke-002'],
-      flows: ['basket'],
-      hardGate: false,
-    });
+    assert.deepEqual(
+      { ...h.selections.at(-1), resetPolicy: undefined, resetPlan: undefined },
+      {
+        mode: 'merge',
+        caseIds: ['basket-001', 'basket-002', 'basket-003', 'smoke-001', 'smoke-002'],
+        flows: ['basket'],
+        hardGate: false,
+        resetPolicy: undefined,
+        resetPlan: undefined,
+      },
+    );
+    assert.equal(h.selections.at(-1)?.resetPolicy, 'per-spec');
+    assert.equal(h.selections.at(-1)?.resetPlan?.length, 5);
     const mergeSummary = merge.state.executionSummary!;
     assert.equal(mergeSummary.suiteMode, 'merge');
     assert.notEqual(mergeSummary.executionId, smokeSummary.executionId);
@@ -722,12 +736,19 @@ test('runPipeline switches suites, reruns Stage 6 with exact caseIds and reuses 
     const mergeMissing = await runPipeline(h.options({ suite: 'merge' }));
     assert.equal(mergeMissing.status, 'completed', mergeMissing.message);
     assert.equal(h.suiteRuns, 3);
-    assert.deepEqual(h.selections.at(-1), {
-      mode: 'merge',
-      caseIds: ['smoke-001', 'smoke-002'],
-      flows: [],
-      hardGate: false,
-    });
+    assert.deepEqual(
+      { ...h.selections.at(-1), resetPolicy: undefined, resetPlan: undefined },
+      {
+        mode: 'merge',
+        caseIds: ['smoke-001', 'smoke-002'],
+        flows: [],
+        hardGate: false,
+        resetPolicy: undefined,
+        resetPlan: undefined,
+      },
+    );
+    assert.equal(h.selections.at(-1)?.resetPolicy, 'per-spec');
+    assert.equal(h.selections.at(-1)?.resetPlan?.length, 2);
     assert.equal(mergeMissing.state.executionSummary!.missingTicketLink, true);
     assert.notEqual(
       mergeMissing.state.executionSummary!.suiteSelectionHash,
@@ -737,12 +758,19 @@ test('runPipeline switches suites, reruns Stage 6 with exact caseIds and reuses 
     const regression = await runPipeline(h.options({ suite: 'regression' }));
     assert.equal(regression.status, 'completed', regression.message);
     assert.equal(h.suiteRuns, 4, 'switching to regression reruns Stage 6');
-    assert.deepEqual(h.selections.at(-1), {
-      mode: 'regression',
-      caseIds: null,
-      flows: [],
-      hardGate: false,
-    });
+    assert.deepEqual(
+      { ...h.selections.at(-1), resetPolicy: undefined, resetPlan: undefined },
+      {
+        mode: 'regression',
+        caseIds: null,
+        flows: [],
+        hardGate: false,
+        resetPolicy: undefined,
+        resetPlan: undefined,
+      },
+    );
+    assert.equal(h.selections.at(-1)?.resetPolicy, 'per-spec');
+    assert.equal(h.selections.at(-1)?.resetPlan?.length, 8);
     const regressionSummary = regression.state.executionSummary!;
     assert.equal(regressionSummary.suiteMode, 'regression');
     assert.equal(regressionSummary.selectedCases, null);
@@ -752,12 +780,19 @@ test('runPipeline switches suites, reruns Stage 6 with exact caseIds and reuses 
     const release = await runPipeline(h.options({ suite: 'release' }));
     assert.equal(release.status, 'completed', release.message);
     assert.equal(h.suiteRuns, 5, 'switching to release reruns Stage 6');
-    assert.deepEqual(h.selections.at(-1), {
-      mode: 'release',
-      caseIds: null,
-      flows: [],
-      hardGate: true,
-    });
+    assert.deepEqual(
+      { ...h.selections.at(-1), resetPolicy: undefined, resetPlan: undefined },
+      {
+        mode: 'release',
+        caseIds: null,
+        flows: [],
+        hardGate: true,
+        resetPolicy: undefined,
+        resetPlan: undefined,
+      },
+    );
+    assert.equal(h.selections.at(-1)?.resetPolicy, 'per-spec');
+    assert.equal(h.selections.at(-1)?.resetPlan?.length, 8);
     const releaseSummary = release.state.executionSummary!;
     assert.equal(releaseSummary.suiteMode, 'release');
     assert.equal(releaseSummary.selectedCases, null);

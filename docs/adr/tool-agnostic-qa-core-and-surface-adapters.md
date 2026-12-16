@@ -60,9 +60,9 @@ Three places still carry the Playwright surface inside these files, and they
 belong to the Phase 2 adapter extraction rather than to the core:
 
 - the repair proposal schema, `validateRepairProposalsOutput` in
-  `v2/schemas.ts`: the `spec_file` pattern `e2e/web/<name>.spec.ts` (line 1028)
+  `v2/schemas.ts`: the `spec_file` pattern `e2e/web/<name>.spec.ts` (line 1042)
   and the `locator_after` pattern `getByTestId|getByRole|getByLabel|getByText`
-  (line 1055);
+  (line 1069);
 - the `spec_lint` input schema in `v2/broker/tools.ts` (line 58), whose files
   must match `e2e/web/<name>.spec.ts`;
 - the `aria_snapshot` input schema in `v2/broker/tools.ts` (line 74), which

@@ -231,6 +231,10 @@ export type CaseStep = {
   route?: string;
 };
 
+export const TEST_DATA_KINDS = ['reusable', 'ephemeral', 'created-and-kept'] as const;
+export type TestDataKind = (typeof TEST_DATA_KINDS)[number];
+const TEST_DATA_KIND_SET = new Set<string>(TEST_DATA_KINDS);
+
 export type TestCase = {
   id: string;
   title: string;
@@ -238,6 +242,10 @@ export type TestCase = {
   suite: 'smoke' | 'regression';
   /** Optional flow tag (lowercase kebab-case) used by merge suite selection. */
   flow?: string;
+  /** Optional test data kind (section 1 "Test data"). */
+  data_kind?: TestDataKind;
+  /** Optional request for a clean environment before this case runs. */
+  needs_clean_state?: boolean;
   group: string;
   tickets: string[];
   status: 'ready' | 'blocked';
@@ -331,6 +339,12 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
       if (c.suite !== 'smoke' && c.suite !== 'regression') errors.push(`cases[${i}].suite must be smoke or regression`);
       if (c.flow !== undefined && (typeof c.flow !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(c.flow))) {
         errors.push(`cases[${i}].flow must be lowercase kebab-case`);
+      }
+      if (c.data_kind !== undefined && (typeof c.data_kind !== 'string' || !TEST_DATA_KIND_SET.has(c.data_kind))) {
+        errors.push(`cases[${i}].data_kind invalid (allowed: ${TEST_DATA_KINDS.join(', ')})`);
+      }
+      if (c.needs_clean_state !== undefined && typeof c.needs_clean_state !== 'boolean') {
+        errors.push(`cases[${i}].needs_clean_state must be boolean`);
       }
       if (!isNonEmptyStr(c.group)) errors.push(`cases[${i}].group is required`);
       if (!isStrArr(c.tickets)) errors.push(`cases[${i}].tickets must be string array`);

@@ -93,6 +93,13 @@ import {
   type SuiteMode,
   type SuiteSelectionResult,
 } from './suite-selection.ts';
+import {
+  resolveWorkspaceTestDataPlan,
+  validateResetPolicy,
+  validateWorkspaceTestDataConfig,
+  type ResetPolicy,
+  type WorkspaceTestDataPlan,
+} from './test-data.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
 import { readJsonFile, readOptionalRegularFileBytes, resolveRegularFile, walkRegularFiles, writeRegularFile } from './safe-fs.ts';
@@ -169,6 +176,13 @@ export type EngineOptions = {
    * from here, never from a stored summary an earlier execution wrote.
    */
   onSuiteSelection?: (selection: SuiteSelectionResult) => void;
+  /** Test data reset policy (`--reset-policy per-spec|flow-aware`); default `per-spec`. */
+  resetPolicy?: ResetPolicy;
+  /**
+   * Called once with this run's test data reset plan when the pipeline reaches
+   * Stage 6 (run or reused). The CLI prints the effective policy from here.
+   */
+  onResetPlan?: (plan: WorkspaceTestDataPlan) => void;
 };
 
 export type EngineOutcome = {
@@ -662,15 +676,48 @@ export function hashSpecInputs(workspaceDir: string): string {
  * symlinks are skipped. A subset suite runs only these ids, because the runner
  * rejects a `--cases` id that no spec carries.
  */
-export function workspaceSpecCaseIds(workspaceDir: string): string[] {
-  const ids = new Set<string>();
-  const files = walkRegularFiles(workspaceDir, 'e2e/web', (name) => name.endsWith('.spec.ts'));
-  for (const file of files) {
-    if (file.relative.split('/').some((seg) => seg === 'node_modules' || seg === '.mock-state')) continue;
-    const caseId = parseSpecHeader(fs.readFileSync(file.abs, 'utf8')).caseId;
-    if (caseId) ids.add(caseId);
+/**
+ * The case id of every spec, one entry per spec file (a case id carried by two
+ * specs appears twice), in the order the runner walks them: code-unit order of
+ * the path, as runner/src/webflows.ts sorts, not locale order.
+ */
+export function workspaceSpecCaseOrder(workspaceDir: string, opts: { suite?: 'regression' } = {}): string[] {
+  const ids: string[] = [];
+  let allowedSuiteTags: Set<string> | null = null;
+  if (opts.suite === 'regression') {
+    const cfg = readJsonFile<{ suites?: Record<string, { tags?: unknown }> }>(workspaceDir, 'e2e/e2e.config.json');
+    const tags = cfg?.suites?.regression?.tags;
+    if (Array.isArray(tags)) {
+      allowedSuiteTags = new Set(tags.filter((t): t is string => typeof t === 'string'));
+    }
   }
-  return [...ids].sort();
+  const files = walkRegularFiles(workspaceDir, 'e2e/web', (name) => name.endsWith('.spec.ts'))
+    .filter((file) => !file.relative.split('/').some((seg) => seg === 'node_modules' || seg === '.mock-state'))
+    .sort((a, b) => (a.relative < b.relative ? -1 : a.relative > b.relative ? 1 : 0));
+  for (const file of files) {
+    const header = parseSpecHeader(fs.readFileSync(file.abs, 'utf8'));
+    if (!header.caseId) continue;
+    if (allowedSuiteTags !== null && !header.tags.some((tag) => allowedSuiteTags!.has(tag))) continue;
+    ids.push(header.caseId);
+  }
+  return ids;
+}
+
+export function workspaceSpecCaseIds(workspaceDir: string): string[] {
+  return [...new Set(workspaceSpecCaseOrder(workspaceDir))].sort();
+}
+
+/**
+ * The spec sequence the runner executes for a selection: `--cases` runs every
+ * spec of each id in the given order; the full suite runs every spec in walk
+ * order. This is the engine's prediction for the reset plan it reports and
+ * hashes; the runner plans the resets itself over what it actually runs.
+ */
+export function predictedSpecSequence(specOrder: string[], selectedCaseIds: string[] | null): string[] {
+  if (selectedCaseIds === null) return [...specOrder];
+  const counts = new Map<string, number>();
+  for (const id of specOrder) counts.set(id, (counts.get(id) ?? 0) + 1);
+  return selectedCaseIds.flatMap((id) => Array.from({ length: Math.max(1, counts.get(id) ?? 0) }, () => id));
 }
 
 /** The scenario's flags: its name, environment modes and the live bug flags. */
@@ -1157,6 +1204,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     tickets: opts.tickets,
     prRef: opts.prRef,
   });
+  const explicitResetPolicy = opts.resetPolicy === undefined ? undefined : validateResetPolicy(opts.resetPolicy);
   const stageRange = resolveStageRange({
     from: opts.fromStage,
     to: opts.toStage,
@@ -1169,6 +1217,9 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     return fromIdx <= index && index <= stageIndex(stageRange.to);
   };
   const meta = loadWorkspaceMeta(opts.workspaceDir);
+  // Fail fast, before any model turn: a corrupt or symlinked test data config
+  // would otherwise surface only at Stage 6.
+  validateWorkspaceTestDataConfig(meta.workspaceDir);
   const manifestCandidate = opts.manifest ?? loadRolesManifest();
   const manifestResult = validateRolesManifest(manifestCandidate);
   if (!manifestResult.ok || !manifestResult.manifest) {
@@ -1891,17 +1942,34 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   let flagsHash = '';
   let appBuildHash = '';
   const caseById = new Map(allCases.map((c) => [c.id, c]));
+  const specCaseOrder = workspaceSpecCaseOrder(meta.workspaceDir);
   const suiteSelection: SuiteSelectionResult = selectSuiteCases(allCases, validatedSuite, {
-    runnableCaseIds: workspaceSpecCaseIds(meta.workspaceDir),
+    runnableCaseIds: [...new Set(specCaseOrder)].sort(),
     knownTicketKeys: allTicketKeys,
   });
   const suiteSelectionEmpty =
     suiteSelection.selectedCaseIds !== null && suiteSelection.selectedCaseIds.length === 0;
+  const fullSuiteOrder = suiteSelection.selectedCaseIds === null
+    ? workspaceSpecCaseOrder(meta.workspaceDir, { suite: 'regression' })
+    : specCaseOrder;
+  const orderedCaseIds = predictedSpecSequence(fullSuiteOrder, suiteSelection.selectedCaseIds);
+  const testDataPlan = resolveWorkspaceTestDataPlan(meta.workspaceDir, orderedCaseIds, allCases, {
+    resetPolicy: explicitResetPolicy,
+  });
+  const resetPlanMatches = (summary: RunState['executionSummary'] | undefined): boolean => {
+    const hash = summary?.resetPlanHash;
+    if (typeof hash === 'string' && hash.length > 0) return hash === testDataPlan.resetPlanHash;
+    // A legacy summary without the hash is reusable only for the old default:
+    // per-spec resets and no inputs/test-data.json.
+    return testDataPlan.resetPolicy === 'per-spec' && !testDataPlan.configPresent;
+  };
   const suiteSelectionContext: SuiteSelectionContext = {
     mode: suiteSelection.mode,
     caseIds: suiteSelection.selectedCaseIds,
     flows: suiteSelection.selectedFlows,
     hardGate: suiteSelection.hardGate,
+    resetPolicy: testDataPlan.resetPolicy,
+    resetPlan: testDataPlan.decisions,
   };
   const failEmptySuite = (): EngineOutcome => {
     const message = `suite selection for mode "${suiteSelection.mode}" matched zero runnable ready cases; refusing to run an empty suite`;
@@ -1918,10 +1986,12 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     state.pausedReason = null;
     saveRunState(meta.controlDir, state);
     if (suiteSelectionEmpty) return failEmptySuite();
+    opts.onResetPlan?.(testDataPlan);
 
     // Checkpoint (Day 10): an execution is reused while the specs, the
-    // scenario's flags, the application build and the suite selection are
-    // unchanged; otherwise a new execution id runs the selected suite.
+    // scenario's flags, the application build, the suite selection and the
+    // test data reset plan are unchanged; otherwise a new execution id runs
+    // the selected suite.
     specHash = hashSpecInputs(meta.workspaceDir);
     const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor ? undefined : defaultLiveFlagsProvider);
     flagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, flagsProvider ? await flagsProvider() : undefined);
@@ -1943,6 +2013,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       prior.appBuildHash.length > 0 &&
       prior.appBuildHash === appBuildHash &&
       priorSuiteSelectionOk &&
+      resetPlanMatches(prior) &&
       prior.caseOutcomes &&
       prior.caseExecutions &&
       prior.failingCases.every((caseId) => readPacket(caseId)?.execution_id === prior.caseExecutions?.[caseId]),
@@ -1980,6 +2051,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           ...(suiteSelection.selectedCaseIds !== null
             ? { caseIds: suiteSelection.selectedCaseIds }
             : { suite: 'regression' }),
+          resetPolicy: testDataPlan.resetPolicy,
+          resetPlan: testDataPlan.decisions,
         });
     let rerunsByCase: Record<string, RerunAttempt[]> = {};
     if (records.some((record) => !record.ok) && (!opts.suiteExecutor || opts.caseRerunExecutor)) {
@@ -2017,6 +2090,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     suiteSelectionHash: suiteSelection.selectionHash,
     hardGate: suiteSelection.hardGate,
     missingTicketLink: suiteSelection.missingTicketLink,
+    resetPolicy: testDataPlan.resetPolicy,
+    resetPlanHash: testDataPlan.resetPlanHash,
     caseOutcomes: aggregatedCaseOutcomes,
     caseExecutions,
     ranAt: reusable && prior ? prior.ranAt : new Date().toISOString(),
@@ -2168,6 +2243,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         : suiteSelection.mode === 'regression' &&
           (summary.suiteMode === undefined || summary.suiteMode === 'regression');
     if (!suiteSelectionMatches) changed.push('suite-selection');
+    if (!resetPlanMatches(summary)) changed.push('test-data-reset-plan');
     const packets = new Map<string, EvidencePacket>();
     for (const caseId of summary.failingCases) {
       const packet = readJsonFile<EvidencePacket>(meta.workspaceDir, `work/evidence/${caseId}.json`);
@@ -2197,6 +2273,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       return failStale();
     }
     opts.onSuiteSelection?.(suiteSelection);
+    opts.onResetPlan?.(testDataPlan);
     executionId = summary.executionId;
     specHash = summary.specHash;
     flagsHash = summary.flagsHash;

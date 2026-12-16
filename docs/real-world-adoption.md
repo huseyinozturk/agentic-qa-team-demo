@@ -145,7 +145,7 @@ this has been considered, even though the concrete answer is project-specific.
 |---|---|---|
 | A run starts from a scenario and a clock (`v2/cli.ts init --scenario`) | Repeatable measurement | The Watcher follows the live tracker and documents |
 | The workspace must sit outside the repository (`assertOutsideRepo`, `v2/orchestrator/workspace.ts`) | Keeps agents away from scenario and answer files in the repository | Specs go to the application repository through a pull request: `v2/spec-publish.ts` and `publish-specs` publish approved, lint-clean specs into the target repository branch with local commits and a PR proposal while the agent workspace stays outside the repository |
-| One spec per case, backend data reset before every spec (`runner/src/webrun.ts`) | Each case is scored on its own | Flow-based specs; test data managed per project (section 1) |
+| One spec per case, backend data reset before every spec (`runner/src/webrun.ts`) | Each case is scored on its own | Flow-based specs and per-project test data (section 1): cases declare `data_kind` and `needs_clean_state` in the schema, post-authoring `inputs/test-data.json` assigns or overrides them, and `--reset-policy flow-aware` (with `--reset-plan`) resets only where needed while cases in one flow share state |
 | Bench runs default to the full regression suite (`--suite regression`; `v2/orchestrator/suite-selection.ts`, `v2/orchestrator/runner.ts`) | Every bench run measures the same thing | `--suite` (`regression`, `smoke`, `merge`, `nightly` or `release`) selects the suite per event: merge runs smoke plus flows touched by the linked ticket/PR, nightly and the default run full regression, release is a hard gate (`v2/exit-codes.ts`) |
 | The target app never changes, so bench runs pass no build identifier and the Stage 6 checkpoint's `appBuildHash` stays constant (`hashAppBuildInputs` in `v2/orchestrator/engine.ts`) | The app is frozen | CI names the deployed build with `--app-build` or `QA_APP_BUILD` (optionally `inputs/app-build.json`, or the engine's `appBuildProvider` option); a changed build reruns Stage 6 |
 | Requirements are read only from tagged lines such as `§1.2` (`extractStatementInventory`) | We wrote and tagged the sources | Free-text documents and tickets |
@@ -353,8 +353,51 @@ These are what the decisions above need and the code does not do yet.
   for agent workspace isolation: agents never see the repository's scenario or
   answer files, while the orchestrator publishes approved specs to the
   application repository.
-- **Test data:** the case schema has no data-kind field; every spec resets the
-  backend.
+- **Closed — Test data:** `v2/schemas.ts` exports `TEST_DATA_KINDS`
+  (`reusable`, `ephemeral`, `created-and-kept`) and validates the optional
+  `TestCase.data_kind` and `TestCase.needs_clean_state` fields; cases that omit
+  both remain valid. After the cases are written, a project-level
+  `inputs/test-data.json` (`{ version: 1, reset_policy?, cases? }`) assigns or
+  overrides a case's `data_kind` and `needs_clean_state` without editing
+  `work/cases/*.json`; it is read fail-closed (symlink in any segment,
+  non-regular file, over 256 KiB, invalid UTF-8 or JSON, unknown keys, invalid
+  values and prototype keys are refused) and validated at startup before any
+  model turn. `v2/orchestrator/test-data.ts` plans resets with `planSpecResets`:
+  `per-spec` resets before every spec; `flow-aware` starts a batch with one
+  reset, skips resets for consecutive specs in the same flow (they share state)
+  and for clean state reused after `reusable` or `ephemeral` cases, forces a
+  reset for `needs_clean_state`, and fails closed with a reset after
+  `created-and-kept` or unclassified cases when the flow changes.
+  `resolveWorkspaceTestDataPlan` merges the case fields with the config
+  overrides, predicts the runner's spec sequence (code-unit file order, every
+  spec of a duplicated case id, `--cases` order for a selected suite) and
+  computes a canonical SHA-256 `resetPlanHash` over the effective policy, the
+  raw config hash (or `none`) and the predicted decisions; config case ids that
+  match no case are reported and the CLI warns about them. Stage 6 records
+  `resetPolicy` and `resetPlanHash` in `state.executionSummary`, reuses the
+  checkpoint only while the hash matches (a legacy summary missing the hash is
+  accepted only for `per-spec` with no config), reports
+  `test-data-reset-plan` staleness on a skipped Stage 6, and a repair approval
+  preserves both fields. `runner/src/webrun.ts` accepts `--reset-policy
+  per-spec|flow-aware` and an optional strict `--reset-plan <file.json>`
+  (`{ version: 1, policy, cases: [{ caseId, flow?, dataKind?,
+  needsCleanState? }] }`, at most 256 KiB; a symlinked or non-regular file is refused;
+  unknown or duplicate entries, precomputed decisions, a policy that differs
+  from `--reset-policy` and missing batch cases fail closed with exit `2`). The
+  plan carries each case's attributes, not decisions: the runner plans the
+  resets itself over the specs it actually runs, so the first executed spec
+  always resets, and a plan's attributes replace any spec header comments
+  (`// flow:`, `// data-kind:`, `// needs-clean-state:`, read only when no plan
+  is given). After a failed spec the next spec resets unless it continues the
+  same flow. The engine writes the plan into a private temporary folder that
+  the runner jail may only read. The runner skips the backend reset when
+  `resetBefore` is false, still restores service URLs and integration modes
+  around each spec, and records `resetBefore`, `resetReason` (and `dataKind`
+  when present) on every `RunRecord` in live and recorded modes.
+  `v2/cli.ts` wires `--reset-policy` through `run`, `resume`, `decide --resume`
+  and `ingest-decision --resume` (without `--resume` it is refused as a
+  resume-only flag), prints the planned flow-aware resets, and `status` prints
+  the recorded policy.
 - **Case suggestions:** no continuous case-suggestion flow; the Analyst runs
   only inside the pipeline.
 - **Requirements intake:** only tagged statements are read.
