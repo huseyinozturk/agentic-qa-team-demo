@@ -19,11 +19,21 @@ import { sourcesEffective } from '../../control/sources.ts';
 import { redact } from '../../scripts/redact.ts';
 import { writeFacts } from '../../scripts/app-facts.ts';
 import { PROTECTED_WEB_HARNESS_FILES } from '../adapters/sandbox.ts';
+import {
+  extractInventoryStatements,
+  validateIntakeMode,
+  type IntakeMode,
+  type IntakeTicket,
+} from '../requirements-intake.ts';
 
 export type StatementEntry = {
   id: string;
   file: string;
   text: string;
+  kind?: 'tagged' | 'free-text';
+  section?: string;
+  line?: number;
+  sha256?: string;
 };
 
 export type WorkspaceMeta = {
@@ -67,51 +77,15 @@ function copyFile(src: string, dest: string): void {
 
 // Extracts every citable statement ID from effective docs, designs, and tickets
 // so deterministic gates can validate citations and coverage without an LLM.
+// The bench callers omit `opts`, which keeps the exact tagged-only extraction
+// they have always received; free-text and hybrid intake select another mode.
 export function extractStatementInventory(
   inputsDir: string,
-  tickets: Array<{ key: string; acceptance_criteria?: string[] }>,
+  tickets: IntakeTicket[],
+  opts?: { mode?: IntakeMode },
 ): StatementEntry[] {
-  const entries: StatementEntry[] = [];
-  const docSpecs: Array<{ file: string; prefix: string }> = [
-    { file: 'docs/prd.md', prefix: 'PRD' },
-    { file: 'docs/api-spec.md', prefix: 'API' },
-    { file: 'docs/design-notes.md', prefix: 'DESIGN-NOTES' },
-  ];
-  for (const { file, prefix } of docSpecs) {
-    const abs = path.join(inputsDir, file);
-    if (!fs.existsSync(abs)) continue;
-    for (const line of fs.readFileSync(abs, 'utf8').split('\n')) {
-      const m = /^\s*(?:[-*]\s+)?(?:\*\*)?(§\d+\.\d+)(?:\*\*)?[:\s-]+(.+)$/.exec(line);
-      if (m) {
-        entries.push({ id: `${prefix} ${m[1]}`, file, text: m[2].trim() });
-      }
-    }
-  }
-
-  const designsDir = path.join(inputsDir, 'designs');
-  if (fs.existsSync(designsDir)) {
-    for (const name of fs.readdirSync(designsDir).filter((n) => n.endsWith('.md')).sort()) {
-      const screen = name.replace(/\.md$/, '');
-      const rel = `designs/${name}`;
-      for (const line of fs.readFileSync(path.join(designsDir, name), 'utf8').split('\n')) {
-        const m = /^\s*(?:[-*]\s+)?(?:\*\*)?(D\d+)(?:\*\*)?[:\s-]+(.+)$/.exec(line);
-        if (m) {
-          entries.push({ id: `DESIGN ${screen} ${m[1]}`, file: rel, text: m[2].trim() });
-        }
-      }
-    }
-  }
-
-  for (const t of tickets) {
-    for (const ac of t.acceptance_criteria ?? []) {
-      const m = /^\s*(AC\d+)[:\s-]+(.+)$/.exec(ac);
-      if (m) {
-        entries.push({ id: `${t.key} ${m[1]}`, file: 'tracker/all-tickets.json', text: m[2].trim() });
-      }
-    }
-  }
-
-  return entries;
+  const mode: IntakeMode = opts?.mode === undefined ? 'tagged-only' : validateIntakeMode(opts.mode);
+  return extractInventoryStatements(inputsDir, tickets, mode);
 }
 
 // Mandatory environment contract injected deterministically into every workspace

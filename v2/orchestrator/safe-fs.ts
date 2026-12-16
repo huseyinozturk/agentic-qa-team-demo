@@ -289,7 +289,7 @@ export function readJsonLines(root: string, relative: string): Array<Record<stri
  * the parent path is refused. The final open uses O_NOFOLLOW, so a link
  * swapped in after the checks fails the write instead of following it.
  */
-export function writeRegularFile(root: string, relative: string, content: string): string {
+export function writeRegularFile(root: string, relative: string, content: string | Uint8Array): string {
   const lexicalRoot = path.resolve(root);
   const canonicalRoot = realRoot(lexicalRoot);
   const abs = lexicalTarget(lexicalRoot, relative);

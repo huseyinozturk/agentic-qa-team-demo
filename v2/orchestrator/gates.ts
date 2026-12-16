@@ -82,6 +82,17 @@ export type TrackerTicket = {
 
 const IN_SCOPE_STATUSES = new Set(['ready for test', 'QA failed', 'ready to release']);
 
+/**
+ * Matches exactly the statement IDs extracted from one ticket: tagged
+ * `<KEY> AC<n>`, untagged `<KEY> AC-F<n>` and free-text `<KEY> P<n>`. A
+ * prefix test would also accept another source's ID (`DOC PAYMENTS P1` for a
+ * ticket keyed `DOC`).
+ */
+export function ticketStatementIdPattern(key: string): RegExp {
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escaped} (?:AC\\d+|AC-F\\d+|P\\d+)$`);
+}
+
 export function checkStrategyGate(
   raw: unknown,
   inventory: StatementEntry[],
@@ -105,8 +116,9 @@ export function checkStrategyGate(
     if (g.test_types.includes('smoke') && !g.test_types.includes('regression')) {
       errors.push(`group "${g.id}": has test_type "smoke" without "regression" (owner rule: smoke => regression)`);
     }
-    // Owner's hard rule 2: every group whose inputs include an API § section gets "api".
-    const hasApiInput = g.inputs.some((inp) => /^API §\d+\.\d+$/.test(inp));
+    // Owner's hard rule 2: every group whose inputs include an API § section or
+    // free-text API statement (`API P1`) gets "api".
+    const hasApiInput = g.inputs.some((inp) => /^API (?:§\d+\.\d+|P\d+)$/.test(inp));
     if (hasApiInput && !g.test_types.includes('api')) {
       errors.push(`group "${g.id}": includes API section(s) without test_type "api" (owner rule: API § => api)`);
     }
@@ -127,8 +139,9 @@ export function checkStrategyGate(
     if (t.status === 'done' || t.type === 'chore' || t.type === 'task') continue;
 
     const mentionedByKey = coveredInputs.has(t.key) || excludedInputs.has(t.key);
-    const mentionedByAc = [...coveredInputs].some((x) => x.startsWith(`${t.key} AC`));
-    if (!mentionedByKey && !mentionedByAc) {
+    const ticketStatementId = ticketStatementIdPattern(t.key);
+    const mentionedByStatement = [...coveredInputs].some((x) => ticketStatementId.test(x));
+    if (!mentionedByKey && !mentionedByStatement) {
       errors.push(`in-scope ticket ${t.key} (${t.status}) is neither in a strategy group nor in excluded`);
     }
   }
@@ -265,12 +278,15 @@ export function checkAreaCasesGate(
   }
 
   const validStmtIds = new Set(inventory.map((s) => s.id));
+  // A ticket key input stands for every statement extracted from that ticket
+  // (bench `AC<n>`, plus `AC-F<n>` and `P<n>` from free-text intake), so each
+  // one needs a statement_parts entry and, when testable, a rule.
   const expandInputs = (inputs: string[]): string[] =>
-    inputs.flatMap((input) =>
-      /^TM-\d+$/.test(input)
-        ? inventory.filter((entry) => entry.id.startsWith(`${input} AC`)).map((entry) => entry.id)
-        : [input],
-    );
+    inputs.flatMap((input) => {
+      if (!/^TM-\d+$/.test(input) && !allTicketKeys.has(input)) return [input];
+      const ticketStatementId = ticketStatementIdPattern(input);
+      return inventory.filter((entry) => ticketStatementId.test(entry.id)).map((entry) => entry.id);
+    });
   const clarIds = new Set(out.clarifications.map((c) => `Clarification ${c.id}`));
   const isValidSource = (src: string): boolean => {
     if (validStmtIds.has(src)) return true;
@@ -380,7 +396,7 @@ export function checkAreaCasesGate(
     }
     if (g.test_types.includes('api')) {
       const apiCases = out.cases.filter((c) => c.group === g.id && c.type === 'api');
-      const apiInputs = g.inputs.filter((x) => /^API §\d+\.\d+$/.test(x));
+      const apiInputs = g.inputs.filter((x) => /^API (?:§\d+\.\d+|P\d+)$/.test(x));
       const requiredApiInputs =
         out.schema_version === 2
           ? apiInputs.filter((inp) => {

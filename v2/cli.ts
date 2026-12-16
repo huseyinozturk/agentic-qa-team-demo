@@ -10,6 +10,7 @@
 //   node v2/cli.ts suggest-cases --workspace <dir> --area <area> [--focus "<text>"] [--source <id> ...] [--ticket <key> ...] [--max-cases N] [--allow-fallback] [--reopen] [--json]
 //   node v2/cli.ts suggestions --workspace <dir> [--area <area>] [--status pending|accepted|rejected|edited|all] [--json]
 //   node v2/cli.ts decide-suggestion --workspace <dir> --id <id> --status accepted|rejected|edited [--by human:owner] [--rationale "..."] [--file edited-case.json] [--no-promote] [--json]
+//   node v2/cli.ts intake-requirements --workspace <dir> [--doc <file> ...] [--design <file> ...] [--tickets <file.json>] [--mode auto|free-text|tagged-only] [--replace] [--json]
 //   node v2/cli.ts deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]
 //   node v2/cli.ts ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [resume run flags]
 //   node v2/cli.ts publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]
@@ -87,6 +88,7 @@ import {
   suggestCases,
   validateSuggestionArea,
 } from './case-suggestions.ts';
+import { intakeRequirements, validateIntakeMode } from './requirements-intake.ts';
 
 function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
@@ -131,6 +133,10 @@ function parseFlags(args: string[], command: string) {
     'area',
     'focus',
     'max-cases',
+    'doc',
+    'design',
+    'tickets',
+    'mode',
   ]);
   const allowedByCommand: Record<string, string[]> = {
     init: ['scenario', 'workspace', 'help'],
@@ -281,6 +287,16 @@ function parseFlags(args: string[], command: string) {
       'json',
       'help',
     ],
+    'intake-requirements': [
+      'workspace',
+      'doc',
+      'design',
+      'tickets',
+      'mode',
+      'replace',
+      'json',
+      'help',
+    ],
     retest: ['workspace', 'cases', 'help'],
     export: ['workspace', 'out', 'help'],
     score: ['workspace', 'out', 'help'],
@@ -295,16 +311,29 @@ function parseFlags(args: string[], command: string) {
     multipleFlags.delete('area');
   }
   if (command === 'suggestions') multipleFlags.delete('area');
+  if (command === 'intake-requirements') {
+    multipleFlags.add('doc');
+    multipleFlags.add('design');
+  }
+  const singleOnlyFlags =
+    command === 'intake-requirements' ? new Set(['workspace', 'tickets', 'mode']) : new Set<string>();
   const options = Object.fromEntries(
     allowed.map((name) => [
       name,
       {
         type: stringFlags.has(name) ? 'string' : 'boolean',
-        ...(multipleFlags.has(name) ? { multiple: true } : {}),
+        ...(multipleFlags.has(name) || singleOnlyFlags.has(name) ? { multiple: true } : {}),
       },
     ]),
   ) as NonNullable<Parameters<typeof parseArgs>[0]>['options'];
   const parsed = parseArgs({ args, options, strict: true, allowPositionals: false });
+  for (const name of singleOnlyFlags) {
+    const value = parsed.values[name];
+    if (Array.isArray(value)) {
+      if (value.length > 1) throw new Error(`--${name} may only be specified once`);
+      parsed.values[name] = value[0];
+    }
+  }
   const get = (name: string): string | undefined => {
     const value = parsed.values[name];
     return typeof value === 'string' ? value : undefined;
@@ -347,6 +376,7 @@ function usage(): void {
       '  suggest-cases --workspace <dir> --area <area> [--focus "<text>"] [--source <id> ...] [--ticket <key> ...] [--max-cases N] [--allow-fallback] [--reopen] [--json]',
       '  suggestions --workspace <dir> [--area <area>] [--status pending|accepted|rejected|edited|all] [--json]',
       '  decide-suggestion --workspace <dir> --id <id> --status accepted|rejected|edited [--by human:owner] [--rationale "..."] [--file edited-case.json] [--no-promote] [--json]',
+      '  intake-requirements --workspace <dir> [--doc <file> ...] [--design <file> ...] [--tickets <file.json>] [--mode auto|free-text|tagged-only] [--replace] [--json]',
       '  deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]',
       '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]',
       '  publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]',
@@ -628,6 +658,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       cmd === 'suggest-cases' ||
       cmd === 'suggestions' ||
       cmd === 'decide-suggestion' ||
+      cmd === 'intake-requirements' ||
       (cmd === 'decide' && rest.includes('--resume'))
     ) {
       console.error(`v2 error: ${(error as Error).message}`);
@@ -853,6 +884,47 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
             ? `; promoted ${result.item.case.id} to ${result.casesPath}`
             : '; not promoted';
         console.log(`decided ${result.item.id}: ${result.item.status} by ${result.item.decided_by}${promoted}`);
+      }
+      return EXIT_CODES.GREEN;
+    } catch (error) {
+      console.error(`v2 error: ${(error as Error).message}`);
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+  }
+
+  if (cmd === 'intake-requirements') {
+    const ws = f.get('workspace');
+    if (!ws) {
+      console.error('v2 error: --workspace is required');
+      usage();
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    try {
+      const replace = f.has('replace');
+      if (replace && !f.has('tickets')) {
+        throw new Error('--replace is only accepted with --tickets');
+      }
+      const modeRaw = f.get('mode');
+      const mode = modeRaw === undefined ? undefined : validateIntakeMode(modeRaw);
+      const ticketsFile = f.get('tickets');
+      const result = intakeRequirements(ws, {
+        ...(mode !== undefined ? { mode } : {}),
+        docs: f.getAll('doc'),
+        designs: f.getAll('design'),
+        ...(ticketsFile !== undefined ? { ticketsFile } : {}),
+        replace,
+      });
+      if (f.has('json')) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(
+          `requirements intake (${result.mode}): ${result.totalStatements} statement(s) (${result.taggedCount} tagged, ${result.freeTextCount} free-text) from ${result.filesIndexed} file(s)`,
+        );
+        if (result.ingestedDocs.length > 0) console.log(`ingested docs: ${result.ingestedDocs.join(', ')}`);
+        if (result.ingestedDesigns.length > 0) console.log(`ingested designs: ${result.ingestedDesigns.join(', ')}`);
+        if (result.ingestedTicketCount > 0) console.log(`ingested tickets: ${result.ingestedTicketCount}`);
+        for (const warning of result.warnings) console.log(`warning: ${warning}`);
+        console.log(`inventory: ${result.inventoryPath}`);
       }
       return EXIT_CODES.GREEN;
     } catch (error) {
@@ -1282,9 +1354,19 @@ export async function retestCases(
 
 const isMain = process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
+  const flushAndExit = (code: number): void => {
+    // Large `--json` payloads exceed the OS pipe buffer (~64 KiB); drain
+    // stdout and stderr before calling process.exit so output is never truncated.
+    if (process.stdout.writableLength === 0 && process.stderr.writableLength === 0) {
+      process.exit(code);
+    }
+    process.stdout.write('', () => {
+      process.stderr.write('', () => process.exit(code));
+    });
+  };
   const argv = process.argv.slice(2);
   main(argv)
-    .then((code) => process.exit(code))
+    .then((code) => flushAndExit(code))
     .catch((err) => {
       console.error(`v2 error: ${(err as Error).message}`);
       // Commands under the exit-code contract map uncaught errors to
@@ -1298,7 +1380,8 @@ if (isMain) {
         argv[0] === 'suggest-cases' ||
         argv[0] === 'suggestions' ||
         argv[0] === 'decide-suggestion' ||
+        argv[0] === 'intake-requirements' ||
         (argv[0] === 'decide' && argv.includes('--resume'));
-      process.exit(usesExitContract ? EXIT_CODES.INFRA_OR_PAUSED : 1);
+      flushAndExit(usesExitContract ? EXIT_CODES.INFRA_OR_PAUSED : 1);
     });
 }

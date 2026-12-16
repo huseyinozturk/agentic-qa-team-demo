@@ -62,7 +62,7 @@ export function buildStrategistPrompt(role: RoleSpec, outputPath: string, priorE
     '- Choose test_types from ONLY: smoke, regression, api.',
     '- Hard rules (enforced mechanically):',
     '  1. Every group with "smoke" MUST also include "regression".',
-    '  2. Every group whose inputs include any API statement ("API §n.m") MUST also include "api".',
+    '  2. Every group whose inputs include any API statement ("API §n.m" or "API Pn") MUST also include "api".',
     '  3. Every active-sprint or ready-for-test / QA-failed / ready-to-release story or bug ticket must appear in a group or in excluded with a reason.',
     '',
     'Required JSON shape:',

@@ -148,7 +148,7 @@ this has been considered, even though the concrete answer is project-specific.
 | One spec per case, backend data reset before every spec (`runner/src/webrun.ts`) | Each case is scored on its own | Flow-based specs and per-project test data (section 1): cases declare `data_kind` and `needs_clean_state` in the schema, post-authoring `inputs/test-data.json` assigns or overrides them, and `--reset-policy flow-aware` (with `--reset-plan`) resets only where needed while cases in one flow share state |
 | Bench runs default to the full regression suite (`--suite regression`; `v2/orchestrator/suite-selection.ts`, `v2/orchestrator/runner.ts`) | Every bench run measures the same thing | `--suite` (`regression`, `smoke`, `merge`, `nightly` or `release`) selects the suite per event: merge runs smoke plus flows touched by the linked ticket/PR, nightly and the default run full regression, release is a hard gate (`v2/exit-codes.ts`) |
 | The target app never changes, so bench runs pass no build identifier and the Stage 6 checkpoint's `appBuildHash` stays constant (`hashAppBuildInputs` in `v2/orchestrator/engine.ts`) | The app is frozen | CI names the deployed build with `--app-build` or `QA_APP_BUILD` (optionally `inputs/app-build.json`, or the engine's `appBuildProvider` option); a changed build reruns Stage 6 |
-| Requirements are read only from tagged lines such as `§1.2` (`extractStatementInventory`) | We wrote and tagged the sources | Free-text documents and tickets |
+| Requirements are read only from tagged lines such as `§1.2` (`extractStatementInventory`) | We wrote and tagged the sources | `v2/requirements-intake.ts`, `extractStatementInventory` intake modes and `intake-requirements` extract free-text documents, designs and real-world tickets (including untagged acceptance criteria and descriptions), with deterministic statement IDs, provenance, redaction and fail-closed workspace intake |
 | The Decision Inbox is a local JSON file (`v2/inbox.ts`) | One person, one machine | `v2/decision-delivery.ts` renders pending decisions for a pull request check, chat or tracker (the `deliver-decisions` CLI writes them with the file connector; integrations post them with the webhook connector), records receipts in an idempotent ledger, ingests `/qa decide` comments or structured events, and resumes the waiting run with `ingest-decision --resume` or `decide --resume` |
 | The runner reaches only loopback | Everything runs on one machine | A remote test environment with an allowlisted network |
 | `--auto-accept-strategy` | Unattended bench runs | None; a person approves the strategy |
@@ -467,4 +467,86 @@ These are what the decisions above need and the code does not do yet.
   Analyst runs and persisted under `<controlDir>/case-suggestions/<area>.json`,
   so unpromoted exploratory suggestions never invalidate an earlier verify stamp
   or `publish-specs --require-verified`.
-- **Requirements intake:** only tagged statements are read.
+- **Closed — Requirements intake:** `v2/requirements-intake.ts` implements
+  deterministic free-text and hybrid requirements intake with three modes:
+  `tagged-only` (the exact bench extraction), `auto` (tagged statements first;
+  free-text extraction only for documents with no tagged lines, plus ticket
+  acceptance criteria and description/body with title/summary fallback) and
+  `free-text` (both tagged and untagged units in every `docs/**/*.{md,txt}` and
+  `designs/**/*.{md,txt}` file and every ticket). Known bench files keep the
+  exact `PRD`, `API`, `DESIGN-NOTES` and `DESIGN <screen>` prefixes; other docs
+  get sanitized deterministic `DOC <UPPERCASE-SLUG>` prefixes (preserving
+  nested paths) and design screens keep their case with other characters
+  replaced by `-`. Two documents that map to one prefix (`docs/foo bar.md` and
+  `docs/foo-bar.md`, or `foo.md` and `foo.txt`) and a repeated statement ID (a
+  tag used twice) are refused instead of numbered or dropped, so adding a file
+  can never move existing IDs to another document; file names with control or
+  invisible characters are refused too. Tagged `AC<n>` ticket entries keep
+  `<KEY> AC<n>`; untagged acceptance criteria become `<KEY> AC-F<n>`,
+  free-text descriptions/bodies become `<KEY> P<n>` and a ticket with no
+  criteria or description falls back to its title or summary as `<KEY> P1`.
+  Ticket keys `PRD`, `API`, `DESIGN-NOTES`, `DESIGN`, `DOC`, `none`, keys over
+  64 characters, keys containing `,`, `[` or `]`, and keys that look like
+  secrets are refused; generated statement IDs are capped at 240 characters
+  (matching `source_get`). The Markdown/plain-text parser tracks heading paths
+  (`Heading > Subheading`, ATX and single-line Setext headings, except tagged
+  lines or a sentence ending in `.`, `!` or `?` above `---`, which stay
+  statements), skips YAML frontmatter, fenced code blocks (including indented
+  fences inside lists, while keeping inline triple-backtick code spans as
+  text), HTML comments (an unclosed `<!--` after other text on a line stays
+  literal text), horizontal rules, table separator/header rows and headings,
+  and extracts bullets (joining indented continuations), numbered items,
+  paragraphs, blockquotes and table rows (`Column: value; Column: value`, or
+  `value; value` without headers, redacting headers and cells individually
+  before joining). Every free-text statement carries `kind: 'free-text'`,
+  `section`, a 1-based `line` and a SHA-256 `sha256` over its final text. In
+  `auto` and `free-text` modes every statement, tagged or free-text, passes
+  through prose-safe redaction (redacting JWTs, `Authorization` headers,
+  vendor prefixes, `key=value` assignments and secret-like `key: value` tokens
+  without corrupting ordinary prose like `Password: must be at least 12
+  characters`); ingested external docs and designs are redacted when written,
+  and ticket JSON is redacted value by value (so the tracker always stays valid
+  JSON). `tagged-only` keeps the exact bench text and refuses non-bench
+  `--doc`/`--design` destinations that it would not index; in `auto` mode, a
+  non-bench document that matches both tagged lines and untagged prose emits a
+  warning so silent skips are visible. `intakeRequirements` and the CLI
+  `intake-requirements --workspace <dir> [--doc <file> ...] [--design <file> ...]
+  [--tickets <file.json>] [--mode auto|free-text|tagged-only] [--replace]
+  [--json]` ingest external documents, designs and ticket JSON arrays or
+  `{ tickets: [...], active_sprints?: [...] }` files into `inputs/docs/`,
+  `inputs/designs/` and `inputs/tracker/all-tickets.json` (merge by `key`, or
+  replace with `--replace`, which is refused without `--tickets` and clears
+  stale `active_sprints` unless provided; repeated `--workspace`, `--tickets`
+  or `--mode` flags are refused with exit `3`). Intake is fail-closed: the
+  workspace and control directory must not overlap the repository in either
+  direction, and an existing control directory must be a real non-symlink
+  directory (intake never creates it, so a workspace without
+  `<controlDir>/meta.json` gets no meta update and still needs `init` before
+  `run`); external sources may use relative paths (including `..`) and are
+  canonicalized against the workspace and control directory before and after
+  opening; workspace and external inputs are read as bounded regular files
+  (refusing symlinks, FIFOs, directories, files over 2 MiB, invalid UTF-8, a
+  UTF-8 BOM, NUL bytes, prototype keys, dotfiles/unsafe filenames and bad
+  extensions); two sources, or a source and an existing workspace file, whose
+  names differ only by case or Unicode normalization are refused. All writes
+  form one transaction: the verify stamp is removed first (and
+  `state.verifyStampPath` is cleared in `<controlDir>/state.json` when
+  present), ingested files, the tracker, the rebuilt statement inventory and
+  `meta.json` are written atomically, and any failure restores every prior file
+  (including the verify stamp and `state.json`) and removes the directories the
+  call created. When `<controlDir>/meta.json` exists its `trackerHashes` entry
+  for `inputs/tracker/all-tickets.json` is updated for an ingested tracker and
+  its `inputsFingerprint` is recomputed. When a subsequent `run` reopens the
+  Strategist on changed inputs, `dec-strategy` is reopened to `pending` so the
+  owner must review the updated strategy. `extractStatementInventory` defaults
+  to `tagged-only` when called without options, so every existing bench
+  workspace and test keeps byte-for-byte identical statements. The
+  `checkStrategyGate` and `checkAreaCasesGate` API hard rule accepts both
+  tagged (`API §1.2`) and free-text (`API P1`) API statements; both gates match
+  a ticket's statements exactly (`<KEY> AC<n>`, `<KEY> AC-F<n>`, `<KEY> P<n>`),
+  a ticket key in a strategy group stands for all of that ticket's statements
+  in the area-cases gate for any tracker key (not only `TM-<n>`), and
+  `lintSpecFile` accepts `TM-<n>` or any ticket key present in
+  `inputs/tracker/all-tickets.json` (while bench `runner/src/weblint.ts` stays
+  strictly `TM-<n>`). Bench-only remains the old tagged-only extraction path;
+  free-text intake is the real counterpart.

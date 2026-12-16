@@ -24,7 +24,7 @@ export const CONNECTOR_TOOL_DEFINITIONS = [
       type: 'object',
       required: ['id'],
       additionalProperties: false,
-      properties: { id: { type: 'string', minLength: 1, maxLength: 80 } },
+      properties: { id: { type: 'string', minLength: 1, maxLength: 240 } },
     },
     outputSchema: {
       type: 'object',

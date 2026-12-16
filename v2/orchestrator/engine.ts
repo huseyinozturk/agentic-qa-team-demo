@@ -1394,6 +1394,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     state.pausedReason = null;
     saveRunState(meta.controlDir, state);
 
+    const prevStrategistReopenCount = state.jobs['strategist']?.reopenCount ?? 0;
     const sRes = await runJobWithGate({
       jobId: 'strategist',
       role: manifest.roles['strategist'],
@@ -1428,12 +1429,15 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     }
 
     const proposedStrategy = sRes.value as StrategyOutput;
+    const strategistReopened =
+      !sRes.reused && (state.jobs['strategist']?.reopenCount ?? 0) > prevStrategistReopenCount;
     upsertDecision(meta.controlDir, {
       id: 'dec-strategy',
       stage: 'strategy',
       kind: 'strategy',
       title: `Approve test strategy (${proposedStrategy.groups.length} groups)`,
       payload: proposedStrategy,
+      ...(strategistReopened ? { reopen: true } : {}),
     });
 
     if (opts.autoAcceptStrategy && !getApprovedStrategy(meta.controlDir)) {

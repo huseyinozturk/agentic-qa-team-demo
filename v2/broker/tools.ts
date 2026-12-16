@@ -127,7 +127,7 @@ export function validateToolInput(name: string, value: unknown): string[] {
     } else if (v.route === undefined) errors.push('route is required unless new_order is true');
   }
   if (name === 'source_get') {
-    if (typeof v.id !== 'string' || v.id.trim().length < 1 || v.id.length > 80) errors.push('id must be a non-empty string up to 80 characters');
+    if (typeof v.id !== 'string' || v.id.trim().length < 1 || v.id.length > 240) errors.push('id must be a non-empty string up to 240 characters');
   }
   if (name === 'source_search') {
     if (typeof v.q !== 'string' || v.q.trim().length < 1 || v.q.length > 200) errors.push('q must be a non-empty string up to 200 characters');
@@ -586,8 +586,22 @@ export function lintSpecFile(
   if (!/^\/\/ tickets:\s*.+$/.test(lines[1] ?? '')) add(2, 'header', 'tickets header is missing');
   if (!/^\/\/ name:\s*.+$/.test(lines[2] ?? '')) add(3, 'header', 'name header is missing');
   if (!/^\/\/ tags:\s*.+$/.test(lines[3] ?? '')) add(4, 'header', 'tags header is missing');
-  if (!header.tickets.length || (header.tickets.join() !== 'none' && header.tickets.some((ticket) => !/^TM-\d+$/.test(ticket)))) {
-    add(2, 'tickets', 'tickets must be TM-<n>, or none alone');
+  const knownTrackerKeys = new Set<string>();
+  const trackerDoc = readJsonFile<{ tickets?: unknown }>(workspaceDir, 'inputs/tracker/all-tickets.json');
+  if (trackerDoc && Array.isArray(trackerDoc.tickets)) {
+    for (const item of trackerDoc.tickets) {
+      if (item && typeof item === 'object' && typeof (item as { key?: unknown }).key === 'string') {
+        const key = (item as { key: string }).key.trim();
+        if (key && key.toLowerCase() !== 'none') knownTrackerKeys.add(key);
+      }
+    }
+  }
+  const ticketsValid =
+    header.tickets.length > 0 &&
+    ((header.tickets.length === 1 && header.tickets[0] === 'none') ||
+      header.tickets.every((ticket) => /^TM-\d+$/.test(ticket) || knownTrackerKeys.has(ticket)));
+  if (!ticketsValid) {
+    add(2, 'tickets', 'tickets must be TM-<n>, a known tracker ticket key, or none alone');
   }
   if (!header.name) add(3, 'name', 'name must not be empty');
   if (!header.tags.length) add(4, 'tags', 'tags must not be empty');
