@@ -72,6 +72,17 @@ export type ExitCodeResolution = {
   nonBlockingDecisions: string[];
 };
 
+export type PendingDecisionInspection = {
+  effectivePolicy: DecisionBlockingPolicy;
+  hardGate: boolean;
+  intact: boolean;
+  inbox: DecisionInbox | null;
+  pendingItems: DecisionItem[];
+  blockingItems: DecisionItem[];
+  nonBlockingItems: DecisionItem[];
+  strategyRejected: boolean;
+};
+
 const ITEM_ID_RE = /^[a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+$/;
 
 function resolution(
@@ -95,15 +106,46 @@ function statEntry(abs: string): 'exists' | 'missing' | 'error' {
   }
 }
 
+/**
+ * Walk every path segment below `root` without following symlinks.
+ * Returns `'missing'` only when `root` or a segment genuinely does not exist
+ * (ENOENT) and every existing ancestor is a real non-symlink directory. Any
+ * symlink, non-directory intermediate segment, or other stat error returns
+ * `'error'`.
+ */
+function checkPathSegments(root: string, relative: string): 'exists' | 'missing' | 'error' {
+  const resolvedRoot = path.resolve(root);
+  try {
+    const rootStat = fs.lstatSync(resolvedRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return 'error';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'missing' : 'error';
+  }
+  const parts = relative.split(/[\\/]+/).filter(Boolean);
+  let cur = resolvedRoot;
+  for (let i = 0; i < parts.length; i += 1) {
+    cur = path.join(cur, parts[i]);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'missing' : 'error';
+    }
+    if (st.isSymbolicLink()) return 'error';
+    if (i < parts.length - 1 && !st.isDirectory()) return 'error';
+  }
+  return 'exists';
+}
+
 type Loaded<T> = { value: T | null; intact: boolean };
 
 /**
  * One JSON file below `root`. Only a true ENOENT is `{ value: null, intact: true }`;
- * any other stat error, symlink, unreadable file, bad JSON or schema error is
- * `{ value: null, intact: false }`.
+ * any other stat error, symlink (on any segment), unreadable file, bad JSON or
+ * schema error is `{ value: null, intact: false }`.
  */
 function loadJson<T>(root: string, relative: string, validate: (value: unknown) => boolean): Loaded<T> {
-  const status = statEntry(path.join(path.resolve(root), relative));
+  const status = checkPathSegments(root, relative);
   if (status === 'missing') return { value: null, intact: true };
   if (status === 'error') return { value: null, intact: false };
   const value = readJsonFile<unknown>(root, relative);
@@ -113,15 +155,15 @@ function loadJson<T>(root: string, relative: string, validate: (value: unknown) 
 
 /**
  * Every `*.json` file directly in `relativeDir`. The set is intact only when
- * each `*.json` entry is a regular, valid file: a symlinked directory or file,
- * a stat error other than ENOENT, a corrupt file or one that fails `validate`
- * marks the whole set not intact.
+ * each `*.json` entry is a regular, valid file: a symlinked directory (including
+ * any intermediate segment) or file, a stat error other than ENOENT, a corrupt
+ * file or one that fails `validate` marks the whole set not intact.
  */
 function loadJsonDir<T>(root: string, relativeDir: string, validate: (value: unknown) => boolean): { values: T[]; intact: boolean } {
-  const abs = path.join(path.resolve(root), relativeDir);
-  const status = statEntry(abs);
+  const status = checkPathSegments(root, relativeDir);
   if (status === 'missing') return { values: [], intact: true };
   if (status === 'error') return { values: [], intact: false };
+  const abs = path.join(path.resolve(root), relativeDir);
   let names: string[];
   try {
     if (!fs.lstatSync(abs).isDirectory()) return { values: [], intact: false };
@@ -145,12 +187,34 @@ function loadJsonDir<T>(root: string, relativeDir: string, validate: (value: unk
 
 /**
  * Read `<controlDir>/decisions.json` without creating it as a side effect.
+ * A true absence is `{ inbox: null, intact: true }`; a symlink in any path
+ * segment, an unreadable file, corrupt JSON or a schema error is
+ * `{ inbox: null, intact: false }`.
+ */
+function readDecisionInboxState(workspaceDir: string): { inbox: DecisionInbox | null; intact: boolean } {
+  const controlDir = controlDirFor(workspaceDir);
+  try {
+    const stat = fs.lstatSync(controlDir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return { inbox: null, intact: false };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return { inbox: null, intact: true };
+    return { inbox: null, intact: false };
+  }
+  const status = statEntry(path.join(controlDir, 'decisions.json'));
+  if (status === 'missing') return { inbox: null, intact: true };
+  if (status === 'error') return { inbox: null, intact: false };
+  const parsed = readJsonFile<unknown>(controlDir, 'decisions.json');
+  if (parsed === null || !validateDecisionInbox(parsed).ok) return { inbox: null, intact: false };
+  return { inbox: parsed as DecisionInbox, intact: true };
+}
+
+/**
+ * Read `<controlDir>/decisions.json` without creating it as a side effect.
  * Returns null when the inbox is missing, a symlink, unreadable or invalid.
  */
 function readDecisionItems(workspaceDir: string): DecisionItem[] | null {
-  const parsed = readJsonFile<unknown>(controlDirFor(workspaceDir), 'decisions.json');
-  if (parsed === null || !validateDecisionInbox(parsed).ok) return null;
-  return (parsed as DecisionInbox).items;
+  return readDecisionInboxState(workspaceDir).inbox?.items ?? null;
 }
 
 // ---------------------------------------------------------------- smoke metadata
@@ -537,6 +601,106 @@ function failingCaseIds(outcome: EngineOutcome): { failed: boolean; cases: strin
   if (validFailedCount && (rawFailed as number) > caseList.length) hasUncoveredFailure = true;
   const failed = hasUncoveredFailure || (validFailedCount && (rawFailed as number) > 0) || caseList.length > 0;
   return { failed, cases: caseList, hasUncoveredFailure };
+}
+
+/**
+ * Inspect pending decisions in a workspace under the blocking policy without
+ * creating `decisions.json` or any other file. This is the pure, fail-closed
+ * sibling of `resolvePipelineExitCode`: a corrupt, symlinked or unreadable
+ * inbox or workspace metadata is reported (`intact: false`) and can never make
+ * a pending item look non-blocking. `stage: 'strategy'` limits the inspection
+ * to strategy-stage pending items so stale findings from an earlier execution
+ * cannot block a strategy approval; `stage: 'findings'` includes pending
+ * strategy items because an unapproved strategy always blocks.
+ */
+export function inspectPendingDecisions(
+  workspaceDir: string,
+  opts: { policy?: DecisionBlockingPolicy; hardGate?: boolean; stage?: 'strategy' | 'findings' } = {},
+): PendingDecisionInspection {
+  const inboxState = readDecisionInboxState(workspaceDir);
+  const hardGate = opts.hardGate === true;
+  const requestedPolicy = opts.policy ?? 'all';
+  const effectivePolicy: DecisionBlockingPolicy = hardGate ? 'all' : requestedPolicy;
+  const inbox = inboxState.inbox;
+  const allItems = inbox?.items ?? [];
+  const strategyRejected = allItems.some((item) => item.stage === 'strategy' && item.status === 'rejected');
+  const stage = opts.stage;
+  const pendingItems = allItems.filter((item) => {
+    if (item.status !== 'pending') return false;
+    if (stage === undefined) return true;
+    if (stage === 'strategy') return item.stage === 'strategy';
+    return item.stage === 'findings' || item.stage === 'strategy';
+  });
+
+  // Check that workspaceDir itself (if present) is a real directory, not a symlink.
+  let workspaceRootIntact = true;
+  try {
+    const wsStat = fs.lstatSync(path.resolve(workspaceDir));
+    if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) workspaceRootIntact = false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') workspaceRootIntact = false;
+  }
+
+  // Reading smoke metadata is pure; a corrupt or symlinked strategy, case,
+  // automation or triage file makes `intact` false even under policy `all`.
+  const meta = collectSmokeMetadata(workspaceDir, allItems);
+
+  // The control directory's workspace metadata is inspected fail-closed too:
+  // a symlinked, unreadable or corrupt meta.json/state.json is not trusted.
+  let controlMetaIntact = true;
+  const controlDir = controlDirFor(workspaceDir);
+  const controlStatus = statEntry(controlDir);
+  if (controlStatus === 'exists') {
+    try {
+      const controlStat = fs.lstatSync(controlDir);
+      if (controlStat.isSymbolicLink() || !controlStat.isDirectory()) controlMetaIntact = false;
+    } catch {
+      controlMetaIntact = false;
+    }
+    if (controlMetaIntact) {
+      for (const name of ['meta.json', 'state.json']) {
+        const status = statEntry(path.join(controlDir, name));
+        if (status === 'missing') continue;
+        if (status === 'error') {
+          controlMetaIntact = false;
+          break;
+        }
+        const parsed = readJsonFile<unknown>(controlDir, name);
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          controlMetaIntact = false;
+          break;
+        }
+      }
+    }
+  } else if (controlStatus === 'error') {
+    controlMetaIntact = false;
+  }
+  const intact = workspaceRootIntact && inboxState.intact && controlMetaIntact && meta.intact;
+
+  let blockingItems: DecisionItem[] = [];
+  let nonBlockingItems: DecisionItem[] = [];
+  if (effectivePolicy === 'all') {
+    blockingItems = pendingItems;
+  } else if (!meta.intact || !meta.hasCaseMetadata) {
+    // Fail closed: without trustworthy metadata every pending item blocks.
+    blockingItems = pendingItems;
+  } else {
+    for (const item of pendingItems) {
+      if (classifyItem(item, meta).tie === 'non-smoke') nonBlockingItems.push(item);
+      else blockingItems.push(item);
+    }
+  }
+
+  return {
+    effectivePolicy,
+    hardGate,
+    intact,
+    inbox,
+    pendingItems,
+    blockingItems,
+    nonBlockingItems,
+    strategyRejected,
+  };
 }
 
 /**

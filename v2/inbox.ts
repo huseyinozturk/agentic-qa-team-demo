@@ -3,6 +3,7 @@
 // later a policy or autonomous decision agent can plug into the exact same API.
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import {
   validateDecisionInbox,
   type DecisionInbox,
@@ -13,6 +14,20 @@ import {
 } from './schemas.ts';
 
 const inboxPath = (controlDir: string) => path.join(controlDir, 'decisions.json');
+
+function canonicalPayload(value: unknown): unknown {
+  if (typeof value === 'number' && Object.is(value, -0)) return 0;
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalPayload);
+  const record = value as Record<string, unknown>;
+  const sorted = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.keys(record).sort()) sorted[key] = canonicalPayload(record[key]);
+  return sorted;
+}
+
+function payloadDigest(value: unknown): string {
+  return crypto.createHash('sha256').update(JSON.stringify(canonicalPayload(value)) ?? 'null').digest('hex');
+}
 
 export function loadInbox(controlDir: string): DecisionInbox {
   const p = inboxPath(controlDir);
@@ -39,11 +54,26 @@ export function upsertDecision(
 ): DecisionItem {
   const inbox = loadInbox(controlDir);
   const existing = inbox.items.find((x) => x.id === item.id);
+  const incomingHash = payloadDigest(item.payload);
   if (existing) {
-    const changed = JSON.stringify(existing.payload) !== JSON.stringify(item.payload);
     existing.title = item.title;
     existing.kind = item.kind;
+    // Preserve an owner-edited payload when the orchestrator re-upserts the
+    // exact same model proposal on resume (or reuses a strategy checkpoint
+    // without an explicit reopen).
+    const sameEditedProposal =
+      existing.status === 'edited' &&
+      !item.reopen &&
+      (existing.kind === 'strategy' ||
+        (existing.proposed_payload_hash !== undefined && existing.proposed_payload_hash === incomingHash));
+    if (sameEditedProposal) {
+      if (existing.proposed_payload_hash === undefined) existing.proposed_payload_hash = incomingHash;
+      saveInbox(controlDir, inbox);
+      return existing;
+    }
+    const changed = JSON.stringify(existing.payload) !== JSON.stringify(item.payload);
     existing.payload = item.payload;
+    existing.proposed_payload_hash = incomingHash;
     // Strategy approval is a checkpoint for the same approved plan. Older
     // callers may serialize equivalent strategy values with different key
     // ordering; only an explicit reopen can invalidate that owner decision.
@@ -68,6 +98,7 @@ export function upsertDecision(
     decided_at: null,
     rationale: null,
     payload: item.payload,
+    proposed_payload_hash: incomingHash,
   };
   inbox.items.push(created);
   saveInbox(controlDir, inbox);
@@ -112,6 +143,11 @@ export function decideItem(
   target.decided_at = new Date().toISOString();
   target.rationale = rationale ?? null;
   if (status === 'edited' && editedPayload !== undefined) {
+    // Remember the model proposal that the owner edited so a later resume does
+    // not overwrite the edit or reset the item back to pending.
+    if (target.proposed_payload_hash === undefined) {
+      target.proposed_payload_hash = payloadDigest(target.payload);
+    }
     target.payload = editedPayload;
   }
   // The orchestrator records what the decision did to the payload (a repair

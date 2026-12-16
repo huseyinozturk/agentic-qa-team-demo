@@ -6,26 +6,28 @@
 //   node v2/cli.ts resume --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]
 //   node v2/cli.ts status --workspace <dir> [--json]
 //   node v2/cli.ts inbox --workspace <dir> [--json]
-//   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]
+//   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [resume run flags]
+//   node v2/cli.ts deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]
+//   node v2/cli.ts ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [resume run flags]
 //   node v2/cli.ts export --workspace <dir> --out <bundle-dir>
 //   node v2/cli.ts score --workspace <dir> [--out <bundle-dir>]
 //   node v2/cli.ts report --workspace <dir> [--out <file.md>] [--json]
 //   node v2/cli.ts prd-analysis --workspace <dir> [--out <file.md>] [--json]
 //   node v2/cli.ts compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]
 //
-// Exit codes for run/resume: 0 green, 1 real failure, 2 waiting for a human
-// decision, 3 infrastructure problem or paused run (v2/exit-codes.ts).
+// Exit codes for run/resume/decide --resume/ingest-decision --resume: 0 green,
+// 1 real failure, 2 waiting for a human decision, 3 infrastructure problem or
+// paused run (v2/exit-codes.ts).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { ROOT } from '../control/lib.ts';
 import { createDefaultAdapters, type AdapterRegistry } from './adapters/index.ts';
 import { initWorkspace, loadWorkspaceMeta, controlDirFor } from './orchestrator/workspace.ts';
-import { loadRunState, saveRunState, summarizeCosts } from './orchestrator/state.ts';
+import { loadRunState, summarizeCosts } from './orchestrator/state.ts';
 import { runPipeline, type EngineOptions, type EngineOutcome } from './orchestrator/engine.ts';
 import { resolveStageRange } from './orchestrator/stages.ts';
 import {
@@ -35,15 +37,35 @@ import {
   type DecisionBlockingPolicy,
   type ExitCodeResolution,
 } from './exit-codes.ts';
+import {
+  applyDecisionAndResume,
+  createFileDeliveryConnector,
+  deliverPendingDecisions,
+  parseDecisionCommand,
+  loadInboxFailClosed,
+  parseInboundDecisionEvent,
+  readDecisionInputFile,
+  validateDecisionChannel,
+  validateEditedPayload,
+  type ApplyDecisionResult,
+  type InboundDecisionEvent,
+} from './decision-delivery.ts';
 import { loadRolesManifest } from './roles.ts';
 import type { BudgetOverride } from './roles.ts';
 import { decideItem, loadInbox, renderInboxMarkdown } from './inbox.ts';
-import { hashSpecInputs, validateAppBuild } from './orchestrator/engine.ts';
-import { applyApprovedRepairProposal, areaOfCase, recordRepairDecision } from './orchestrator/repair.ts';
-import { buildEvidencePackets, executeIsolatedWebCase, type RunRecord } from './orchestrator/runner.ts';
-import { writeConsolidatedMapping } from './orchestrator/mapping.ts';
-import type { AreaCasesOutput, AutomationAreaOutput, RepairProposal } from './schemas.ts';
-import type { StatementEntry } from './orchestrator/workspace.ts';
+import { validateAppBuild } from './orchestrator/engine.ts';
+import type { RepairProposal } from './schemas.ts';
+import type { RunRecord } from './orchestrator/runner.ts';
+import {
+  CASE_ID_RE,
+  approveRepairProposal as approveRepairProposalImpl,
+  defaultCaseExecutor,
+  newExecutionId,
+  rejectRepairProposal as rejectRepairProposalImpl,
+  reopenRepairTransition as reopenRepairTransitionImpl,
+  runCase,
+  type CaseExecutor,
+} from './orchestrator/repair-transition.ts';
 import { exportBundle } from './export-bundle.ts';
 import { loadArmSnapshot, renderComparisonMarkdown } from './compare.ts';
 import { writeRunReport } from './report.ts';
@@ -78,6 +100,12 @@ function parseFlags(args: string[], command: string) {
     'out',
     'v1',
     'v2',
+    'channel',
+    'source',
+    'event',
+    'comment',
+    'ref',
+    'event-id',
   ]);
   const allowedByCommand: Record<string, string[]> = {
     init: ['scenario', 'workspace', 'help'],
@@ -125,7 +153,62 @@ function parseFlags(args: string[], command: string) {
     ],
     status: ['workspace', 'json', 'help'],
     inbox: ['workspace', 'json', 'help'],
-    decide: ['workspace', 'id', 'status', 'by', 'rationale', 'file', 'help'],
+    decide: [
+      'workspace',
+      'id',
+      'status',
+      'by',
+      'rationale',
+      'file',
+      'resume',
+      'app-build',
+      'block-on-decision',
+      'suite',
+      'flow',
+      'ticket',
+      'pr-ref',
+      'from',
+      'to',
+      'only',
+      'loop',
+      'concurrency',
+      'allow-fallback',
+      'auto-accept-strategy',
+      'run-usd-cap',
+      'role-token-cap',
+      'job-turn-cap',
+      'role-usd-cap',
+      'help',
+    ],
+    'deliver-decisions': ['workspace', 'channel', 'out', 'block-on-decision', 'suite', 'pr-ref', 'force', 'json', 'help'],
+    'ingest-decision': [
+      'workspace',
+      'source',
+      'event',
+      'comment',
+      'by',
+      'ref',
+      'event-id',
+      'resume',
+      'app-build',
+      'block-on-decision',
+      'suite',
+      'flow',
+      'ticket',
+      'pr-ref',
+      'from',
+      'to',
+      'only',
+      'loop',
+      'concurrency',
+      'allow-fallback',
+      'auto-accept-strategy',
+      'run-usd-cap',
+      'role-token-cap',
+      'job-turn-cap',
+      'role-usd-cap',
+      'help',
+    ],
     retest: ['workspace', 'cases', 'help'],
     export: ['workspace', 'out', 'help'],
     score: ['workspace', 'out', 'help'],
@@ -139,7 +222,7 @@ function parseFlags(args: string[], command: string) {
       name,
       {
         type: stringFlags.has(name) ? 'string' : 'boolean',
-        ...(name === 'role-usd-cap' || name === 'flow' || name === 'ticket' ? { multiple: true } : {}),
+        ...(name === 'role-usd-cap' || name === 'flow' || name === 'ticket' || name === 'channel' ? { multiple: true } : {}),
       },
     ]),
   ) as NonNullable<Parameters<typeof parseArgs>[0]>['options'];
@@ -182,7 +265,9 @@ function usage(): void {
       '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]',
       '  status  --workspace <dir> [--json]',
       '  inbox   --workspace <dir> [--json]',
-      '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json]',
+      '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]',
+      '  deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]',
+      '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]',
       '  retest  --workspace <dir> --cases <case-id,...>',
       '  export  --workspace <dir> --out <bundle-dir>',
       '  score   --workspace <dir> [--out <bundle-dir>]',
@@ -197,6 +282,98 @@ export type CliDeps = {
   runPipeline?: (opts: EngineOptions) => Promise<EngineOutcome>;
   createDefaultAdapters?: () => AdapterRegistry;
 };
+
+type EngineRunConfig = {
+  policy: DecisionBlockingPolicy;
+  hardGate: boolean;
+  runOptions: Omit<EngineOptions, 'workspaceDir'>;
+  pipeline: (opts: EngineOptions) => Promise<EngineOutcome>;
+};
+
+/** Shared resume run-flag resolution for `decide --resume` and `ingest-decision --resume`. */
+function buildResumeConfig(
+  f: ReturnType<typeof parseFlags>,
+  deps: CliDeps,
+  ws: string,
+): EngineRunConfig {
+  const policy = parseDecisionBlockingPolicy(f.get('block-on-decision'));
+  const appBuild = resolveCliAppBuild(f.get('app-build'));
+  const suiteSelection = validateSuiteSelectionInput({
+    suite: f.get('suite'),
+    flows: f.getAll('flow'),
+    tickets: f.getAll('ticket'),
+    prRef: f.get('pr-ref'),
+  });
+  resolveStageRange({
+    from: f.get('from'),
+    to: f.get('to'),
+    only: f.get('only'),
+    loop: f.get('loop'),
+  });
+  const concurrency = Number(f.get('concurrency') ?? '2');
+  const roleUsdCaps: Record<string, number> = {};
+  for (const raw of f.getAll('role-usd-cap')) {
+    const equals = raw.indexOf('=');
+    if (equals <= 0 || equals === raw.length - 1) throw new Error('--role-usd-cap must use role=N');
+    roleUsdCaps[raw.slice(0, equals)] = Number(raw.slice(equals + 1));
+  }
+  const budgetOverride: BudgetOverride = {};
+  if (f.get('run-usd-cap') !== undefined) budgetOverride.run_usd_cap = Number(f.get('run-usd-cap'));
+  if (f.get('role-token-cap') !== undefined) budgetOverride.role_token_cap = Number(f.get('role-token-cap'));
+  if (f.get('job-turn-cap') !== undefined) budgetOverride.job_turn_cap = Number(f.get('job-turn-cap'));
+  if (Object.keys(roleUsdCaps).length > 0) budgetOverride.role_usd_caps = roleUsdCaps;
+  const adapters = (deps.createDefaultAdapters ?? createDefaultAdapters)();
+  const pipeline = deps.runPipeline ?? runPipeline;
+  return {
+    policy,
+    hardGate: suiteSelection.mode === 'release',
+    pipeline,
+    runOptions: {
+      adapters,
+      concurrency: Number.isFinite(concurrency) && concurrency >= 1 ? concurrency : 2,
+      autoAcceptStrategy: f.has('auto-accept-strategy'),
+      allowFallback: f.has('allow-fallback'),
+      budgetOverride: Object.keys(budgetOverride).length > 0 ? budgetOverride : undefined,
+      appBuild,
+      fromStage: f.get('from'),
+      toStage: f.get('to'),
+      onlyStage: f.get('only'),
+      loop: f.get('loop') as 'authoring' | 'execution' | undefined,
+      suite: suiteSelection.mode,
+      flows: suiteSelection.flows,
+      tickets: suiteSelection.tickets,
+      prRef: suiteSelection.prRef,
+    },
+  };
+}
+
+function printDecisionResult(result: ApplyDecisionResult): void {
+  if (result.duplicateEvent) console.log('duplicate inbound decision event ignored');
+  if (result.item) console.log(`decided ${result.item.id}: ${result.item.status} by ${result.item.decided_by}`);
+  if (result.resumed && result.outcome) {
+    console.log(`v2 resume: status=${result.outcome.status} stage=${result.outcome.stage}`);
+    if (result.outcome.message) console.log(`message: ${result.outcome.message}`);
+  } else if (result.reason) {
+    console.log(`resume: skipped (${result.reason})`);
+  } else if (result.applied && !result.duplicateEvent && result.item) {
+    console.log('resume: not requested');
+  }
+  if (result.exitResolution) {
+    const exit = result.exitResolution;
+    if (exit.code === EXIT_CODES.AWAITING_DECISION && exit.blockingDecisions.length > 0) {
+      console.log(`blocking pending decisions (policy=${exit.policy}): ${exit.blockingDecisions.join(', ')}`);
+    }
+    if (exit.nonBlockingDecisions.length > 0 && exit.code === EXIT_CODES.GREEN) {
+      console.log(`non-blocking pending decisions (policy=${exit.policy}): ${exit.nonBlockingDecisions.join(', ')}`);
+    }
+    console.log(`exit code: ${exit.code} (${exit.reason})`);
+  } else if (result.exitCode !== undefined) {
+    if (result.reason === 'blocking_decisions_remain' && result.remainingBlockingDecisions.length > 0) {
+      console.log(`blocking pending decisions: ${result.remainingBlockingDecisions.join(', ')}`);
+    }
+    console.log(`exit code: ${result.exitCode} (${result.reason ?? 'awaiting_decision'})`);
+  }
+}
 
 export async function main(argv: string[], deps: CliDeps = {}): Promise<number> {
   const [cmd, ...rest] = argv;
@@ -337,7 +514,16 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     return exit.code;
   }
 
-  const f = parseFlags(rest, cmd);
+  let f: ReturnType<typeof parseFlags>;
+  try {
+    f = parseFlags(rest, cmd);
+  } catch (error) {
+    if (cmd === 'deliver-decisions' || cmd === 'ingest-decision' || (cmd === 'decide' && rest.includes('--resume'))) {
+      console.error(`v2 error: ${(error as Error).message}`);
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    throw error;
+  }
   if (f.has('help')) {
     usage();
     return 0;
@@ -414,20 +600,178 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     return 0;
   }
 
+  if (cmd === 'deliver-decisions') {
+    const ws = f.get('workspace');
+    if (!ws) {
+      usage();
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    try {
+      const policy = parseDecisionBlockingPolicy(f.get('block-on-decision'));
+      const suiteMode = validateSuiteSelectionInput({ suite: f.get('suite') }).mode;
+      const prRefRaw = f.get('pr-ref');
+      // Validate a PR ref with the same single-line safety rules used by suite selection.
+      const prRef = prRefRaw !== undefined ? validateSuiteSelectionInput({ suite: 'merge', prRef: prRefRaw }).prRef : undefined;
+      const rawChannels = f.getAll('channel');
+      const splitChannels = (rawChannels.length > 0 ? rawChannels : ['pr-check'])
+        .flatMap((value) => value.split(',').map((part) => part.trim()));
+      const channels = [...new Set(splitChannels.map((channel) => validateDecisionChannel(channel)))];
+      const outDir = f.get('out') ?? path.join(controlDirFor(ws), 'deliveries');
+      const connectors = channels.map((channel) => createFileDeliveryConnector(channel, outDir));
+      const result = await deliverPendingDecisions(ws, connectors, {
+        policy,
+        hardGate: suiteMode === 'release',
+        force: f.has('force'),
+        prRef,
+      });
+      if (f.has('json')) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        const notification = result.notification;
+        console.log(
+          `decisions: ${notification.items.length} pending (${notification.blockingIds.length} blocking, ${notification.nonBlockingIds.length} non-blocking) policy=${notification.policy}${notification.hardGate ? ' (hard gate)' : ''}`,
+        );
+        for (const item of result.results) {
+          if (item.status === 'skipped-unchanged') {
+            console.log(`channel ${item.channel}: skipped-unchanged (${item.contentHash})`);
+          } else {
+            console.log(`channel ${item.channel}: delivered -> ${item.receipt.target} (${item.receipt.contentHash})`);
+          }
+        }
+      }
+      return 0;
+    } catch (error) {
+      console.error(`v2 error: ${(error as Error).message}`);
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+  }
+
+  if (cmd === 'ingest-decision') {
+    const ws = f.get('workspace');
+    if (!ws) {
+      usage();
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    try {
+      const eventFile = f.get('event');
+      const comment = f.get('comment');
+      if (eventFile !== undefined && comment !== undefined) {
+        throw new Error('pass either --event or --comment, not both');
+      }
+      if (eventFile === undefined && comment === undefined) {
+        throw new Error('one of --event or --comment is required');
+      }
+      let input: InboundDecisionEvent;
+      if (eventFile !== undefined) {
+        // A structured event carries its own source, actor, ref and id; a flag
+        // that would be silently ignored is a caller error.
+        const ignored = ['source', 'by', 'ref', 'event-id'].filter((name) => f.get(name) !== undefined);
+        if (ignored.length > 0) {
+          throw new Error(`--event carries its own fields; do not pass ${ignored.map((name) => `--${name}`).join(', ')}`);
+        }
+        input = parseInboundDecisionEvent(readDecisionInputFile(eventFile, '--event file'));
+      } else {
+        const source = f.get('source');
+        const by = f.get('by');
+        if (source === undefined) throw new Error('--source is required with --comment');
+        if (by === undefined) throw new Error('--by is required with --comment');
+        const command = parseDecisionCommand(comment as string);
+        if (!command) throw new Error('--comment does not contain a /qa decide command');
+        input = parseInboundDecisionEvent({
+          source,
+          itemId: command.itemId,
+          status: command.status,
+          actor: by,
+          ...(command.rationale !== undefined ? { rationale: command.rationale } : {}),
+          ...(f.get('ref') !== undefined ? { externalRef: f.get('ref') } : {}),
+          ...(f.get('event-id') !== undefined ? { eventId: f.get('event-id') } : {}),
+        });
+      }
+      const resume = f.has('resume');
+      const resumeOnlyFlags = [
+        'app-build', 'concurrency', 'run-usd-cap', 'role-token-cap', 'job-turn-cap', 'role-usd-cap',
+        'block-on-decision', 'auto-accept-strategy', 'allow-fallback',
+        'from', 'to', 'only', 'loop', 'suite', 'flow', 'ticket', 'pr-ref',
+      ];
+      let result: ApplyDecisionResult;
+      if (resume) {
+        const config = buildResumeConfig(f, deps, ws);
+        result = await applyDecisionAndResume(ws, input, {
+          resume: true,
+          policy: config.policy,
+          hardGate: config.hardGate,
+          runOptions: config.runOptions,
+          runPipeline: config.pipeline,
+        });
+      } else {
+        const usedResumeFlags = resumeOnlyFlags.filter((name) => f.has(name));
+        if (usedResumeFlags.length > 0) {
+          throw new Error(`resume-only flag(s) require --resume: ${usedResumeFlags.map((name) => `--${name}`).join(', ')}`);
+        }
+        result = await applyDecisionAndResume(ws, input, { resume: false });
+      }
+      printDecisionResult(result);
+      if (!resume) return 0;
+      return result.exitResolution ? result.exitResolution.code : result.exitCode ?? EXIT_CODES.INFRA_OR_PAUSED;
+    } catch (error) {
+      console.error(`v2 error: ${(error as Error).message}`);
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+  }
+
   if (cmd === 'decide') {
     const ws = f.get('workspace');
     const id = f.get('id');
     const status = f.get('status') as 'approved' | 'rejected' | 'edited' | undefined;
+    const resume = f.has('resume');
     if (!ws || !id || !status || !['approved', 'rejected', 'edited'].includes(status)) {
       usage();
-      return 2;
+      return resume ? EXIT_CODES.INFRA_OR_PAUSED : 2;
     }
     const by = f.get('by') ?? 'human:owner';
     const rationale = f.get('rationale');
     const file = f.get('file');
-    const edited = file ? JSON.parse(fs.readFileSync(path.resolve(file), 'utf8')) : undefined;
-    const current = loadInbox(controlDirFor(ws)).items.find((item) => item.id === id);
+    if (resume) {
+      try {
+        const edited = file ? readDecisionInputFile(file, '--file') : undefined;
+        const input = parseInboundDecisionEvent({
+          source: 'cli',
+          itemId: id,
+          status,
+          actor: by,
+          ...(rationale !== undefined ? { rationale } : {}),
+          ...(edited !== undefined ? { editedPayload: edited } : {}),
+        });
+        const config = buildResumeConfig(f, deps, ws);
+        const result = await applyDecisionAndResume(ws, input, {
+          resume: true,
+          policy: config.policy,
+          hardGate: config.hardGate,
+          runOptions: config.runOptions,
+          runPipeline: config.pipeline,
+        });
+        printDecisionResult(result);
+        return result.exitResolution ? result.exitResolution.code : result.exitCode ?? EXIT_CODES.INFRA_OR_PAUSED;
+      } catch (error) {
+        console.error(`v2 error: ${(error as Error).message}`);
+        return EXIT_CODES.INFRA_OR_PAUSED;
+      }
+    }
+    const resumeOnlyFlags = [
+      'app-build', 'concurrency', 'run-usd-cap', 'role-token-cap', 'job-turn-cap', 'role-usd-cap',
+      'block-on-decision', 'auto-accept-strategy', 'allow-fallback',
+      'from', 'to', 'only', 'loop', 'suite', 'flow', 'ticket', 'pr-ref',
+    ];
+    const usedResumeFlags = resumeOnlyFlags.filter((name) => f.has(name));
+    if (usedResumeFlags.length > 0) {
+      throw new Error(`resume-only flag(s) require --resume: ${usedResumeFlags.map((name) => `--${name}`).join(', ')}`);
+    }
+    const edited = file ? readDecisionInputFile(file, '--file') : undefined;
+    const current = loadInboxFailClosed(ws).items.find((item) => item.id === id);
     if (!current) throw new Error(`decision item not found: ${id}`);
+    if (current.status !== 'pending') {
+      throw new Error(`${current.id} was already decided (${current.status})`);
+    }
     if (current.kind === 'repair-proposal') {
       // Code checked exactly this proposal; an owner edit would skip those checks.
       if (status === 'edited' || edited !== undefined) throw new Error('a repair proposal cannot be edited: approve it as checked, or reject it');
@@ -440,6 +784,12 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       const updated = rejectRepairProposal(ws, id, { by, rationale });
       console.log(`decided ${updated.id}: ${updated.status} by ${updated.decided_by}`);
       return 0;
+    }
+    if (status === 'edited') {
+      if (edited === undefined) throw new Error('--file is required with --status edited');
+      validateEditedPayload(current, edited);
+    } else if (edited !== undefined) {
+      throw new Error('--file is only accepted with --status edited');
     }
     const updated = decideItem(controlDirFor(ws), id, status, by, rationale, edited);
     console.log(`decided ${updated.id}: ${updated.status} by ${updated.decided_by}`);
@@ -548,46 +898,6 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
   return 2;
 }
 
-type CaseExecutor = (workspaceDir: string, caseId: string) => Promise<RunRecord>;
-
-const CASE_ID_RE = /^[a-z][a-z0-9-]*-\d{3}$/;
-const newExecutionId = (): string => `exec-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-
-function readJsonFile<T>(file: string): T | null {
-  if (!fs.existsSync(file)) return null;
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')) as T; } catch { return null; }
-}
-
-function loadJsonDir<T>(dir: string): T[] {
-  if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort()
-    .flatMap((name) => { const value = readJsonFile<T>(path.join(dir, name)); return value ? [value] : []; });
-}
-
-function defaultCaseExecutor(workspaceDir: string): CaseExecutor {
-  const controlDir = controlDirFor(workspaceDir);
-  return (dir, caseId) => executeIsolatedWebCase(dir, caseId, { controlDir: fs.existsSync(controlDir) ? controlDir : undefined });
-}
-
-async function runCase(executor: CaseExecutor, workspaceDir: string, caseId: string): Promise<RunRecord> {
-  try {
-    return await executor(workspaceDir, caseId);
-  } catch (error) {
-    // Same contract as the broker runner: an executor error is a failed run.
-    return { caseId, ok: false, error: error instanceof Error ? error.message : String(error), failureClass: null };
-  }
-}
-
-function pendingRepairItem(workspaceDir: string, itemId: string): { proposal: RepairProposal; area: string } {
-  const item = loadInbox(controlDirFor(workspaceDir)).items.find((candidate) => candidate.id === itemId);
-  if (!item || item.kind !== 'repair-proposal') throw new Error(`repair decision item not found: ${itemId}`);
-  if (item.status !== 'pending') throw new Error(`${itemId} was already decided (${item.status})`);
-  const proposal = item.payload as RepairProposal;
-  const area = areaOfCase(workspaceDir, proposal.case_id);
-  if (!area) throw new Error(`${proposal.case_id} is in no work/cases/<area>.json`);
-  return { proposal, area };
-}
-
 /**
  * `decide --status approved` on a repair proposal (D3 step 7): apply the edits
  * only if their lines still hash to before_sha256, record the approval, rerun
@@ -598,24 +908,7 @@ export async function approveRepairProposal(
   itemId: string,
   opts: { by?: string; rationale?: string; executor?: CaseExecutor } = {},
 ): Promise<ReturnType<typeof decideItem>> {
-  const { proposal, area } = pendingRepairItem(workspaceDir, itemId);
-  if (proposal.decision !== 'waiting-for-owner') {
-    throw new Error(`${proposal.patch_id} is ${String(proposal.decision)}; only a proposal waiting for the owner can be approved`);
-  }
-  applyApprovedRepairProposal(workspaceDir, proposal);
-  const controlDir = controlDirFor(workspaceDir);
-  const decided = decideItem(controlDir, itemId, 'approved', opts.by ?? 'human:owner', opts.rationale, undefined, {
-    orchestratorPayload: { ...proposal, decision: 'approved' },
-  });
-  recordRepairDecision(workspaceDir, area, proposal.patch_id, 'approved');
-  const state = loadRunState(controlDir);
-  const executionId = newExecutionId();
-  const result = await runCase(opts.executor ?? defaultCaseExecutor(workspaceDir), workspaceDir, proposal.case_id);
-  reopenRepairTransition(workspaceDir, state, { caseId: proposal.case_id, area, executionId, result });
-  const record = state.repairProposals?.[proposal.case_id];
-  if (record) record.decision = 'approved';
-  saveRunState(controlDir, state);
-  return decided;
+  return approveRepairProposalImpl(workspaceDir, itemId, opts);
 }
 
 /** `decide --status rejected` on a repair proposal: the spec stays as it is. */
@@ -624,136 +917,21 @@ export function rejectRepairProposal(
   itemId: string,
   opts: { by?: string; rationale?: string } = {},
 ): ReturnType<typeof decideItem> {
-  const { proposal, area } = pendingRepairItem(workspaceDir, itemId);
-  const controlDir = controlDirFor(workspaceDir);
-  const decided = decideItem(controlDir, itemId, 'rejected', opts.by ?? 'human:owner', opts.rationale, undefined, {
-    orchestratorPayload: { ...proposal, decision: proposal.decision === 'waiting-for-owner' ? 'rejected-by-owner' : proposal.decision },
-  });
-  if (proposal.decision === 'waiting-for-owner') {
-    recordRepairDecision(workspaceDir, area, proposal.patch_id, 'rejected-by-owner');
-    // The run's own record of the case's proposal says the same.
-    const state = loadRunState(controlDir);
-    const record = state.repairProposals?.[proposal.case_id];
-    if (record) {
-      record.decision = 'rejected-by-owner';
-      saveRunState(controlDir, state);
-    }
-  }
-  return decided;
+  return rejectRepairProposalImpl(workspaceDir, itemId, opts);
 }
 
 /**
- * The transition after an approved repair: the case's new result replaces only
- * its own entry in the execution summary, its evidence packet is rewritten for
- * the new execution (or removed when it now passes), its area's mapping is
- * rebuilt, and its triage finding, repair job, area audit shard, triage audit
- * and the verify stamp reopen. Other areas keep their jobs.
+ * The transition after an approved repair; delegated to repair-transition.ts.
+ * The verify stamp is invalidated before the transition runs.
  */
 export function reopenRepairTransition(
   workspaceDir: string,
   state: ReturnType<typeof loadRunState>,
   change: { caseId: string; area: string; executionId: string; result: RunRecord },
 ): void {
-  const { caseId, area, executionId } = change;
-  const result = { ...change.result, caseId };
   const controlDir = controlDirFor(workspaceDir);
-  const areaCases = loadJsonDir<AreaCasesOutput>(path.join(workspaceDir, 'work', 'cases'))
-    .filter((a) => typeof a.area === 'string' && Array.isArray(a.cases));
-  const allCases = areaCases.flatMap((a) => a.cases);
-  const inventory = readJsonFile<{ statements?: StatementEntry[] }>(path.join(workspaceDir, 'inputs', 'statement-inventory.json'))?.statements ?? [];
-
-  // Evidence: this case only, stamped with the new execution.
-  const evidenceDir = path.join(workspaceDir, 'work', 'evidence');
-  fs.rmSync(path.join(evidenceDir, `${caseId}.json`), { force: true });
-  fs.rmSync(path.join(evidenceDir, `${caseId}.aria-snapshot.md`), { force: true });
-  buildEvidencePackets(workspaceDir, [result], allCases, inventory, {}, { executionId });
-
-  // Execution summary: replace only this case's outcome.
-  const prior = state.executionSummary;
-  const caseOutcomes: Record<string, 'passed' | 'failed'> = { ...(prior?.caseOutcomes ?? {}) };
-  if (!prior?.caseOutcomes) for (const id of prior?.failingCases ?? []) caseOutcomes[id] = 'failed';
-  caseOutcomes[caseId] = result.ok ? 'passed' : 'failed';
-  const caseExecutions = { ...(prior?.caseExecutions ?? {}), [caseId]: executionId };
-  const failingCases = [...(prior?.failingCases ?? []).filter((id) => id !== caseId), ...(result.ok ? [] : [caseId])];
-  const outcomes = Object.values(caseOutcomes);
-  state.executionSummary = {
-    total: outcomes.length,
-    passed: outcomes.filter((o) => o === 'passed').length,
-    failed: outcomes.filter((o) => o === 'failed').length,
-    failingCases,
-    executionId,
-    // The edited spec is part of this execution, so a resume reuses it. A
-    // summary from before per-case outcomes existed cannot be reused.
-    specHash: prior?.caseOutcomes ? hashSpecInputs(workspaceDir) : '',
-    flagsHash: prior?.flagsHash ?? '',
-    appBuildHash: prior?.appBuildHash ?? '',
-    ...(prior?.appBuild !== undefined ? { appBuild: prior.appBuild } : {}),
-    ...(prior?.suiteMode !== undefined ? { suiteMode: prior.suiteMode } : {}),
-    ...(prior?.selectedCases !== undefined ? { selectedCases: prior.selectedCases } : {}),
-    ...(prior?.selectedFlows !== undefined ? { selectedFlows: prior.selectedFlows } : {}),
-    ...(prior?.suiteSelectionHash !== undefined ? { suiteSelectionHash: prior.suiteSelectionHash } : {}),
-    ...(prior?.hardGate !== undefined ? { hardGate: prior.hardGate } : {}),
-    ...(prior?.missingTicketLink !== undefined ? { missingTicketLink: prior.missingTicketLink } : {}),
-    caseOutcomes,
-    caseExecutions,
-    ranAt: new Date().toISOString(),
-  };
-
-  // Mapping: rebuilt from the edited spec (other areas' rows come out the same).
-  const automation = loadJsonDir<AutomationAreaOutput>(path.join(workspaceDir, 'work', 'automation'))
-    .filter((a) => typeof a.area === 'string' && Array.isArray(a.specs));
-  if (areaCases.length > 0) writeConsolidatedMapping(workspaceDir, areaCases, automation);
-
-  // Jobs whose inputs changed for this case reopen; other areas keep theirs.
-  // Only reopen post-flow testability when this repaired case belongs to a
-  // needs-flow-verification decision; an unrelated repair does not invalidate
-  // another case's post-flow settlement.
-  const preFlowTestability = readJsonFile<{ decisions?: Array<{ verdict?: string; blocks_cases?: string[] }> }>(
-    path.join(controlDir, 'testability', 'pre-flow.json'),
-  ) ?? readJsonFile<{ decisions?: Array<{ verdict?: string; blocks_cases?: string[] }> }>(
-    path.join(workspaceDir, 'work', 'testability.json'),
-  );
-  const affectsPostFlow = Boolean(
-    preFlowTestability?.decisions?.some(
-      (decision) => decision.verdict === 'needs-flow-verification' && Array.isArray(decision.blocks_cases) && decision.blocks_cases.includes(caseId),
-    ),
-  );
-  const affected = new Set([
-    'triage-drafter',
-    `repair-proposer:${area}`,
-    `auditor:${area}`,
-    'auditor:triage',
-    'auditor',
-    ...(affectsPostFlow ? ['testability-judge:post-flow'] : []),
-  ]);
-  for (const [jobId, job] of Object.entries(state.jobs)) {
-    if (!affected.has(jobId) || job.status === 'skipped') continue;
-    // Only a finished job reopens: a second approval before the resume finds
-    // it pending already and must not count the same reopen twice.
-    if (job.status === 'done') {
-      job.reopenCount = (job.reopenCount ?? 0) + 1;
-      job.lastReopenReason = 'repair-approved';
-    }
-    job.status = 'pending';
-    job.priorRetries = (job.priorRetries ?? 0) + Math.max(0, job.attempts - 1);
-    job.attempts = 0;
-    job.inputHash = undefined;
-    job.sourceHashes = undefined;
-    job.sourceContextFiles = undefined;
-    job.outputHash = undefined;
-    job.gateErrors = [];
-    job.gateWarnings = [];
-    job.lastError = undefined;
-    job.finishedAt = undefined;
-  }
-  // Verify (Stage 9) reopens: its stamp described the old outputs. So does
-  // the pre-audit snapshot: Stage 8 takes a new one for this execution.
   fs.rmSync(path.join(controlDir, 'verify-stamp.json'), { force: true });
-  fs.rmSync(path.join(controlDir, 'snapshots', 'pre-audit'), { recursive: true, force: true });
-  state.auditOutputHash = undefined;
-  state.verifyStampPath = undefined;
-  state.stage = 'triage';
-  state.pausedReason = `repair applied for ${caseId}; resume the run to re-triage execution ${executionId}`;
+  reopenRepairTransitionImpl(workspaceDir, state, change);
 }
 
 /**
@@ -788,8 +966,14 @@ if (isMain) {
     .then((code) => process.exit(code))
     .catch((err) => {
       console.error(`v2 error: ${(err as Error).message}`);
-      // run/resume follow the exit-code contract: a thrown error is
+      // Commands under the exit-code contract map uncaught errors to
       // infrastructure (3), never a real failure (1).
-      process.exit(argv[0] === 'run' || argv[0] === 'resume' ? EXIT_CODES.INFRA_OR_PAUSED : 1);
+      const usesExitContract =
+        argv[0] === 'run' ||
+        argv[0] === 'resume' ||
+        argv[0] === 'deliver-decisions' ||
+        argv[0] === 'ingest-decision' ||
+        (argv[0] === 'decide' && argv.includes('--resume'));
+      process.exit(usesExitContract ? EXIT_CODES.INFRA_OR_PAUSED : 1);
     });
 }

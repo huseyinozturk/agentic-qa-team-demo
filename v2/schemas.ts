@@ -1105,6 +1105,7 @@ export type DecisionItem = {
   decided_at: string | null;
   rationale: string | null;
   payload: unknown;
+  proposed_payload_hash?: string;
 };
 
 export type DecisionInbox = {

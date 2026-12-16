@@ -149,7 +149,7 @@ this has been considered, even though the concrete answer is project-specific.
 | Bench runs default to the full regression suite (`--suite regression`; `v2/orchestrator/suite-selection.ts`, `v2/orchestrator/runner.ts`) | Every bench run measures the same thing | `--suite` (`regression`, `smoke`, `merge`, `nightly` or `release`) selects the suite per event: merge runs smoke plus flows touched by the linked ticket/PR, nightly and the default run full regression, release is a hard gate (`v2/exit-codes.ts`) |
 | The target app never changes, so bench runs pass no build identifier and the Stage 6 checkpoint's `appBuildHash` stays constant (`hashAppBuildInputs` in `v2/orchestrator/engine.ts`) | The app is frozen | CI names the deployed build with `--app-build` or `QA_APP_BUILD` (optionally `inputs/app-build.json`, or the engine's `appBuildProvider` option); a changed build reruns Stage 6 |
 | Requirements are read only from tagged lines such as `§1.2` (`extractStatementInventory`) | We wrote and tagged the sources | Free-text documents and tickets |
-| The Decision Inbox is a local JSON file (`v2/inbox.ts`) | One person, one machine | Pull request checks, chat and tracker connectors |
+| The Decision Inbox is a local JSON file (`v2/inbox.ts`) | One person, one machine | `v2/decision-delivery.ts` renders pending decisions for a pull request check, chat or tracker (the `deliver-decisions` CLI writes them with the file connector; integrations post them with the webhook connector), records receipts in an idempotent ledger, ingests `/qa decide` comments or structured events, and resumes the waiting run with `ingest-decision --resume` or `decide --resume` |
 | The runner reaches only loopback | Everything runs on one machine | A remote test environment with an allowlisted network |
 | `--auto-accept-strategy` | Unattended bench runs | None; a person approves the strategy |
 | Seeded bugs, kill matrix, answer key | Measuring the team | None; these are measurement tools |
@@ -246,8 +246,52 @@ These are what the decisions above need and the code does not do yet.
   repair approval preserves `appBuild` and `appBuildHash`, so a resume on the
   same build reuses the single-case rerun while a new build, or a changed
   `inputs/app-build.json`, reruns the full suite.
-- **Decision delivery:** the Decision Inbox has no pull request, chat or tracker
-  connector, and a decision does not resume a run by itself.
+- **Closed — Decision delivery (real):** `v2/decision-delivery.ts` builds a
+  deterministic notification from the run state and `inspectPendingDecisions`
+  in `v2/exit-codes.ts` (the pure fail-closed classification shared with the
+  exit-code contract) and renders it for a pull request check, chat or tracker
+  comment. Building it fails closed: a corrupt, unreadable or symlinked inbox,
+  state or metadata, a workspace with no control directory, or a run state
+  that awaits a strategy or findings decision the inbox does not hold is an
+  error, never a green "no pending decisions"; a rejected strategy is shown as
+  action required. Untrusted titles and summaries are redacted and stripped to
+  one line; Markdown output escapes table pipes, HTML, emphasis and link or
+  image brackets, and chat output escapes `&`, `<` and `>`. The content hash
+  covers every item's payload but not the local workspace path. The
+  `deliver-decisions` CLI uses the file connector, which writes
+  `<channel>.json` and `<channel>.md` atomically. The webhook connector
+  (`createWebhookDeliveryConnector`, for integrations) accepts only HTTPS or
+  loopback HTTP (`127.0.0.1`, `localhost`, `::1`) without embedded URL
+  credentials, refuses redirects, and keeps header values and the URL's path
+  and query out of receipts, the ledger and errors (the receipt target is the
+  origin plus a digest). Deliveries are recorded in the idempotent ledger
+  `<controlDir>/decision-deliveries.json`: a delivery is skipped only when the
+  latest successful delivery to the same channel and target has the same
+  `contentHash`, unless `--force` is passed. On the inbound side,
+  `parseDecisionCommand` accepts a single-line
+  `/qa decide <id> approve|reject [rationale]` command, ignores other `/qa`
+  subcommands, and rejects multiline text or control, bidi, zero-width and
+  non-ASCII space characters; `parseInboundDecisionEvent` validates
+  structured events from `pr`, `chat`, `tracker` or `cli`. An `--event` or
+  `--file` document must be a regular file (no symlink or FIFO) of at most
+  1 MiB, and `--event` refuses the flags it would otherwise ignore.
+  `applyDecisionAndResume` loads the inbox and ledger fail-closed (and, with
+  resume, the run state before anything changes), refuses to overwrite an
+  already decided or superseded item, validates an edited payload (a plain
+  object; an edited strategy must pass the strategy schema), routes repair
+  proposals through the same D3 hash verification, single-case rerun and
+  `reopenRepairTransition` as `decide`, and records the event atomically. A
+  duplicate `eventId` never changes the inbox or resumes a second time; with
+  resume it reports the run's current status (`2` while a blocker remains,
+  the resolved code of a finished or waiting run, otherwise `3`). With resume
+  enabled, a rejected strategy never resumes; remaining blocking decisions
+  hold the run at exit code `2` under the requested policy (including
+  `smoke-only` and the release hard gate recorded in the execution summary);
+  unreadable metadata after the decision holds it at `3`; and deciding the
+  last blocker resumes the pipeline and resolves the exit code through
+  `resolvePipelineExitCode`. The commands are `deliver-decisions`,
+  `ingest-decision` and `decide --resume`; a resume must be given the same
+  suite and build flags as the original run, as with `resume`.
 - **Specs in the application repository:** no path writes approved specs back.
 - **Test data:** the case schema has no data-kind field; every spec resets the
   backend.
