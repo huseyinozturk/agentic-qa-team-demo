@@ -398,6 +398,73 @@ These are what the decisions above need and the code does not do yet.
   and `ingest-decision --resume` (without `--resume` it is refused as a
   resume-only flag), prints the planned flow-aware resets, and `status` prints
   the recorded policy.
-- **Case suggestions:** no continuous case-suggestion flow; the Analyst runs
-  only inside the pipeline.
+- **Closed — Case suggestions (real):** `v2/case-suggestions.ts` implements
+  the standalone exploratory Analyst flow outside the pipeline (no Watcher,
+  Strategist or Automation stage is required). It runs the `analyst` role with
+  its tools, MCP tools and `reads:` unchanged and its `writes:` scoped strictly
+  to `work/case-suggestions/<area>.json`, so the suggestion job can never
+  overwrite `work/cases/<area>.json`; the OpenCode adapter starts the job's own
+  broker as for any role with MCP tools. The workspace inputs
+  (`inputs/statement-inventory.json` and `inputs/tracker/all-tickets.json`,
+  both required as in the pipeline), every `work/cases/*.json` file and the
+  suggestion ledger are read fail-closed (a missing input, a symlink in any
+  segment, corrupt JSON, an invalid schema or an area/file-name mismatch
+  refuses before any model turn). A deterministic prompt carries the optional
+  focus, source IDs, ticket keys, max case count, the area's existing cases
+  and rules, and prior decisions (including rejected rationales) and asks for
+  a strict `AreaCasesOutput`. Any stale output file is deleted before each
+  attempt; the adapter output is accepted from `parsed` or read fail-closed
+  from `work/case-suggestions/<area>.json`, with bounded retries. The gate
+  `checkCaseSuggestionsGate` runs the pipeline's `checkAreaCasesGate` without
+  strategy groups (schema, v2 statement parts, every cited statement or ticket
+  known, every rule covered) and adds the suggestion checks: matching area,
+  the `maxCases` cap, known case ticket keys, no `Clarification C<n>` citation
+  (clarifications are not carried into a promoted case), every case covering
+  at least one rule and storable on its own, and no redefinition of a rule
+  already defined for the area. The broker's `validate_output` runs this exact
+  gate for a suggestion job from parameters pinned in broker memory.
+  Suggestions are stored in the dedicated fail-closed ledger
+  `<controlDir>/case-suggestions.json` (2 MiB cap, strict UTF-8, schema and
+  prototype-key checks, atomic write) rather than the Decision Inbox, so a
+  pending exploratory suggestion never makes CI exit `2` and Stage 9
+  `supersedeStaleFindings` never wipes it. A suggestion carries a canonical
+  SHA-256 digest over its case and covered rules (`Object.create(null)` for
+  `__proto__` safety). Candidates whose case id already exists in any
+  `work/cases/*.json` file, duplicate pending/accepted/edited suggestions, and
+  previously rejected suggestions (matched by case id or digest) are skipped;
+  the rejected rationale is included in the next Analyst prompt, and
+  `--reopen` returns a rejected suggestion of the same area to `pending` with
+  its decision fields cleared (a rejected suggestion of another area is never
+  moved). `decideCaseSuggestion` records a human reject, accept or edit: an
+  edit is validated against the schema and the same citation checks, and
+  checked for id collisions across the ledger and every area file, before any
+  mutation; accepting or editing promotes the case and its rules atomically
+  into `work/cases/<area>.json` (creating a valid file when absent, skipping
+  identical existing rules, failing closed on a conflicting rule definition, a
+  symlink/corrupt file or a case id used in any area, validating the merged
+  output before writing). A completed `analyst:<area>` job's `outputHash` in
+  `state.json` is updated so a later `--from automation` run sees the promoted
+  case, but only when the recorded hash still matches the current cases file;
+  a file changed after the analyst ran is refused, never re-blessed. Promotion
+  removes the verify stamp. The cases file, the run state and the ledger are
+  written in that order and a failed later write restores the earlier ones,
+  so the suggestion stays pending. `--no-promote` leaves `work/cases/`
+  untouched and is refused with `--status rejected`. The CLI commands are
+  `suggest-cases --workspace <dir> --area <area> [--focus <text>] [--source
+  <id> ...] [--ticket <key> ...] [--max-cases N] [--allow-fallback] [--reopen]
+  [--json]`, `suggestions --workspace <dir> [--area <area>] [--status
+  pending|accepted|rejected|edited|all] [--json]` (pure read, renders the
+  escaped Markdown table) and `decide-suggestion --workspace <dir> --id <id>
+  --status accepted|rejected|edited [--by human:owner] [--rationale "..."]
+  [--file edited-case.json] [--no-promote] [--json]` (reading `--file` through
+  `readDecisionInputFile`); all three exit `0` on success and `3` on error.
+  Known limits: a suggestion run's model usage is not recorded in `state.json`
+  and the run, role and job budget caps do not apply to it; an Analyst rerun
+  after its inputs change rewrites `work/cases/<area>.json` without promoted
+  suggestions (the ledger still records them as promoted); and concurrent
+  suggestion commands on one workspace are not locked. The temporary
+  `work/case-suggestions/<area>.json` artifact is always cleaned up after the
+  Analyst runs and persisted under `<controlDir>/case-suggestions/<area>.json`,
+  so unpromoted exploratory suggestions never invalidate an earlier verify stamp
+  or `publish-specs --require-verified`.
 - **Requirements intake:** only tagged statements are read.

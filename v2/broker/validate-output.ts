@@ -12,6 +12,7 @@
 import { readJsonFile, readRegularFile } from '../orchestrator/safe-fs.ts';
 import {
   validateRepairProposalsOutput,
+  type AtomicRule,
   type CaseCheckItem,
   type RepairProposal,
   type StrategyGroup,
@@ -110,6 +111,34 @@ async function validateAnalyst(
   const ticketKeys = stringList(gateContext.ticket_keys);
   if (!Array.isArray(groups) || !Array.isArray(statements) || ticketKeys === null) {
     return missingContext('analyst', ['groups', 'statements', 'ticket_keys']);
+  }
+  // A standalone case-suggestion job (v2/case-suggestions.ts) pins its own
+  // gate parameters: run the exact gate that decides whether it is accepted.
+  if (gateContext.case_suggestions !== undefined) {
+    const suggestion = gateContext.case_suggestions;
+    if (
+      !isRecord(suggestion) ||
+      typeof suggestion.area !== 'string' ||
+      typeof suggestion.max_cases !== 'number' ||
+      !Array.isArray(suggestion.existing_rules)
+    ) {
+      return missingContext('analyst case-suggestion', [
+        'case_suggestions.area',
+        'case_suggestions.max_cases',
+        'case_suggestions.existing_rules',
+      ]);
+    }
+    const { checkCaseSuggestionsGate } = await import('../case-suggestions.ts');
+    return normalizeGate(
+      checkCaseSuggestionsGate(raw, {
+        area: suggestion.area,
+        maxCases: suggestion.max_cases,
+        inventory: statements as StatementEntry[],
+        ticketKeys: ticketKeys,
+        requireV2: gateContext.require_v2 !== false,
+        existingRules: suggestion.existing_rules as AtomicRule[],
+      }),
+    );
   }
   const { checkAreaCasesGate } = await import('../orchestrator/gates.ts');
   return normalizeGate(

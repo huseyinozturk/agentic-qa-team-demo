@@ -7,6 +7,9 @@
 //   node v2/cli.ts status --workspace <dir> [--json]
 //   node v2/cli.ts inbox --workspace <dir> [--json]
 //   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [resume run flags]
+//   node v2/cli.ts suggest-cases --workspace <dir> --area <area> [--focus "<text>"] [--source <id> ...] [--ticket <key> ...] [--max-cases N] [--allow-fallback] [--reopen] [--json]
+//   node v2/cli.ts suggestions --workspace <dir> [--area <area>] [--status pending|accepted|rejected|edited|all] [--json]
+//   node v2/cli.ts decide-suggestion --workspace <dir> --id <id> --status accepted|rejected|edited [--by human:owner] [--rationale "..."] [--file edited-case.json] [--no-promote] [--json]
 //   node v2/cli.ts deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]
 //   node v2/cli.ts ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [resume run flags]
 //   node v2/cli.ts publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]
@@ -76,6 +79,14 @@ import { writePrdAnalysis } from './prd-analysis.ts';
 import { validateSuiteSelectionInput, type SuiteSelectionResult } from './orchestrator/suite-selection.ts';
 import { validateResetPolicy, type ResetPolicy, type WorkspaceTestDataPlan } from './orchestrator/test-data.ts';
 import { publishApprovedSpecs, SpecPublicationBlockedError } from './spec-publish.ts';
+import {
+  SUGGESTION_STATUSES,
+  decideCaseSuggestion,
+  loadCaseSuggestionsFailClosed,
+  renderSuggestionsMarkdown,
+  suggestCases,
+  validateSuggestionArea,
+} from './case-suggestions.ts';
 
 function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
@@ -118,6 +129,8 @@ function parseFlags(args: string[], command: string) {
     'spec-prefix',
     'case',
     'area',
+    'focus',
+    'max-cases',
   ]);
   const allowedByCommand: Record<string, string[]> = {
     init: ['scenario', 'workspace', 'help'],
@@ -244,6 +257,30 @@ function parseFlags(args: string[], command: string) {
       'json',
       'help',
     ],
+    'suggest-cases': [
+      'workspace',
+      'area',
+      'focus',
+      'source',
+      'ticket',
+      'max-cases',
+      'allow-fallback',
+      'reopen',
+      'json',
+      'help',
+    ],
+    suggestions: ['workspace', 'area', 'status', 'json', 'help'],
+    'decide-suggestion': [
+      'workspace',
+      'id',
+      'status',
+      'by',
+      'rationale',
+      'file',
+      'no-promote',
+      'json',
+      'help',
+    ],
     retest: ['workspace', 'cases', 'help'],
     export: ['workspace', 'out', 'help'],
     score: ['workspace', 'out', 'help'],
@@ -252,14 +289,18 @@ function parseFlags(args: string[], command: string) {
     compare: ['v1', 'v2', 'out', 'help'],
   };
   const allowed = allowedByCommand[command] ?? ['help'];
+  const multipleFlags = new Set(['role-usd-cap', 'flow', 'ticket', 'channel', 'case', 'area']);
+  if (command === 'suggest-cases') {
+    multipleFlags.add('source');
+    multipleFlags.delete('area');
+  }
+  if (command === 'suggestions') multipleFlags.delete('area');
   const options = Object.fromEntries(
     allowed.map((name) => [
       name,
       {
         type: stringFlags.has(name) ? 'string' : 'boolean',
-        ...(name === 'role-usd-cap' || name === 'flow' || name === 'ticket' || name === 'channel' || name === 'case' || name === 'area'
-          ? { multiple: true }
-          : {}),
+        ...(multipleFlags.has(name) ? { multiple: true } : {}),
       },
     ]),
   ) as NonNullable<Parameters<typeof parseArgs>[0]>['options'];
@@ -303,6 +344,9 @@ function usage(): void {
       '  status  --workspace <dir> [--json]',
       '  inbox   --workspace <dir> [--json]',
       '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]',
+      '  suggest-cases --workspace <dir> --area <area> [--focus "<text>"] [--source <id> ...] [--ticket <key> ...] [--max-cases N] [--allow-fallback] [--reopen] [--json]',
+      '  suggestions --workspace <dir> [--area <area>] [--status pending|accepted|rejected|edited|all] [--json]',
+      '  decide-suggestion --workspace <dir> --id <id> --status accepted|rejected|edited [--by human:owner] [--rationale "..."] [--file edited-case.json] [--no-promote] [--json]',
       '  deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]',
       '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]',
       '  publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]',
@@ -581,6 +625,9 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       cmd === 'deliver-decisions' ||
       cmd === 'ingest-decision' ||
       cmd === 'publish-specs' ||
+      cmd === 'suggest-cases' ||
+      cmd === 'suggestions' ||
+      cmd === 'decide-suggestion' ||
       (cmd === 'decide' && rest.includes('--resume'))
     ) {
       console.error(`v2 error: ${(error as Error).message}`);
@@ -663,6 +710,155 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     if (f.has('json')) console.log(JSON.stringify(inbox, null, 2));
     else process.stdout.write(renderInboxMarkdown(inbox));
     return 0;
+  }
+
+  if (cmd === 'suggest-cases') {
+    const ws = f.get('workspace');
+    const areaRaw = f.get('area');
+    if (!ws || !areaRaw) {
+      console.error('v2 error: --workspace and --area are required');
+      usage();
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    try {
+      const area = validateSuggestionArea(areaRaw);
+      const maxCasesRaw = f.get('max-cases');
+      let maxCases: number | undefined;
+      if (maxCasesRaw !== undefined) {
+        if (!/^\d+$/.test(maxCasesRaw.trim())) throw new Error('--max-cases must be a positive integer');
+        maxCases = Number(maxCasesRaw.trim());
+      }
+      const sources = f.getAll('source');
+      const tickets = f.getAll('ticket');
+      const adapters = (deps.createDefaultAdapters ?? createDefaultAdapters)();
+      const focus = f.get('focus');
+      const result = await suggestCases(ws, {
+        area,
+        adapters,
+        ...(focus !== undefined ? { focus } : {}),
+        ...(sources.length > 0 ? { sources } : {}),
+        ...(tickets.length > 0 ? { tickets } : {}),
+        ...(maxCases !== undefined ? { maxCases } : {}),
+        allowFallback: f.has('allow-fallback'),
+        reopen: f.has('reopen'),
+      });
+      if (f.has('json')) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(
+          `case suggestions for ${result.area}: ${result.proposedCount} proposed, ${result.added.length} added, ${result.reopened.length} reopened`,
+        );
+        if (result.skippedExistingIds.length > 0) console.log(`skipped existing: ${result.skippedExistingIds.join(', ')}`);
+        if (result.skippedDuplicateIds.length > 0) console.log(`skipped duplicates: ${result.skippedDuplicateIds.join(', ')}`);
+        if (result.skippedRejectedIds.length > 0) console.log(`skipped rejected: ${result.skippedRejectedIds.join(', ')}`);
+        for (const item of result.added) console.log(`  + ${item.id} (${item.case.id}) pending`);
+        for (const item of result.reopened) console.log(`  ~ ${item.id} (${item.case.id}) reopened pending`);
+        console.log(`output: ${result.outputPath}`);
+        console.log(`ledger: ${result.ledgerPath}`);
+      }
+      return EXIT_CODES.GREEN;
+    } catch (error) {
+      console.error(`v2 error: ${(error as Error).message}`);
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+  }
+
+  if (cmd === 'suggestions') {
+    const ws = f.get('workspace');
+    if (!ws) {
+      console.error('v2 error: --workspace is required');
+      usage();
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    try {
+      const areaRaw = f.get('area');
+      const area = areaRaw === undefined ? undefined : validateSuggestionArea(areaRaw);
+      const statusRaw = f.get('status');
+      const allowedStatuses = ['all', ...SUGGESTION_STATUSES];
+      if (statusRaw !== undefined && !allowedStatuses.includes(statusRaw)) {
+        throw new Error(`invalid --status value "${statusRaw}" (allowed: ${allowedStatuses.join(', ')})`);
+      }
+      const ledger = loadCaseSuggestionsFailClosed(ws);
+      const filtered = ledger.items.filter((item) => {
+        if (area !== undefined && item.area !== area) return false;
+        if (statusRaw !== undefined && statusRaw !== 'all' && item.status !== statusRaw) return false;
+        return true;
+      });
+      if (f.has('json')) {
+        console.log(JSON.stringify({ version: 1, items: filtered }, null, 2));
+      } else {
+        process.stdout.write(renderSuggestionsMarkdown(filtered));
+      }
+      return EXIT_CODES.GREEN;
+    } catch (error) {
+      console.error(`v2 error: ${(error as Error).message}`);
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+  }
+
+  if (cmd === 'decide-suggestion') {
+    const ws = f.get('workspace');
+    const id = f.get('id');
+    const status = f.get('status');
+    if (!ws || !id || (status !== 'accepted' && status !== 'rejected' && status !== 'edited')) {
+      console.error('v2 error: --workspace, --id and --status accepted|rejected|edited are required');
+      usage();
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    try {
+      const file = f.get('file');
+      if (status === 'edited') {
+        if (!file) throw new Error('--file is required with --status edited');
+      } else if (file !== undefined) {
+        throw new Error('--file is only accepted with --status edited');
+      }
+      let editedCase: unknown;
+      let editedRules: unknown;
+      if (status === 'edited') {
+        const parsedFile = readDecisionInputFile(file as string, '--file');
+        if (
+          parsedFile &&
+          typeof parsedFile === 'object' &&
+          !Array.isArray(parsedFile) &&
+          Object.hasOwn(parsedFile, 'case')
+        ) {
+          const wrapper = parsedFile as Record<string, unknown>;
+          for (const key of Object.keys(wrapper)) {
+            if (key !== 'case' && key !== 'rules') {
+              throw new Error(`--file wrapper has unknown field "${key}" (allowed: case, rules)`);
+            }
+          }
+          editedCase = wrapper.case;
+          if (Object.hasOwn(wrapper, 'rules')) editedRules = wrapper.rules;
+        } else {
+          editedCase = parsedFile;
+        }
+      }
+      const by = f.get('by');
+      const rationale = f.get('rationale');
+      const result = decideCaseSuggestion(ws, {
+        id,
+        status,
+        ...(by !== undefined ? { by } : {}),
+        ...(rationale !== undefined ? { rationale } : {}),
+        ...(editedCase !== undefined ? { editedCase } : {}),
+        ...(editedRules !== undefined ? { editedRules } : {}),
+        ...(f.has('no-promote') ? { promote: false } : {}),
+      });
+      if (f.has('json')) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        const promoted =
+          result.promoted && result.casesPath
+            ? `; promoted ${result.item.case.id} to ${result.casesPath}`
+            : '; not promoted';
+        console.log(`decided ${result.item.id}: ${result.item.status} by ${result.item.decided_by}${promoted}`);
+      }
+      return EXIT_CODES.GREEN;
+    } catch (error) {
+      console.error(`v2 error: ${(error as Error).message}`);
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
   }
 
   if (cmd === 'deliver-decisions') {
@@ -1099,6 +1295,9 @@ if (isMain) {
         argv[0] === 'deliver-decisions' ||
         argv[0] === 'ingest-decision' ||
         argv[0] === 'publish-specs' ||
+        argv[0] === 'suggest-cases' ||
+        argv[0] === 'suggestions' ||
+        argv[0] === 'decide-suggestion' ||
         (argv[0] === 'decide' && argv.includes('--resume'));
       process.exit(usesExitContract ? EXIT_CODES.INFRA_OR_PAUSED : 1);
     });
