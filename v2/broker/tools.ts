@@ -560,6 +560,7 @@ export function lintSpecFile(
   relative: string,
   allCases: TestCase[],
   allowedCaseIds: Set<string> | null = null,
+  opts?: { flowVerifiedTestIds?: ReadonlySet<string> },
 ): { file: string; ok: boolean; problems: Array<{ line: number; rule: string; message: string }> } {
   const problems: Array<{ line: number; rule: string; message: string }> = [];
   const add = (line: number, rule: string, message: string) => problems.push({ line, rule, message });
@@ -622,19 +623,27 @@ export function lintSpecFile(
   // orchestrator writes the judge's pre-flow answer back before Stage 5 runs.
   const flowVerifiedIds = new Set<string>();
   const headerCase = allCases.find((c) => c.id === header.caseId);
-  const testabilityText = readRegularFile(workspaceDir, 'work/testability.json');
-  if (testabilityText) {
-    try {
-      const testability = JSON.parse(testabilityText) as {
-        decisions?: Array<{ test_id?: unknown; blocks_cases?: unknown; verdict?: unknown }>;
-      };
-      for (const decision of testability.decisions ?? []) {
-        if (decision.verdict === 'needs-flow-verification' && typeof decision.test_id === 'string' && Array.isArray(decision.blocks_cases) &&
-          decision.blocks_cases.includes(header.caseId) && headerCase && hasStepBeforeTestId(headerCase, decision.test_id)) {
-          flowVerifiedIds.add(decision.test_id);
-        }
+  if (opts?.flowVerifiedTestIds !== undefined) {
+    if (headerCase) {
+      for (const testId of opts.flowVerifiedTestIds) {
+        if (hasStepBeforeTestId(headerCase, testId)) flowVerifiedIds.add(testId);
       }
-    } catch { /* malformed testability output is reported by its own gate */ }
+    }
+  } else {
+    const testabilityText = readRegularFile(workspaceDir, 'work/testability.json');
+    if (testabilityText) {
+      try {
+        const testability = JSON.parse(testabilityText) as {
+          decisions?: Array<{ test_id?: unknown; blocks_cases?: unknown; verdict?: unknown }>;
+        };
+        for (const decision of testability.decisions ?? []) {
+          if (decision.verdict === 'needs-flow-verification' && typeof decision.test_id === 'string' && Array.isArray(decision.blocks_cases) &&
+            decision.blocks_cases.includes(header.caseId) && headerCase && hasStepBeforeTestId(headerCase, decision.test_id)) {
+            flowVerifiedIds.add(decision.test_id);
+          }
+        }
+      } catch { /* malformed testability output is reported by its own gate */ }
+    }
   }
   // Every text rule applies to the spec and to each local helper it imports,
   // directly or through other helpers: a helper is agent-written code too.

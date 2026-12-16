@@ -9,6 +9,7 @@
 //   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [resume run flags]
 //   node v2/cli.ts deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]
 //   node v2/cli.ts ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [resume run flags]
+//   node v2/cli.ts publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]
 //   node v2/cli.ts export --workspace <dir> --out <bundle-dir>
 //   node v2/cli.ts score --workspace <dir> [--out <bundle-dir>]
 //   node v2/cli.ts report --workspace <dir> [--out <file.md>] [--json]
@@ -17,7 +18,9 @@
 //
 // Exit codes for run/resume/decide --resume/ingest-decision --resume: 0 green,
 // 1 real failure, 2 waiting for a human decision, 3 infrastructure problem or
-// paused run (v2/exit-codes.ts).
+// paused run (v2/exit-codes.ts). publish-specs exits 0 on success (including
+// --dry-run), 2 when blocked by a pending human decision, and 3 on invalid
+// input, lint, symlink, git or other infrastructure errors.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -71,6 +74,7 @@ import { loadArmSnapshot, renderComparisonMarkdown } from './compare.ts';
 import { writeRunReport } from './report.ts';
 import { writePrdAnalysis } from './prd-analysis.ts';
 import { validateSuiteSelectionInput, type SuiteSelectionResult } from './orchestrator/suite-selection.ts';
+import { publishApprovedSpecs, SpecPublicationBlockedError } from './spec-publish.ts';
 
 function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
@@ -106,6 +110,12 @@ function parseFlags(args: string[], command: string) {
     'comment',
     'ref',
     'event-id',
+    'target-repo',
+    'branch',
+    'base-branch',
+    'spec-prefix',
+    'case',
+    'area',
   ]);
   const allowedByCommand: Record<string, string[]> = {
     init: ['scenario', 'workspace', 'help'],
@@ -209,6 +219,25 @@ function parseFlags(args: string[], command: string) {
       'role-usd-cap',
       'help',
     ],
+    'publish-specs': [
+      'workspace',
+      'target-repo',
+      'branch',
+      'base-branch',
+      'spec-prefix',
+      'case',
+      'area',
+      'out',
+      'dry-run',
+      'commit',
+      'no-git',
+      'allow-dirty',
+      'allow-existing-branch',
+      'allow-default-branch',
+      'require-verified',
+      'json',
+      'help',
+    ],
     retest: ['workspace', 'cases', 'help'],
     export: ['workspace', 'out', 'help'],
     score: ['workspace', 'out', 'help'],
@@ -222,7 +251,9 @@ function parseFlags(args: string[], command: string) {
       name,
       {
         type: stringFlags.has(name) ? 'string' : 'boolean',
-        ...(name === 'role-usd-cap' || name === 'flow' || name === 'ticket' || name === 'channel' ? { multiple: true } : {}),
+        ...(name === 'role-usd-cap' || name === 'flow' || name === 'ticket' || name === 'channel' || name === 'case' || name === 'area'
+          ? { multiple: true }
+          : {}),
       },
     ]),
   ) as NonNullable<Parameters<typeof parseArgs>[0]>['options'];
@@ -268,6 +299,7 @@ function usage(): void {
       '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]',
       '  deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]',
       '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>]',
+      '  publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]',
       '  retest  --workspace <dir> --cases <case-id,...>',
       '  export  --workspace <dir> --out <bundle-dir>',
       '  score   --workspace <dir> [--out <bundle-dir>]',
@@ -518,7 +550,12 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
   try {
     f = parseFlags(rest, cmd);
   } catch (error) {
-    if (cmd === 'deliver-decisions' || cmd === 'ingest-decision' || (cmd === 'decide' && rest.includes('--resume'))) {
+    if (
+      cmd === 'deliver-decisions' ||
+      cmd === 'ingest-decision' ||
+      cmd === 'publish-specs' ||
+      (cmd === 'decide' && rest.includes('--resume'))
+    ) {
       console.error(`v2 error: ${(error as Error).message}`);
       return EXIT_CODES.INFRA_OR_PAUSED;
     }
@@ -643,6 +680,66 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     } catch (error) {
       console.error(`v2 error: ${(error as Error).message}`);
       return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+  }
+
+  if (cmd === 'publish-specs') {
+    const ws = f.get('workspace');
+    const targetRepo = f.get('target-repo');
+    if (!ws || !targetRepo) {
+      usage();
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    try {
+      const parseListFlag = (values: string[], flag: string): string[] | undefined => {
+        if (values.length === 0) return undefined;
+        const out: string[] = [];
+        for (const value of values) {
+          for (const part of value.split(',')) {
+            const trimmed = part.trim();
+            if (trimmed === '') throw new Error(`--${flag} requires a non-empty value`);
+            out.push(trimmed);
+          }
+        }
+        return out;
+      };
+      const result = await publishApprovedSpecs(ws, {
+        targetRepo,
+        branch: f.get('branch'),
+        baseBranch: f.get('base-branch'),
+        specPrefix: f.get('spec-prefix'),
+        cases: parseListFlag(f.getAll('case'), 'case'),
+        areas: parseListFlag(f.getAll('area'), 'area'),
+        requireVerified: f.has('require-verified'),
+        allowDirty: f.has('allow-dirty'),
+        noGit: f.has('no-git'),
+        commit: f.has('commit'),
+        allowExistingBranch: f.has('allow-existing-branch'),
+        allowDefaultBranch: f.has('allow-default-branch'),
+        dryRun: f.has('dry-run'),
+        outDir: f.get('out'),
+      });
+      if (f.has('json')) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        const summary = result.proposal.summary;
+        console.log(
+          `publish-specs ${result.dryRun ? 'dry-run' : 'published'}: ${summary.total} spec(s) (${summary.added} add, ${summary.updated} update, ${summary.unchanged} unchanged) -> ${result.plan.targetRepo}`,
+        );
+        if (result.plan.branch) console.log(`branch: ${result.plan.branch}`);
+        console.log(`proposal: ${result.proposal.title}`);
+        console.log(`content hash: ${result.proposal.contentHash}`);
+        if (result.outDir) console.log(`proposal dir: ${result.outDir}`);
+        if (result.commitSha) console.log(`commit: ${result.commitSha}`);
+        if (result.prResult && typeof result.prResult.url === 'string') console.log(`pull request: ${result.prResult.url}`);
+        for (const file of result.writtenFiles) console.log(`written: ${file}`);
+      }
+      return EXIT_CODES.GREEN;
+    } catch (error) {
+      console.error(`v2 error: ${(error as Error).message}`);
+      return error instanceof SpecPublicationBlockedError
+        ? EXIT_CODES.AWAITING_DECISION
+        : EXIT_CODES.INFRA_OR_PAUSED;
     }
   }
 
@@ -973,6 +1070,7 @@ if (isMain) {
         argv[0] === 'resume' ||
         argv[0] === 'deliver-decisions' ||
         argv[0] === 'ingest-decision' ||
+        argv[0] === 'publish-specs' ||
         (argv[0] === 'decide' && argv.includes('--resume'));
       process.exit(usesExitContract ? EXIT_CODES.INFRA_OR_PAUSED : 1);
     });

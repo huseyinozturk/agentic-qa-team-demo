@@ -144,7 +144,7 @@ this has been considered, even though the concrete answer is project-specific.
 | Bench-only mechanism | Why the bench has it | Real counterpart |
 |---|---|---|
 | A run starts from a scenario and a clock (`v2/cli.ts init --scenario`) | Repeatable measurement | The Watcher follows the live tracker and documents |
-| The workspace must sit outside the repository (`assertOutsideRepo`, `v2/orchestrator/workspace.ts`) | Keeps agents away from scenario and answer files in the repository | Specs go to the application repository through a pull request |
+| The workspace must sit outside the repository (`assertOutsideRepo`, `v2/orchestrator/workspace.ts`) | Keeps agents away from scenario and answer files in the repository | Specs go to the application repository through a pull request: `v2/spec-publish.ts` and `publish-specs` publish approved, lint-clean specs into the target repository branch with local commits and a PR proposal while the agent workspace stays outside the repository |
 | One spec per case, backend data reset before every spec (`runner/src/webrun.ts`) | Each case is scored on its own | Flow-based specs; test data managed per project (section 1) |
 | Bench runs default to the full regression suite (`--suite regression`; `v2/orchestrator/suite-selection.ts`, `v2/orchestrator/runner.ts`) | Every bench run measures the same thing | `--suite` (`regression`, `smoke`, `merge`, `nightly` or `release`) selects the suite per event: merge runs smoke plus flows touched by the linked ticket/PR, nightly and the default run full regression, release is a hard gate (`v2/exit-codes.ts`) |
 | The target app never changes, so bench runs pass no build identifier and the Stage 6 checkpoint's `appBuildHash` stays constant (`hashAppBuildInputs` in `v2/orchestrator/engine.ts`) | The app is frozen | CI names the deployed build with `--app-build` or `QA_APP_BUILD` (optionally `inputs/app-build.json`, or the engine's `appBuildProvider` option); a changed build reruns Stage 6 |
@@ -292,7 +292,67 @@ These are what the decisions above need and the code does not do yet.
   `resolvePipelineExitCode`. The commands are `deliver-decisions`,
   `ingest-decision` and `decide --resume`; a resume must be given the same
   suite and build flags as the original run, as with `resume`.
-- **Specs in the application repository:** no path writes approved specs back.
+- **Closed — Specs in the application repository (real):** `v2/spec-publish.ts`
+  plans and publishes approved specs from the workspace into the application
+  repository, and `v2/cli.ts publish-specs` exposes it with exit codes `0`
+  (success, including `--dry-run`), `2` (blocked by a pending human decision)
+  and `3` (invalid input, lint, symlink, git or infrastructure error).
+  Planning is fail-closed. The workspace, control directory and target
+  repository must be real non-symlink directories that do not overlap, and
+  `--out` must not overlap the target repository or the workspace.
+  `decisions.json` is read without being created and must hold an `approved`
+  or `edited` strategy. `work/cases/*.json` and `work/automation/*.json` must
+  be regular, non-symlink files passing their schemas. Agent-written
+  automation output counts only when the orchestrator accepted it: its
+  `state.json` job (`automation-web:<area>` or `automation-api:<area>`) is
+  `done` with the same output path and `outputHash`, so a failed, running or
+  paused job, or an output edited afterwards, is refused. Only `verified`
+  entries are candidates, and only with the automation gate's spec path
+  (`e2e/web/<kebab>.spec.ts`, where both automation roles write). A candidate's
+  case must be a `ready` case of the same area whose spec header names it;
+  another automation entry for the same spec or case, or a failed result in
+  the latest execution (`executionSummary.caseOutcomes`), is refused; and
+  every candidate passes `lintSpecFile` scoped to its own case. A pending
+  `audit-flag` (targeting the spec, case, item or area, a helper or harness
+  file, a finding, or an unparseable reference), a pending `repair-proposal`
+  for the case or spec, and any other pending decision whose
+  `failing_cases` or `blocks_cases` names the case block publication instead
+  of silently dropping or publishing a tainted spec. `--require-verified`
+  additionally requires a valid, regular `<controlDir>/verify-stamp.json`
+  matching the current work artifacts and an execution spec hash
+  (`hashSpecInputs`) equal to the current specs. Candidates are filtered with
+  `--case` and `--area` (fail-closed when a requested id matches no eligible
+  spec) and diffed against the target as `add`, `update` or `unchanged` with
+  SHA-256 digests. `SpecPullRequestProposal` carries a single-line title (only
+  plain ticket keys), branch and base branch metadata, a deterministic
+  summary, an escaped Markdown body (spec table, case IDs, flows, linked
+  tickets, cited requirement sources, digests and a human-review note) and a
+  canonical content hash. Flags that would be ignored are refused: `--commit`
+  with `--dry-run` or `--no-git`, and `--branch`, `--base-branch`,
+  `--allow-dirty`, `--allow-existing-branch` or `--allow-default-branch` with
+  `--no-git`. Apply mode (git unless `--no-git`) clears git variables that
+  redirect the repository (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and
+  similar), accepts a folder inside a larger repository but refuses a workspace,
+  control directory or `--out` directory inside that repository and an unborn
+  `HEAD`, requires a clean worktree unless `--allow-dirty` (and always refuses
+  dirty, staged or untracked changes on target spec paths themselves), refuses
+  an existing branch unless `--allow-existing-branch` (which must then contain
+  `--base-branch`) and default branches `main`/`master`/`HEAD` unless
+  `--allow-default-branch`, creates or switches to the branch, re-plans against
+  that checkout (diffing the PR proposal against `--base-branch` when given),
+  writes only the approved spec files atomically without following symlinks, and
+  with `--commit` stages and commits only those paths locally
+  (`git commit -- <paths>`, so changes staged earlier stay uncommitted); a
+  failure after the switch names the branch and the files written. Nothing is
+  ever pushed. It writes `pr-proposal.json` and `pr-proposal.md` atomically
+  under `<controlDir>/spec-publications/<slug>/` (or `--out`), calls an
+  optional pluggable `PullRequestConnector` (its receipt is reduced to the
+  documented fields; a connector failure is recorded with the publication),
+  and records the publication atomically in the fail-closed ledger
+  `<controlDir>/spec-publications.json`. `assertOutsideRepo` remains in force
+  for agent workspace isolation: agents never see the repository's scenario or
+  answer files, while the orchestrator publishes approved specs to the
+  application repository.
 - **Test data:** the case schema has no data-kind field; every spec resets the
   backend.
 - **Case suggestions:** no continuous case-suggestion flow; the Analyst runs
