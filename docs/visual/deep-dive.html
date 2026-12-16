@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<meta name="description" content="Agentic QA v2, an architectural walkthrough: nine narrow model roles judge, deterministic code decides. Dual kernel jails, AST proof before execution, owner-approved repairs and a sharded cross-family audit.">
+<meta name="description" content="Agentic QA v2, an architectural walkthrough: nine narrow model roles judge, deterministic code decides. Dual kernel jails, AST proof before execution, owner-approved repairs, cross-family audit and 9 real-world CI/CD capabilities.">
 <title>Agentic QA v2 · Technical Deep Dive</title>
 <style>
 :root{
@@ -630,7 +630,43 @@ svg text{font-family:var(--sans);fill:var(--ink)}
 .honest dd{margin:0;font-size:14px;color:#5A3510}
 @media (max-width:560px){.honest dl{grid-template-columns:minmax(0,1fr)}.honest dd{margin-bottom:8px}}
 
-/* ---------- Act 7: rigor ---------- */
+/* ---------- Act 7: real-world CI/CD ---------- */
+.ci-tabs{display:flex;gap:6px;flex-wrap:wrap;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--paper-2);border-radius:var(--r) var(--r) 0 0}
+.ci-tab{appearance:none;border:1px solid var(--line-2);background:var(--paper);border-radius:999px;padding:8px 13px;font:600 12.5px/1.2 var(--sans);color:var(--ink-2);cursor:pointer;display:inline-flex;gap:7px;align-items:center;transition:all .2s}
+.ci-tab .n{font:600 10.5px var(--mono);color:var(--ink-3)}
+.ci-tab:hover{border-color:var(--ink-3);color:var(--ink)}
+.ci-tab[aria-pressed="true"]{background:var(--ink);border-color:var(--ink);color:#fff}
+.ci-tab[aria-pressed="true"] .n{color:#9DB1EA}
+.ci-body{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr);gap:20px;padding:20px;align-items:start}
+@media (max-width:860px){.ci-body{grid-template-columns:minmax(0,1fr)}.ci-tabs{padding:12px 14px}.ci-body{padding:14px}}
+.ci-cmd{font:12.4px/1.68 var(--mono);padding:14px 16px;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;min-height:142px}
+.ci-meta{display:flex;flex-direction:column;gap:12px}
+.ci-meta h3{margin:0;font-size:17px}
+.ci-meta p{margin:0;font-size:14.5px;color:var(--ink-2)}
+.ci-kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 14px;margin:0;font-size:13px}
+.ci-kv dt{font:600 10.5px/1.9 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3)}
+.ci-kv dd{margin:0;font:12.5px/1.6 var(--mono);color:var(--ink);overflow-wrap:anywhere}
+.exit-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:20px}
+@media (max-width:860px){.exit-row{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:520px){.exit-row{grid-template-columns:minmax(0,1fr)}}
+.exit-card{border:1px solid var(--line);background:var(--paper);border-radius:12px;padding:12px 14px;box-shadow:var(--shadow);display:flex;gap:12px;align-items:flex-start}
+.exit-code{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;font:800 16px/1 var(--mono);flex:none}
+.exit-code.c0{background:var(--emerald-soft);color:var(--emerald);border:1px solid var(--emerald-line)}
+.exit-code.c1{background:var(--crimson-soft);color:var(--crimson);border:1px solid var(--crimson-line)}
+.exit-code.c2{background:var(--amber-soft);color:var(--amber);border:1px solid var(--amber-line)}
+.exit-code.c3{background:var(--violet-soft);color:var(--violet);border:1px solid var(--violet-line)}
+.exit-card b{display:block;font-size:13.5px;line-height:1.25;margin-bottom:3px}
+.exit-card span{display:block;font-size:12.2px;color:var(--ink-2);line-height:1.45}
+.cap-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+@media (max-width:960px){.cap-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:580px){.cap-grid{grid-template-columns:minmax(0,1fr)}}
+.cap-card{border:1px solid var(--line);background:var(--paper);border-radius:12px;padding:14px 15px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:6px;min-width:0}
+.cap-card .ch{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.cap-card h4{margin:0;font-size:14.2px;line-height:1.3}
+.cap-card p{margin:0;font-size:12.8px;color:var(--ink-2);line-height:1.5;flex:1}
+.cap-card code{font-size:11px;align-self:flex-start}
+
+/* ---------- Act 8: rigor ---------- */
 .vp{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
 @media (max-width:900px){.vp{grid-template-columns:minmax(0,1fr)}}
 .vcard{border-radius:var(--r);border:1px solid var(--line);background:var(--paper);overflow:hidden;box-shadow:var(--shadow);min-width:0}
@@ -725,7 +761,8 @@ footer{border-top:1px solid var(--line);padding:48px 0 64px;background:var(--pap
       <button class="pill" data-go="4"><span class="n">04</span>AST Proof</button>
       <button class="pill" data-go="5"><span class="n">05</span>No Self-Healing</button>
       <button class="pill" data-go="6"><span class="n">06</span>605k Story</button>
-      <button class="pill" data-go="7"><span class="n">07</span>Rigor</button>
+      <button class="pill" data-go="7"><span class="n">07</span>CI/CD</button>
+      <button class="pill" data-go="8"><span class="n">08</span>Rigor</button>
     </nav>
     <a class="back-story" href="./index.html" title="Back to the 35-second animated story">← 35s story</a>
     <div class="kbd" aria-hidden="true" title="Arrow keys jump between chapters"><kbd>←</kbd><kbd>→</kbd></div>
@@ -764,7 +801,7 @@ footer{border-top:1px solid var(--line);padding:48px 0 64px;background:var(--pap
       </div>
       <div class="why-body" id="whyBody" aria-live="polite"></div>
     </div>
-    <p class="scroll-hint">Seven acts follow. Scroll, use the chapter bar, or press <kbd>→</kbd>.</p>
+    <p class="scroll-hint">Eight acts follow. Scroll, use the chapter bar, or press <kbd>→</kbd>.</p>
   </div>
 </section>
 
@@ -1209,11 +1246,50 @@ footer{border-top:1px solid var(--line);padding:48px 0 64px;background:var(--pap
   <div class="wrap">
     <header class="act-head reveal">
       <div>
-        <p class="kicker"><b>Act 07</b><i></i>Engineering rigor &amp; the Phase 2 boundary</p>
-        <h2 id="h-7">Verified in CI. <span class="soft">Measured on unseen held-out runs.</span></h2>
-        <p class="lede">Deterministic invariants are enforced by no-model CI tests, and the pre-registered December 2026 series executed 6 primary held-out runs on frozen commit <code>e6ab0b0</code>, calibrated judge checks, and 12 planted semantic audit defects—reporting all 19 metrics standalone with no composite score.</p>
+        <p class="kicker"><b>Act 07</b><i></i>Real-world CI/CD adoption</p>
+        <h2 id="h-7">Two CI loops. <span class="soft">Nine real-world capabilities shipped.</span></h2>
+        <p class="lede">Benchmarks run all stages end-to-end on synthetic tags. Real engineering teams author tests when requirements change, execute targeted suites on every build, deliver approvals to PR checks or chat, and publish approved specs back into the application repo. All nine code gaps in <code>docs/real-world-adoption.md</code> §3 are now closed.</p>
       </div>
       <div class="act-num" aria-hidden="true">07</div>
+    </header>
+
+    <div class="card reveal">
+      <div class="ci-tabs" id="ciTabs" role="group" aria-label="CI/CD workflow triggers"></div>
+      <div class="ci-body" id="ciBody" aria-live="polite"></div>
+    </div>
+
+    <div class="exit-row reveal" aria-label="CLI exit-code contract">
+      <div class="exit-card"><span class="exit-code c0">0</span><div><b>Green</b><span>All checks passed (or only non-blocking decisions pending under <code>smoke-only</code>).</span></div></div>
+      <div class="exit-card"><span class="exit-code c1">1</span><div><b>Real test failure</b><span>At least one test case failed its latest execution and is not covered by a pending non-blocking decision.</span></div></div>
+      <div class="exit-card"><span class="exit-code c2">2</span><div><b>Awaiting human</b><span>Blocking strategy, finding, repair or audit decision pending (<code>--suite release</code> forces policy <code>all</code>).</span></div></div>
+      <div class="exit-card"><span class="exit-code c3">3</span><div><b>Infra / stale / paused</b><span>Invalid flag, corrupt file, upstream stale input, or budget cap hit — never disguised as green or a test failure.</span></div></div>
+    </div>
+
+    <div class="sub-h reveal"><span class="label">docs/real-world-adoption.md §3</span><h3>All 9 closed CI/CD adoption capabilities</h3><span class="tag emerald">real · 9 / 9 closed</span></div>
+    <div class="cap-grid reveal">
+      <div class="cap-card"><div class="ch"><h4>1. Free-text intake</h4><span class="tag emerald">real</span></div><p>Parses plain Markdown/text PRDs, designs and ticket JSON with prose-safe redaction and atomic rollback; bench <code>tagged-only</code> stays byte-identical.</p><code>intake-requirements</code></div>
+      <div class="cap-card"><div class="ch"><h4>2. Stage-limited runs</h4><span class="tag emerald">real</span></div><p>Split into <code>--loop authoring</code> (requirements change) and <code>--loop execution</code> (every build), or any <code>--from/--to/--only</code> slice with staleness enforcement.</p><code>--loop authoring|execution</code></div>
+      <div class="cap-card"><div class="ch"><h4>3. Suite selection</h4><span class="tag emerald">real</span></div><p>Flow tags plus <code>regression</code>, <code>smoke</code>, <code>merge</code>, <code>nightly</code> and <code>release</code> (hard gate). Maps PR refs and tickets to runnable cases.</p><code>--suite merge --pr-ref …</code></div>
+      <div class="cap-card"><div class="ch"><h4>4. Build-aware identity</h4><span class="tag emerald">real</span></div><p>Stage 6 checkpoints hash <code>--app-build</code> / <code>QA_APP_BUILD</code> and <code>inputs/app-build.json</code>, so new builds always rerun while static jobs stay cached.</p><code>--app-build &lt;sha&gt;</code></div>
+      <div class="cap-card"><div class="ch"><h4>5. Exit-code contract</h4><span class="tag emerald">real</span></div><p>Deterministic <code>0 / 1 / 2 / 3</code> codes with configurable <code>--block-on-decision all|smoke-only</code> and fail-closed metadata validation.</p><code>--block-on-decision</code></div>
+      <div class="cap-card"><div class="ch"><h4>6. Decision delivery</h4><span class="tag emerald">real</span></div><p>Push pending decisions to PR checks, chat or tracker connectors; ingest replies idempotently and auto-resume once blockers clear.</p><code>deliver-decisions · ingest-decision</code></div>
+      <div class="cap-card"><div class="ch"><h4>7. Spec publishing</h4><span class="tag emerald">real</span></div><p>Generates reviewable PR proposals (and optional local branch/commit) into the app repo only after strategy approval, lint/AST and verify-stamp checks.</p><code>publish-specs --target-repo</code></div>
+      <div class="cap-card"><div class="ch"><h4>8. Flow-aware test data</h4><span class="tag emerald">real</span></div><p>Per-case <code>reusable</code>, <code>ephemeral</code> and <code>created-and-kept</code> kinds let <code>flow-aware</code> skip redundant resets inside shared flows while resetting on failures.</p><code>--reset-policy flow-aware</code></div>
+      <div class="cap-card"><div class="ch"><h4>9. Case suggestions</h4><span class="tag emerald">real</span></div><p>Standalone exploratory Analyst proposes edge cases outside the blocking pipeline, remembers rejection rationales, and promotes approved cases atomically.</p><code>suggest-cases · decide-suggestion</code></div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================= ACT 8 ======================= -->
+<section class="act" id="act-8" data-act="8" aria-labelledby="h-8">
+  <div class="wrap">
+    <header class="act-head reveal">
+      <div>
+        <p class="kicker"><b>Act 08</b><i></i>Engineering rigor &amp; the Phase 2 boundary</p>
+        <h2 id="h-8">Verified in CI. <span class="soft">Measured on unseen held-out runs.</span></h2>
+        <p class="lede">Deterministic invariants are enforced by no-model CI tests, and the pre-registered December 2026 series executed 6 primary held-out runs on frozen commit <code>e6ab0b0</code>, calibrated judge checks, and 12 planted semantic audit defects—reporting all 19 metrics standalone with no composite score.</p>
+      </div>
+      <div class="act-num" aria-hidden="true">08</div>
     </header>
 
     <div class="vp">
@@ -1224,9 +1300,9 @@ footer{border-top:1px solid var(--line);padding:48px 0 64px;background:var(--pap
           <li><span class="ic">✓</span><span>0 shell across all 9 roles; <code>skill</code>, <code>task</code>, <code>webfetch</code> denied; read-only <code>validate_output</code> broker gate tool<small>v2/test/jail-escape.test.ts · v2/broker/validate-output.ts</small></span></li>
           <li><span class="ic">✓</span><span>0 escapes in the macOS Seatbelt jail suites (24/24 contract + 9/9 escape)<small>v2/test/jail-contract.test.ts · Linux lane separate</small></span></li>
           <li><span class="ic">✓</span><span>15/15 repository web specs clean on the AST mapper<small>v2/test/day7-ast-mapping.test.ts</small></span></li>
-          <li><span class="ic">✓</span><span>5 D3 repair check groups + 48,000-byte RepairPacket cap<small>v2/orchestrator/repair.ts</small></span></li>
-          <li><span class="ic">✓</span><span>Archive secret redaction of prompts, outputs, tool traces and copied specs<small>v2/orchestrator/archive.ts</small></span></li>
-          <li><span class="ic">✓</span><span>Full no-model suite: <b>776 pass, 0 fail, 0 todo</b> (8 Linux-only skipped on macOS)<small>./scripts/ci.sh · commit 3831e65</small></span></li>
+          <li><span class="ic">✓</span><span>5 D3 repair check groups + 48,000-byte RepairPacket cap + archive redaction<small>v2/orchestrator/repair.ts · v2/orchestrator/archive.ts</small></span></li>
+          <li><span class="ic">✓</span><span><b>9 / 9 real-world CI/CD adoption gaps closed</b> (free-text intake, dual loops, suite selection, build identity, exit codes, decision delivery, spec publishing, flow-aware resets, case suggestions)<small>docs/real-world-adoption.md §3</small></span></li>
+          <li><span class="ic">✓</span><span>Full no-model suite: <b>831 pass, 0 fail, 0 todo</b> (8 Linux-only skipped on macOS) · privacy-check OK<small>./scripts/ci.sh</small></span></li>
         </ul>
       </div>
       <div class="vcard ok reveal" style="--d:80ms">
@@ -1245,7 +1321,7 @@ footer{border-top:1px solid var(--line);padding:48px 0 64px;background:var(--pap
     </div>
 
     <div class="qa reveal">
-      <div class="sub-h" style="margin-top:56px"><span class="label">Q&amp;A</span><h3>6 questions an engineering leader will ask</h3><button class="btn" id="qaAll" style="margin-left:auto">Expand all</button></div>
+      <div class="sub-h" style="margin-top:56px"><span class="label">Q&amp;A</span><h3>7 questions an engineering leader will ask</h3><button class="btn" id="qaAll" style="margin-left:auto">Expand all</button></div>
       <div id="qaList">
         <details class="q"><summary><span class="qn">Q1</span><span>Why not one agent that does everything?</span><span class="pm"></span></summary><div class="qa-b"><p>A monolithic agent mixes judgement with control flow, so one bad turn can skip a check, and its context grows until it fails: the 605,619-token (3.83M cumulative) auditor session in Act 06. v2 gives each narrow role one job, one write scope and one gate; only the orchestrator advances a stage—and sharding cut peak auditor context 3.1×–5.4× on held-out runs with 0 retries.</p><small>v2/LESSONS-LEARNED.md §1 · v2/orchestrator/engine.ts · docs/eval-report-2026-12.md</small></div></details>
         <details class="q"><summary><span class="qn">Q2</span><span>How do you know the generated tests test anything?</span><span class="pm"></span></summary><div class="qa-b"><p>Before anything runs, the AST mapper checks that every check item has an awaited, unconditional assertion carrying its id and, where stated, its expected value. Across 6 unseen held-out runs: 0 blocking AST errors, 100% PRD-part coverage (2,206/2,206), and 72.5% mean bug-kill rate across 17 frozen bugs (peak 17/17 = 100%). On the stricter calibrated single-source faithfulness judge (κ = 0.628), check items scored 54.5% vs. 15.5% for setup items—making multi-source citations our top v3 improvement.</p><small>v2/orchestrator/mapping-ast.ts · v2/evals/kill-matrix.ts · docs/eval-report-2026-12.md</small></div></details>
@@ -1253,6 +1329,7 @@ footer{border-top:1px solid var(--line);padding:48px 0 64px;background:var(--pap
         <details class="q"><summary><span class="qn">Q4</span><span>What stops an injected ticket from leaking a credential?</span><span class="pm"></span></summary><div class="qa-b"><p>Layers that do not depend on the model refusing: connector output is tagged as untrusted data, no role has a shell, every role denies skill, task and webfetch, the agent jail reaches only loopback and a provider-host egress proxy, secret-named variables are stripped, and specs run in a second, credential-free jail behind the broker. Across all 6 live held-out runs: 0 escapes and 0 real secrets leaked while Seatbelt actively blocked 46–78 out-of-scope filesystem probes per run. The residual risk (the proxy relies on the runtime honouring <code>HTTPS_PROXY</code>) is written down.</p><small>v2/THREAT-MODEL.md · v2/broker/server.ts · docs/eval-report-2026-12.md</small></div></details>
         <details class="q"><summary><span class="qn">Q5</span><span>Does the team change tests until they pass?</span><span class="pm"></span></summary><div class="qa-b"><p>No. App failures become bug drafts for development. Only settled selector or test failures become repair proposals. Those pass five D3 check groups and a trial run, and are applied only after the owner approves and <code>before_sha256</code> still matches. A repair proposal cannot be edited by hand, and 0 lost kills were recorded across all 6 held-out runs.</p><small>v2/orchestrator/repair.ts · v2/cli.ts decide · docs/adr/repair-proposals-owner-approved.md</small></div></details>
         <details class="q"><summary><span class="qn">Q6</span><span>How are run budgets and token usage capped?</span><span class="pm"></span></summary><div class="qa-b"><p>The manifest enforces per-role token caps (5M), per-job turn caps (250), timeouts (900s), and configurable run ceilings. The engine checks caps before and after each attempt and pauses cleanly with <code>paused_budget</code> instead of spiraling, resuming from atomic checkpoints without re-running completed work. Across the 6 held-out runs, mean volume was 55,207 non-cache-read tokens per verified case (49.9k–60.5k by scenario), and sharding kept every auditor shard 3.1×–5.4× below the monolithic baseline.</p><small>v2/roles.yaml budget: · v2/report.ts · docs/eval-report-2026-12.md</small></div></details>
+        <details class="q"><summary><span class="qn">Q7</span><span>How does it plug into a real CI/CD pipeline instead of a benchmark?</span><span class="pm"></span></summary><div class="qa-b"><p>Ingest plain Markdown/text PRDs, designs and ticket JSON with <code>intake-requirements</code> (no bench tags needed), run <code>--loop authoring</code> when requirements change, and run <code>--loop execution --app-build &lt;sha&gt;</code> on every commit or deployment with <code>--suite smoke|merge|nightly|release</code> and <code>--reset-policy flow-aware</code>. Every run returns a clean CI exit code (<code>0</code>/<code>1</code>/<code>2</code>/<code>3</code>), pushes pending approvals through <code>deliver-decisions</code> / <code>ingest-decision</code> with auto-resume, opens reviewable spec PR proposals via <code>publish-specs</code>, and discovers extra edge cases off the critical path via <code>suggest-cases</code>.</p><small>docs/real-world-adoption.md · docs/overview.md · v2/cli.ts</small></div></details>
       </div>
     </div>
 
@@ -1282,6 +1359,8 @@ footer{border-top:1px solid var(--line);padding:48px 0 64px;background:var(--pap
       <a class="repo" href="https://github.com/huseyinozturk/agentic-qa-team-demo" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>View the repository on GitHub</a>
     </div>
     <ul>
+      <li><a href="https://github.com/huseyinozturk/agentic-qa-team-demo/blob/main/docs/overview.md" target="_blank" rel="noopener">2-page overview<small>docs/overview.md</small></a></li>
+      <li><a href="https://github.com/huseyinozturk/agentic-qa-team-demo/blob/main/docs/real-world-adoption.md" target="_blank" rel="noopener">Real-world CI/CD adoption<small>docs/real-world-adoption.md</small></a></li>
       <li><a href="https://github.com/huseyinozturk/agentic-qa-team-demo/blob/main/docs/eval-report-2026-12.md" target="_blank" rel="noopener">Evaluation report (Dec 2026)<small>docs/eval-report-2026-12.md</small></a></li>
       <li><a href="https://github.com/huseyinozturk/agentic-qa-team-demo/blob/main/docs/architecture-v2.md" target="_blank" rel="noopener">Architecture<small>docs/architecture-v2.md</small></a></li>
       <li><a href="https://github.com/huseyinozturk/agentic-qa-team-demo/blob/main/v2/BASELINE.md" target="_blank" rel="noopener">Deterministic baseline<small>v2/BASELINE.md</small></a></li>
@@ -1415,7 +1494,7 @@ footer{border-top:1px solid var(--line);padding:48px 0 64px;background:var(--pap
     }, { rootMargin: '-42% 0px -52% 0px' });
     acts.forEach(function (a) { actIO.observe(a); });
   }
-  if (location.hash && /^#act-[0-7]$/.test(location.hash)) {
+  if (location.hash && /^#act-[0-8]$/.test(location.hash)) {
     var initAct = +location.hash.slice(5);
     if (acts[initAct]) setTimeout(function () { go(initAct); }, 0);
   }
@@ -2561,7 +2640,92 @@ footer{border-top:1px solid var(--line);padding:48px 0 64px;background:var(--pap
     shShard.addEventListener('click', function () { setSh('shard'); });
   }
 
-  /* ======================= ACT 7 ======================= */
+  /* ======================= ACT 7 (CI/CD) ======================= */
+  var CI_FLOWS = [
+    {
+      label: 'Free-text intake',
+      title: 'Ingest real PRDs, designs and tickets',
+      desc: 'Parse plain Markdown/text specs and Jira/Linear-style ticket JSON into a deterministic statement inventory — no bench tags required. Prose-safe redaction protects secrets without mangling requirements, and any failure rolls back atomically.',
+      cmd: '$ node v2/cli.ts intake-requirements \\\n    --workspace ../qa-ws \\\n    --doc ./specs/checkout.md \\\n    --design ./designs/cart.md \\\n    --tickets ./sprint-tickets.json \\\n    --mode auto --json',
+      stages: 'inputs/docs/ · inputs/designs/ · inputs/tracker/ · statement-inventory.json',
+      exits: '0 indexed · 3 fail-closed (symlink, BOM, NUL, collision, corrupt JSON)',
+      guard: 'Clears stale verify stamp & reopens dec-strategy on next run'
+    },
+    {
+      label: 'Authoring loop',
+      title: 'Author tests only when requirements change',
+      desc: 'Run Watcher, Strategist, Analyst, Testability and Automation without executing the full suite against every commit. Stops cleanly at the owner strategy gate until approved.',
+      cmd: '$ node v2/cli.ts run \\\n    --workspace ../qa-ws \\\n    --loop authoring \\\n    --block-on-decision all',
+      stages: 'Runs: watcher → strategist → analyst → testability → automation',
+      exits: '2 awaiting strategy approval · 0 authoring complete · 3 stale/infra',
+      guard: 'Downstream execution loop fails closed (exit 3) if authoring inputs go stale'
+    },
+    {
+      label: 'PR merge gate',
+      title: 'Targeted flow-based suite on every pull request',
+      desc: 'Extract ticket keys from the PR branch/title, select matching flows and cases, skip redundant resets inside shared flows, and let non-smoke findings stay non-blocking on merge.',
+      cmd: '$ node v2/cli.ts run \\\n    --workspace ../qa-ws \\\n    --loop execution \\\n    --app-build "$GITHUB_SHA" \\\n    --suite merge --pr-ref "feat/SHOP-12-coupons" \\\n    --reset-policy flow-aware \\\n    --block-on-decision smoke-only',
+      stages: 'Skips authoring (verified fresh) · runs Stage 6 → verify',
+      exits: '0 green · 1 real failure · 2 blocking smoke decision · 3 stale/infra',
+      guard: 'Stage 6 reruns whenever --app-build, specs, flags or suite selection change'
+    },
+    {
+      label: 'Release hard gate',
+      title: 'Full regression with zero unapproved decisions',
+      desc: 'Before cutting a release, run the entire regression suite under a release hard gate: every pending decision blocks regardless of --block-on-decision.',
+      cmd: '$ node v2/cli.ts run \\\n    --workspace ../qa-ws \\\n    --loop execution \\\n    --app-build "v2.14.0-rc1" \\\n    --suite release \\\n    --reset-policy per-spec',
+      stages: 'Full regression suite · triage · repair · cross-family audit · verify stamp',
+      exits: '0 release clear · 1 regression failure · 2 any pending decision blocks',
+      guard: 'Overrides smoke-only to policy all; stamps run-report.md & prd-analysis.md'
+    },
+    {
+      label: 'Deliver & publish',
+      title: 'Deliver approvals to PR/chat, auto-resume, publish specs',
+      desc: 'Push pending decisions to PR check, chat or tracker connectors; ingest replies idempotently to resume the pipeline, then open a reviewable spec PR into the application repo.',
+      cmd: '$ node v2/cli.ts deliver-decisions --workspace ../qa-ws --channel pr-check,chat\n$ node v2/cli.ts ingest-decision --workspace ../qa-ws --event reply.json --resume\n$ node v2/cli.ts publish-specs \\\n    --workspace ../qa-ws \\\n    --target-repo ../app-repo \\\n    --branch qa/approved-specs --require-verified',
+      stages: 'Delivery ledger · idempotent resume · git branch + PR proposal',
+      exits: '0 published · 2 blocked by pending decision · 3 fail-closed guard',
+      guard: 'Refuses unverified stamps, dirty spec targets, symlinks and pending blockers'
+    },
+    {
+      label: 'Case suggestions',
+      title: 'Continuous edge-case discovery outside the critical path',
+      desc: 'Run a standalone exploratory Analyst on a schedule to propose extra edge cases without touching the pipeline or invalidating the verify stamp. Humans accept, edit or reject before promotion.',
+      cmd: '$ node v2/cli.ts suggest-cases --workspace ../qa-ws --area checkout --max-cases 5\n$ node v2/cli.ts suggestions --workspace ../qa-ws --status pending\n$ node v2/cli.ts decide-suggestion \\\n    --workspace ../qa-ws --id sug-001 --status accepted --by human:owner',
+      stages: 'Standalone Analyst · <controlDir>/case-suggestions.json · atomic promote',
+      exits: '0 suggested / promoted · 3 fail-closed validation or collision',
+      guard: 'Remembers rejection rationales; cleans temporary work/ artifacts after each run'
+    }
+  ];
+  var ciTabs = $('#ciTabs'), ciBody = $('#ciBody');
+  function renderCi(i) {
+    var f = CI_FLOWS[i];
+    ciBody.innerHTML =
+      '<div class="obs"><div class="obs-h"><span><span class="dots"><i></i><i></i><i></i></span>CLI · real workflow</span><span>v2/cli.ts</span></div>' +
+      '<pre class="ci-cmd">' + esc(f.cmd) + '</pre></div>' +
+      '<div class="ci-meta">' +
+        '<div><span class="tag emerald" style="margin-bottom:8px">real production workflow</span><h3>' + esc(f.title) + '</h3></div>' +
+        '<p>' + esc(f.desc) + '</p>' +
+        '<dl class="ci-kv">' +
+          '<dt>Scope</dt><dd>' + esc(f.stages) + '</dd>' +
+          '<dt>Exits</dt><dd>' + esc(f.exits) + '</dd>' +
+          '<dt>Guard</dt><dd>' + esc(f.guard) + '</dd>' +
+        '</dl>' +
+      '</div>';
+  }
+  if (ciTabs && ciBody) {
+    CI_FLOWS.forEach(function (f, i) {
+      var b = document.createElement('button');
+      b.className = 'ci-tab';
+      b.setAttribute('aria-pressed', i === 0 ? 'true' : 'false');
+      b.innerHTML = '<span class="n">0' + (i + 1) + '</span>' + esc(f.label);
+      b.addEventListener('click', function () { setPressed($$('.ci-tab', ciTabs), b); renderCi(i); });
+      ciTabs.appendChild(b);
+    });
+    renderCi(0);
+  }
+
+  /* ======================= ACT 8 (RIGOR) ======================= */
   var qaAll = $('#qaAll');
   if (qaAll) {
     var qs = $$('#qaList details');

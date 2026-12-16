@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light">
-<meta name="description" content="Agentic QA v2 in 35 seconds: narrow AI agents run QA behind deterministic code gates, a TypeScript AST gate, two kernel jails, an owner-approval inbox and a cross-family audit.">
+<meta name="description" content="Agentic QA v2 in 35 seconds: narrow AI agents run QA behind deterministic code gates, a TypeScript AST gate, two kernel jails, CI/CD decision delivery, approved spec publishing and a cross-family audit.">
 <title>Agentic QA v2</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='1' y='1' width='22' height='22' rx='6' fill='%23151923'/%3E%3Cpath d='M6 12h4.2M13.8 12H18' stroke='%238EABFF' stroke-width='2' stroke-linecap='round'/%3E%3Crect x='10.2' y='7.5' width='3.6' height='9' rx='1.2' fill='none' stroke='%235DCB95' stroke-width='1.6'/%3E%3C/svg%3E">
 <style>
@@ -149,6 +149,7 @@ noscript p{margin:12px 0 0;font-size:14px;color:var(--ink-2)}
     </a>
     <nav class="links" aria-label="More">
       <a href="./deep-dive.html">Deep Dive <span aria-hidden="true">→</span></a>
+      <a href="https://github.com/huseyinozturk/agentic-qa-team-demo/blob/main/docs/overview.md" target="_blank" rel="noopener">2-Page Overview <span aria-hidden="true">↗</span></a>
       <a href="https://github.com/huseyinozturk/agentic-qa-team-demo" target="_blank" rel="noopener">GitHub <span aria-hidden="true">↗</span></a>
     </nav>
   </header>
@@ -158,7 +159,7 @@ noscript p{margin:12px 0 0;font-size:14px;color:var(--ink-2)}
       <div class="cap on" style="--acc:#2451C4">
         <p class="eyebrow"><b>01 / 05</b> · The architecture</p>
         <h1 class="hl">Narrow AI agents run QA. None of them trust each other.</h1>
-        <p class="sub">Agents never chat directly — every handoff is a file checked by deterministic code.</p>
+        <p class="sub">Free-text PRDs, designs &amp; tickets enter a deterministic orchestrator — roles never chat directly, and code gates every handoff across authoring &amp; execution CI loops.</p>
       </div>
       <div class="cap" style="--acc:#5B46B8">
         <p class="eyebrow"><b>02 / 05</b> · No fake tests</p>
@@ -173,7 +174,7 @@ noscript p{margin:12px 0 0;font-size:14px;color:var(--ink-2)}
       <div class="cap" style="--acc:#157A4B">
         <p class="eyebrow"><b>04 / 05</b> · No self-healing</p>
         <h2 class="hl">Failures aren’t hidden. Repairs wait for a human.</h2>
-        <p class="sub">App bugs become drafts; broken selectors become pre-checked proposals needing owner approval.</p>
+        <p class="sub">App bugs become drafts; broken selectors wait for owner approval via PR check, chat or CLI — then auto-resume and publish approved specs.</p>
       </div>
       <div class="cap" style="--acc:#B45309">
         <p class="eyebrow"><b>05 / 05</b> · Cross-family audit</p>
@@ -384,10 +385,10 @@ function beat1(m) {
   h += W ? T(154, 252, 'code gate', { a: 'm', fs: 10, fw: 600, c: C.cob, m: 1 }) : T(58, 67, 'code gate', { a: 'e', fs: 9, fw: 600, c: C.cob, m: 1 });
   if (W) h += Gp(R(390, 244, 150, 22, { rx: 11, f: C.criS, s: C.criL }) + T(465, 259, '✕ invalid · sent back', { a: 'm', fs: 10.5, fw: 700, c: C.cri, m: 1 }), { k: 'bc', op: 0 });
 
-  // PRD change card
+  // PRD & ticket intake card
   h += W
-    ? Gp(R(14, 176, 110, 88, { rx: 12, f: '#fff', s: C.line2, flt: 'f1' }) + T(28, 198, 'INPUT', { fs: 9.5, fw: 700, c: C.ink3, ls: '.14em', m: 1 }) + T(28, 226, 'PRD', { fs: 22, fw: 800 }) + T(28, 246, 'change', { fs: 13, c: C.ink2 }), { k: 'prd' })
-    : Gp(R(14, 8, 120, 48, { rx: 10, f: '#fff', s: C.line2, flt: 'f1' }) + T(26, 25, 'INPUT', { fs: 8.5, fw: 700, c: C.ink3, ls: '.14em', m: 1 }) + T(26, 45, 'PRD change', { fs: 14, fw: 750 }), { k: 'prd' });
+    ? Gp(R(14, 176, 110, 88, { rx: 12, f: '#fff', s: C.line2, flt: 'f1' }) + T(28, 198, 'INPUT', { fs: 9.5, fw: 700, c: C.ink3, ls: '.14em', m: 1 }) + T(28, 224, 'PRD &', { fs: 20, fw: 800 }) + T(28, 246, 'tickets', { fs: 13.5, c: C.ink2 }), { k: 'prd' })
+    : Gp(R(14, 8, 120, 48, { rx: 10, f: '#fff', s: C.line2, flt: 'f1' }) + T(26, 25, 'INPUT', { fs: 8.5, fw: 700, c: C.ink3, ls: '.14em', m: 1 }) + T(26, 45, 'PRD & tickets', { fs: 13.5, fw: 750 }), { k: 'prd' });
 
   // endpoint
   h += Ci(E[0], E[1], E[2], { s: C.eme, sw: 2, k: 'endr', op: 0 });
@@ -979,7 +980,7 @@ function beat5(m) {
         '<li data-k="fp2"><b>72.5%</b>bug-kill (peak 100%)</li>' +
         '<li data-k="fp3"><b>80.6%</b>cross-LLM audit</li>' +
       '</ul>' +
-      '<p class="note" data-k="fnote">Measured on 6 unseen held-out runs + 12 planted audit defects · CI 607 pass, 8 skipped, 0 fail. <a href="https://github.com/huseyinozturk/agentic-qa-team-demo/blob/main/docs/eval-report-2026-12.md" target="_blank" rel="noopener" style="text-decoration:underline;color:var(--cobalt)">Full 19-metric report ↗</a></p>' +
+      '<p class="note" data-k="fnote">Measured on 6 unseen held-out runs + 12 planted audit defects · CI 831 pass, 8 skipped, 0 fail · 9/9 real-world CI/CD capabilities shipped. <a href="https://github.com/huseyinozturk/agentic-qa-team-demo/blob/main/docs/eval-report-2026-12.md" target="_blank" rel="noopener" style="text-decoration:underline;color:var(--cobalt)">19-metric report ↗</a> · <a href="https://github.com/huseyinozturk/agentic-qa-team-demo/blob/main/docs/real-world-adoption.md" target="_blank" rel="noopener" style="text-decoration:underline;color:var(--cobalt)">CI/CD guide ↗</a></p>' +
       '<div class="cta" data-k="fcta">' +
         '<a class="btn pri" href="./deep-dive.html">Explore Full Technical Deep Dive →</a>' +
         '<a class="btn" href="https://github.com/huseyinozturk/agentic-qa-team-demo" target="_blank" rel="noopener">View on GitHub ↗</a>' +
