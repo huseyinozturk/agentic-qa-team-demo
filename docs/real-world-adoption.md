@@ -571,10 +571,12 @@ These are what the decisions above need and the code does not do yet.
   `inputs/tracker/all-tickets.json` (while bench `runner/src/weblint.ts` stays
   strictly `TM-<n>`). Bench-only remains the old tagged-only extraction path;
   free-text intake is the real counterpart.
-- **Open — Visual ("human-eye") testing:** Recorded in
-  [visual testing](adr/visual-human-eye-testing.md) and not yet implemented in
-  code. Planned as a single standalone, design-driven module built in two steps
-  without modifying the 9-role functional core: Step 1 adds
+- **Partly done — Visual ("human-eye") testing:** Recorded in
+  [visual testing](adr/visual-human-eye-testing.md). Step 1 is implemented in
+  `v2/visual-check.ts` (deterministic CI tests in
+  `v2/test/visual-check.test.ts`); Step 2 is not yet implemented in code. A
+  single standalone, design-driven module built in two steps without modifying
+  the 9-role functional core: Step 1 adds
   `inputs/visual-refs/` (reference PNG + route/viewport/mask config),
   Playwright screen capture into `work/visual-evidence/`, three `$0` sanity
   checks (broken image, horizontal overflow, blank page), side-by-side human

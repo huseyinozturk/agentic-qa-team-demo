@@ -2,29 +2,36 @@
 //
 // Usage:
 //   node v2/cli.ts init --scenario <name> --workspace <dir>
-//   node v2/cli.ts run --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]
-//   node v2/cli.ts resume --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]
+//   node v2/cli.ts run --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]
+//   node v2/cli.ts resume --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]
 //   node v2/cli.ts status --workspace <dir> [--json]
 //   node v2/cli.ts inbox --workspace <dir> [--json]
-//   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [resume run flags]
+//   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [resume run flags] [--with-visual]
 //   node v2/cli.ts suggest-cases --workspace <dir> --area <area> [--focus "<text>"] [--source <id> ...] [--ticket <key> ...] [--max-cases N] [--allow-fallback] [--reopen] [--json]
 //   node v2/cli.ts suggestions --workspace <dir> [--area <area>] [--status pending|accepted|rejected|edited|all] [--json]
 //   node v2/cli.ts decide-suggestion --workspace <dir> --id <id> --status accepted|rejected|edited [--by human:owner] [--rationale "..."] [--file edited-case.json] [--no-promote] [--json]
 //   node v2/cli.ts intake-requirements --workspace <dir> [--doc <file> ...] [--design <file> ...] [--tickets <file.json>] [--mode auto|free-text|tagged-only] [--replace] [--json]
 //   node v2/cli.ts deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]
-//   node v2/cli.ts ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [resume run flags]
+//   node v2/cli.ts ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [resume run flags] [--with-visual]
 //   node v2/cli.ts publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]
 //   node v2/cli.ts export --workspace <dir> --out <bundle-dir>
 //   node v2/cli.ts score --workspace <dir> [--out <bundle-dir>]
 //   node v2/cli.ts report --workspace <dir> [--out <file.md>] [--json]
 //   node v2/cli.ts prd-analysis --workspace <dir> [--out <file.md>] [--json]
 //   node v2/cli.ts compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]
+//   node v2/cli.ts visual-check --workspace <dir> [--web-url <url>] [--screen <id> ...] [--out <file.md>] [--json]
 //
 // Exit codes for run/resume/decide --resume/ingest-decision --resume: 0 green,
 // 1 real failure, 2 waiting for a human decision, 3 infrastructure problem or
 // paused run (v2/exit-codes.ts). publish-specs exits 0 on success (including
 // --dry-run), 2 when blocked by a pending human decision, and 3 on invalid
 // input, lint, symlink, git or other infrastructure errors.
+//
+// Visual checks (v2/visual-check.ts) are advisory: `visual-check` exits 0 for
+// ok, advisory findings or a skip without visual references, and 3 on invalid
+// input, a security refusal or a capture error. `--with-visual` never changes
+// a functional exit code, except that a visual capture error on an otherwise
+// green run exits 3.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -89,6 +96,16 @@ import {
   validateSuggestionArea,
 } from './case-suggestions.ts';
 import { intakeRequirements, validateIntakeMode } from './requirements-intake.ts';
+import {
+  VISUAL_SCREENS_FILE,
+  combineVisualExitCode,
+  resolveVisualReportOutPath,
+  runVisualCheck,
+  visualPostStepDecision,
+  writeVisualReportCopy,
+  type RunVisualCheckOptions,
+  type VisualCheckResult,
+} from './visual-check.ts';
 
 function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
@@ -137,6 +154,8 @@ function parseFlags(args: string[], command: string) {
     'design',
     'tickets',
     'mode',
+    'web-url',
+    'screen',
   ]);
   const allowedByCommand: Record<string, string[]> = {
     init: ['scenario', 'workspace', 'help'],
@@ -160,6 +179,7 @@ function parseFlags(args: string[], command: string) {
       'ticket',
       'pr-ref',
       'reset-policy',
+      'with-visual',
       'help',
     ],
     resume: [
@@ -182,6 +202,7 @@ function parseFlags(args: string[], command: string) {
       'ticket',
       'pr-ref',
       'reset-policy',
+      'with-visual',
       'help',
     ],
     status: ['workspace', 'json', 'help'],
@@ -212,6 +233,7 @@ function parseFlags(args: string[], command: string) {
       'role-token-cap',
       'job-turn-cap',
       'role-usd-cap',
+      'with-visual',
       'help',
     ],
     'deliver-decisions': ['workspace', 'channel', 'out', 'block-on-decision', 'suite', 'pr-ref', 'force', 'json', 'help'],
@@ -242,6 +264,7 @@ function parseFlags(args: string[], command: string) {
       'role-token-cap',
       'job-turn-cap',
       'role-usd-cap',
+      'with-visual',
       'help',
     ],
     'publish-specs': [
@@ -303,9 +326,10 @@ function parseFlags(args: string[], command: string) {
     report: ['workspace', 'out', 'json', 'help'],
     'prd-analysis': ['workspace', 'out', 'json', 'help'],
     compare: ['v1', 'v2', 'out', 'help'],
+    'visual-check': ['workspace', 'web-url', 'screen', 'out', 'json', 'help'],
   };
   const allowed = allowedByCommand[command] ?? ['help'];
-  const multipleFlags = new Set(['role-usd-cap', 'flow', 'ticket', 'channel', 'case', 'area']);
+  const multipleFlags = new Set(['role-usd-cap', 'flow', 'ticket', 'channel', 'case', 'area', 'screen']);
   if (command === 'suggest-cases') {
     multipleFlags.add('source');
     multipleFlags.delete('area');
@@ -368,17 +392,17 @@ function usage(): void {
     [
       'usage: node v2/cli.ts <command> [options]',
       '  init    --scenario <name> --workspace <dir>',
-      '  run     --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]',
-      '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]',
+      '  run     --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
+      '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  status  --workspace <dir> [--json]',
       '  inbox   --workspace <dir> [--json]',
-      '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]',
+      '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  suggest-cases --workspace <dir> --area <area> [--focus "<text>"] [--source <id> ...] [--ticket <key> ...] [--max-cases N] [--allow-fallback] [--reopen] [--json]',
       '  suggestions --workspace <dir> [--area <area>] [--status pending|accepted|rejected|edited|all] [--json]',
       '  decide-suggestion --workspace <dir> --id <id> --status accepted|rejected|edited [--by human:owner] [--rationale "..."] [--file edited-case.json] [--no-promote] [--json]',
       '  intake-requirements --workspace <dir> [--doc <file> ...] [--design <file> ...] [--tickets <file.json>] [--mode auto|free-text|tagged-only] [--replace] [--json]',
       '  deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]',
-      '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware]',
+      '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]',
       '  retest  --workspace <dir> --cases <case-id,...>',
       '  export  --workspace <dir> --out <bundle-dir>',
@@ -386,6 +410,7 @@ function usage(): void {
       '  report  --workspace <dir> [--out <file.md>] [--json]',
       '  prd-analysis --workspace <dir> [--out <file.md>] [--json]',
       '  compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]',
+      '  visual-check --workspace <dir> [--web-url <url>] [--screen <id> ...] [--out <file.md>] [--json]',
     ].join('\n'),
   );
 }
@@ -393,6 +418,8 @@ function usage(): void {
 export type CliDeps = {
   runPipeline?: (opts: EngineOptions) => Promise<EngineOutcome>;
   createDefaultAdapters?: () => AdapterRegistry;
+  /** The advisory visual check (`visual-check`, `--with-visual`); injectable for tests. */
+  runVisualCheck?: (opts: RunVisualCheckOptions) => Promise<VisualCheckResult>;
 };
 
 type EngineRunConfig = {
@@ -462,7 +489,61 @@ function buildResumeConfig(
   };
 }
 
-function printDecisionResult(result: ApplyDecisionResult): void {
+type FinalExit = { code: number; reason: string };
+
+/** The exit code and reason a decision command reports (the line `printDecisionResult` prints last). */
+function decisionExit(result: ApplyDecisionResult): FinalExit {
+  if (result.exitResolution) return { code: result.exitResolution.code, reason: result.exitResolution.reason };
+  if (result.exitCode !== undefined) return { code: result.exitCode, reason: result.reason ?? 'awaiting_decision' };
+  return { code: EXIT_CODES.INFRA_OR_PAUSED, reason: 'no_exit_resolution' };
+}
+
+const VISUAL_RESULT_STATUSES: readonly string[] = ['ok', 'advisory_findings', 'skipped'];
+
+function printVisualSummary(result: VisualCheckResult, label: string): void {
+  if (result.status === 'skipped') {
+    console.log(`${label}: skipped (no visual references in ${VISUAL_SCREENS_FILE})`);
+    return;
+  }
+  const summary = result.report.summary;
+  console.log(`${label}: ${result.status} (${summary.screens_checked} screen(s), ${summary.findings_total} advisory finding(s))`);
+  for (const screen of result.report.screens) {
+    for (const finding of screen.findings) console.log(`  advisory: ${screen.screen_id}: ${finding.check}: ${finding.message}`);
+  }
+  console.log(`visual report: ${result.reportMarkdownPath}`);
+}
+
+/**
+ * The advisory `--with-visual` post-step. It runs only after a run whose
+ * execution completed without pausing; its findings never change the
+ * functional code. A visual error turns only a green run into 3 (it never
+ * masks a functional 1 or 2).
+ */
+async function runVisualPostStep(
+  ws: string,
+  outcome: EngineOutcome | undefined,
+  functional: FinalExit,
+  deps: CliDeps,
+): Promise<FinalExit> {
+  const decision = visualPostStepDecision(outcome, functional.code);
+  if (decision.run === false) {
+    console.log(`visual check: not run (${decision.reason})`);
+    return functional;
+  }
+  try {
+    const result = await (deps.runVisualCheck ?? runVisualCheck)({ workspaceDir: ws });
+    if (!result || !VISUAL_RESULT_STATUSES.includes(result.status)) throw new Error('visual check returned an unknown status');
+    printVisualSummary(result, 'visual check (advisory)');
+    return functional;
+  } catch (error) {
+    console.error(`v2 error: visual check failed: ${(error as Error).message}`);
+    const code = combineVisualExitCode(functional.code, 'error');
+    return code === functional.code ? functional : { code, reason: 'visual_check_error' };
+  }
+}
+
+function printDecisionResult(result: ApplyDecisionResult, opts: { exitLine?: boolean } = {}): void {
+  const exitLine = opts.exitLine !== false;
   if (result.duplicateEvent) console.log('duplicate inbound decision event ignored');
   if (result.item) console.log(`decided ${result.item.id}: ${result.item.status} by ${result.item.decided_by}`);
   if (result.resumed && result.outcome) {
@@ -481,12 +562,12 @@ function printDecisionResult(result: ApplyDecisionResult): void {
     if (exit.nonBlockingDecisions.length > 0 && exit.code === EXIT_CODES.GREEN) {
       console.log(`non-blocking pending decisions (policy=${exit.policy}): ${exit.nonBlockingDecisions.join(', ')}`);
     }
-    console.log(`exit code: ${exit.code} (${exit.reason})`);
+    if (exitLine) console.log(`exit code: ${exit.code} (${exit.reason})`);
   } else if (result.exitCode !== undefined) {
     if (result.reason === 'blocking_decisions_remain' && result.remainingBlockingDecisions.length > 0) {
       console.log(`blocking pending decisions: ${result.remainingBlockingDecisions.join(', ')}`);
     }
-    console.log(`exit code: ${result.exitCode} (${result.reason ?? 'awaiting_decision'})`);
+    if (exitLine) console.log(`exit code: ${result.exitCode} (${result.reason ?? 'awaiting_decision'})`);
   }
 }
 
@@ -643,8 +724,10 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     if (exit.nonBlockingDecisions.length > 0 && exit.code === EXIT_CODES.GREEN) {
       console.log(`non-blocking pending decisions (policy=${exit.policy}): ${exit.nonBlockingDecisions.join(', ')}`);
     }
-    console.log(`exit code: ${exit.code} (${exit.reason})`);
-    return exit.code;
+    let final: FinalExit = { code: exit.code, reason: exit.reason };
+    if (f.has('with-visual')) final = await runVisualPostStep(ws, out, final, deps);
+    console.log(`exit code: ${final.code} (${final.reason})`);
+    return final.code;
   }
 
   let f: ReturnType<typeof parseFlags>;
@@ -659,6 +742,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       cmd === 'suggestions' ||
       cmd === 'decide-suggestion' ||
       cmd === 'intake-requirements' ||
+      cmd === 'visual-check' ||
       (cmd === 'decide' && rest.includes('--resume'))
     ) {
       console.error(`v2 error: ${(error as Error).message}`);
@@ -669,6 +753,39 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
   if (f.has('help')) {
     usage();
     return 0;
+  }
+
+  if (cmd === 'visual-check') {
+    const ws = f.get('workspace');
+    if (!ws) {
+      console.error('v2 error: --workspace is required');
+      usage();
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    try {
+      // Validate --out before any capture runs, write it after.
+      const outRaw = f.get('out');
+      const outTarget = outRaw !== undefined ? resolveVisualReportOutPath(outRaw, ws) : undefined;
+      const webUrl = f.get('web-url');
+      const result = await (deps.runVisualCheck ?? runVisualCheck)({
+        workspaceDir: ws,
+        ...(webUrl !== undefined ? { webUrl } : {}),
+        screens: f.getAll('screen'),
+      });
+      if (!result || !VISUAL_RESULT_STATUSES.includes(result.status)) throw new Error('visual check returned an unknown status');
+      if (outTarget) writeVisualReportCopy(outTarget, result.markdown);
+      if (f.has('json')) {
+        // --json keeps stdout parseable: only the JSON document goes there.
+        console.log(JSON.stringify(result.report, null, 2));
+      } else {
+        printVisualSummary(result, 'visual check');
+        if (outTarget) console.log(`written: ${outTarget}`);
+      }
+      return EXIT_CODES.GREEN;
+    } catch (error) {
+      console.error(`v2 error: ${(error as Error).message}`);
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
   }
 
   if (cmd === 'init') {
@@ -1084,7 +1201,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       const resumeOnlyFlags = [
         'app-build', 'concurrency', 'run-usd-cap', 'role-token-cap', 'job-turn-cap', 'role-usd-cap',
         'block-on-decision', 'auto-accept-strategy', 'allow-fallback',
-        'from', 'to', 'only', 'loop', 'suite', 'flow', 'ticket', 'pr-ref', 'reset-policy',
+        'from', 'to', 'only', 'loop', 'suite', 'flow', 'ticket', 'pr-ref', 'reset-policy', 'with-visual',
       ];
       let result: ApplyDecisionResult;
       if (resume) {
@@ -1103,9 +1220,13 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
         }
         result = await applyDecisionAndResume(ws, input, { resume: false });
       }
-      printDecisionResult(result);
+      const withVisual = resume && f.has('with-visual');
+      printDecisionResult(result, { exitLine: !withVisual });
       if (!resume) return 0;
-      return result.exitResolution ? result.exitResolution.code : result.exitCode ?? EXIT_CODES.INFRA_OR_PAUSED;
+      if (!withVisual) return decisionExit(result).code;
+      const final = await runVisualPostStep(ws, result.resumed ? result.outcome : undefined, decisionExit(result), deps);
+      console.log(`exit code: ${final.code} (${final.reason})`);
+      return final.code;
     } catch (error) {
       console.error(`v2 error: ${(error as Error).message}`);
       return EXIT_CODES.INFRA_OR_PAUSED;
@@ -1143,8 +1264,12 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
           runOptions: config.runOptions,
           runPipeline: config.pipeline,
         });
-        printDecisionResult(result);
-        return result.exitResolution ? result.exitResolution.code : result.exitCode ?? EXIT_CODES.INFRA_OR_PAUSED;
+        const withVisual = f.has('with-visual');
+        printDecisionResult(result, { exitLine: !withVisual });
+        if (!withVisual) return decisionExit(result).code;
+        const final = await runVisualPostStep(ws, result.resumed ? result.outcome : undefined, decisionExit(result), deps);
+        console.log(`exit code: ${final.code} (${final.reason})`);
+        return final.code;
       } catch (error) {
         console.error(`v2 error: ${(error as Error).message}`);
         return EXIT_CODES.INFRA_OR_PAUSED;
@@ -1153,7 +1278,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     const resumeOnlyFlags = [
       'app-build', 'concurrency', 'run-usd-cap', 'role-token-cap', 'job-turn-cap', 'role-usd-cap',
       'block-on-decision', 'auto-accept-strategy', 'allow-fallback',
-      'from', 'to', 'only', 'loop', 'suite', 'flow', 'ticket', 'pr-ref', 'reset-policy',
+      'from', 'to', 'only', 'loop', 'suite', 'flow', 'ticket', 'pr-ref', 'reset-policy', 'with-visual',
     ];
     const usedResumeFlags = resumeOnlyFlags.filter((name) => f.has(name));
     if (usedResumeFlags.length > 0) {
@@ -1381,6 +1506,7 @@ if (isMain) {
         argv[0] === 'suggestions' ||
         argv[0] === 'decide-suggestion' ||
         argv[0] === 'intake-requirements' ||
+        argv[0] === 'visual-check' ||
         (argv[0] === 'decide' && argv.includes('--resume'));
       flushAndExit(usesExitContract ? EXIT_CODES.INFRA_OR_PAUSED : 1);
     });

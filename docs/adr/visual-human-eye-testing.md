@@ -1,6 +1,6 @@
 # Visual ("human-eye") testing: a standalone, design-driven module
 
-*Owner-approved 17 Dec 2026. Planned work; not yet implemented in code.*
+*Owner-approved 17 Dec 2026. Step 1 (capture and basic sanity) is implemented in `v2/visual-check.ts` and `v2/visual-capture-worker.ts`; Step 2 (automated comparison) is planned work, not yet implemented in code.*
 
 ## Context
 

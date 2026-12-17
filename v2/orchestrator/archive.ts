@@ -1,6 +1,7 @@
 // Full per-attempt evidence archival in `<controlDir>/attempts/` and
 // pre-audit snapshots in `<controlDir>/snapshots/pre-audit/`.
-// Secrets are redacted via scripts/redact.ts; nothing else is truncated.
+// Secrets are redacted via scripts/redact.ts; nothing else is truncated. A PNG
+// that redaction would have to rewrite is skipped rather than corrupted.
 import fs from 'node:fs';
 import path from 'node:path';
 import { redact } from '../../scripts/redact.ts';
@@ -30,6 +31,23 @@ export function redactFileBytes(buffer: Buffer): Buffer {
   return Object.keys(result.hits).length === 0 ? buffer : Buffer.from(result.text, encoding);
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * The bytes to archive for one workspace file, or null when it must not be
+ * copied. A PNG (a visual-check screenshot in `work/visual-evidence/`, a
+ * runner capture) is kept byte for byte when redaction finds nothing. If a
+ * secret-like pattern matches inside it, text redaction would rewrite chunk
+ * bytes and leave a corrupt image, so the file is skipped instead: the
+ * archive never holds the secret and never holds a broken PNG.
+ */
+export function archivableFileBytes(buffer: Buffer): Buffer | null {
+  const redacted = redactFileBytes(buffer);
+  if (redacted === buffer) return buffer;
+  if (buffer.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) return null;
+  return redacted;
+}
+
 // Read one workspace file for the archive. O_NOFOLLOW refuses a symlink that
 // replaced the file after the walk checked it, O_NONBLOCK keeps a FIFO from
 // blocking the open, and fstat proves the opened handle is a regular file. A
@@ -54,14 +72,16 @@ function readArchivableFile(abs: string): Buffer | null {
 // Copy one workspace file (given by its workspace-relative path) into the
 // archive. safe-fs refuses a symlink in ANY segment below the workspace, not
 // only the last one, so `work/automation -> /host/dir` cannot make the archive
-// copy a host file. Every copy goes through redactFileBytes().
+// copy a host file. Every copy goes through archivableFileBytes().
 function copyWorkspaceFile(workspaceDir: string, relative: string, dest: string): void {
   const abs = resolveRegularFile(workspaceDir, relative);
   if (!abs) return;
   const buffer = readArchivableFile(abs);
   if (buffer === null) return;
+  const bytes = archivableFileBytes(buffer);
+  if (bytes === null) return;
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.writeFileSync(dest, redactFileBytes(buffer));
+  fs.writeFileSync(dest, bytes);
 }
 
 // Copy every regular file below a workspace folder. A symlinked folder (the
@@ -71,9 +91,11 @@ function copyWorkspaceDir(workspaceDir: string, relativeDir: string, dest: strin
   for (const file of walkRegularFiles(workspaceDir, relativeDir)) {
     const buffer = readArchivableFile(file.abs);
     if (buffer === null) continue;
+    const bytes = archivableFileBytes(buffer);
+    if (bytes === null) continue;
     const target = path.join(dest, path.relative(base, file.abs));
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, redactFileBytes(buffer));
+    fs.writeFileSync(target, bytes);
   }
 }
 
