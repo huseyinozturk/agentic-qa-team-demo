@@ -11,6 +11,7 @@ Agents never message each other directly: every handoff is a typed file verified
 [![Agentic QA v2 — 35-second animated story](docs/img/walkthrough.png)](https://huseyinozturk.github.io/agentic-qa-team-demo/)
 
 - **35-second animated story (start here):** [huseyinozturk.github.io/agentic-qa-team-demo](https://huseyinozturk.github.io/agentic-qa-team-demo/)
+- **3-page product & architecture overview (printable / PDF-ready):** [huseyinozturk.github.io/agentic-qa-team-demo/visual/overview.html](https://huseyinozturk.github.io/agentic-qa-team-demo/visual/overview.html)
 - **Full technical deep dive (interactive lab):** [huseyinozturk.github.io/agentic-qa-team-demo/visual/deep-dive.html](https://huseyinozturk.github.io/agentic-qa-team-demo/visual/deep-dive.html)
 
 ---
@@ -60,7 +61,8 @@ This repository separates **deterministically verified controls** from **live he
 
 | Area | Status | Source |
 |---|---|---|
-| Role contracts, 0 shell, deny rules, budget caps & checkpoints | **Verified (deterministic CI — 607 pass, 8 skipped, 0 fail)** | [v2/BASELINE.md](v2/BASELINE.md), [v2/CONTRACTS.md](v2/CONTRACTS.md) |
+| Role contracts, 0 shell, deny rules, budget caps & checkpoints | **Verified (deterministic CI — 831 pass, 8 skipped, 0 fail)** | [v2/BASELINE.md](v2/BASELINE.md), [v2/CONTRACTS.md](v2/CONTRACTS.md) |
+| Real-world CI/CD adoption (free-text intake, dual loops, suite selection, build identity, exit codes, decision delivery, spec publishing, flow-aware resets, case suggestions) | **Verified (`9 / 9` code gaps closed in deterministic CI)** | [docs/real-world-adoption.md](docs/real-world-adoption.md), [3-page overview](https://huseyinozturk.github.io/agentic-qa-team-demo/visual/overview.html) |
 | Dual kernel jails (macOS Seatbelt escape suite; Linux bwrap/container contract) | **Verified (`0 escapes` across CI + 6/6 held-out)** | [v2/THREAT-MODEL.md](v2/THREAT-MODEL.md), [v2/test/jail-escape.test.ts](v2/test/jail-escape.test.ts) |
 | 1-to-1 AST assertion mapper (8 blocking rules + 1 flag) | **Verified (`0` `error:*` AST flags across 6/6 held-out)** | [v2/orchestrator/mapping-ast.ts](v2/orchestrator/mapping-ast.ts) |
 | D3 repair checks (5 groups, 48 KB packet cap, `before_sha256` owner apply) | **Verified (`0` lost kills across 6/6 held-out)** | [v2/orchestrator/repair.ts](v2/orchestrator/repair.ts) |
@@ -73,6 +75,7 @@ This repository separates **deterministically verified controls** from **live he
 
 | Document | What it covers |
 |---|---|
+| [docs/visual/overview.html](https://huseyinozturk.github.io/agentic-qa-team-demo/visual/overview.html) | **3-Page Product & Architecture Overview** — printable / PDF-ready brief covering the architecture, 9 real-world CI/CD capabilities, security boundaries, and verified numbers |
 | [docs/eval-report-2026-12.md](docs/eval-report-2026-12.md) | **December 2026 Live Evaluation Report** — all 19 standalone metrics across 6/6 held-out runs, judge calibration, head-to-head auditor arms, and recorded deviations |
 | [docs/architecture-v2.md](docs/architecture-v2.md) | End-to-end 14-stage pipeline, dual-jail broker boundary, Phase 2 surface adapter boundary, and full component map |
 | [docs/real-world-adoption.md](docs/real-world-adoption.md) | Real-world CI/CD adoption guide and bench-only vs. production mechanism boundaries |
