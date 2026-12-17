@@ -1,0 +1,68 @@
+# Visual ("human-eye") testing: a standalone, design-driven module
+
+*Owner-approved 17 Dec 2026. Planned work; not yet implemented in code.*
+
+## Context
+
+Functional web tests prove that buttons work and APIs return the right data, not that the screen looks right to a real user. A functional suite can pass while text is cut off, a button overlaps another element, an image fails to load, or the implemented screen drifts away from the approved design.
+
+Trying to weave visual inspection deep into every stage of the 9-role functional pipeline (test schemas, AST assertion mapping, spec files, triage gates, and exit codes) makes the system unnecessarily complex and fragile. Visual testing needs a simpler boundary: **a standalone module driven by design references**.
+
+## Decision
+
+Build **visual ("human-eye") testing** as a **standalone, opt-in module** (**real**) that leaves the existing 9-role functional pipeline (`v2/roles.yaml`), `TestCase.type`, AST mapping, and frozen `e2e/` harness untouched.
+
+### 1. Design is the prerequisite (**real**)
+
+- Visual testing requires design references. Each screen to inspect is declared under `inputs/visual-refs/` with:
+  - the reference design image (PNG exported from the team's design tool);
+  - a small screen entry (`screen_id`, `route`, `viewport`, optional `mask_selectors` for dynamic or sensitive regions).
+- If a workspace has no `inputs/visual-refs/`, visual testing simply does not run (`$0` cost, zero overhead).
+
+### 2. Two ways to trigger (**real**)
+
+1. **Standalone command:** run visual checks on their own (`node v2/cli.ts visual-check --workspace <dir>`) whenever a designer, developer, or QA wants a quick visual check against the running app.
+2. **Optional part of a suite run:** attach it to an existing suite run (`--with-visual`, e.g. on nightly or release runs) without changing how functional `smoke`, `regression`, or `api` specs execute.
+
+### 3. Three-step pipeline (**real**)
+
+1. **Capture (`$0`, deterministic):**
+   - For each declared screen in `inputs/visual-refs/`, launch Playwright inside the runner jail, open the route at the declared viewport, disable animations/caret, apply optional `mask_selectors`, and save the live screenshot to the external workspace (`work/visual-evidence/` — never committed to git, honoring `scripts/privacy-check.sh`).
+   - Run three simple zero-token sanity checks on the rendered page: broken images (`naturalWidth === 0` on visible images), horizontal page overflow (`scrollWidth > clientWidth`), and blank/unmounted page.
+2. **Compare (Multimodal Vision Model — opt-in, budget-capped):**
+   - Send two images side by side to a vision model (chosen from a different model family than spec producers, under existing budget caps): **(a) Reference Design PNG** and **(b) Live Screenshot PNG**.
+   - Ask one focused question: where does the live screen diverge from the design or look broken to a human user (clipped text, misaligned layout, missing/broken components, contrast or readability issues)?
+   - Validate the model's JSON response with a simple deterministic gate: every finding must reference a real `screen_id`, a severity (`blocker | major | minor`), a defect category, and a short grounded observation.
+3. **Report & Human Decision:**
+   - Write a clean side-by-side visual report (JSON + human-readable summary linking design vs live screenshot) and surface advisory highlights to the owner (`v2/inbox.ts` / report output).
+   - **No self-healing:** the visual module never edits app code, functional specs, or design baselines.
+   - **Advisory by default:** visual findings do not break functional CI exit codes during rollout; teams can opt in to blocking release gates on `blocker` findings only after calibration.
+
+### 4. Simple, hard security boundaries
+
+- **Isolated from functional core:** the visual module lives outside the 9 functional roles and never writes into `e2e/` or `work/evidence/`. A clean visual check can never override a failing functional test.
+- **Untrusted screen content (visual prompt injection):** text rendered inside a screenshot is treated as untrusted data, never instructions. The vision step has no shell access, no code-write access, and produces only structured JSON.
+- **PII & workspace hygiene:** sensitive areas are masked before capture via `mask_selectors`; files are read/written through `v2/orchestrator/safe-fs.ts` (no symlinks, bounded file sizes); raw screenshots stay in the external workspace and are never committed to the repository.
+
+### 5. Two-step build plan (one standalone module)
+
+Rather than two separate product phases, the module is built in two sequential steps:
+
+- **Step 1 — Capture & Basic Sanity (`$0` model, real):**
+  1. Add `inputs/visual-refs/` config + PNG validation (magic bytes, size limit, safe filenames).
+  2. Build the standalone Playwright screen capture + 3 zero-token sanity checks (broken image, horizontal overflow, blank page) writing to `work/visual-evidence/`.
+  3. Wire `visual-check` CLI command (`v2/cli.ts`), optional `--with-visual` suite hook, and a side-by-side HTML/JSON artifact summary for human review.
+  4. Add deterministic CI tests (no live LLM calls).
+- **Step 2 — Automated Visual Comparison & Calibration (real + bench-only check):**
+  1. Add a pluggable comparison step (`Design PNG` vs `Live PNG`) behind a deterministic schema/screen-id gate and budget caps:
+     - **Default (open/portable):** a cross-family multimodal VLM (such as an open-weights UI-strong VLM like Qwen2.5-VL or a company-approved frontier vision model) that understands semantic design intent even when live data differs from mockup text.
+     - **Optional `$0` pre-filter:** local perceptual similarity metrics (such as DISTS or LPIPS) may skip unchanged screens on deterministic/mocked views before calling a VLM.
+     - **Enterprise adapter option:** organizations already licensed for dedicated Visual AI engines (such as Applitools Eyes or Percy) can plug them behind the same comparison boundary.
+  2. Add a small **bench-only** evaluation fixture set under `v2/evals/` (HTML pages rendered at test time — no committed PNGs) to measure catch rate and false-positive rate before enabling optional blocking on release gates.
+
+## Consequences
+
+- **Zero disruption to existing v2:** all 9 functional roles, `TestCase.type`, AST mapping, bench scores, and `$0` green functional runs stay completely unchanged.
+- **Clear mental model:** anyone on the team can explain the entire visual testing architecture in three steps (Design + Route → Capture + 3 basic checks → Side-by-side Vision compare → Human report).
+- **Easy to adopt or disable:** no design files means zero work and `$0` cost; teams with Figma/design exports can turn it on standalone or on nightly/release suites.
+- **Honest limitation:** visual testing depends on having up-to-date design references and catches perceptual/layout issues only — it complements, never replaces, functional and API tests.

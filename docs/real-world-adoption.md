@@ -79,6 +79,26 @@ v2 architecture ([architecture](architecture-v2.md), [baseline](../v2/BASELINE.m
 About 90% of cases are expected to belong to a flow, so flow membership is the
 basis of suite selection.
 
+### Visual ("human-eye") testing
+Decided with the owner on 2026-12-17 ([visual testing](adr/visual-human-eye-testing.md)):
+- Visual testing is a **standalone, opt-in module** driven by design references
+  under `inputs/visual-refs/` (reference PNG + route/viewport/optional masks).
+  If a project has no design references, visual testing does not run (`$0`).
+- It keeps the 9-role functional pipeline, `TestCase.type`, AST mapping, and
+  `$0` green functional runs completely untouched.
+- It can run in two ways: **standalone** (`visual-check`) or as an **optional
+  step** of a suite run (`--with-visual`, e.g. nightly or release).
+- It follows three simple steps:
+  1. **Capture (`$0`):** open each declared route in Playwright, apply
+     optional masks, save live PNGs to `work/visual-evidence/`, and run three
+     basic checks (broken images, horizontal overflow, blank page).
+  2. **Compare (Vision LLM):** compare reference design PNG vs live PNG side by
+     side with a budget-capped, cross-family multimodal model behind a
+     deterministic output gate.
+  3. **Report (Human decision):** produce a side-by-side advisory report for
+     human review; never edits code, tests, or baselines, and never overrides a
+     functional failure.
+
 ### Gates and human decisions
 - Exit-code contract: `0` green, `1` real failure, `2` waiting for a human
   decision, `3` infrastructure problem or paused run. The CI system turns a
@@ -153,6 +173,7 @@ this has been considered, even though the concrete answer is project-specific.
 | The runner reaches only loopback | Everything runs on one machine | A remote test environment with an allowlisted network |
 | `--auto-accept-strategy` | Unattended bench runs | None; a person approves the strategy |
 | Seeded bugs, kill matrix, answer key | Measuring the team | None; these are measurement tools |
+| Planted visual-defect fixtures (planned, `v2/evals/`, HTML rendered at test time) | Measuring visual catch rate and false-positive rate | Standalone design-driven visual module (`inputs/visual-refs/`, `visual-check` / `--with-visual`, side-by-side design vs live comparison; [visual testing](adr/visual-human-eye-testing.md)) |
 
 **Real, kept as is:** nine narrow roles with strict output contracts; handoffs as
 a file plus a deterministic gate; human gates (strategy approval, findings
@@ -550,3 +571,15 @@ These are what the decisions above need and the code does not do yet.
   `inputs/tracker/all-tickets.json` (while bench `runner/src/weblint.ts` stays
   strictly `TM-<n>`). Bench-only remains the old tagged-only extraction path;
   free-text intake is the real counterpart.
+- **Open — Visual ("human-eye") testing:** Recorded in
+  [visual testing](adr/visual-human-eye-testing.md) and not yet implemented in
+  code. Planned as a single standalone, design-driven module built in two steps
+  without modifying the 9-role functional core: Step 1 adds
+  `inputs/visual-refs/` (reference PNG + route/viewport/mask config),
+  Playwright screen capture into `work/visual-evidence/`, three `$0` sanity
+  checks (broken image, horizontal overflow, blank page), side-by-side human
+  review output, and `visual-check` / `--with-visual` CLI entrypoints; Step 2
+  adds pluggable automated visual comparison (`Design PNG` vs `Live PNG`,
+  defaulting to a cross-family multimodal VLM with optional `$0` perceptual
+  pre-filtering or enterprise Visual AI adapter), a deterministic output gate,
+  and a **bench-only** HTML planted-defect calibration check under `v2/evals/`.

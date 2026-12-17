@@ -22,6 +22,7 @@ const ADR_FILES = [
   'docs/adr/pinned-context-vs-agent-skills.md',
   'docs/adr/tool-agnostic-qa-core-and-surface-adapters.md',
   'docs/adr/repair-proposals-owner-approved.md',
+  'docs/adr/visual-human-eye-testing.md',
 ].sort();
 
 // The five Day 16 documents still in the repository (the case study and the demo
@@ -457,7 +458,7 @@ test('the checkers catch seeded defects and accept the honest wording', () => {
 
 // ----------------------------------------------------------------- the real documents
 
-test('all five decision records exist with headings and no numbered names', () => {
+test('all six decision records exist with headings and no numbered names', () => {
   const files = fs.readdirSync(path.join(ROOT, 'docs', 'adr')).filter((name) => name.endsWith('.md')).sort();
   assert.deepEqual(files, ADR_FILES.map((file) => path.basename(file)));
   for (const file of ADR_FILES) {
