@@ -650,13 +650,13 @@ svg text{font-family:var(--sans);fill:var(--ink)}
 @media (max-width:860px){.exit-row{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:520px){.exit-row{grid-template-columns:minmax(0,1fr)}}
 .exit-card{border:1px solid var(--line);background:var(--paper);border-radius:12px;padding:12px 14px;box-shadow:var(--shadow);display:flex;gap:12px;align-items:flex-start}
-.exit-code{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;font:800 16px/1 var(--mono);flex:none}
+.exit-code{width:32px;height:32px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;font:800 16px/1 var(--mono);flex:none}
 .exit-code.c0{background:var(--emerald-soft);color:var(--emerald);border:1px solid var(--emerald-line)}
 .exit-code.c1{background:var(--crimson-soft);color:var(--crimson);border:1px solid var(--crimson-line)}
 .exit-code.c2{background:var(--amber-soft);color:var(--amber);border:1px solid var(--amber-line)}
 .exit-code.c3{background:var(--violet-soft);color:var(--violet);border:1px solid var(--violet-line)}
 .exit-card b{display:block;font-size:13.5px;line-height:1.25;margin-bottom:3px}
-.exit-card span{display:block;font-size:12.2px;color:var(--ink-2);line-height:1.45}
+.exit-card > div span{display:block;font-size:12.2px;color:var(--ink-2);line-height:1.45}
 .cap-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 @media (max-width:960px){.cap-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:580px){.cap-grid{grid-template-columns:minmax(0,1fr)}}
