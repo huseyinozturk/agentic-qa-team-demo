@@ -94,7 +94,9 @@ Decided with the owner on 2026-12-17 ([visual testing](adr/visual-human-eye-test
      basic checks (broken images, horizontal overflow, blank page).
   2. **Compare (Vision LLM):** compare reference design PNG vs live PNG side by
      side with a budget-capped, cross-family multimodal model behind a
-     deterministic output gate.
+     deterministic output gate (`visual-check --compare`; opt-in, with `$0`
+     identical-image and pluggable perceptual pre-filters; an external
+     provider needs `--allow-external-visual-compare`).
   3. **Report (Human decision):** produce a side-by-side advisory report for
      human review; never edits code, tests, or baselines, and never overrides a
      functional failure.
@@ -173,7 +175,7 @@ this has been considered, even though the concrete answer is project-specific.
 | The runner reaches only loopback | Everything runs on one machine | A remote test environment with an allowlisted network |
 | `--auto-accept-strategy` | Unattended bench runs | None; a person approves the strategy |
 | Seeded bugs, kill matrix, answer key | Measuring the team | None; these are measurement tools |
-| Planted visual-defect fixtures (planned, `v2/evals/`, HTML rendered at test time) | Measuring visual catch rate and false-positive rate | Standalone design-driven visual module (`inputs/visual-refs/`, `visual-check` / `--with-visual`, side-by-side design vs live comparison; [visual testing](adr/visual-human-eye-testing.md)) |
+| Planted visual-defect fixtures (`v2/evals/visual-defects/`, HTML rendered at runtime; only deterministic fake runs so far, live calibration pending owner approval) | Measuring visual catch rate and false-positive rate | Standalone design-driven visual module (`inputs/visual-refs/`, `visual-check` / `--with-visual`, side-by-side design vs live comparison; [visual testing](adr/visual-human-eye-testing.md)) |
 
 **Real, kept as is:** nine narrow roles with strict output contracts; handoffs as
 a file plus a deterministic gate; human gates (strategy approval, findings
@@ -574,7 +576,12 @@ These are what the decisions above need and the code does not do yet.
 - **Partly done — Visual ("human-eye") testing:** Recorded in
   [visual testing](adr/visual-human-eye-testing.md). Step 1 is implemented in
   `v2/visual-check.ts` (deterministic CI tests in
-  `v2/test/visual-check.test.ts`); Step 2 is not yet implemented in code. A
+  `v2/test/visual-check.test.ts`). Step 2 is implemented in
+  `v2/visual-compare.ts` with the bench-only calibration harness in
+  `v2/evals/visual-defects/`, verified only with deterministic fake comparers
+  (`v2/test/visual-compare.test.ts`); no production comparison adapter is
+  bundled and no live multimodal comparison or calibration has run (pending
+  owner approval). A
   single standalone, design-driven module built in two steps without modifying
   the 9-role functional core: Step 1 adds
   `inputs/visual-refs/` (reference PNG + route/viewport/mask config),

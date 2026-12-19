@@ -19,7 +19,7 @@
 //   node v2/cli.ts report --workspace <dir> [--out <file.md>] [--json]
 //   node v2/cli.ts prd-analysis --workspace <dir> [--out <file.md>] [--json]
 //   node v2/cli.ts compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]
-//   node v2/cli.ts visual-check --workspace <dir> [--web-url <url>] [--screen <id> ...] [--out <file.md>] [--json]
+//   node v2/cli.ts visual-check --workspace <dir> [--web-url <url>] [--screen <id> ...] [--out <file.md>] [--compare] [--compare-max-usd <N>] [--compare-max-screens <N>] [--allow-external-visual-compare] [--json]
 //
 // Exit codes for run/resume/decide --resume/ingest-decision --resume: 0 green,
 // 1 real failure, 2 waiting for a human decision, 3 infrastructure problem or
@@ -31,7 +31,11 @@
 // ok, advisory findings or a skip without visual references, and 3 on invalid
 // input, a security refusal or a capture error. `--with-visual` never changes
 // a functional exit code, except that a visual capture error on an otherwise
-// green run exits 3.
+// green run exits 3, and it stays Step 1 only (`$0`). `visual-check --compare`
+// (Step 2, v2/visual-compare.ts) runs only with a comparison adapter injected
+// through `CliDeps.visualComparer`; without one it exits 3, an external
+// adapter also needs `--allow-external-visual-compare`, and the budget flags
+// are refused without `--compare`.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -106,6 +110,7 @@ import {
   type RunVisualCheckOptions,
   type VisualCheckResult,
 } from './visual-check.ts';
+import type { VisualCompareAdapter, VisualCompareRunOptions } from './visual-compare.ts';
 
 function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
@@ -156,6 +161,8 @@ function parseFlags(args: string[], command: string) {
     'mode',
     'web-url',
     'screen',
+    'compare-max-usd',
+    'compare-max-screens',
   ]);
   const allowedByCommand: Record<string, string[]> = {
     init: ['scenario', 'workspace', 'help'],
@@ -326,7 +333,18 @@ function parseFlags(args: string[], command: string) {
     report: ['workspace', 'out', 'json', 'help'],
     'prd-analysis': ['workspace', 'out', 'json', 'help'],
     compare: ['v1', 'v2', 'out', 'help'],
-    'visual-check': ['workspace', 'web-url', 'screen', 'out', 'json', 'help'],
+    'visual-check': [
+      'workspace',
+      'web-url',
+      'screen',
+      'out',
+      'compare',
+      'compare-max-usd',
+      'compare-max-screens',
+      'allow-external-visual-compare',
+      'json',
+      'help',
+    ],
   };
   const allowed = allowedByCommand[command] ?? ['help'];
   const multipleFlags = new Set(['role-usd-cap', 'flow', 'ticket', 'channel', 'case', 'area', 'screen']);
@@ -410,7 +428,7 @@ function usage(): void {
       '  report  --workspace <dir> [--out <file.md>] [--json]',
       '  prd-analysis --workspace <dir> [--out <file.md>] [--json]',
       '  compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]',
-      '  visual-check --workspace <dir> [--web-url <url>] [--screen <id> ...] [--out <file.md>] [--json]',
+      '  visual-check --workspace <dir> [--web-url <url>] [--screen <id> ...] [--out <file.md>] [--compare] [--compare-max-usd <N>] [--compare-max-screens <N>] [--allow-external-visual-compare] [--json]',
     ].join('\n'),
   );
 }
@@ -420,6 +438,12 @@ export type CliDeps = {
   createDefaultAdapters?: () => AdapterRegistry;
   /** The advisory visual check (`visual-check`, `--with-visual`); injectable for tests. */
   runVisualCheck?: (opts: RunVisualCheckOptions) => Promise<VisualCheckResult>;
+  /**
+   * The Step 2 comparison adapter for `visual-check --compare`. None is
+   * configured by default, so `--compare` fails closed (exit 3) and the
+   * default cost stays `$0`.
+   */
+  visualComparer?: VisualCompareAdapter;
 };
 
 type EngineRunConfig = {
@@ -510,7 +534,67 @@ function printVisualSummary(result: VisualCheckResult, label: string): void {
   for (const screen of result.report.screens) {
     for (const finding of screen.findings) console.log(`  advisory: ${screen.screen_id}: ${finding.check}: ${finding.message}`);
   }
+  const comparison = result.report.comparison;
+  if (comparison) {
+    const counts = comparison.summary;
+    console.log(
+      `visual comparison (advisory): ${comparison.adapter.name} (${comparison.adapter.model}, family ${comparison.adapter.model_family}): ${counts.screens_compared} compared, ${counts.screens_skipped_identical} identical, ${counts.screens_skipped_prefilter} pre-filtered, ${counts.screens_skipped_budget} budget-skipped; ${counts.findings_total} finding(s); ${comparison.usage.adapter_calls} call(s), ${comparison.usage.tokens} tokens, USD ${comparison.usage.usd}${comparison.budget_stopped ? `; budget stopped (${comparison.budget_stop_reason})` : ''}`,
+    );
+    for (const record of comparison.screens) {
+      for (const finding of record.findings) {
+        console.log(`  advisory: ${record.screen_id}: comparison ${finding.severity} ${finding.category}: ${finding.summary}`);
+      }
+    }
+  }
   console.log(`visual report: ${result.reportMarkdownPath}`);
+}
+
+function parseCompareMaxUsd(raw: string): number {
+  const value = Number(raw);
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(raw) || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`--compare-max-usd must be a positive number of USD (got ${JSON.stringify(raw.slice(0, 40))})`);
+  }
+  return value;
+}
+
+function parseCompareMaxScreens(raw: string): number {
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`--compare-max-screens must be a positive integer (got ${JSON.stringify(raw.slice(0, 40))})`);
+  }
+  return value;
+}
+
+/**
+ * `visual-check` Step 2 options, failing closed: the comparison flags need
+ * `--compare`; `--compare` needs an injected adapter; an external adapter
+ * (`external !== false`) needs `--allow-external-visual-compare`.
+ */
+function resolveVisualCompareFlags(f: ReturnType<typeof parseFlags>, deps: CliDeps): VisualCompareRunOptions | undefined {
+  const dependent = ['compare-max-usd', 'compare-max-screens', 'allow-external-visual-compare'].filter((name) => f.has(name));
+  if (!f.has('compare')) {
+    if (dependent.length > 0) throw new Error(`${dependent.map((name) => `--${name}`).join(', ')} require(s) --compare`);
+    return undefined;
+  }
+  const maxUsdRaw = f.get('compare-max-usd');
+  const maxScreensRaw = f.get('compare-max-screens');
+  const budget = {
+    ...(maxUsdRaw !== undefined ? { maxUsd: parseCompareMaxUsd(maxUsdRaw) } : {}),
+    ...(maxScreensRaw !== undefined ? { maxScreens: parseCompareMaxScreens(maxScreensRaw) } : {}),
+  };
+  const adapter = deps.visualComparer;
+  if (!adapter) {
+    throw new Error(
+      '--compare needs a configured visual comparison adapter (a cross-family vision model or an enterprise Visual AI engine); none is configured, so no comparison runs and nothing is spent. An external provider also needs --allow-external-visual-compare.',
+    );
+  }
+  const allowExternal = f.has('allow-external-visual-compare');
+  if (adapter.external !== false && !allowExternal) {
+    throw new Error(
+      `visual comparison adapter ${JSON.stringify(String(adapter.name).slice(0, 80))} is external (it may send screenshots off this machine): pass --allow-external-visual-compare to approve it`,
+    );
+  }
+  return { adapter, ownerApprovedExternal: allowExternal, budget };
 }
 
 /**
@@ -766,11 +850,13 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       // Validate --out before any capture runs, write it after.
       const outRaw = f.get('out');
       const outTarget = outRaw !== undefined ? resolveVisualReportOutPath(outRaw, ws) : undefined;
+      const compare = resolveVisualCompareFlags(f, deps);
       const webUrl = f.get('web-url');
       const result = await (deps.runVisualCheck ?? runVisualCheck)({
         workspaceDir: ws,
         ...(webUrl !== undefined ? { webUrl } : {}),
         screens: f.getAll('screen'),
+        ...(compare !== undefined ? { compare } : {}),
       });
       if (!result || !VISUAL_RESULT_STATUSES.includes(result.status)) throw new Error('visual check returned an unknown status');
       if (outTarget) writeVisualReportCopy(outTarget, result.markdown);

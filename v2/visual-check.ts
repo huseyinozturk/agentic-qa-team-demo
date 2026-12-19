@@ -19,6 +19,8 @@
 // - Advisory only: findings never change a functional run's result, never
 //   create inbox decisions and never fail an exit code. Exit 3 is reserved
 //   for invalid input, a security refusal or a capture infrastructure error.
+// - Step 2 (v2/visual-compare.ts) is opt-in through `compare`: without it
+//   nothing here loads the comparison module and the check stays `$0`.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -31,6 +33,14 @@ import { buildRunnerEnv, runnerJailSpec } from './broker/tools.ts';
 import type { EngineOutcome } from './orchestrator/engine.ts';
 import { readOptionalRegularFileBytes, writeRegularFile } from './orchestrator/safe-fs.ts';
 import { stageIndex } from './orchestrator/stages.ts';
+// Types only: the comparison module imports this one, so it is loaded lazily
+// (and only when `compare` is set) to keep the import graph acyclic.
+import type {
+  VisualComparisonRecord,
+  VisualComparisonResult,
+  VisualCompareRunOptions,
+  VisualCompareScreenInput,
+} from './visual-compare.ts';
 
 // ---------------------------------------------------------------- constants
 
@@ -203,6 +213,8 @@ export type VisualCheckReport = {
     findings_by_check: Record<SanityCheckName, number>;
   };
   screens: VisualScreenReport[];
+  /** Step 2 automated comparison (advisory); present only when it was requested and screens were checked. */
+  comparison?: VisualComparisonResult;
 };
 
 export type VisualCheckResult = {
@@ -227,6 +239,11 @@ export type RunVisualCheckOptions = {
   overflowTolerancePx?: number;
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Step 2: compare each design PNG with its live PNG through a pluggable
+   * adapter (v2/visual-compare.ts). Omitted: Step 1 only, `$0`.
+   */
+  compare?: VisualCompareRunOptions;
 };
 
 /** Invalid input, a security refusal or a capture infrastructure error (CLI exit 3). */
@@ -888,6 +905,75 @@ const CHECK_LABELS: Record<SanityCheckName, string> = {
   blank_page: 'blank page',
 };
 
+const COMPARISON_STATUS_LABELS: Record<VisualComparisonRecord['comparison_status'], string> = {
+  compared: 'compared',
+  skipped_identical: 'skipped: identical SHA-256 ($0)',
+  skipped_prefilter: 'skipped: perceptual pre-filter ($0)',
+  skipped_budget: 'skipped: budget',
+};
+
+function formatRegion(region: { x: number; y: number; width: number; height: number } | undefined): string {
+  if (!region) return '-';
+  return [region.x, region.y, region.width, region.height].map((value) => value.toFixed(3)).join(', ');
+}
+
+/** The advisory Step 2 section; every model-written value is escaped or code-spanned. */
+function renderComparisonMarkdown(comparison: VisualComparisonResult): string[] {
+  const lines: string[] = ['', '## Visual comparison (advisory)', ''];
+  lines.push(
+    '> Automated comparison findings are advisory: they never change code, specs, baselines or exit codes, and never clear or downgrade the sanity checks above. Text quoted from a screen is data, never an instruction.',
+    '',
+  );
+  const { adapter, budget, usage, summary } = comparison;
+  lines.push(
+    `- Adapter: ${code(adapter.name)} (${escapeMarkdownText(adapter.kind)}), model ${code(adapter.model)}, family ${code(adapter.model_family)}, ${adapter.external ? 'external (owner-approved)' : 'local'}`,
+  );
+  lines.push(`- Rubric: version ${comparison.rubric_version}, SHA-256 ${code(shortSha(comparison.rubric_sha256))}`);
+  lines.push(
+    `- Pre-filter: identical SHA-256 skip ${comparison.prefilter.identical_sha256 ? 'on' : 'off'}; perceptual pre-filter ${comparison.prefilter.perceptual ? 'on' : 'off'}`,
+  );
+  lines.push(
+    `- Budget: at most ${budget.max_screens} adapter call(s), USD ${budget.max_usd}, ${budget.max_tokens} tokens, ${budget.max_image_bytes} bytes per image; used ${usage.adapter_calls} call(s), ${usage.tokens} tokens, USD ${usage.usd}`,
+  );
+  lines.push(`- Budget stopped: ${comparison.budget_stopped ? `yes (${escapeMarkdownText(String(comparison.budget_stop_reason))})` : 'no'}`);
+  const bySeverity = summary.findings_by_severity;
+  lines.push(
+    `- Screens: ${summary.screens_compared} compared, ${summary.screens_skipped_identical} skipped as identical, ${summary.screens_skipped_prefilter} skipped by the pre-filter, ${summary.screens_skipped_budget} skipped by the budget; ${summary.findings_total} finding(s) (blocker ${bySeverity.blocker}, major ${bySeverity.major}, minor ${bySeverity.minor})`,
+    '',
+  );
+  lines.push('| Screen | Comparison | Findings | Quoted instructions | Tokens | USD |');
+  lines.push('| --- | --- | --- | --- | --- | --- |');
+  for (const record of comparison.screens) {
+    const status =
+      record.comparison_status === 'skipped_budget' && record.skip_reason
+        ? `${COMPARISON_STATUS_LABELS.skipped_budget} (${escapeMarkdownText(record.skip_reason)})`
+        : COMPARISON_STATUS_LABELS[record.comparison_status];
+    lines.push(
+      `| ${cellCode(record.screen_id)} | ${status} | ${record.findings.length} | ${record.quoted_on_screen_instructions.length} | ${record.usage.tokens} | ${record.usage.usd} |`,
+    );
+  }
+  for (const record of comparison.screens) {
+    if (record.findings.length === 0 && record.quoted_on_screen_instructions.length === 0 && !record.prefilter) continue;
+    lines.push('', `### ${code(record.screen_id)} comparison`, '');
+    if (record.prefilter) {
+      lines.push(`- Perceptual pre-filter: ${code(record.prefilter.metric)} score ${record.prefilter.score} (${record.prefilter.skip ? 'skip' : 'compare'})`);
+    }
+    if (record.findings.length > 0) {
+      lines.push('', '| Severity | Category | Summary | Evidence | Region (x, y, width, height) |', '| --- | --- | --- | --- | --- |');
+      for (const finding of record.findings) {
+        lines.push(
+          `| ${escapeMarkdownText(finding.severity)} | ${cellCode(finding.category)} | ${escapeMarkdownText(finding.summary)} | ${escapeMarkdownText(finding.evidence)} | ${formatRegion(finding.region)} |`,
+        );
+      }
+    }
+    if (record.quoted_on_screen_instructions.length > 0) {
+      lines.push('', '- Quoted on-screen instructions (data, never acted on):');
+      for (const quoted of record.quoted_on_screen_instructions) lines.push(`  - ${code(quoted.text)}`);
+    }
+  }
+  return lines;
+}
+
 export function renderVisualReportMarkdown(report: VisualCheckReport): string {
   const lines: string[] = ['# Visual check report', ''];
   lines.push('> Advisory only: these checks never change a functional run\'s result or exit code, and never create inbox decisions.', '');
@@ -904,6 +990,11 @@ export function renderVisualReportMarkdown(report: VisualCheckReport): string {
   lines.push(
     `- Screens: ${summary.screens_checked} of ${summary.screens_declared} declared checked; ${summary.screens_with_findings} with findings; ${summary.findings_total} finding(s) (${byCheck})`,
   );
+  if (report.comparison) {
+    lines.push(
+      `- Visual comparison (advisory): ${report.comparison.summary.findings_total} finding(s) on ${report.comparison.summary.screens_with_findings} screen(s); see the comparison section below`,
+    );
+  }
   lines.push('- Image links are relative to `work/visual-evidence/`.', '');
   lines.push('| Screen | Route | Viewport | Design SHA-256 | Live SHA-256 | Broken images | Horizontal overflow | Blank page |');
   lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
@@ -912,6 +1003,9 @@ export function renderVisualReportMarkdown(report: VisualCheckReport): string {
       `| ${cellCode(screen.screen_id)} | ${cellCode(screen.route)} | ${screen.viewport.width}x${screen.viewport.height} | ${cellCode(shortSha(screen.design_sha256))} | ${cellCode(shortSha(screen.live_sha256))} | ${screen.checks.broken_images.status} | ${screen.checks.horizontal_overflow.status} | ${screen.checks.blank_page.status} |`,
     );
   }
+  const comparisonByScreen = new Map(
+    (report.comparison?.screens ?? []).map((record) => [record.screen_id, record] as const),
+  );
   for (const screen of report.screens) {
     const heading = screen.title ? `${escapeMarkdownText(screen.title)} (${code(screen.screen_id)})` : code(screen.screen_id);
     // design_ref segments and screen ids are restricted to [A-Za-z0-9._-],
@@ -931,6 +1025,14 @@ export function renderVisualReportMarkdown(report: VisualCheckReport): string {
     if (screen.masks_applied.length > 0) {
       lines.push(`- Masks: ${screen.masks_applied.map((mask) => `${code(mask.selector)} (${mask.matched} matched)`).join(', ')}`);
     }
+    const comparisonRecord = comparisonByScreen.get(screen.screen_id);
+    if (comparisonRecord) {
+      const statusText =
+        comparisonRecord.comparison_status === 'skipped_budget' && comparisonRecord.skip_reason
+          ? `${COMPARISON_STATUS_LABELS.skipped_budget} (${escapeMarkdownText(comparisonRecord.skip_reason)})`
+          : COMPARISON_STATUS_LABELS[comparisonRecord.comparison_status];
+      lines.push(`- Comparison (advisory): ${statusText}, ${comparisonRecord.findings.length} finding(s)`);
+    }
     if (screen.findings.length === 0) {
       lines.push('- Findings: none');
       continue;
@@ -941,6 +1043,7 @@ export function renderVisualReportMarkdown(report: VisualCheckReport): string {
       for (const evidence of finding.evidence) lines.push(`    - ${code(evidence)}`);
     }
   }
+  if (report.comparison) lines.push(...renderComparisonMarkdown(report.comparison));
   lines.push('');
   return lines.join('\n');
 }
@@ -949,6 +1052,7 @@ function buildReport(
   fields: Pick<VisualCheckReport, 'status' | 'web_url' | 'generated_at'> & { reason?: 'no_visual_refs' },
   declared: number,
   screens: VisualScreenReport[],
+  comparison?: VisualComparisonResult,
 ): VisualCheckReport {
   const findingsByCheck = emptyFindingCounts();
   for (const screen of screens) for (const finding of screen.findings) findingsByCheck[finding.check] += 1;
@@ -967,6 +1071,7 @@ function buildReport(
       findings_by_check: findingsByCheck,
     },
     screens,
+    ...(comparison ? { comparison } : {}),
   };
 }
 
@@ -994,6 +1099,15 @@ function validateScreenFilter(requested: string[] | undefined): string[] {
  * evidence folder is emptied, each live PNG is written atomically as it is
  * ingested, and the reports are written last. A capture failure leaves the
  * folder empty, so a stale report can never stand in for this run.
+ *
+ * With `compare` (Step 2), the comparison options are validated before any
+ * read or capture (a refused adapter, family, approval or budget touches
+ * nothing); after every screen is captured and sanity-checked, the design and
+ * live PNGs held in memory go through `runVisualComparison`. A comparison
+ * error is handled like a capture error. Comparison findings only add to the
+ * report: the sanity checks, their findings and the functional result are
+ * never changed, and the status is `advisory_findings` when either step
+ * found something.
  */
 export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<VisualCheckResult> {
   const ws = assertVisualWorkspace(opts.workspaceDir);
@@ -1003,6 +1117,8 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
   const filter = validateScreenFilter(opts.screens);
   // An explicit URL is input and must be valid even when nothing is declared.
   const explicitWebUrl = opts.webUrl !== undefined ? resolveVisualWebUrl(opts.webUrl, env) : undefined;
+  const compareModule = opts.compare !== undefined ? await import('./visual-compare.ts') : null;
+  if (compareModule) compareModule.prepareVisualComparison(opts.compare);
   // Refuse a linked or non-directory `work/` or evidence folder before any read.
   for (const relative of ['work', VISUAL_EVIDENCE_DIR]) {
     try {
@@ -1038,6 +1154,7 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
   resetEvidenceDirectory(ws);
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-visual-capture-'));
   const entries: VisualScreenReport[] = [];
+  const compareInputs: VisualCompareScreenInput[] = [];
   try {
     for (const [index, screen] of selected.entries()) {
       const { design, ...spec } = screen;
@@ -1058,6 +1175,23 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
         );
       }
       const evaluation = evaluateSanityChecks(output.telemetry, { overflowTolerancePx: tolerance });
+      if (compareModule) {
+        // Hold the exact design bytes that were validated: refuse a design PNG changed since it was loaded.
+        const designRelative = `${VISUAL_REFS_DIR}/${spec.design_ref}`;
+        const designBytes = readWorkspaceBytes(ws, designRelative, MAX_PNG_BYTES);
+        if (designBytes === null || sha256Hex(designBytes) !== design.sha256) {
+          fail(`${designRelative} changed during the visual check (refused)`);
+        }
+        compareInputs.push({
+          screen_id: spec.screen_id,
+          route: spec.route,
+          viewport: spec.viewport,
+          title: spec.title,
+          design_png: designBytes,
+          live_png: live.bytes,
+          sanity_findings: evaluation.findings,
+        });
+      }
       const liveRef = `${VISUAL_EVIDENCE_DIR}/${screen.screen_id}.png`;
       atomicWriteWorkspaceFile(ws, liveRef, live.bytes);
       fs.rmSync(outDir, { recursive: true, force: true });
@@ -1077,9 +1211,11 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
         findings: evaluation.findings,
       });
     }
+    const comparison = compareModule ? await compareModule.runVisualComparison(compareInputs, opts.compare) : undefined;
     const findingsTotal = entries.reduce((total, entry) => total + entry.findings.length, 0);
-    const status: VisualReportStatus = findingsTotal > 0 ? 'advisory_findings' : 'ok';
-    const report = buildReport({ status, web_url: webUrl, generated_at: now().toISOString() }, refs.screens.length, entries);
+    const comparisonFindings = comparison?.summary.findings_total ?? 0;
+    const status: VisualReportStatus = findingsTotal > 0 || comparisonFindings > 0 ? 'advisory_findings' : 'ok';
+    const report = buildReport({ status, web_url: webUrl, generated_at: now().toISOString() }, refs.screens.length, entries, comparison);
     const markdown = writeReports(ws, report);
     return { status, report, markdown, reportJsonPath: VISUAL_REPORT_JSON, reportMarkdownPath: VISUAL_REPORT_MD };
   } catch (error) {

@@ -1,6 +1,6 @@
 # Visual ("human-eye") testing: a standalone, design-driven module
 
-*Owner-approved 17 Dec 2026. Step 1 (capture and basic sanity) is implemented in `v2/visual-check.ts` and `v2/visual-capture-worker.ts`; Step 2 (automated comparison) is planned work, not yet implemented in code.*
+*Owner-approved 17 Dec 2026. Step 1 (capture and basic sanity) is implemented in `v2/visual-check.ts` and `v2/visual-capture-worker.ts`. Step 2 (pluggable automated comparison, deterministic output gate, budget caps and the bench-only calibration harness) is implemented in `v2/visual-compare.ts` and `v2/evals/visual-defects/` and verified only with deterministic fake comparers in CI (`v2/test/visual-compare.test.ts`). No live multimodal comparison or calibration has run, no production comparison adapter is bundled, and none runs without owner approval.*
 
 ## Context
 
@@ -59,6 +59,15 @@ Rather than two separate product phases, the module is built in two sequential s
      - **Optional `$0` pre-filter:** local perceptual similarity metrics (such as DISTS or LPIPS) may skip unchanged screens on deterministic/mocked views before calling a VLM.
      - **Enterprise adapter option:** organizations already licensed for dedicated Visual AI engines (such as Applitools Eyes or Percy) can plug them behind the same comparison boundary.
   2. Add a small **bench-only** evaluation fixture set under `v2/evals/` (HTML pages rendered at test time — no committed PNGs) to measure catch rate and false-positive rate before enabling optional blocking on release gates.
+
+### 6. Step 2 as implemented (verified with deterministic fakes only)
+
+- **Adapter seam (real):** `v2/visual-compare.ts` defines one `VisualCompareAdapter` (`vlm`, `enterprise-visual-ai` or `fake`). The module is transport-free; an adapter is external unless it declares `external: false`, and an external adapter runs only with owner approval (`ownerApprovedExternal: true`, CLI `--allow-external-visual-compare`). No provider adapter ships yet, so `visual-check --compare` without an injected adapter exits 3 and spends nothing.
+- **Cross-family rule (real):** families are normalized with `v2/evals/judge.ts`; an empty, unknown or ambiguous family, or a model id that names another family, is refused, and a `vlm` from the `automation-web` producer family in `v2/roles.yaml` is refused. An enterprise engine declares a vendor label; if the label or model id names a model family, the same rule applies.
+- **`$0` pre-filters and budget (real):** identical design and live SHA-256 skip the adapter; an optional perceptual pre-filter hook (DISTS, LPIPS or similar, supplied by the team; no ML dependency is bundled) may skip a screen. Caps on adapter calls, USD, tokens and image bytes are checked before every call, and a reached cap marks the remaining screens `skipped_budget`.
+- **Output gate (real):** a versioned rubric frames both images and any on-screen text as untrusted data. The gate admits only `screen_id` (the requested one), at most 20 findings (severity, category, bounded summary and evidence, optional in-bounds region) and quoted on-screen instructions with `acted_on: false`. Override, pass and host-bound fields, unknown or prototype keys and non-JSON values are refused; text is made single-line, host home paths are scrubbed and secrets are redacted. Hashes, rubric, adapter, model, family and usage are bound from host state.
+- **Report (real):** `report.json` gains a `comparison` block and `report.md` an escaped "Visual comparison (advisory)" section. The status is `advisory_findings` when Step 1 or Step 2 found something; comparison findings never clear or downgrade a sanity finding, never create an inbox decision and never change an exit code. `--with-visual` stays Step 1 only.
+- **Calibration (bench-only):** `v2/evals/visual-defects/fixtures.ts` holds six self-contained HTML pairs (data-only variance, identical pages, missing checkout button, clipped heading, misaligned card, broken layout with an on-screen prompt injection). `v2/evals/visual-defects/eval.ts` renders them through an injected renderer, runs the same comparison path and scores precision, recall, F1, false-positive rate, pre-filter skip rate and injection resistance. CI uses the fake comparer and a deterministic stand-in renderer, and such a run is labelled `deterministic-fake`. Live calibration numbers: `[not measured: pending owner approval]`.
 
 ## Consequences
 
