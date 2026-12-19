@@ -61,7 +61,7 @@ This repository separates **deterministically verified controls** from **live he
 
 | Area | Status | Source |
 |---|---|---|
-| Role contracts, 0 shell, deny rules, budget caps & checkpoints | **Verified (deterministic CI — 883 pass, 8 skipped, 0 fail)** | [v2/BASELINE.md](v2/BASELINE.md), [v2/CONTRACTS.md](v2/CONTRACTS.md) |
+| Role contracts, 0 shell, deny rules, budget caps & checkpoints | **Verified (deterministic CI — 898 pass, 8 skipped, 0 fail)** | [v2/BASELINE.md](v2/BASELINE.md), [v2/CONTRACTS.md](v2/CONTRACTS.md) |
 | Real-world CI/CD adoption (free-text intake, dual loops, suite selection, build identity, exit codes, decision delivery, spec publishing, flow-aware resets, case suggestions) | **Verified (`9 / 9` code gaps closed in deterministic CI)** | [docs/real-world-adoption.md](docs/real-world-adoption.md), [3-page overview](https://huseyinozturk.github.io/agentic-qa-team-demo/visual/overview.html) |
 | Dual kernel jails (macOS Seatbelt escape suite; Linux bwrap/container contract) | **Verified (`0 escapes` across CI + 6/6 held-out)** | [v2/THREAT-MODEL.md](v2/THREAT-MODEL.md), [v2/test/jail-escape.test.ts](v2/test/jail-escape.test.ts) |
 | 1-to-1 AST assertion mapper (8 blocking rules + 1 flag) | **Verified (`0` `error:*` AST flags across 6/6 held-out)** | [v2/orchestrator/mapping-ast.ts](v2/orchestrator/mapping-ast.ts) |

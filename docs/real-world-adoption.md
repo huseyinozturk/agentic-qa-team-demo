@@ -176,6 +176,7 @@ this has been considered, even though the concrete answer is project-specific.
 | `--auto-accept-strategy` | Unattended bench runs | None; a person approves the strategy |
 | Seeded bugs, kill matrix, answer key | Measuring the team | None; these are measurement tools |
 | Planted visual-defect fixtures (`v2/evals/visual-defects/`, HTML rendered at runtime; only deterministic fake runs so far, live calibration pending owner approval) | Measuring visual catch rate and false-positive rate | Standalone design-driven visual module (`inputs/visual-refs/`, `visual-check` / `--with-visual`, side-by-side design vs live comparison; [visual testing](adr/visual-human-eye-testing.md)) |
+| End-to-end visual bench (`v2/evals/visual-bench/`: a local TokenMart Golden Design server on `127.0.0.1`, ten toggleable planted defects in six fixed scenarios, the jailed capture and both steps; Step 2 only on the deterministic fake comparer so far, live Step 2 detection pending owner approval) | Measuring the whole visual path end to end: exact Step 1 counts per screen, the `$0` identical skip, and Step 2 catch, false-positive and injection-resistance rates on screens whose Step 1 is clean | The same `visual-check` run against the team's real app and its design exports; nothing in the real path toggles defects or exposes a state route |
 
 **Real, kept as is:** nine narrow roles with strict output contracts; handoffs as
 a file plus a deterministic gate; human gates (strategy approval, findings
@@ -592,3 +593,8 @@ These are what the decisions above need and the code does not do yet.
   defaulting to a cross-family multimodal VLM with optional `$0` perceptual
   pre-filtering or enterprise Visual AI adapter), a deterministic output gate,
   and a **bench-only** HTML planted-defect calibration check under `v2/evals/`.
+  A second **bench-only** harness, `v2/evals/visual-bench/`, runs the module
+  end to end (local Golden Design server, jailed capture, both steps, graded
+  report; `v2/test/visual-bench.test.ts`); its Step 1 grading is deterministic
+  and its Step 2 has run only on the fake comparer (live detection pending
+  owner approval).
