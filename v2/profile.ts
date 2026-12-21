@@ -17,6 +17,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { readOptionalRegularFileBytes } from './orchestrator/safe-fs.ts';
+import { nonRoutableProviderHostReason } from './broker/egress-proxy.ts';
 
 export const MAX_TARGET_PROFILE_BYTES = 512 * 1024;
 
@@ -30,6 +31,97 @@ const CRED_ENV_RE = /^QA_TEST_CRED_[A-Z0-9_]+$/;
 const PROVIDER_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const ROLE_ID_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const STATE_SET_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+const API_KEY_ENV_RE = /^QA_KEY_[A-Z0-9_]+$/;
+const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
+const SECRET_HEADER_VALUE_RE =
+  /(?:sk-[A-Za-z0-9_-]{6,}|pk-[A-Za-z0-9_-]{6,}|ghp_|gho_|ghs_|github_pat_|xox[baprs]-|AKIA|AIza|\bBearer\s+\S+|\bBasic\s+\S+|secret|password|passwd|api[_-]?key|token)/i;
+// Credential headers (keys come only from api_key_env) and the framing,
+// routing and hop-by-hop headers the HTTP client owns: a profile copy of
+// Host, Content-Length or Transfer-Encoding could retarget or smuggle a request.
+const FORBIDDEN_HEADER_NAMES = new Set([
+  'authorization',
+  'proxy-authorization',
+  'x-api-key',
+  'x-goog-api-key',
+  'api-key',
+  'cookie',
+  'host',
+  'content-length',
+  'connection',
+  'transfer-encoding',
+  'te',
+  'trailer',
+  'upgrade',
+  'expect',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-connection',
+]);
+
+/**
+ * The nine pipeline roles from v2/roles.yaml. A profile may only override
+ * models for these role ids.
+ */
+export const VALID_ROLE_IDS = [
+  'watcher',
+  'strategist',
+  'analyst',
+  'testability-judge',
+  'automation-api',
+  'automation-web',
+  'triage-drafter',
+  'repair-proposer',
+  'auditor',
+] as const;
+const VALID_ROLE_ID_SET = new Set<string>(VALID_ROLE_IDS);
+
+export type BillingMode = 'subscription' | 'api-capped' | 'self-hosted';
+export type ProviderDriver = 'anthropic' | 'openai' | 'gemini' | 'openai-compatible' | 'opencode';
+
+export type ModelPrice = {
+  input_per_mtok: number;
+  output_per_mtok: number;
+  cache_read_per_mtok?: number;
+  cache_write_per_mtok?: number;
+};
+
+export type TargetProfileProvider = {
+  driver: ProviderDriver;
+  base_url?: string;
+  api_key_env?: string;
+  billing?: BillingMode;
+  headers?: Record<string, string>;
+};
+
+export type TargetProfileModelFallback = {
+  provider: string;
+  model: string;
+  model_family?: string;
+  options?: Record<string, unknown>;
+};
+
+export type TargetProfileRoleOverride = {
+  provider?: string;
+  model?: string;
+  model_family?: string;
+  billing?: BillingMode;
+  usd_cap?: number;
+  options?: Record<string, unknown>;
+  fallback?: TargetProfileModelFallback;
+  timeout_seconds?: number;
+};
+
+export type TargetProfilePolicy = {
+  auditor_family?: 'different-from-producers' | 'waived';
+  waiver_reason?: string;
+};
+
+export type TargetProfileModels = {
+  providers?: Record<string, TargetProfileProvider>;
+  roles?: Record<string, TargetProfileRoleOverride>;
+  prices?: Record<string, ModelPrice>;
+  policy?: TargetProfilePolicy;
+};
 
 const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -57,7 +149,13 @@ const LOCATORS_KEYS = new Set(['strategy', 'testids', 'forbid']);
 const HARNESS_KEYS = new Set(['support_module', 'prompt_facts']);
 const TEST_DESIGN_KEYS = new Set(['method', 'enforce']);
 const MODELS_KEYS = new Set(['providers', 'roles', 'prices', 'policy']);
-const FALLBACK_KEYS = new Set(['provider', 'model', 'options']);
+const PROVIDER_CONFIG_KEYS = new Set(['driver', 'base_url', 'api_key_env', 'billing', 'headers']);
+const MODEL_FALLBACK_KEYS = new Set(['provider', 'model', 'model_family', 'family', 'options']);
+const MODEL_PRICE_KEYS = new Set(['input_per_mtok', 'output_per_mtok', 'cache_read_per_mtok', 'cache_write_per_mtok']);
+const MODEL_POLICY_KEYS = new Set(['auditor_family', 'waiver_reason']);
+const PROVIDER_DRIVERS = new Set<string>(['anthropic', 'openai', 'gemini', 'openai-compatible', 'opencode']);
+const PAID_NATIVE_DRIVERS = new Set<string>(['anthropic', 'openai', 'gemini']);
+const BILLING_MODES = new Set<string>(['subscription', 'api-capped', 'self-hosted']);
 const FORBIDDEN_ROLE_KEYS = new Set([
   'reads',
   'writes',
@@ -75,10 +173,10 @@ const ALLOWED_ROLE_OVERRIDE_KEYS = new Set([
   'provider',
   'model',
   'model_family',
+  'family',
   'options',
   'fallback',
   'billing',
-  'max_retries',
   'timeout_seconds',
   'usd_cap',
 ]);
@@ -163,13 +261,6 @@ export type TargetProfileHarness = {
 export type TargetProfileTestDesign = {
   method?: string;
   enforce: boolean;
-};
-
-export type TargetProfileModels = {
-  providers?: Record<string, Record<string, unknown>>;
-  roles?: Record<string, Record<string, unknown>>;
-  prices?: Record<string, unknown>;
-  policy?: Record<string, unknown>;
 };
 
 export type TargetProfile = {
@@ -436,6 +527,52 @@ function surfaceHostAllowed(baseUrl: string, allowHosts: string[]): boolean {
     if (!match) return false;
     return strip(match[1]) === strip(url.hostname) && (match[2] === undefined || match[2] === port);
   });
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+/** A provider base_url: https anywhere, http only for loopback; no credentials, query or fragment. */
+function providerBaseUrlProblem(value: unknown): string | null {
+  if (!isNonEmptySingleLine(value)) return 'must be a non-empty single-line URL string';
+  if (/\s/.test(value)) return 'must not contain whitespace';
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return 'must be a valid URL';
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return 'must use https, or http only for loopback hosts';
+  if (url.username !== '' || url.password !== '') return 'must not embed username or password';
+  if (url.search !== '' || url.hash !== '') return 'must not include a query or fragment';
+  if (!url.hostname) return 'must include a hostname';
+  if (url.hostname.includes('*')) return 'must not include a wildcard hostname';
+  const nonRoutable = nonRoutableProviderHostReason(url.hostname);
+  if (nonRoutable) return `must not target ${url.hostname}: the host ${nonRoutable}`;
+  if (url.protocol === 'http:' && !isLoopbackHostname(url.hostname)) {
+    return 'must use https unless the host is loopback (127.0.0.1, localhost or ::1)';
+  }
+  return null;
+}
+
+function apiKeyEnvProblem(value: unknown): string | null {
+  if (typeof value !== 'string' || !API_KEY_ENV_RE.test(value)) {
+    return 'must match /^QA_KEY_[A-Z0-9_]+$/ (literal secrets and API_KEY, TOKEN, SECRET or PASSWORD names are refused)';
+  }
+  return null;
+}
+
+function headerValueProblem(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 1024) {
+    return 'must be a non-empty string of at most 1024 characters';
+  }
+  if (UNSAFE_TEXT_RE.test(value)) return 'must not contain control or bidi characters';
+  if (SECRET_HEADER_VALUE_RE.test(value)) {
+    return 'must not carry a literal secret, token, password or Authorization-style value';
+  }
+  return null;
 }
 
 /**
@@ -981,19 +1118,85 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
         if (!isPlainObject(rawModels.providers)) {
           add('models.providers', 'must be an object');
         } else {
-          const providers: Record<string, Record<string, unknown>> = {};
-          for (const [id, config] of Object.entries(rawModels.providers)) {
+          const providers: Record<string, TargetProfileProvider> = {};
+          for (const [id, rawConfig] of Object.entries(rawModels.providers)) {
             const where = `models.providers.${id}`;
             if (!PROVIDER_RE.test(id)) {
               add(where, 'provider id must match /^[a-z][a-z0-9_-]{0,31}$/');
               continue;
             }
-            if (!isPlainObject(config)) {
+            if (!isPlainObject(rawConfig)) {
               add(where, 'must be an object');
               continue;
             }
-            const cloned = cloneSafeJson(config, where) as Record<string, unknown>;
-            providers[id] = cloned;
+            for (const key of Object.keys(rawConfig)) {
+              if (!PROVIDER_CONFIG_KEYS.has(key)) add(where, `unknown field "${key}"`);
+            }
+            const provider: TargetProfileProvider = { driver: 'openai-compatible' };
+            let driver: ProviderDriver | null = null;
+            if (typeof rawConfig.driver !== 'string' || !PROVIDER_DRIVERS.has(rawConfig.driver)) {
+              add(`${where}.driver`, 'must be one of anthropic, openai, gemini, openai-compatible, opencode');
+            } else {
+              driver = rawConfig.driver as ProviderDriver;
+              provider.driver = driver;
+            }
+            let baseUrl: string | undefined;
+            if (rawConfig.base_url !== undefined) {
+              const problem = providerBaseUrlProblem(rawConfig.base_url);
+              if (problem) add(`${where}.base_url`, problem);
+              else baseUrl = rawConfig.base_url as string;
+            }
+            if (driver === 'openai-compatible' && rawConfig.base_url === undefined) {
+              add(`${where}.base_url`, 'base_url is required for driver openai-compatible');
+            }
+            let apiKeyEnv: string | undefined;
+            if (rawConfig.api_key_env !== undefined) {
+              const problem = apiKeyEnvProblem(rawConfig.api_key_env);
+              if (problem) add(`${where}.api_key_env`, problem);
+              else apiKeyEnv = rawConfig.api_key_env as string;
+            } else if (driver !== null && PAID_NATIVE_DRIVERS.has(driver)) {
+              add(`${where}.api_key_env`, `api_key_env is required for paid native driver ${driver} (must match /^QA_KEY_[A-Z0-9_]+$/)`);
+            }
+            let billing: BillingMode | undefined;
+            if (rawConfig.billing !== undefined) {
+              if (typeof rawConfig.billing !== 'string' || !BILLING_MODES.has(rawConfig.billing)) {
+                add(`${where}.billing`, 'must be one of subscription, api-capped, self-hosted');
+              } else {
+                billing = rawConfig.billing as BillingMode;
+              }
+            }
+            let headers: Record<string, string> | undefined;
+            if (rawConfig.headers !== undefined) {
+              if (!isPlainObject(rawConfig.headers)) {
+                add(`${where}.headers`, 'must be an object of string header names to string values');
+              } else {
+                const outHeaders: Record<string, string> = {};
+                for (const [name, value] of Object.entries(rawConfig.headers)) {
+                  if (!HEADER_NAME_RE.test(name)) {
+                    add(`${where}.headers`, `invalid header name "${name}"`);
+                    continue;
+                  }
+                  if (FORBIDDEN_HEADER_NAMES.has(name.toLowerCase())) {
+                    add(
+                      `${where}.headers.${name}`,
+                      'header is forbidden in a profile (credentials come only from api_key_env; framing and hop-by-hop headers are set by the client)',
+                    );
+                    continue;
+                  }
+                  const problem = headerValueProblem(value);
+                  if (problem) add(`${where}.headers.${name}`, problem);
+                  else outHeaders[name] = value as string;
+                }
+                headers = outHeaders;
+              }
+            }
+            providers[id] = {
+              driver: provider.driver,
+              ...(baseUrl === undefined ? {} : { base_url: baseUrl }),
+              ...(apiKeyEnv === undefined ? {} : { api_key_env: apiKeyEnv }),
+              ...(billing === undefined ? {} : { billing }),
+              ...(headers === undefined ? {} : { headers }),
+            };
           }
           out.providers = providers;
         }
@@ -1002,18 +1205,22 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
         if (!isPlainObject(rawModels.roles)) {
           add('models.roles', 'must be an object');
         } else {
-          const roles: Record<string, Record<string, unknown>> = {};
+          const roles: Record<string, TargetProfileRoleOverride> = {};
           for (const [roleId, rawConfig] of Object.entries(rawModels.roles)) {
             const where = `models.roles.${roleId}`;
             if (!ROLE_ID_RE.test(roleId)) {
               add(where, 'role id must match /^[a-z][a-z0-9-]{0,31}$/');
               continue;
             }
+            if (!VALID_ROLE_ID_SET.has(roleId)) {
+              add(where, `unknown role "${roleId}" (allowed: ${VALID_ROLE_IDS.join(', ')})`);
+              continue;
+            }
             if (!isPlainObject(rawConfig)) {
               add(where, 'must be an object');
               continue;
             }
-            const config: Record<string, unknown> = {};
+            const config: TargetProfileRoleOverride = {};
             for (const key of Object.keys(rawConfig)) {
               if (FORBIDDEN_ROLE_KEYS.has(key)) {
                 add(where, `forbidden role override key "${key}" (capability, contract and gate fields are not profile-overridable)`);
@@ -1030,20 +1237,22 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
                 } else {
                   config.provider = value;
                 }
-              } else if (key === 'model' || key === 'model_family') {
+              } else if (key === 'model' || key === 'model_family' || key === 'family') {
                 if (!isNonEmptySingleLine(value)) add(`${where}.${key}`, 'must be a non-empty single-line string');
-                else config[key] = value;
-              } else if (key === 'billing') {
-                if (value !== 'subscription' && value !== 'api-capped') {
-                  add(`${where}.billing`, 'must be one of subscription, api-capped');
+                else if (key === 'family') {
+                  if (config.model_family !== undefined) add(`${where}.family`, 'use either model_family or family, not both');
+                  else config.model_family = value;
+                } else if (key === 'model_family') {
+                  if (rawConfig.family !== undefined) add(`${where}.model_family`, 'use either model_family or family, not both');
+                  else config.model_family = value;
                 } else {
-                  config.billing = value;
+                  config.model = value;
                 }
-              } else if (key === 'max_retries') {
-                if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-                  add(`${where}.max_retries`, 'must be a non-negative integer');
+              } else if (key === 'billing') {
+                if (typeof value !== 'string' || !BILLING_MODES.has(value)) {
+                  add(`${where}.billing`, 'must be one of subscription, api-capped, self-hosted');
                 } else {
-                  config.max_retries = value;
+                  config.billing = value as BillingMode;
                 }
               } else if (key === 'timeout_seconds') {
                 if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
@@ -1052,8 +1261,8 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
                   config.timeout_seconds = value;
                 }
               } else if (key === 'usd_cap') {
-                if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-                  add(`${where}.usd_cap`, 'must be a non-negative finite number');
+                if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+                  add(`${where}.usd_cap`, 'must be a positive finite number');
                 } else {
                   config.usd_cap = value;
                 }
@@ -1061,31 +1270,44 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
                 if (!isPlainObject(value)) {
                   add(`${where}.options`, 'must be an object');
                 } else {
-                  config.options = cloneSafeJson(value, `${where}.options`);
+                  config.options = cloneSafeJson(value, `${where}.options`) as Record<string, unknown>;
                 }
               } else if (key === 'fallback') {
                 if (!isPlainObject(value)) {
                   add(`${where}.fallback`, 'must be an object');
                 } else {
                   for (const fallbackKey of Object.keys(value)) {
-                    if (!FALLBACK_KEYS.has(fallbackKey)) add(`${where}.fallback`, `unknown field "${fallbackKey}"`);
+                    if (!MODEL_FALLBACK_KEYS.has(fallbackKey)) add(`${where}.fallback`, `unknown field "${fallbackKey}"`);
                   }
-                  const fallback: Record<string, unknown> = {};
+                  const fallback: TargetProfileModelFallback = { provider: '', model: '' };
+                  let fallbackOk = true;
                   if (typeof value.provider !== 'string' || !PROVIDER_RE.test(value.provider)) {
                     add(`${where}.fallback.provider`, 'must match /^[a-z][a-z0-9_-]{0,31}$/');
+                    fallbackOk = false;
                   } else {
                     fallback.provider = value.provider;
                   }
                   if (!isNonEmptySingleLine(value.model)) {
                     add(`${where}.fallback.model`, 'must be a non-empty single-line string');
+                    fallbackOk = false;
                   } else {
                     fallback.model = value.model;
                   }
+                  const rawFallbackFamily = value.model_family ?? value.family;
+                  if (value.model_family !== undefined && value.family !== undefined) {
+                    add(`${where}.fallback.family`, 'use either model_family or family, not both');
+                  } else if (rawFallbackFamily !== undefined) {
+                    if (!isNonEmptySingleLine(rawFallbackFamily)) {
+                      add(`${where}.fallback.model_family`, 'must be a non-empty single-line string');
+                    } else {
+                      fallback.model_family = rawFallbackFamily;
+                    }
+                  }
                   if (value.options !== undefined) {
                     if (!isPlainObject(value.options)) add(`${where}.fallback.options`, 'must be an object');
-                    else fallback.options = cloneSafeJson(value.options, `${where}.fallback.options`);
+                    else fallback.options = cloneSafeJson(value.options, `${where}.fallback.options`) as Record<string, unknown>;
                   }
-                  config.fallback = fallback;
+                  if (fallbackOk) config.fallback = fallback;
                 }
               }
             }
@@ -1098,14 +1320,44 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
         if (!isPlainObject(rawModels.prices)) {
           add('models.prices', 'must be an object');
         } else {
-          const prices: Record<string, unknown> = {};
+          const prices: Record<string, ModelPrice> = {};
           for (const [key, value] of Object.entries(rawModels.prices)) {
-            if (key.length === 0 || key.includes('\0')) {
-              add('models.prices', 'contains an invalid empty or NUL key');
+            const where = `models.prices.${key}`;
+            if (key.length === 0 || key.includes('\0') || key.length > 160) {
+              add('models.prices', 'contains an invalid empty, NUL or oversized key');
               continue;
             }
-            const cloned = cloneSafeJson(value, `models.prices.${key}`);
-            if (cloned !== undefined) prices[key] = cloned;
+            if (!isPlainObject(value)) {
+              add(where, 'must be an object');
+              continue;
+            }
+            for (const field of Object.keys(value)) {
+              if (!MODEL_PRICE_KEYS.has(field)) add(where, `unknown field "${field}"`);
+            }
+            const numericField = (name: 'input_per_mtok' | 'output_per_mtok' | 'cache_read_per_mtok' | 'cache_write_per_mtok', required: boolean): number | undefined => {
+              const fieldValue = value[name];
+              if (fieldValue === undefined) {
+                if (required) add(`${where}.${name}`, 'must be a non-negative finite number');
+                return undefined;
+              }
+              if (typeof fieldValue !== 'number' || !Number.isFinite(fieldValue) || fieldValue < 0) {
+                add(`${where}.${name}`, 'must be a non-negative finite number');
+                return undefined;
+              }
+              return fieldValue;
+            };
+            const input = numericField('input_per_mtok', true);
+            const output = numericField('output_per_mtok', true);
+            const cacheRead = numericField('cache_read_per_mtok', false);
+            const cacheWrite = numericField('cache_write_per_mtok', false);
+            if (input !== undefined && output !== undefined) {
+              prices[key] = {
+                input_per_mtok: input,
+                output_per_mtok: output,
+                ...(cacheRead === undefined ? {} : { cache_read_per_mtok: cacheRead }),
+                ...(cacheWrite === undefined ? {} : { cache_write_per_mtok: cacheWrite }),
+              };
+            }
           }
           out.prices = prices;
         }
@@ -1114,7 +1366,38 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
         if (!isPlainObject(rawModels.policy)) {
           add('models.policy', 'must be an object');
         } else {
-          out.policy = cloneSafeJson(rawModels.policy, 'models.policy') as Record<string, unknown>;
+          const rawPolicy = rawModels.policy;
+          for (const key of Object.keys(rawPolicy)) {
+            if (!MODEL_POLICY_KEYS.has(key)) add('models.policy', `unknown field "${key}"`);
+          }
+          const policy: TargetProfilePolicy = {};
+          let auditorFamily: 'different-from-producers' | 'waived' | undefined;
+          if (rawPolicy.auditor_family !== undefined) {
+            if (rawPolicy.auditor_family !== 'different-from-producers' && rawPolicy.auditor_family !== 'waived') {
+              add('models.policy.auditor_family', 'must be one of different-from-producers, waived');
+            } else {
+              auditorFamily = rawPolicy.auditor_family;
+              policy.auditor_family = auditorFamily;
+            }
+          }
+          let waiverReason: string | undefined;
+          if (rawPolicy.waiver_reason !== undefined) {
+            if (!isNonEmptySingleLine(rawPolicy.waiver_reason)) {
+              add('models.policy.waiver_reason', 'must be a non-empty single-line string');
+            } else {
+              waiverReason = rawPolicy.waiver_reason;
+            }
+          }
+          if (auditorFamily === 'waived') {
+            if (waiverReason === undefined || waiverReason.trim().length < 10) {
+              add('models.policy.waiver_reason', 'is required and must be at least 10 characters when auditor_family is waived');
+            } else {
+              policy.waiver_reason = waiverReason;
+            }
+          } else if (waiverReason !== undefined) {
+            add('models.policy.waiver_reason', 'is only allowed when auditor_family is waived');
+          }
+          out.policy = policy;
         }
       }
       models = out;

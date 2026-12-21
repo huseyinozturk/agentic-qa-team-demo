@@ -60,6 +60,84 @@ export function defaultAllowedHostsForModel(model: string): string[] {
   return defaultHosts(model);
 }
 
+const METADATA_HOSTNAMES = new Set(['metadata', 'metadata.google.internal', 'metadata.goog']);
+
+/**
+ * Why a provider host may never be a model endpoint, or null when it may.
+ * Refuses cloud metadata names and addresses, unspecified, link-local,
+ * multicast and reserved addresses, and IPv6 forms that embed an IPv4 address
+ * (`::ffff:169.254.169.254` is normalized by the URL parser to
+ * `::ffff:a9fe:a9fe`). Loopback (`127.0.0.1`, `::1`, `localhost`) and
+ * routable or RFC 1918 addresses pass; plain-http and self-hosted rules are
+ * checked separately.
+ */
+export function nonRoutableProviderHostReason(hostname: string): string | null {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (METADATA_HOSTNAMES.has(host)) return 'is a cloud metadata hostname';
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    if (a === 0) return 'is an unspecified (0.0.0.0/8) address';
+    if (a === 169 && b === 254) return 'is a link-local or cloud metadata (169.254.0.0/16) address';
+    if (a >= 224) return 'is a multicast, reserved or broadcast address';
+    return null;
+  }
+  if (net.isIPv6(host)) {
+    if (host === '::1') return null;
+    if (host.startsWith('::')) return 'is the unspecified IPv6 address or an IPv4-mapped/compatible address';
+    if (/^64:ff9b:/.test(host)) return 'is a NAT64 address that embeds an IPv4 address';
+    if (/^fe[89ab][0-9a-f]:/.test(host)) return 'is an IPv6 link-local (fe80::/10) address';
+    if (/^ff[0-9a-f]{2}:/.test(host)) return 'is an IPv6 multicast address';
+    if (host === 'fd00:ec2::254') return 'is a cloud metadata address';
+  }
+  return null;
+}
+
+/**
+ * The exact hostname allowlist for one provider base_url: strictly the URL's
+ * own hostname, never a wildcard or suffix match.
+ */
+export function providerAllowedHosts(baseUrl: string): string[] {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    throw new Error(`invalid provider base_url: ${baseUrl}`);
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error('provider base_url must use https, or http only for loopback hosts');
+  }
+  if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
+    throw new Error('provider base_url must not include credentials, query or fragment');
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host.includes('*')) throw new Error('provider base_url has an invalid hostname');
+  const nonRoutable = nonRoutableProviderHostReason(host);
+  if (nonRoutable) throw new Error(`provider base_url host ${host} ${nonRoutable}`);
+  if (url.protocol === 'http:' && host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
+    throw new Error('http provider base_url is allowed only for loopback hosts');
+  }
+  return [host];
+}
+
+export function providerBaseUrlPort(baseUrl: string): number {
+  const url = new URL(baseUrl);
+  if (url.port) {
+    const port = Number(url.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('provider base_url has an invalid port');
+    return port;
+  }
+  return url.protocol === 'https:' ? 443 : 80;
+}
+
+/** Append one audit record to an egress.jsonl file, creating its folder when needed. */
+export function appendEgressAudit(auditLog: string | undefined, entry: EgressAuditEntry): void {
+  if (!auditLog) return;
+  fs.mkdirSync(path.dirname(auditLog), { recursive: true });
+  fs.appendFileSync(auditLog, `${JSON.stringify(entry)}\n`);
+}
+
 export class EgressProxy {
   readonly server: http.Server;
   private readonly opts: EgressProxyOptions;
@@ -197,10 +275,7 @@ export class EgressProxy {
   }
 
   private audit(entry: EgressAuditEntry): void {
-    if (this.opts.auditLog) {
-      fs.mkdirSync(path.dirname(this.opts.auditLog), { recursive: true });
-      fs.appendFileSync(this.opts.auditLog, JSON.stringify(entry) + '\n');
-    }
+    appendEgressAudit(this.opts.auditLog, entry);
     this.opts.onEvent?.(entry);
   }
 }

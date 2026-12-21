@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AdapterUsage } from '../adapters/types.ts';
-import type { EffectiveBudget, ProviderId } from '../roles.ts';
+import type { BillingMode, EffectiveBudget, ProviderId } from '../roles.ts';
 import type { SuiteMode } from './suite-selection.ts';
 import type { ResetPolicy } from './test-data.ts';
 
@@ -70,6 +70,24 @@ export type RunState = {
   stage: PipelineStage;
   pausedReason?: string | null;
   effectiveBudget?: EffectiveBudget;
+  /**
+   * Effective per-role model assignments when a target profile overrides
+   * `models`, recorded so the run report can show provider/model/family/billing
+   * even when the profile was passed programmatically rather than written to
+   * controlDir.
+   */
+  modelAssignments?: Record<
+    string,
+    {
+      provider: string;
+      model: string;
+      model_family: string;
+      billing: BillingMode;
+      usd_cap?: number;
+    }
+  >;
+  /** Validated `models.policy.waiver_reason` when the auditor family invariant was waived. */
+  auditorWaiver?: string;
   jobs: Record<string, JobRecord>;
   executionSummary?: {
     total: number;

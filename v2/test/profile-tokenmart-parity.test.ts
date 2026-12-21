@@ -389,10 +389,10 @@ test('validateTargetProfile refuses unknown keys, prototype keys and invalid val
 
   const acceptedOverride = structuredClone(loadBuiltinTokenMartProfile()) as Record<string, any>;
   acceptedOverride.models = {
-    providers: { anthropic: { timeout_ms: 30000 } },
-    roles: { strategist: { provider: 'anthropic', model: 'claude-opus-5-5', max_retries: 2 } },
-    prices: { 'claude-opus-5-5': { input: 5, output: 25 } },
-    policy: { cross_family_auditor: true },
+    providers: { anthropic: { driver: 'anthropic', api_key_env: 'QA_KEY_ANTHROPIC' } },
+    roles: { strategist: { provider: 'anthropic', model: 'claude-opus-5-5', model_family: 'anthropic', timeout_seconds: 60 } },
+    prices: { 'claude-opus-5-5': { input_per_mtok: 5, output_per_mtok: 25 } },
+    policy: { auditor_family: 'different-from-producers' },
   };
   assert.equal(validateTargetProfile(acceptedOverride).ok, true);
 

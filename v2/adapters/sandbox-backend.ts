@@ -68,10 +68,12 @@ export type JailSpec = {
   containerNetwork?: string;
 };
 
+export type SandboxStdio = Array<'pipe' | 'ignore' | 'inherit'>;
+
 export interface SandboxBackend {
   readonly name: SandboxBackendName;
   isAvailable(): boolean;
-  spawn(job: JailSpec, cmd: string, args: string[], env: NodeJS.ProcessEnv): ChildProcess;
+  spawn(job: JailSpec, cmd: string, args: string[], env: NodeJS.ProcessEnv, stdio?: SandboxStdio): ChildProcess;
   selfTest(): Promise<void>;
 }
 
@@ -1007,7 +1009,7 @@ export class BwrapBackend implements SandboxBackend {
     }
     return this.availability.ok;
   }
-  spawn(job: JailSpec, cmd: string, args: string[], env: NodeJS.ProcessEnv): ChildProcess {
+  spawn(job: JailSpec, cmd: string, args: string[], env: NodeJS.ProcessEnv, stdio?: SandboxStdio): ChildProcess {
     const n = normalizeJob(job);
     if (n.network === 'container-stack' || n.network === 'container-agent') {
       throw new Error(`the bwrap backend has no "${n.network}" network; use the container backend`);
@@ -1021,7 +1023,7 @@ export class BwrapBackend implements SandboxBackend {
       child = spawn(this.bin, prepared.args, {
         cwd: n.cwd,
         env: bwrapEnvironment(env, prepared.nodeBinDir),
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: stdio ?? ['ignore', 'pipe', 'pipe'],
         detached: true,
       });
     } catch (error) {
@@ -1054,7 +1056,7 @@ export class SeatbeltBackend implements SandboxBackend {
   isAvailable(): boolean {
     return isSandboxExecAvailable();
   }
-  spawn(job: JailSpec, cmd: string, args: string[], env: NodeJS.ProcessEnv): ChildProcess {
+  spawn(job: JailSpec, cmd: string, args: string[], env: NodeJS.ProcessEnv, stdio?: SandboxStdio): ChildProcess {
     const n = normalizeJob(job);
     assertSafeJobPaths(n);
     if (n.network === 'container-stack' || n.network === 'container-agent') {
@@ -1103,7 +1105,7 @@ export class SeatbeltBackend implements SandboxBackend {
       child = spawn(SANDBOX_EXEC_BIN, ['-f', profilePath, cmd, ...args], {
         cwd: n.cwd,
         env: jailEnvironment(env),
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: stdio ?? ['ignore', 'pipe', 'pipe'],
         detached: true,
       });
     } catch (error) {
@@ -1157,6 +1159,8 @@ export type ContainerArgsOptions = {
   /** --user / --userns flags that map the container user onto the host user. */
   userArgs?: string[];
   bridges?: LoopbackBridge[];
+  /** Keep stdin attached for an interactive stdio tool worker (`docker run -i`). */
+  interactive?: boolean;
 };
 
 function prepareContainer(
@@ -1197,6 +1201,7 @@ function prepareContainer(
     assertMountSpecPath(mount.guest);
     out.push('--mount', `type=bind,source=${mount.host},target=${mount.guest}${mount.mode === 'ro' ? ',readonly' : ''}`);
   }
+  if (opts.interactive) out.push('-i');
   if (opts.envFile) out.push('--env-file', opts.envFile);
   out.push('--workdir', n.cwd, image, ...jailCommand(command.command, args, bridges, 'node'));
   return { args: out, createdFiles };
@@ -1315,7 +1320,7 @@ export class ContainerBackend implements SandboxBackend {
     }
     return [];
   }
-  spawn(job: JailSpec, cmd: string, args: string[], env: NodeJS.ProcessEnv): ChildProcess {
+  spawn(job: JailSpec, cmd: string, args: string[], env: NodeJS.ProcessEnv, stdio?: SandboxStdio): ChildProcess {
     const runtime = this.runtime;
     if (!runtime) throw new Error('no usable Docker or Podman runtime is available');
     const n = normalizeJob(job);
@@ -1341,13 +1346,14 @@ export class ContainerBackend implements SandboxBackend {
         envFile,
         userArgs: this.userArgs(),
         bridges: bridges.bridges,
+        interactive: stdio?.[0] === 'pipe',
       });
       child = spawn(runtime, prepared.args, {
         cwd: n.cwd,
         // These variables configure the host-side CLI (DOCKER_HOST, contexts).
         // The container receives only the env file.
         env: process.env,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: stdio ?? ['ignore', 'pipe', 'pipe'],
         detached: true,
       });
     } catch (error) {

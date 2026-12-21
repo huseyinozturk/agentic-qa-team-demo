@@ -9,10 +9,59 @@ import type { SchemaName } from './schemas.ts';
 import { PROTECTED_WEB_HARNESS_FILES } from './adapters/sandbox.ts';
 import { relativeImportCandidates } from './orchestrator/mapping-ast.ts';
 import { resolveRegularFile } from './orchestrator/safe-fs.ts';
+import {
+  validateTargetProfile,
+  VALID_ROLE_IDS,
+  type BillingMode,
+  type ModelPrice,
+  type ProviderDriver,
+  type TargetProfile,
+  type TargetProfileProvider,
+  type TargetProfileRoleOverride,
+} from './profile.ts';
 
-export type ProviderId = 'opencode' | 'fake';
+export type { BillingMode, ModelPrice, ProviderDriver };
+export type ProviderId = string;
 export type ModelFamily = string;
-export type BillingMode = 'subscription' | 'api-capped';
+
+/** Built-in provider aliases accepted without a profile provider entry. */
+export const BUILTIN_PROVIDER_IDS = [
+  'opencode',
+  'fake',
+  'anthropic',
+  'openai',
+  'gemini',
+  'openai-compatible',
+] as const;
+const BUILTIN_PROVIDER_SET = new Set<string>(BUILTIN_PROVIDER_IDS);
+const NATIVE_DRIVER_IDS = new Set<string>(['anthropic', 'openai', 'gemini', 'openai-compatible']);
+
+export const DEFAULT_NATIVE_BASE_URLS: Record<string, string> = {
+  anthropic: 'https://api.anthropic.com',
+  openai: 'https://api.openai.com/v1',
+  gemini: 'https://generativelanguage.googleapis.com',
+};
+
+export const DEFAULT_NATIVE_API_KEY_ENVS: Record<string, string> = {
+  anthropic: 'QA_KEY_ANTHROPIC',
+  openai: 'QA_KEY_OPENAI',
+  gemini: 'QA_KEY_GEMINI',
+};
+
+/**
+ * The fully merged provider configuration handed to an adapter job. The API
+ * key value is never stored here: `resolveApiKey` reads the role's own
+ * `QA_KEY_*` environment variable lazily at call time.
+ */
+export type ResolvedProviderConfig = {
+  alias: string;
+  driver: ProviderDriver | 'fake';
+  base_url?: string;
+  api_key_env?: string;
+  billing?: BillingMode;
+  headers?: Record<string, string>;
+  resolveApiKey?: () => string | undefined;
+};
 
 export type BudgetSpec = {
   run_usd_cap: number;
@@ -44,6 +93,7 @@ export const DEFAULT_OPENCODE_TIMEOUT_SECONDS = 900;
 export type FallbackSpec = {
   provider: ProviderId;
   model: string;
+  model_family?: string;
   options?: Record<string, unknown>;
 };
 
@@ -82,7 +132,8 @@ export type RolesManifest = {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_ROLES_FILE = path.join(HERE, 'roles.yaml');
 
-const VALID_PROVIDERS = new Set<string>(['opencode', 'fake']);
+const VALID_PROVIDERS = new Set<string>(BUILTIN_PROVIDER_IDS);
+const VALID_BILLING_MODES = new Set<string>(['subscription', 'api-capped', 'self-hosted']);
 const VALID_ROLE_TOOLS = new Set<string>(['Read', 'Write', 'Edit']);
 const VALID_SCHEMAS = new Set<string>([
   'watch',
@@ -113,6 +164,115 @@ const DOCUMENT_MCP_TOOLS = new Set(['source_get', 'source_search']);
 
 function baseModelId(model: string): string {
   return model.trim().split('#')[0].toLowerCase();
+}
+
+function normalizeFamily(family: string | undefined): string {
+  return (family ?? '').trim().toLowerCase();
+}
+
+type RoleIdentity = { label: string; model: string; family: string };
+
+/** The model id without a gateway prefix: `opencode-go/gpt-x` -> `gpt-x`. */
+function modelTail(model: string): string {
+  const base = baseModelId(model);
+  return base.slice(base.lastIndexOf('/') + 1);
+}
+
+function sameModel(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  return baseModelId(a) === baseModelId(b) || modelTail(a) === modelTail(b);
+}
+
+function roleIdentities(role: RoleSpec): RoleIdentity[] {
+  const identities: RoleIdentity[] = [
+    { label: role.id, model: role.model, family: normalizeFamily(role.model_family) },
+  ];
+  if (role.fallback) {
+    identities.push({
+      label: `${role.id} fallback`,
+      model: role.fallback.model,
+      family: normalizeFamily(
+        role.fallback.model_family ??
+          (role.fallback.provider === 'anthropic' || role.fallback.provider === 'openai' || role.fallback.provider === 'gemini'
+            ? role.fallback.provider
+            : undefined),
+      ),
+    });
+  }
+  return identities;
+}
+
+/**
+ * Cross-model invariant: the independent auditor (its primary model and any
+ * fallback) must use a different model id AND a different model family
+ * (case-insensitive) from strategist, analyst, automation-api and
+ * automation-web (primary or fallback). Returns violation messages.
+ */
+export function auditorFamilyViolations(roles: Record<string, RoleSpec>): string[] {
+  const auditor = roles['auditor'];
+  if (!auditor) return [];
+  const producers = ['automation-api', 'automation-web', 'analyst', 'strategist'] as const;
+  const auditorIds = roleIdentities(auditor);
+  const violations: string[] = [];
+  // A fallback whose family can be neither declared nor inferred from its
+  // driver cannot be checked, so it fails closed instead of being skipped.
+  for (const identity of auditorIds) {
+    if (!identity.family) {
+      violations.push(`cross-model invariant violated: ${identity.label} (${identity.model}) has no model_family; declare one so the auditor invariant can be checked`);
+    }
+  }
+  for (const producerId of producers) {
+    const producer = roles[producerId];
+    if (!producer) continue;
+    for (const producerIdn of roleIdentities(producer)) {
+      if (!producerIdn.family) {
+        violations.push(`cross-model invariant violated: ${producerIdn.label} (${producerIdn.model}) has no model_family; declare one so the auditor invariant can be checked`);
+      }
+      for (const auditorIdn of auditorIds) {
+        if (sameModel(auditorIdn.model, producerIdn.model)) {
+          violations.push(
+            `cross-model invariant violated: ${auditorIdn.label} (${auditorIdn.model}) must use a different model from ${producerIdn.label} (${producerIdn.model})`,
+          );
+        }
+        if (auditorIdn.family && producerIdn.family && auditorIdn.family === producerIdn.family) {
+          violations.push(
+            `cross-model invariant violated: ${auditorIdn.label} model family "${auditorIdn.family}" must differ from ${producerIdn.label} (${producerIdn.family})`,
+          );
+        }
+      }
+    }
+  }
+  return [...new Set(violations)];
+}
+
+function privateOrLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === '127.0.0.1' || host === 'localhost' || host === '::1') return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ipv4) return false;
+  const octets = ipv4.slice(1).map(Number);
+  if (octets.some((value) => value > 255)) return false;
+  if (octets[0] === 10) return true;
+  if (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) return true;
+  if (octets[0] === 192 && octets[1] === 168) return true;
+  return false;
+}
+
+export function isPrivateOrLoopbackBaseUrl(baseUrl: string | undefined): boolean {
+  if (typeof baseUrl !== 'string' || baseUrl.trim() === '') return false;
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+    if (url.username !== '' || url.password !== '') return false;
+    return privateOrLoopbackHost(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function priceForModel(prices: Record<string, ModelPrice>, model: string): ModelPrice | undefined {
+  const trimmed = model.trim();
+  return prices[trimmed] ?? prices[baseModelId(trimmed)];
 }
 
 export function isPlaceholderModel(model: string): boolean {
@@ -186,8 +346,8 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
     if (typeof r.model_family !== 'string' || !r.model_family.trim()) {
       errors.push(`role ${id}: model_family is required`);
     }
-    if (r.billing !== 'subscription' && r.billing !== 'api-capped') {
-      errors.push(`role ${id}: invalid billing ${String(r.billing)} (must be subscription or api-capped)`);
+    if (typeof r.billing !== 'string' || !VALID_BILLING_MODES.has(r.billing)) {
+      errors.push(`role ${id}: invalid billing ${String(r.billing)} (must be subscription, api-capped or self-hosted)`);
     }
     if (
       r.usd_cap !== undefined &&
@@ -195,7 +355,7 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
     ) {
       errors.push(`role ${id}: usd_cap must be a positive finite number`);
     }
-    if (r.billing === 'subscription' && r.usd_cap !== undefined) {
+    if (r.billing !== 'api-capped' && r.usd_cap !== undefined) {
       errors.push(`role ${id}: usd_cap is only allowed for api-capped roles`);
     }
     if (r.billing === 'api-capped' && (typeof r.usd_cap !== 'number' || !Number.isFinite(r.usd_cap) || r.usd_cap <= 0)) {
@@ -292,6 +452,40 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
       errors.push('role automation-api: aria_snapshot is only allowed on automation-web');
     }
 
+    let validatedFallback: FallbackSpec | undefined;
+    if (r.fallback !== undefined) {
+      if (!r.fallback || typeof r.fallback !== 'object' || Array.isArray(r.fallback)) {
+        errors.push(`role ${id}: fallback must be an object`);
+      } else {
+        const fb = r.fallback as Record<string, unknown>;
+        let fbOk = true;
+        if (typeof fb.provider !== 'string' || !VALID_PROVIDERS.has(fb.provider)) {
+          errors.push(`role ${id}: fallback provider is invalid ${String(fb.provider)}`);
+          fbOk = false;
+        }
+        if (typeof fb.model !== 'string' || !fb.model.trim()) {
+          errors.push(`role ${id}: fallback model is required`);
+          fbOk = false;
+        }
+        if (fb.model_family !== undefined && (typeof fb.model_family !== 'string' || !fb.model_family.trim())) {
+          errors.push(`role ${id}: fallback model_family must be a non-empty string`);
+          fbOk = false;
+        }
+        if (fb.options !== undefined && (!fb.options || typeof fb.options !== 'object' || Array.isArray(fb.options))) {
+          errors.push(`role ${id}: fallback options must be an object`);
+          fbOk = false;
+        }
+        if (fbOk) {
+          validatedFallback = {
+            provider: fb.provider as ProviderId,
+            model: fb.model as string,
+            ...(fb.model_family === undefined ? {} : { model_family: fb.model_family as string }),
+            ...(fb.options === undefined ? {} : { options: fb.options as Record<string, unknown> }),
+          };
+        }
+      }
+    }
+
     roles[id] = {
       id,
       purpose: String(r.purpose ?? ''),
@@ -301,7 +495,7 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
       billing: r.billing as BillingMode,
       usd_cap: typeof r.usd_cap === 'number' ? r.usd_cap : undefined,
       options: (r.options as Record<string, unknown> | undefined) ?? undefined,
-      fallback: r.fallback as FallbackSpec | undefined,
+      fallback: validatedFallback,
       timeout_seconds: typeof r.timeout_seconds === 'number' ? Math.floor(r.timeout_seconds) : undefined,
       sharded: r.sharded as 'none' | 'area',
       conditional: Boolean(r.conditional),
@@ -317,20 +511,10 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
     };
   }
 
-  // Cross-model invariant: the independent auditor must use a DIFFERENT model
-  // from the spec writers (automation-api, automation-web) and upstream producers.
-  const auditor = roles['auditor'];
-  if (auditor) {
-    const auditorModel = baseModelId(auditor.model);
-    for (const producerId of ['automation-api', 'automation-web', 'analyst', 'strategist'] as const) {
-      const producer = roles[producerId];
-      if (producer && baseModelId(producer.model) === auditorModel) {
-        errors.push(
-          `cross-model invariant violated: auditor (${auditor.model}) must use a different model from ${producerId} (${producer.model})`,
-        );
-      }
-    }
-  }
+  // Cross-model invariant: the independent auditor (primary and every
+  // fallback) must use a DIFFERENT model id and model family from the spec
+  // writers (automation-api, automation-web) and upstream producers.
+  for (const violation of auditorFamilyViolations(roles)) errors.push(violation);
 
   if (errors.length) return { ok: false, errors };
   return {
@@ -343,6 +527,254 @@ export function validateRolesManifest(raw: unknown): { ok: boolean; errors: stri
       budget: validatedBudget,
       roles,
     },
+  };
+}
+
+export type MergeProfileModelsResult =
+  | {
+      ok: true;
+      manifest: RolesManifest;
+      providers: Record<string, ResolvedProviderConfig>;
+      prices: Record<string, ModelPrice>;
+      auditorWaiver?: string;
+    }
+  | { ok: false; errors: string[] };
+
+/**
+ * Merge `profile.models` into the base roles manifest fail-closed. Every
+ * provider alias used by a role (or its fallback) must resolve to a built-in
+ * provider or a strict profile provider entry. `api-capped` native roles
+ * require a positive usd_cap and a price-table entry; `self-hosted` roles
+ * require a loopback or RFC1918 private base_url. The auditor cross-family
+ * invariant is checked on both model ids and model families for the primary
+ * and every fallback, and is only waived by a valid `models.policy.waiver_reason`.
+ */
+export function mergeProfileModels(
+  baseManifest: RolesManifest,
+  profile?: TargetProfile,
+): MergeProfileModelsResult {
+  const errors: string[] = [];
+  let activeProfile: TargetProfile | undefined;
+  if (profile !== undefined) {
+    const validation = validateTargetProfile(profile);
+    if ('errors' in validation) return { ok: false, errors: validation.errors };
+    activeProfile = validation.profile;
+  }
+  const roles = structuredClone(baseManifest.roles) as Record<string, RoleSpec>;
+  const profileProviders = activeProfile?.models?.providers ?? {};
+  const prices: Record<string, ModelPrice> = {};
+  for (const [modelId, price] of Object.entries(activeProfile?.models?.prices ?? {})) {
+    prices[modelId] = { ...price };
+  }
+  const resolvedProviders = new Map<string, ResolvedProviderConfig>();
+
+  const buildKeyResolver = (apiKeyEnv: string | undefined): (() => string | undefined) | undefined => {
+    if (apiKeyEnv === undefined) return undefined;
+    return () => {
+      const raw = process.env[apiKeyEnv];
+      if (typeof raw !== 'string') return undefined;
+      const trimmed = raw.trim();
+      return trimmed.length > 0 ? trimmed : undefined;
+    };
+  };
+
+  const resolveProvider = (alias: string, where: string): ResolvedProviderConfig | null => {
+    const existing = resolvedProviders.get(alias);
+    if (existing) return existing;
+    const entry: TargetProfileProvider | undefined = profileProviders[alias];
+    if (entry) {
+      const driver = entry.driver;
+      const baseUrl =
+        entry.base_url ??
+        (driver === 'anthropic' || driver === 'openai' || driver === 'gemini' ? DEFAULT_NATIVE_BASE_URLS[driver] : undefined);
+      if (driver === 'openai-compatible' && !baseUrl) {
+        errors.push(`${where}: provider "${alias}" (openai-compatible) requires base_url`);
+        return null;
+      }
+      const apiKeyEnv =
+        entry.api_key_env ??
+        (driver === 'anthropic' || driver === 'openai' || driver === 'gemini' ? DEFAULT_NATIVE_API_KEY_ENVS[driver] : undefined);
+      const config: ResolvedProviderConfig = {
+        alias,
+        driver,
+        ...(baseUrl === undefined ? {} : { base_url: baseUrl }),
+        ...(apiKeyEnv === undefined ? {} : { api_key_env: apiKeyEnv }),
+        ...(entry.billing === undefined ? {} : { billing: entry.billing }),
+        ...(entry.headers === undefined ? {} : { headers: { ...entry.headers } }),
+        ...(apiKeyEnv === undefined ? {} : { resolveApiKey: buildKeyResolver(apiKeyEnv) }),
+      };
+      resolvedProviders.set(alias, config);
+      return config;
+    }
+    if (alias === 'opencode' || alias === 'fake') {
+      const config: ResolvedProviderConfig = { alias, driver: alias };
+      resolvedProviders.set(alias, config);
+      return config;
+    }
+    if (alias === 'openai-compatible') {
+      errors.push(`${where}: provider "openai-compatible" requires a profile models.providers entry with base_url`);
+      return null;
+    }
+    if (alias in DEFAULT_NATIVE_BASE_URLS) {
+      const apiKeyEnv = DEFAULT_NATIVE_API_KEY_ENVS[alias];
+      const config: ResolvedProviderConfig = {
+        alias,
+        driver: alias as ProviderDriver,
+        base_url: DEFAULT_NATIVE_BASE_URLS[alias],
+        api_key_env: apiKeyEnv,
+        resolveApiKey: buildKeyResolver(apiKeyEnv),
+      };
+      resolvedProviders.set(alias, config);
+      return config;
+    }
+    errors.push(`${where}: unknown provider "${alias}" (not built-in and not defined in profile models.providers)`);
+    return null;
+  };
+
+  const checkNativeFallback = (
+    roleId: string,
+    billing: BillingMode,
+    fbProvider: ResolvedProviderConfig,
+    fbModel: string,
+  ): void => {
+    if (fbProvider.driver === 'opencode' || fbProvider.driver === 'fake') return;
+    // The fallback inherits the role's billing, so it needs the same bound on
+    // native spend as a primary model.
+    if (billing === 'subscription') {
+      errors.push(
+        `role ${roleId}: fallback on native provider "${fbProvider.alias}" (${fbProvider.driver}) cannot use subscription billing; use api-capped or self-hosted`,
+      );
+    }
+    if (billing === 'api-capped' && !priceForModel(prices, fbModel)) {
+      errors.push(`role ${roleId}: api-capped fallback model "${fbModel}" requires a price table entry`);
+    }
+    if (billing === 'self-hosted' && !isPrivateOrLoopbackBaseUrl(fbProvider.base_url)) {
+      errors.push(
+        `role ${roleId}: self-hosted fallback requires a loopback or RFC1918 private base_url on provider "${fbProvider.alias}"`,
+      );
+    }
+  };
+
+  for (const roleId of VALID_ROLE_IDS) {
+    const role = roles[roleId];
+    if (!role) continue;
+    const override: TargetProfileRoleOverride | undefined = activeProfile?.models?.roles?.[roleId];
+    const providerAlias = override?.provider ?? role.provider;
+    const providerConfig = resolveProvider(providerAlias, `role ${roleId}`);
+    if (!providerConfig) continue;
+    const model = override?.model ?? role.model;
+    if (!model || !model.trim()) {
+      errors.push(`role ${roleId}: model is required`);
+      continue;
+    }
+    const family = override?.model_family ?? role.model_family;
+    if (!family || !family.trim()) {
+      errors.push(`role ${roleId}: model_family is required`);
+      continue;
+    }
+    const billing = (override?.billing ?? providerConfig.billing ?? role.billing) as BillingMode;
+    if (!VALID_BILLING_MODES.has(billing)) {
+      errors.push(`role ${roleId}: invalid billing ${String(billing)}`);
+      continue;
+    }
+    let usdCap: number | undefined;
+    if (billing === 'api-capped') {
+      usdCap = override?.usd_cap ?? role.usd_cap;
+      if (typeof usdCap !== 'number' || !Number.isFinite(usdCap) || usdCap <= 0) {
+        errors.push(`role ${roleId}: api-capped roles require a positive finite usd_cap`);
+      }
+    } else {
+      if (override?.usd_cap !== undefined) errors.push(`role ${roleId}: usd_cap is only allowed for api-capped roles`);
+      usdCap = undefined;
+    }
+    const options = override?.options !== undefined ? structuredClone(override.options) : role.options;
+    const timeoutSeconds = override?.timeout_seconds ?? role.timeout_seconds;
+    let fallback: FallbackSpec | undefined;
+    if (override?.fallback) {
+      const fb = override.fallback;
+      const fbProvider = resolveProvider(fb.provider, `role ${roleId} fallback`);
+      if (fbProvider) {
+        const fbFamily =
+          fb.model_family ??
+          (fbProvider.driver === 'anthropic' || fbProvider.driver === 'openai' || fbProvider.driver === 'gemini'
+            ? fbProvider.driver
+            : undefined);
+        fallback = {
+          provider: fb.provider,
+          model: fb.model,
+          ...(fbFamily === undefined ? {} : { model_family: fbFamily }),
+          ...(fb.options === undefined ? {} : { options: structuredClone(fb.options) }),
+        };
+        checkNativeFallback(roleId, billing, fbProvider, fb.model);
+      }
+    } else if (role.fallback) {
+      const fbProvider = resolveProvider(role.fallback.provider, `role ${roleId} fallback`);
+      // A roles.yaml fallback gets the same driver-based family inference as a
+      // profile fallback, so a profile alias for a native driver is checked.
+      const fbFamily =
+        role.fallback.model_family ??
+        (fbProvider && (fbProvider.driver === 'anthropic' || fbProvider.driver === 'openai' || fbProvider.driver === 'gemini')
+          ? fbProvider.driver
+          : undefined);
+      fallback = { ...role.fallback, ...(fbFamily === undefined ? {} : { model_family: fbFamily }) };
+      if (fbProvider) checkNativeFallback(roleId, billing, fbProvider, role.fallback.model);
+    }
+    const driver = providerConfig.driver;
+    if (driver !== 'opencode' && driver !== 'fake') {
+      // A native driver calls a metered API. Only api-capped (USD cap and
+      // price table) or self-hosted (private base_url, USD 0) can bound that
+      // spend; a subscription role is never counted against any USD cap.
+      if (billing === 'subscription') {
+        errors.push(
+          `role ${roleId}: native provider "${providerAlias}" (${driver}) cannot use subscription billing; use api-capped with usd_cap and a price, or self-hosted with a private base_url`,
+        );
+      }
+      if (billing === 'api-capped' && !priceForModel(prices, model)) {
+        errors.push(
+          `role ${roleId}: api-capped role on native provider "${providerAlias}" requires a price table entry for model "${model}"`,
+        );
+      }
+      if (billing === 'self-hosted' && !isPrivateOrLoopbackBaseUrl(providerConfig.base_url)) {
+        errors.push(
+          `role ${roleId}: self-hosted role requires a loopback or RFC1918 private base_url on provider "${providerAlias}"`,
+        );
+      }
+    } else if (billing === 'self-hosted') {
+      errors.push(`role ${roleId}: self-hosted billing requires a native provider with a private base_url`);
+    }
+    roles[roleId] = {
+      ...role,
+      provider: providerAlias,
+      model,
+      model_family: family,
+      billing,
+      usd_cap: usdCap,
+      options,
+      fallback,
+      timeout_seconds: timeoutSeconds,
+    };
+  }
+
+  // Resolve every declared profile provider even when no role references it.
+  for (const alias of Object.keys(profileProviders)) resolveProvider(alias, `models.providers.${alias}`);
+
+  const violations = auditorFamilyViolations(roles);
+  const policy = activeProfile?.models?.policy;
+  let auditorWaiver: string | undefined;
+  if (policy?.auditor_family === 'waived' && typeof policy.waiver_reason === 'string' && policy.waiver_reason.trim().length >= 10) {
+    auditorWaiver = policy.waiver_reason;
+  }
+  if (violations.length > 0 && auditorWaiver === undefined) {
+    errors.push(...violations);
+  }
+
+  if (errors.length > 0) return { ok: false, errors };
+  return {
+    ok: true,
+    manifest: { ...baseManifest, roles },
+    providers: Object.fromEntries(resolvedProviders.entries()),
+    prices,
+    ...(auditorWaiver === undefined ? {} : { auditorWaiver }),
   };
 }
 

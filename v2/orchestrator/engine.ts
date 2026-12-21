@@ -8,16 +8,20 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {
   loadRolesManifest,
+  mergeProfileModels,
+  priceForModel,
   validateRolesManifest,
   type BudgetOverride,
   type EffectiveBudget,
+  type ModelPrice,
   type ProviderId,
+  type ResolvedProviderConfig,
   type RoleSpec,
   type RolesManifest,
   resolveRoleReads,
   resolveShardReadScope,
 } from '../roles.ts';
-import { EMPTY_USAGE, type AdapterRegistry, type AdapterResult, type JobRequest } from '../adapters/index.ts';
+import { EMPTY_USAGE, resolveAdapter, type AdapterRegistry, type AdapterResult, type JobRequest } from '../adapters/index.ts';
 import {
   buildWatcherPrompt,
   buildStrategistPrompt,
@@ -517,6 +521,42 @@ function globalBudgetReason(state: RunState, manifest: RolesManifest, effectiveB
   return null;
 }
 
+/**
+ * What one job may still spend before the next budget check: turns left on
+ * this job, tokens left on the role, and for an api-capped role the smaller of
+ * the role's and the run's remaining USD. A native adapter enforces these
+ * inside its turn loop, so a single job cannot overrun a cap that is otherwise
+ * checked only between attempts.
+ */
+function remainingJobBudget(
+  state: RunState,
+  manifest: RolesManifest,
+  effectiveBudget: EffectiveBudget,
+  role: RoleSpec,
+  jobId: string,
+): { turns: number; tokens: number; usd?: number } {
+  const roleJobs = Object.values(state.jobs).filter((job) => job.role === role.id);
+  const roleTokens = roleJobs.reduce(
+    (total, job) => total + job.usage.inputTokens + job.usage.outputTokens + job.usage.cacheCreationTokens,
+    0,
+  );
+  const turns = state.jobs[jobId]?.usage.turns ?? 0;
+  const out = {
+    turns: Math.max(0, effectiveBudget.job_turn_cap - turns),
+    tokens: Math.max(0, effectiveBudget.role_token_cap - roleTokens),
+  };
+  if (role.billing !== 'api-capped') return out;
+  const runUsd = Object.values(state.jobs)
+    .filter((job) => manifest.roles[job.role]?.billing === 'api-capped')
+    .reduce((total, job) => total + job.usage.costUsd, 0);
+  let usd = effectiveBudget.run_usd_cap - runUsd;
+  const roleUsdCap = effectiveBudget.role_usd_caps[role.id];
+  if (roleUsdCap !== undefined) {
+    usd = Math.min(usd, roleUsdCap - roleJobs.reduce((total, job) => total + job.usage.costUsd, 0));
+  }
+  return { ...out, usd: Math.max(0, usd) };
+}
+
 function budgetReason(
   state: RunState,
   manifest: RolesManifest,
@@ -649,7 +689,13 @@ function resolveEffectiveBudget(
  * A job is finished only for the inputs it saw (D7): the content of every file
  * it reads plus the SHA-256 of its generated prompt.
  */
-function inputHash(workspaceDir: string, contextFiles: string[], prompt: string, skillVersion?: string): string {
+function inputHash(
+  workspaceDir: string,
+  contextFiles: string[],
+  prompt: string,
+  skillVersion?: string,
+  modelIdentity?: { provider: string; model: string },
+): string {
   const root = path.resolve(workspaceDir);
   const files: string[] = [];
   const seen = new Set<string>();
@@ -667,9 +713,12 @@ function inputHash(workspaceDir: string, contextFiles: string[], prompt: string,
   };
   for (const file of contextFiles) add(file);
   files.sort();
-  const payload = skillVersion === undefined
-    ? { files, prompt: crypto.createHash('sha256').update(prompt).digest('hex') }
-    : { files, prompt: crypto.createHash('sha256').update(prompt).digest('hex'), skill_version: skillVersion };
+  const payload = {
+    files,
+    prompt: crypto.createHash('sha256').update(prompt).digest('hex'),
+    ...(skillVersion === undefined ? {} : { skill_version: skillVersion }),
+    ...(modelIdentity === undefined ? {} : { provider: modelIdentity.provider, model: modelIdentity.model }),
+  };
   return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
@@ -912,6 +961,8 @@ async function runJobWithGate(params: {
   allowFallback: boolean;
   defaultTimeoutSeconds: number;
   manifest: RolesManifest;
+  providers: Record<string, ResolvedProviderConfig>;
+  prices: Record<string, ModelPrice>;
   effectiveBudget: EffectiveBudget;
   executionId?: string;
   /** Deterministic gate inputs pinned for the role's `validate_output` broker tool. */
@@ -933,6 +984,8 @@ async function runJobWithGate(params: {
     allowFallback,
     defaultTimeoutSeconds,
     manifest,
+    providers,
+    prices,
     effectiveBudget,
     executionId,
     gateContext,
@@ -944,7 +997,10 @@ async function runJobWithGate(params: {
   // retry-free prompt so a job that passed on a retry is still reusable.
   const existing = state.jobs[jobId];
   const absOut = path.join(meta.workspaceDir, outputPath);
-  const currentInputHash = inputHash(meta.workspaceDir, contextFiles, buildPrompt([]), inputHashExtra);
+  const currentInputHash = inputHash(meta.workspaceDir, contextFiles, buildPrompt([]), inputHashExtra, {
+    provider: role.provider,
+    model: role.model,
+  });
   if (
     existing &&
     existing.status === 'done' &&
@@ -990,8 +1046,8 @@ async function runJobWithGate(params: {
     existing.outputHash = undefined;
   }
 
-  let provider: ProviderId = existing?.provider ?? role.provider;
-  let model = existing?.model ?? role.model;
+  let provider: ProviderId = role.provider;
+  let model = role.model;
   let options = role.options;
   let usedFallback = false;
 
@@ -1036,6 +1092,9 @@ async function runJobWithGate(params: {
       rec.startedAt = rec.startedAt ?? new Date().toISOString();
       saveRunState(meta.controlDir, state);
 
+      const providerConfig = providers[provider];
+      const modelPrice = priceForModel(prices, model);
+      const remaining = remainingJobBudget(state, manifest, effectiveBudget, role, jobId);
       const req: JobRequest = {
         jobId,
         role,
@@ -1050,13 +1109,28 @@ async function runJobWithGate(params: {
         ...(gateContext === undefined ? {} : { gateContext }),
         provider,
         model,
+        ...(providerConfig === undefined ? {} : { providerConfig }),
+        ...(modelPrice === undefined ? {} : { modelPrice }),
         options,
         timeoutMs: (role.timeout_seconds ?? defaultTimeoutSeconds) * 1000,
+        jobTurnCap: remaining.turns,
+        roleTokenCap: remaining.tokens,
+        ...(remaining.usd === undefined ? {} : { usdBudgetRemaining: remaining.usd }),
       };
 
       const attemptStartedAt = new Date().toISOString();
-      const adapter = adapters[provider];
-      const res: AdapterResult = await adapter.run(req);
+      const adapter = resolveAdapter(adapters, provider, providerConfig);
+      const res: AdapterResult = adapter
+        ? await adapter.run(req)
+        : {
+            status: 'error',
+            error: `no adapter registered for provider "${provider}"`,
+            usage: EMPTY_USAGE('api-equivalent'),
+            toolTrace: [],
+            denials: [],
+            provider,
+            model,
+          };
       const attemptFinishedAt = new Date().toISOString();
 
       // Accumulate usage across attempts
@@ -1264,7 +1338,18 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   if (!manifestResult.ok || !manifestResult.manifest) {
     throw new Error(`invalid roles manifest:\n- ${manifestResult.errors.join('\n- ')}`);
   }
-  const manifest = manifestResult.manifest;
+  // Merge profile model overrides fail-closed before any model turn or state
+  // write: unknown providers, api-capped roles without prices/caps, self-hosted
+  // roles without a private base_url, and auditor same-family/same-model
+  // violations (unless a valid waiver_reason is recorded) all stop here.
+  const mergedModels = mergeProfileModels(manifestResult.manifest, profile);
+  if ('errors' in mergedModels) {
+    throw new Error(`invalid profile models:\n- ${mergedModels.errors.join('\n- ')}`);
+  }
+  const manifest = mergedModels.manifest;
+  const providers = mergedModels.providers;
+  const prices = mergedModels.prices;
+  const auditorWaiver = mergedModels.auditorWaiver;
   // Fail fast, before any model turn: a bad build identifier or a broken
   // inputs/app-build.json would otherwise surface only at Stage 6. Stage 6
   // hashes the file again (with the provider's live value) when it runs.
@@ -1276,6 +1361,24 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   const effectiveBudget = resolveEffectiveBudget(manifest, meta.controlDir, opts.budgetOverride);
   const state = loadRunState(meta.controlDir);
   state.effectiveBudget = effectiveBudget;
+  if (profile.models !== undefined) {
+    state.modelAssignments = Object.fromEntries(
+      Object.values(manifest.roles).map((role) => [
+        role.id,
+        {
+          provider: role.provider,
+          model: role.model,
+          model_family: role.model_family,
+          billing: role.billing,
+          ...(role.usd_cap === undefined ? {} : { usd_cap: role.usd_cap }),
+        },
+      ]),
+    );
+  } else {
+    delete state.modelAssignments;
+  }
+  if (auditorWaiver === undefined) delete state.auditorWaiver;
+  else state.auditorWaiver = auditorWaiver;
 
   // A stage-limited run that skips earlier stages must prove its upstream
   // outputs are current before spending a single model turn. Each skipped
@@ -1389,6 +1492,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         allowFallback,
         defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
         manifest,
+        providers,
+        prices,
         effectiveBudget,
       });
       if (wRes.kind !== 'done') {
@@ -1447,6 +1552,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       allowFallback,
       defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
       manifest,
+      providers,
+      prices,
       effectiveBudget,
       gateContext: {
         statements: inventory,
@@ -1579,6 +1686,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         allowFallback,
         defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
         manifest,
+        providers,
+        prices,
         effectiveBudget,
         ...(designSkillHash === undefined ? {} : { inputHashExtra: designSkillHash }),
         gateContext: {
@@ -1655,6 +1764,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           declaredContextFiles(meta.workspaceDir, analystRole, { area }),
           buildAnalystPrompt(analystRole, area, groupsByArea.get(area)!, relative, [], profile),
           designSkillHash,
+          { provider: analystRole.provider, model: analystRole.model },
         ),
         promptInputs: 'approved-strategy',
       }));
@@ -1728,6 +1838,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         allowFallback,
         defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
         manifest,
+        providers,
+        prices,
         effectiveBudget,
       });
       let tRes = await runPreFlow();
@@ -1898,6 +2010,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         allowFallback,
         defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
         manifest,
+        providers,
+        prices,
         effectiveBudget,
       });
       return { shard, jobId, outcome: r };
@@ -1962,6 +2076,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           meta.workspaceDir,
           declaredContextFiles(meta.workspaceDir, role, { area: shard.area }),
           buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, relative, [], shardFlowFor(shard)),
+          undefined,
+          { provider: role.provider, model: role.model },
         ),
         promptInputs: 'ready-cases-or-flow-decisions',
       }));
@@ -2240,6 +2356,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         allowFallback,
         defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
         manifest,
+        providers,
+        prices,
         effectiveBudget,
         executionId,
       });
@@ -2459,6 +2577,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         allowFallback,
         defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
         manifest,
+        providers,
+        prices,
         effectiveBudget,
         executionId,
         gateContext: {
@@ -2622,6 +2742,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       allowFallback,
       defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
       manifest,
+      providers,
+      prices,
       effectiveBudget,
       executionId,
       gateContext: {
@@ -2895,6 +3017,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         allowFallback,
         defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
         manifest,
+        providers,
+        prices,
         effectiveBudget,
         // An area shard audits cases, mapping and specs: its input hash already
         // covers them, so a new execution reopens only the triage shard.
@@ -2998,6 +3122,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       allowFallback,
       defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
       manifest,
+      providers,
+      prices,
       effectiveBudget,
       executionId,
       gateContext: { scope: 'all' },

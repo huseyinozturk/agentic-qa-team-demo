@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 
 const AUTH_TABLES = ['migration', 'account', 'account_state', 'control_account', 'credential'] as const;
-export type CredentialFilter = { model: string; billing: 'subscription' | 'api-capped' };
+export type CredentialFilter = { model: string; billing: 'subscription' | 'api-capped' | 'self-hosted' };
 
 function safeName(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, '__');
@@ -86,8 +86,8 @@ export function copyAuthOnlySqliteDb(
           (row) => row.name,
         ),
       );
-      // An api-capped role gets no subscription account rows.
-      const tablesToCopy = filter?.billing === 'api-capped' ? (['migration', 'credential'] as const) : AUTH_TABLES;
+      // An api-capped or self-hosted role gets no subscription account rows.
+      const tablesToCopy = filter?.billing === 'api-capped' || filter?.billing === 'self-hosted' ? (['migration', 'credential'] as const) : AUTH_TABLES;
       for (const tbl of tablesToCopy) {
         if (!existingTables.has(tbl) || !sourceTables.has(tbl)) continue;
         if (tbl === 'credential' && filter) {
