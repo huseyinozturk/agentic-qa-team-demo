@@ -6,7 +6,7 @@ import { ROOT } from '../../control/lib.ts';
 import { assertNoWorkspaceSymlinkEscape, PROTECTED_WEB_HARNESS_FILES } from '../adapters/sandbox.ts';
 import { runSandboxedCommand, selectSandboxBackend, type JailSpec } from '../adapters/sandbox-backend.ts';
 import { collectCaseItems, hasStepBeforeTestId } from '../orchestrator/mapping.ts';
-import { analyzeSpecFile, relativeImportCandidates } from '../orchestrator/mapping-ast.ts';
+import { analyzeSpecFile, extractRelativeModuleSpecifiersWithLines, relativeImportCandidates } from '../orchestrator/mapping-ast.ts';
 import { listRegularFiles, readJsonFile, readRegularFile, resolveRegularFile, walkRegularFiles } from '../orchestrator/safe-fs.ts';
 import type { TestCase } from '../schemas.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
@@ -279,16 +279,25 @@ function addLoopbackUrlPort(ports: Set<number>, value: string | undefined): void
  * and a remote-target egress proxy). The Linux backends bridge exactly these;
  * Seatbelt allows every loopback port.
  */
-export function runnerLoopbackPorts(env: NodeJS.ProcessEnv): number[] {
+export function runnerLoopbackPorts(
+  env: NodeJS.ProcessEnv,
+  surfaces?: { api?: boolean; web?: boolean },
+): number[] {
   const ports = new Set<number>();
   const add = (value: string | undefined): void => {
     const port = Number(value);
     if (Number.isInteger(port) && port > 0 && port < 65_536) ports.add(port);
   };
-  for (const [key, fallback] of RUNNER_STACK_PORTS) add(env[key] ?? fallback);
-  for (const key of ['WEB_URL', 'API_URL', 'HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) {
-    addLoopbackUrlPort(ports, env[key]);
+  const webEnabled = surfaces?.web !== false;
+  const apiEnabled = surfaces?.api !== false;
+  for (const [key, fallback] of RUNNER_STACK_PORTS) {
+    if (key === 'WEB_PORT' && !webEnabled) continue;
+    if (key === 'BE_PORT' && !apiEnabled) continue;
+    add(env[key] ?? fallback);
   }
+  if (webEnabled) for (const key of ['WEB_URL', 'HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) addLoopbackUrlPort(ports, env[key]);
+  else for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) addLoopbackUrlPort(ports, env[key]);
+  if (apiEnabled) addLoopbackUrlPort(ports, env.API_URL);
   return [...ports].sort((a, b) => a - b);
 }
 
@@ -301,7 +310,12 @@ export function runnerJailSpec(
   workspaceDir: string,
   jobTmpDir: string,
   env: NodeJS.ProcessEnv,
-  opts: { controlDir?: string; extraRead?: string[]; extraWrite?: string[] } = {},
+  opts: {
+    controlDir?: string;
+    extraRead?: string[];
+    extraWrite?: string[];
+    profile?: TargetProfile;
+  } = {},
 ): JailSpec {
   return {
     kind: 'runner',
@@ -325,13 +339,13 @@ export function runnerJailSpec(
       path.join(workspaceDir, 'e2e', 'web', '.mock-state'),
       ...(opts.extraWrite ?? []),
     ],
-    denyWriteLiterals: [
-      ...PROTECTED_WEB_HARNESS_FILES.map((rel) => path.join(workspaceDir, ...rel.split('/'))),
-      ...(fs.existsSync(path.join(workspaceDir, 'e2e', 'web', 'playwright.config.mjs'))
-        ? [path.join(workspaceDir, 'e2e', 'web', 'playwright.config.mjs')]
-        : []),
-    ],
-    allowedLoopbackPorts: runnerLoopbackPorts(env),
+    denyWriteLiterals: PROTECTED_WEB_HARNESS_FILES.map((rel) => path.join(workspaceDir, ...rel.split('/'))),
+    allowedLoopbackPorts: runnerLoopbackPorts(
+      env,
+      opts.profile
+        ? { api: opts.profile.surfaces.api.enabled, web: opts.profile.surfaces.web.enabled }
+        : undefined,
+    ),
     networkMode: 'loopback',
     cwd: workspaceDir,
   };
@@ -344,7 +358,7 @@ export function runnerJailSpec(
 export function buildRunnerEnv(
   workspaceDir: string,
   jobTmpDir: string,
-  overrides: Record<string, string | undefined> = {},
+  overrides: Record<string, string | null | undefined> = {},
 ): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
   for (const key of RUNNER_ENV_ALLOWLIST) {
@@ -368,7 +382,8 @@ export function buildRunnerEnv(
   out.MOCK_LOCK_FILE = path.join(jobTmpDir, 'runner.lock');
   out.PW_OUTPUT_DIR = path.join(jobTmpDir, 'pw-output');
   for (const [key, value] of Object.entries(overrides)) {
-    if (value !== undefined) out[key] = value;
+    if (value === null) delete out[key];
+    else if (value !== undefined) out[key] = value;
   }
   return out;
 }
@@ -376,7 +391,7 @@ export function buildRunnerEnv(
 export async function runnerCommand(
   workspaceDir: string,
   args: string[],
-  envOverrides: Record<string, string | undefined>,
+  envOverrides: Record<string, string | null | undefined>,
   opts: {
     extraRead?: string[];
     extraWrite?: string[];
@@ -384,6 +399,8 @@ export async function runnerCommand(
     timeoutMs?: number;
     profile?: TargetProfile;
     actorSecrets?: string[];
+    /** Environment keys to delete even when the host environment defines them (disabled surfaces). */
+    omitEnv?: string[];
   } = {},
 ): Promise<{ status: number | null; stdout: string; stderr: string; timedOut: boolean }> {
   assertNoWorkspaceSymlinkEscape(workspaceDir, [
@@ -401,6 +418,7 @@ export async function runnerCommand(
     fs.mkdirSync(path.join(workspaceDir, 'e2e', 'web', '.mock-state'), { recursive: true });
     const backend = selectSandboxBackend();
     const env = buildRunnerEnv(workspaceDir, jobTmp, envOverrides);
+    for (const key of opts.omitEnv ?? []) delete env[key];
     const job = runnerJailSpec(workspaceDir, jobTmp, env, opts);
     const result = await runSandboxedCommand(backend, job, process.execPath, args, env, {
       timeoutMs: opts.timeoutMs ?? 240_000,
@@ -567,9 +585,11 @@ export async function runSpecList(ctx: ToolCallContext): Promise<unknown> {
     const relative = path.relative(ctx.workspaceDir, file).split(path.sep).join('/');
     const header = parseSpecHeader(text);
     const cli = path.join(ctx.workspaceDir, 'node_modules', '@playwright', 'test', 'cli.js');
-    const config = fs.existsSync(path.join(ctx.workspaceDir, 'e2e', 'web', 'playwright.config.mjs'))
+    const config = resolveRegularFile(ctx.workspaceDir, 'e2e/web/playwright.config.mjs')
       ? path.join('e2e', 'web', 'playwright.config.mjs')
-      : path.join('e2e', 'web', 'playwright.config.ts');
+      : resolveRegularFile(ctx.workspaceDir, 'e2e/web/playwright.config.ts')
+        ? path.join('e2e', 'web', 'playwright.config.ts')
+        : path.join('e2e', 'web', 'playwright.config.ts');
     const res = await runnerCommand(
       ctx.workspaceDir,
       [cli, 'test', relative, '--config', config, '--list', '--reporter=json'],
@@ -862,23 +882,24 @@ export function lintSpecFile(
     const current = queue.shift()!;
     let source: string;
     try { source = fs.readFileSync(current, 'utf8'); } catch { continue; }
-    for (const match of source.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]+|\.{1,2})['"]/g)) {
-      const base = path.resolve(path.dirname(current), match[1]);
+    for (const imported of extractRelativeModuleSpecifiersWithLines(source, current)) {
+      const specifier = imported.specifier;
+      const base = path.resolve(path.dirname(current), specifier);
       if (!within(e2eDir, base)) {
-        const line = current === abs ? lineAt(source, match.index ?? 0) : 1;
+        const line = current === abs ? imported.line : 1;
         const from = current === abs ? '' : ` (in ${path.relative(workspaceDir, current).split(path.sep).join('/')})`;
-        add(line, 'file-exists', `imported helper escapes e2e/web: ${match[1]}${from}`);
+        add(line, 'file-exists', `imported helper escapes e2e/web: ${specifier}${from}`);
         continue;
       }
-      const candidates = relativeImportCandidates(current, match[1]);
+      const candidates = relativeImportCandidates(current, specifier);
       // The first candidate that is a file is what Playwright loads; a folder
       // named like the import is not a file and falls through to index.*.
       const helper = candidates.find(isFile);
       if (!helper) continue;
       if (!within(e2eDir, helper) || !realFileWithin(e2eDir, helper)) {
-        const line = current === abs ? lineAt(source, match.index ?? 0) : 1;
+        const line = current === abs ? imported.line : 1;
         const from = current === abs ? '' : ` (in ${path.relative(workspaceDir, current).split(path.sep).join('/')})`;
-        add(line, 'file-exists', `imported helper escapes e2e/web: ${match[1]}${from}`);
+        add(line, 'file-exists', `imported helper escapes e2e/web: ${specifier}${from}`);
         continue;
       }
       if (protectedHarness.has(path.resolve(helper)) || importedHelpers.has(helper)) continue;
@@ -1000,6 +1021,7 @@ async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<
             extraWrite: o.extraWrite,
             timeoutMs: o.timeoutMs,
             profile,
+            ...(o.omitEnv ? { omitEnv: o.omitEnv } : {}),
           }),
         specPreflight: (spec) => projectSpecPreflightProblems(ctx.workspaceDir, spec.relative, profile),
         caseIds: [flow],
@@ -1041,6 +1063,7 @@ async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<
       job: `broker-${ctx.jobId}-${flow}`,
       ...(ctx.controlDir ? { auditLog: path.join(ctx.controlDir, 'egress.jsonl') } : {}),
     });
+    const secrets = [...actor.secrets, ...(targetProxy?.authToken ? [targetProxy.authToken] : [])];
     Object.assign(envOverrides, actor.env, targetProxy?.env ?? {});
     const pwOutDir = path.join(results, 'pw-output');
     fs.mkdirSync(pwOutDir, { recursive: true });
@@ -1057,7 +1080,7 @@ async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<
       ctx.workspaceDir,
       [path.join('runner', 'src', 'cli.ts'), 'run', '--surface', 'web', '--flow', flow, '--mode', 'live'],
       envOverrides,
-      { controlDir: ctx.controlDir, extraWrite, profile, actorSecrets: actor.secrets },
+      { controlDir: ctx.controlDir, extraWrite, profile, actorSecrets: secrets },
     );
     const output = `${res.stdout}\n${res.stderr}`;
     const failed = /\bFAIL\s+/.test(output) || res.status !== 0;
@@ -1069,7 +1092,7 @@ async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<
         evidenceRefs.push(path.relative(results, p).split(path.sep).join('/'));
       }
     }
-    return { case_id: flow, status, duration_ms: Date.now() - started, failed_item_id: failed ? id : null, error_excerpt: failed ? scrubSecrets(output.trim(), actor.secrets).slice(-1500) : '', evidence_refs: [...new Set(evidenceRefs)].sort() };
+    return { case_id: flow, status, duration_ms: Date.now() - started, failed_item_id: failed ? id : null, error_excerpt: failed ? scrubSecrets(output.trim(), secrets).slice(-1500) : '', evidence_refs: [...new Set(evidenceRefs)].sort() };
   } finally {
     await targetProxy?.close();
     if (ownResults) fs.rmSync(results, { recursive: true, force: true });

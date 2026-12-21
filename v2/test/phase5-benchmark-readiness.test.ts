@@ -45,6 +45,7 @@ test('buildOpenCodePermissions enforces least-privilege rules for all OpenCode r
     'work/automation/api-cart.json': 'allow',
     'e2e/web/support.ts': 'deny',
     'e2e/web/playwright.config.ts': 'deny',
+    'e2e/web/playwright.config.mjs': 'deny',
     'e2e/web/README.md': 'deny',
   });
   assert.equal(autoApi.permission.bash, 'deny');
@@ -62,6 +63,7 @@ test('buildOpenCodePermissions enforces least-privilege rules for all OpenCode r
     'work/automation/web-cart.json': 'allow',
     'e2e/web/support.ts': 'deny',
     'e2e/web/playwright.config.ts': 'deny',
+    'e2e/web/playwright.config.mjs': 'deny',
     'e2e/web/README.md': 'deny',
   });
 

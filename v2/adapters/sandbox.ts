@@ -115,6 +115,7 @@ export function assertNoWorkspaceSymlinkEscape(workspaceDir: string, candidatePa
 export const PROTECTED_WEB_HARNESS_FILES = [
   'e2e/web/support.ts',
   'e2e/web/playwright.config.ts',
+  'e2e/web/playwright.config.mjs',
   'e2e/web/README.md',
 ] as const;
 

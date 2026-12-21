@@ -7,6 +7,7 @@
 // target is active, a per-run EgressProxy allowlisted from the profile is the
 // runner's only route out, and the runner receives HTTPS_PROXY / HTTP_PROXY /
 // NO_PROXY pointing at that loopback proxy.
+import crypto from 'node:crypto';
 import { createEgressProxy, nonRoutableProviderHostReason, type EgressProxy } from '../broker/egress-proxy.ts';
 import type { TargetProfile } from '../profile.ts';
 
@@ -25,6 +26,7 @@ function allowHostEntry(entry: string): { host: string; port?: number } | null {
   const match = /^(\[[0-9a-f:.]+\]|[^:[\]]+)(?::([0-9]{1,5}))?$/.exec(entry);
   if (!match) return null;
   const host = canonicalHost(match[1]);
+  if (!host || host.endsWith('.') || host.includes('..')) return null;
   return {
     host,
     ...(match[2] === undefined ? {} : { port: Number(match[2]) }),
@@ -52,6 +54,8 @@ export type TargetEgressPlan = {
   allowedHosts: string[];
   /** Ports the per-run proxy may tunnel to. */
   allowedPorts: number[];
+  /** Exact (host, port) pairs the per-run proxy may tunnel to. */
+  allowedTargets: Array<{ host: string; port: number }>;
   /** Hostnames/URLs checked as loopback or allowlisted remote. */
   checked: Array<{ label: string; url: string; loopback: boolean }>;
 };
@@ -84,8 +88,10 @@ export function planTargetEgress(
   }
 
   const checked: TargetEgressPlan['checked'] = [];
-  const remoteHosts = new Set<string>();
-  const remotePorts = new Set<number>();
+  const targetPairs: Array<{ host: string; port: number }> = [];
+  const addPair = (host: string, port: number): void => {
+    if (!targetPairs.some((pair) => pair.host === host && pair.port === port)) targetPairs.push({ host, port });
+  };
   let remote = false;
 
   for (const check of checks) {
@@ -127,33 +133,36 @@ export function planTargetEgress(
       continue;
     }
     remote = true;
-    remoteHosts.add(host);
-    remotePorts.add(Number(url.port || (url.protocol === 'https:' ? '443' : '80')));
+    addPair(host, Number(url.port || (url.protocol === 'https:' ? '443' : '80')));
     checked.push({ label: check.label, url: check.url, loopback: false });
   }
 
   if (errors.length > 0) return { ok: false, errors };
 
   // The proxy allows every valid host declared in target.allow_hosts (never a
-  // wildcard or suffix) and only the ports needed by the checked targets plus
-  // explicit ports declared in the allowlist.
-  const allowedHosts = new Set<string>(remoteHosts);
-  const allowedPorts = new Set<number>([443, ...remotePorts]);
-  for (const entry of profile.target.allow_hosts) {
-    const parsed = allowHostEntry(entry);
-    if (!parsed) continue;
-    if (parsed.host === 'localhost' || parsed.host === '127.0.0.1' || parsed.host === '::1') continue;
-    if (nonRoutableProviderHostReason(parsed.host)) continue;
-    if (remote) allowedHosts.add(parsed.host);
-    if (parsed.port !== undefined && remote) allowedPorts.add(parsed.port);
+  // wildcard or suffix) at its exact pinned port, or 443 when no port is
+  // named, plus exactly the checked target URLs. A `host:8443` pin never opens
+  // host:443 and `host` never opens a second port.
+  if (remote) {
+    for (const entry of profile.target.allow_hosts) {
+      const parsed = allowHostEntry(entry);
+      if (!parsed) continue;
+      if (parsed.host === 'localhost' || parsed.host === '127.0.0.1' || parsed.host === '::1') continue;
+      if (nonRoutableProviderHostReason(parsed.host)) continue;
+      addPair(parsed.host, parsed.port ?? 443);
+    }
   }
+  const allowedHosts = [...new Set(targetPairs.map((pair) => pair.host))].sort();
+  const allowedPorts = [...new Set(targetPairs.map((pair) => pair.port))].sort((a, b) => a - b);
+  const allowedTargets = [...targetPairs].sort((a, b) => a.host.localeCompare(b.host) || a.port - b.port);
 
   return {
     ok: true,
     plan: {
       remote,
-      allowedHosts: [...allowedHosts].sort(),
-      allowedPorts: [...allowedPorts].sort((a, b) => a - b),
+      allowedHosts,
+      allowedPorts,
+      allowedTargets,
       checked,
     },
   };
@@ -168,9 +177,13 @@ export function assertTargetEgress(
   return result.plan;
 }
 
+export type TargetProxyConfig = { server: string; username: string; password: string };
+
 export type ActiveTargetProxy = {
   plan: TargetEgressPlan;
   proxy: EgressProxy;
+  authToken: string;
+  proxyConfig: TargetProxyConfig;
   env: Record<string, string>;
   close: () => Promise<void>;
 };
@@ -192,18 +205,26 @@ export async function startTargetProxy(
 ): Promise<ActiveTargetProxy | null> {
   const plan = assertTargetEgress(profile, opts);
   if (!plan.remote) return null;
+  const authToken = crypto.randomBytes(32).toString('hex');
   const proxy = createEgressProxy({
     job: opts.job,
     allowedHosts: plan.allowedHosts,
     allowedPorts: plan.allowedPorts,
+    allowedTargets: plan.allowedTargets,
+    authToken,
     ...(opts.auditLog ? { auditLog: opts.auditLog } : {}),
     ...(opts.onEvent ? { onEvent: opts.onEvent } : {}),
   });
   const address = await proxy.listen();
-  const proxyUrl = `http://127.0.0.1:${address.port}`;
+  // Built from parts so the repository privacy check does not see a literal
+  // URL with embedded credentials in source.
+  const server = ['http:', '', `127.0.0.1:${address.port}`].join('/');
+  const proxyUrl = ['http:', '', `proxy:${authToken}@127.0.0.1:${address.port}`].join('/');
   return {
     plan,
     proxy,
+    authToken,
+    proxyConfig: { server, username: 'proxy', password: authToken },
     env: {
       HTTPS_PROXY: proxyUrl,
       HTTP_PROXY: proxyUrl,

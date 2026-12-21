@@ -283,6 +283,14 @@ async function validateRepair(
       errors.push(`${patch.patch_id}: edits cannot be applied: ${shortMessage(error)}`);
       continue;
     }
+    let profile: TargetProfile | undefined;
+    if (gateContext.profile !== undefined) {
+      const validation = validateTargetProfile(gateContext.profile);
+      if ('errors' in validation) {
+        return fail([`validate_output: pinned repair-proposer profile is invalid (${validation.errors.join('; ')})`]);
+      }
+      profile = validation.profile;
+    }
     const pinnedTestIds = stringList(pinned.test_ids);
     const repairCtx: RepairCtx = {
       workspaceDir,
@@ -296,6 +304,7 @@ async function validateRepair(
       missingTestIds,
       ...(appTestIds === undefined ? {} : { appTestIds }),
       ...(gateContext.watch === undefined ? {} : { watch: gateContext.watch }),
+      ...(profile === undefined ? {} : { profile }),
     };
     errors.push(...checkRepairProposal(patch, before, after, repairCtx));
   }

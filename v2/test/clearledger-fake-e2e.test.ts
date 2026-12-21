@@ -10,6 +10,7 @@ import os from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -20,7 +21,11 @@ import { main as cliMain, type CliDeps } from '../cli.ts';
 import {
   EMPTY_USAGE,
   FakeAdapter,
+  buildBwrapArgs,
+  buildContainerArgs,
+  buildOpenCodeSandboxProfile,
   cleanSubscriptionEnv,
+  PROTECTED_WEB_HARNESS_FILES,
   type AdapterRegistry,
   type AdapterResult,
   type JobRequest,
@@ -32,8 +37,12 @@ import {
   writeEffectiveProfile,
   type TargetProfile,
 } from '../profile.ts';
-import { lintSpecFile, runSpecFlow } from '../broker/tools.ts';
+import { lintSpecFile, projectSpecPreflightProblems, runSpecFlow, runnerLoopbackPorts } from '../broker/tools.ts';
+import { runValidateOutput } from '../broker/validate-output.ts';
+import { collectProjectPageTexts, runAriaWorker } from '../broker/aria.ts';
 import { buildEvidencePackets, executeLiveWebSuite } from '../orchestrator/runner.ts';
+import { checkRepairProposal, evaluateRepairProposal, recordRepairDecision } from '../orchestrator/repair.ts';
+import { planSpecPublication } from '../spec-publish.ts';
 import { archiveAttempt } from '../orchestrator/archive.ts';
 import {
   AUDIT_SKIPPED_MARKDOWN,
@@ -43,14 +52,16 @@ import {
 import { assertTargetEgress, planTargetEgress, startTargetProxy } from '../orchestrator/target-egress.ts';
 import { resolveStageRange } from '../orchestrator/stages.ts';
 import { buildStrategistPrompt, buildAnalystPrompt, buildAutomationPrompt } from '../prompts.ts';
-import { loadRolesManifest } from '../roles.ts';
+import { auditorFamilyViolations, loadRolesManifest } from '../roles.ts';
 import {
   type AreaCasesOutput,
   type AtomicRule,
   type CaseCheckItem,
+  type RepairProposal,
   type StrategyGroup,
   type StrategyOutput,
   type TestCase,
+  type TriageOutput,
 } from '../schemas.ts';
 import type { StatementEntry } from '../orchestrator/workspace.ts';
 
@@ -488,6 +499,46 @@ function buildClearLedgerArea(inventory: StatementEntry[], opts: { includeWebCas
 
 function inventoryOf(ws: string): StatementEntry[] {
   return readJson<{ statements: StatementEntry[] }>(path.join(ws, 'inputs', 'statement-inventory.json')).statements;
+}
+
+function writeApprovedStrategyDecision(controlDir: string, strategy: StrategyOutput): void {
+  fs.mkdirSync(controlDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(controlDir, 'decisions.json'),
+    JSON.stringify({
+      version: 2,
+      items: [
+        {
+          id: 'dec-strategy',
+          stage: 'strategy',
+          kind: 'strategy',
+          title: 'strategy',
+          status: 'approved',
+          decided_by: 'human:owner',
+          decided_at: '2026-12-16T00:00:00.000Z',
+          rationale: null,
+          payload: strategy,
+        },
+      ],
+    }, null, 2) + '\n',
+  );
+}
+
+function connectRawProxy(port: number, target: string, auth?: string): Promise<string> {
+  return new Promise((resolve) => {
+    const socket = net.connect(port, '127.0.0.1');
+    let reply = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk: string) => {
+      reply += chunk;
+      if (reply.includes('\r\n\r\n')) socket.end();
+    });
+    socket.once('connect', () => socket.write(
+      `CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth ? `Proxy-Authorization: ${auth}\r\n` : ''}\r\n`,
+    ));
+    socket.once('error', () => resolve(reply));
+    socket.once('close', () => resolve(reply));
+  });
 }
 
 // ---------------------------------------------------------------- DoD 1: workspace initialization
@@ -1049,6 +1100,22 @@ test('API-only range skips testability, never wakes automation-web, and executes
       assert.equal(packetText.includes(probeEmail), false, 'evidence packet leaked the actor user');
       assert.equal(evidence.failed, 1);
 
+      // Raw Playwright output (error-context.md DOM snapshots) is written to a
+      // private ephemeral folder and removed; nothing unscrubbed remains under results/.
+      const probeResultFiles = walkTextFiles(path.join(probe.ws, 'results'));
+      assert.equal(
+        probeResultFiles.some((file) => file.split(path.sep).includes('pw-output')),
+        false,
+        'no raw pw-output file may persist under results/',
+      );
+      for (const file of probeResultFiles) {
+        const base = path.basename(file);
+        if (base !== 'playwright.log' && base !== 'error-context.md') continue;
+        const text = fs.readFileSync(file, 'utf8');
+        assert.equal(text.includes(probePassword), false, `${base} leaked the actor secret`);
+        assert.equal(text.includes(probeEmail), false, `${base} leaked the actor user`);
+      }
+
       fs.writeFileSync(
         path.join(probe.ws, 'work', 'probe-output.json'),
         JSON.stringify({ leaked: `${probeEmail}:${probePassword}` }) + '\n',
@@ -1249,7 +1316,7 @@ test('remote target egress refuses non-loopback http and unapproved https, and o
     );
   }
 
-  // Allowed remote plan runs through a loopback EgressProxy limited to allow_hosts.
+  // Allowed remote plan runs through an authenticated loopback EgressProxy limited to allow_hosts.
   const auditDir = tmpDir('cl-remote-proxy-');
   const auditLog = path.join(auditDir, 'egress.jsonl');
   let active: Awaited<ReturnType<typeof startTargetProxy>> = null;
@@ -1260,11 +1327,19 @@ test('remote target egress refuses non-loopback http and unapproved https, and o
       auditLog,
     });
     assert.ok(active);
+    const token = active!.authToken;
+    assert.match(token, /^[a-f0-9]{64}$/);
     assert.equal(active!.env.NO_PROXY, '127.0.0.1,localhost,::1');
-    assert.match(active!.env.HTTPS_PROXY, /^http:\/\/127\.0\.0\.1:\d+$/);
-    assert.equal(active!.env.HTTP_PROXY, active!.env.HTTPS_PROXY);
     const proxyPort = Number(new URL(active!.env.HTTPS_PROXY).port);
-    const connect = (target: string): Promise<string> =>
+    const expectedProxyUrl = ['http:', '', `proxy:${token}@127.0.0.1:${proxyPort}`].join('/');
+    assert.equal(active!.env.HTTPS_PROXY, expectedProxyUrl);
+    assert.equal(active!.env.HTTP_PROXY, active!.env.HTTPS_PROXY);
+    assert.deepEqual(active!.proxyConfig, {
+      server: ['http:', '', `127.0.0.1:${proxyPort}`].join('/'),
+      username: 'proxy',
+      password: token,
+    });
+    const connect = (target: string, auth?: string): Promise<string> =>
       new Promise((resolve) => {
         const socket = net.connect(proxyPort, '127.0.0.1');
         let reply = '';
@@ -1273,14 +1348,23 @@ test('remote target egress refuses non-loopback http and unapproved https, and o
           reply += chunk;
           if (reply.includes('\r\n\r\n')) socket.end();
         });
-        socket.once('connect', () => socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`));
+        socket.once('connect', () => socket.write(
+          `CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth ? `Proxy-Authorization: ${auth}\r\n` : ''}\r\n`,
+        ));
         socket.once('error', () => resolve(reply));
         socket.once('close', () => resolve(reply));
       });
-    const allowedReply = await connect('staging.example.test:443');
-    assert.doesNotMatch(allowedReply, /403 Forbidden/);
-    const deniedReply = await connect('evil.example.test:443');
-    assert.match(deniedReply, /403 Forbidden/);
+    const authHeader = `Basic ${Buffer.from(`proxy:${token}`).toString('base64')}`;
+    // An unauthenticated or wrongly authenticated CONNECT is refused with 407.
+    assert.match(await connect('staging.example.test:443'), /^HTTP\/1\.1 407 Proxy Authentication Required/);
+    assert.match(
+      await connect('staging.example.test:443', `Basic ${Buffer.from('proxy:wrong-token').toString('base64')}`),
+      /^HTTP\/1\.1 407/,
+    );
+    const allowedReply = await connect('staging.example.test:443', authHeader);
+    assert.match(allowedReply, /^HTTP\/1\.1 (200|502)/, allowedReply);
+    const deniedReply = await connect('evil.example.test:443', authHeader);
+    assert.match(deniedReply, /^HTTP\/1\.1 403 Forbidden/);
     const entries = fs
       .readFileSync(auditLog, 'utf8')
       .trim()
@@ -1288,9 +1372,14 @@ test('remote target egress refuses non-loopback http and unapproved https, and o
       .map((line) => JSON.parse(line) as { host: string; allowed: boolean; reason?: string });
     assert.ok(entries.some((entry) => entry.host === 'staging.example.test' && entry.allowed === true), JSON.stringify(entries));
     assert.ok(
+      entries.some((entry) => entry.host === 'staging.example.test' && entry.allowed === false && entry.reason === 'proxy authentication required'),
+      JSON.stringify(entries),
+    );
+    assert.ok(
       entries.some((entry) => entry.host === 'evil.example.test' && entry.allowed === false && entry.reason === 'host is not allowed'),
       JSON.stringify(entries),
     );
+    assert.equal(fs.readFileSync(auditLog, 'utf8').includes(token), false, 'the proxy token never reaches the audit log');
   } finally {
     await active?.close();
   }
@@ -1546,4 +1635,698 @@ test('a three-provider ClearLedger run reports every role provider/model/family/
     restoreEnv();
     await Promise.all([anthropicStub.close(), openaiStub.close(), compatStub.close()]);
   }
+});
+
+// ---------------------------------------------------------------- Stage 2 security regressions
+
+test('AST spec policy closes commented/backtick imports, destructuring, computed keys and Object/Reflect routes while numeric indexing passes', () => {
+  const { ws, meta } = newWorkspace('cl-ast-policy-');
+  const profile = loadTargetProfile(path.join(meta.controlDir, 'profile.json'));
+  fs.writeFileSync(
+    path.join(ws, 'e2e', 'web', 'helper.ts'),
+    'export const helper = () => {\n  const { constructor: F } = (() => {});\n  return F;\n};\n',
+  );
+  const writeSpec = (name: string, body: string[], imports: string[] = []): string => {
+    const rel = `e2e/web/${name}.spec.ts`;
+    const caseId = name.split('-').slice(0, 2).join('-');
+    fs.writeFileSync(
+      path.join(ws, rel),
+      [
+        `// case: ${caseId}`,
+        '// tickets: [none]',
+        `// name: ${name}`,
+        '// tags: [regression]',
+        "import { test, expect } from '@playwright/test';",
+        ...imports,
+        `test('${name}', async ({ page }) => {`,
+        ...body.map((line) => `  ${line}`),
+        "  await expect(page.getByTestId('app-shell')).toBeVisible();",
+        '});',
+        '',
+      ].join('\n'),
+    );
+    return rel;
+  };
+  const lint = (rel: string) => lintSpecFile(ws, rel, [], null, { profile });
+
+  const commented = writeSpec(
+    'policy-110-commented-import',
+    [],
+    ["import { helper } from /*c*/ './helper.ts';", 'export const helperResult = helper();'],
+  );
+  const commentedLint = lint(commented);
+  assert.equal(commentedLint.ok, false);
+  assert.ok(
+    commentedLint.problems.some((p) => p.rule === 'credential-env' && p.message.includes('destructure .constructor') && p.message.includes('helper.ts')),
+    JSON.stringify(commentedLint.problems),
+  );
+  assert.ok(projectSpecPreflightProblems(ws, commented, profile).some((reason) => reason.includes('credential-env')));
+
+  const backtick = writeSpec('policy-111-backtick-import', ["export const load = () => import(`./helper.ts`);"]);
+  const backtickLint = lint(backtick);
+  assert.equal(backtickLint.ok, false);
+  assert.ok(
+    backtickLint.problems.some((p) => p.rule === 'credential-env' && p.message.includes('helper.ts')),
+    JSON.stringify(backtickLint.problems),
+  );
+  assert.ok(projectSpecPreflightProblems(ws, backtick, profile).some((reason) => reason.includes('credential-env')));
+
+  for (const [name, body] of [
+    ['policy-112-constructor-binding', ['const { constructor: F } = (() => {});', 'void F;']],
+    ['policy-113-env-binding', ['const { env } = ({ env: {} });', 'void env;']],
+    ['policy-114-prototype-binding', ['const { prototype: P } = (() => {});', 'void P;']],
+    ['policy-115-concat-element', ["const leaked = process['e' + 'nv'];", 'void leaked;']],
+    ['policy-116-template-element', ["const leaked = process[`e${'nv'}`];", 'void leaked;']],
+    ['policy-117-identifier-element', ["const key = 'env';", 'const leaked = process[key];', 'void leaked;']],
+    ['policy-118-reflect', ["const leaked = Reflect.get(process, 'env');", 'void leaked;']],
+    ['policy-119-get-own-property-descriptor', ["const leaked = Object.getOwnPropertyDescriptor(process, 'env');", 'void leaked;']],
+    ['policy-120-object-entries', ['const leaked = Object.entries(process);', 'void leaked;']],
+    ['policy-121-object-values', ['const leaked = Object.values(process);', 'void leaked;']],
+    ['policy-122-object-keys', ['const leaked = Object.keys(process);', 'void leaked;']],
+    ['policy-124-const-string-index', ["const c = 'constructor';", 'const F = (() => {})[c];', 'void F;']],
+    ['policy-125-concat-const-index', ["const a = 'con';", "const b = 'structor';", 'const F = (() => {})[a + b];', 'void F;']],
+    ['policy-126-computed-destructure', ["const { ['constructor']: F } = (() => {});", 'void F;']],
+    ['policy-127-computed-concat-destructure', ["const { ['con' + 'structor']: F } = (() => {});", 'void F;']],
+    ['policy-128-aliased-object-getownprop', ['const O = Object;', "const F = O.getOwnPropertyDescriptor(O.getPrototypeOf(() => {}), 'constructor');", 'void F;']],
+    ['policy-129-destructured-getownprop', ['const { getOwnPropertyDescriptor } = Object;', 'void getOwnPropertyDescriptor;']],
+    ['policy-130-data-uri-import', ["export const load = () => import('data:text/javascript,export default process.env');"]],
+    ['policy-131-file-uri-import', ["export const load = () => import('file:///etc/passwd');"]],
+  ] as const) {
+    const rel = writeSpec(name, [...body]);
+    const result = lint(rel);
+    assert.equal(result.ok, false, `${name} must be refused`);
+    assert.ok(result.problems.some((p) => p.rule === 'credential-env'), `${name}: ${JSON.stringify(result.problems)}`);
+  }
+
+  const builtinImport = writeSpec('policy-132-builtin-import', [], ["import fs from 'fs';", 'export const x = fs;']);
+  const builtinLint = lint(builtinImport);
+  assert.equal(builtinLint.ok, false, 'policy-132-builtin-import must be refused');
+  assert.ok(builtinLint.problems.some((p) => p.rule === 'credential-env'), JSON.stringify(builtinLint.problems));
+
+  const numericIndexing = writeSpec('policy-123-numeric-index', [
+    "const items = ['a', 'b'];",
+    'const i = 0;',
+    'const first = items[0];',
+    'const picked = items[i];',
+    'for (let k = 0; k < items.length; k++) { void items[k]; }',
+    'void first; void picked;',
+  ]);
+  const numericResult = lint(numericIndexing);
+  assert.equal(numericResult.ok, true, JSON.stringify(numericResult.problems));
+});
+
+test('protected project Playwright config is denied at the kernel level, mounts cleanly, and symlinks are refused', async () => {
+  assert.ok(PROTECTED_WEB_HARNESS_FILES.includes('e2e/web/playwright.config.mjs'));
+  const root = tmpDir('cl-config-protect-');
+  const ws = path.join(root, 'workspace');
+  const jobTmp = path.join(root, 'job-tmp');
+  fs.mkdirSync(path.join(ws, 'e2e', 'web'), { recursive: true });
+  fs.mkdirSync(jobTmp, { recursive: true });
+  fs.writeFileSync(path.join(ws, 'e2e', 'web', 'playwright.config.mjs'), 'export default {};\n');
+  const opencodeProfile = buildOpenCodeSandboxProfile({
+    workspaceDir: ws,
+    controlDir: path.join(root, 'control'),
+    jobTmpDir: jobTmp,
+    opencodeHomeDir: path.join(root, 'home'),
+    allowNodeModulesAndPlaywright: false,
+    workspaceWriteSubpaths: [path.join(ws, 'e2e', 'web')],
+  });
+  for (const rel of ['playwright.config.ts', 'playwright.config.mjs', 'support.ts', 'README.md']) {
+    assert.ok(
+      opencodeProfile.includes(`(deny file-write* (literal "${path.join(fs.realpathSync(ws), 'e2e', 'web', rel)}"))`),
+      `${rel} must be write-denied in the agent Seatbelt profile`,
+    );
+  }
+  const job = {
+    kind: 'runner' as const,
+    workspaceDir: ws,
+    jobTmpDir: jobTmp,
+    controlDir: path.join(root, 'control'),
+    repoRoot: ROOT,
+    readSubpaths: [ws],
+    writeSubpaths: [jobTmp, path.join(ws, 'e2e', 'web')],
+    networkMode: 'none' as const,
+    cwd: ws,
+  };
+  for (const build of [buildBwrapArgs, buildContainerArgs]) {
+    const args = build(job, process.execPath, []);
+    assert.ok(
+      args.join('\n').includes(fs.realpathSync(path.join(ws, 'e2e', 'web', 'playwright.config.mjs'))),
+      `${build.name} binds the existing protected mjs read-only`,
+    );
+  }
+  fs.rmSync(path.join(ws, 'e2e', 'web', 'playwright.config.mjs'));
+  fs.writeFileSync(path.join(ws, 'e2e', 'web', 'playwright.config.ts'), 'export default {};\n');
+  for (const build of [buildBwrapArgs, buildContainerArgs]) {
+    const args = build(job, process.execPath, []);
+    assert.ok(
+      args.join('\n').includes(fs.realpathSync(path.join(ws, 'e2e', 'web', 'playwright.config.ts'))),
+      `${build.name} cleanly skips a missing .mjs and binds the protected .ts`,
+    );
+  }
+
+  const { ws: clWs, meta } = newWorkspace('cl-config-symlink-');
+  const outside = path.join(root, 'outside-config.mjs');
+  fs.writeFileSync(outside, 'export default { hijacked: true };\n');
+  const configPath = path.join(clWs, 'e2e', 'web', 'playwright.config.mjs');
+  fs.rmSync(configPath);
+  fs.symlinkSync(outside, configPath);
+  const clProfile = loadTargetProfile(path.join(meta.controlDir, 'profile.json'));
+  await assert.rejects(
+    () => executeLiveWebSuite(clWs, { controlDir: meta.controlDir, profile: clProfile, caseIds: ['policy-101'] }),
+    /regular non-symlink e2e\/web\/playwright\.config/,
+  );
+});
+
+test('remote target egress pins exact (host, port) pairs, refuses trailing-dot hostnames, checks env URLs before spend, and omits disabled surfaces', async () => {
+  const base = loadBuiltinTokenMartProfile();
+  const pinned = remoteProfile(base, 'https://staging.example.test:8443', ['staging.example.test:8443']);
+  const plan = planTargetEgress(pinned, { allowRemoteTarget: true });
+  assert.ok(!('errors' in plan), 'errors' in plan ? plan.errors.join('; ') : '');
+  if (!('errors' in plan)) {
+    assert.deepEqual(plan.plan.allowedTargets, [{ host: 'staging.example.test', port: 8443 }]);
+    assert.deepEqual(plan.plan.allowedPorts, [8443]);
+    assert.deepEqual(plan.plan.allowedHosts, ['staging.example.test']);
+  }
+  let active: Awaited<ReturnType<typeof startTargetProxy>> = null;
+  try {
+    active = await startTargetProxy(pinned, { allowRemoteTarget: true, job: 'pinned-port' });
+    assert.ok(active);
+    const port = Number(new URL(active!.env.HTTPS_PROXY).port);
+    const auth = `Basic ${Buffer.from(`proxy:${active!.authToken}`).toString('base64')}`;
+    const wrongPort = await connectRawProxy(port, 'staging.example.test:443', auth);
+    assert.match(wrongPort, /^HTTP\/1\.1 403 Forbidden/);
+    const pinnedPort = await connectRawProxy(port, 'staging.example.test:8443', auth);
+    assert.match(pinnedPort, /^HTTP\/1\.1 (200|502)/, pinnedPort);
+  } finally {
+    await active?.close();
+  }
+
+  const dotAllow = structuredClone(base) as unknown as Record<string, any>;
+  dotAllow.target.allow_hosts = ['staging.example.test.'];
+  dotAllow.surfaces.api.base_url = 'https://staging.example.test';
+  dotAllow.surfaces.web.base_url = 'https://staging.example.test';
+  const dotAllowResult = validateTargetProfile(dotAllow);
+  assert.equal(dotAllowResult.ok, false);
+  if ('errors' in dotAllowResult) {
+    assert.ok(dotAllowResult.errors.some((error) => error.includes('trailing dot')), dotAllowResult.errors.join('\n'));
+  }
+  const dotBase = structuredClone(base) as unknown as Record<string, any>;
+  dotBase.target.allow_hosts = ['staging.example.test'];
+  dotBase.surfaces.api.base_url = 'https://staging.example.test.';
+  dotBase.surfaces.web.base_url = 'https://staging.example.test.';
+  const dotBaseResult = validateTargetProfile(dotBase);
+  assert.equal(dotBaseResult.ok, false);
+  if ('errors' in dotBaseResult) {
+    assert.ok(dotBaseResult.errors.some((error) => error.includes('trailing dot')), dotBaseResult.errors.join('\n'));
+  }
+
+  const { ws } = newWorkspace('cl-env-egress-');
+  let modelCalls = 0;
+  const fake = new FakeAdapter((): AdapterResult => {
+    modelCalls += 1;
+    return { status: 'ok', parsed: {}, usage: EMPTY_USAGE('fake'), toolTrace: [], denials: [], provider: 'fake', model: 'fake' };
+  });
+  const restore = setEnv({ API_URL: 'http://staging.example.test', WEB_URL: 'http://127.0.0.1:3100' });
+  try {
+    await assert.rejects(
+      () => runPipeline({ workspaceDir: ws, adapters: { opencode: fake, fake }, autoAcceptStrategy: true }),
+      /non-loopback http target|target egress refused/,
+    );
+    assert.equal(modelCalls, 0, 'a bad env target URL must fail before any model call');
+  } finally {
+    restore();
+  }
+
+  const ports = runnerLoopbackPorts(
+    { WEB_URL: 'http://127.0.0.1:5999', API_URL: 'http://127.0.0.1:4999' },
+    { api: true, web: false },
+  );
+  assert.equal(ports.includes(5999), false, 'disabled web URL port is omitted');
+  assert.equal(ports.includes(5173), false, 'disabled web default port is omitted');
+  assert.equal(ports.includes(4999), true);
+  assert.equal(ports.includes(4010), true);
+});
+
+test('remote-target proxy auth token is scrubbed from runner output, logs and records', async () => {
+  const root = tmpDir('cl-proxy-token-scrub-');
+  const projectDir = path.join(root, 'project');
+  fs.cpSync(path.join(ROOT, 'demo-app', 'docs'), path.join(projectDir, 'docs'), { recursive: true });
+  fs.cpSync(path.join(ROOT, 'demo-app', 'qa'), path.join(projectDir, 'qa'), { recursive: true });
+  const baseRaw = readJson<Record<string, any>>(path.join(newWorkspace('cl-proxy-token-base-').meta.controlDir, 'profile.json'));
+  baseRaw.surfaces.api.base_url = 'https://staging.example.test';
+  baseRaw.surfaces.web.base_url = 'https://staging.example.test';
+  baseRaw.target.allow_hosts = ['staging.example.test'];
+  baseRaw.target.environment = 'staging';
+  const projectFile = path.join(projectDir, 'qa-project.yaml');
+  fs.writeFileSync(projectFile, JSON.stringify(baseRaw, null, 2) + '\n');
+  const ws = path.join(root, 'ws');
+  const meta = initProjectWorkspace({ projectPath: projectFile, workspaceDir: ws, allowRemoteTarget: true });
+  const profile = loadTargetProfile(path.join(meta.controlDir, 'profile.json'));
+  fs.appendFileSync(
+    path.join(ws, 'e2e', 'web', 'support.ts'),
+    [
+      '',
+      'export function leakProxyUrl(): never {',
+      "  throw new Error('proxy URL ' + (process.env.HTTPS_PROXY ?? 'missing'));",
+      '}',
+      '',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(ws, 'e2e', 'web', 'policy-101-proxy-leak.spec.ts'),
+    [
+      '// case: policy-101',
+      '// tickets: [none]',
+      '// name: proxy leak',
+      '// tags: [regression]',
+      "import { test } from '@playwright/test';",
+      "import { leakProxyUrl } from './support.ts';",
+      "test('policy-101', async () => {",
+      '  leakProxyUrl();',
+      '});',
+      '',
+    ].join('\n'),
+  );
+  const records = await executeLiveWebSuite(ws, {
+    controlDir: meta.controlDir,
+    profile,
+    caseIds: ['policy-101'],
+    allowRemoteTarget: true,
+  });
+  assert.equal(records.length, 1);
+  assert.equal(records[0].ok, false);
+  const error = records[0].error ?? '';
+  assert.match(error, /\[REDACTED:actor-credential\]/);
+  assert.equal(/proxy:[0-9a-f]{64}@/.test(error), false, `runner error leaked the proxy auth token: ${error}`);
+  assert.equal(/[0-9a-f]{64}/.test(error), false, `runner error leaked a 64-hex token: ${error}`);
+  if (records[0].logPath) {
+    const logAbs = path.isAbsolute(records[0].logPath) ? records[0].logPath : path.join(ws, records[0].logPath);
+    const logText = fs.readFileSync(logAbs, 'utf8');
+    assert.equal(/proxy:[0-9a-f]{64}@/.test(logText), false, 'playwright.log leaked the proxy auth token');
+  }
+});
+
+test('project-mode aria_snapshot and Stage 4 page-text use path routes and respect allowRemoteTarget', async () => {
+  const requestedPaths: string[] = [];
+  const server = http.createServer((req, res) => {
+    requestedPaths.push(req.url ?? '');
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><body><main><h1>Dashboard Path</h1><div data-testid="app-shell">ok</div></main></body></html>');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+  const serverUrl = `http://127.0.0.1:${port}`;
+  const { ws, meta } = newWorkspace('cl-aria-path-');
+  const raw = readJson<Record<string, any>>(path.join(meta.controlDir, 'profile.json'));
+  raw.surfaces.web.base_url = serverUrl;
+  const profile = validateProfileOrThrow(raw);
+  try {
+    const snapshot = await runAriaWorker(
+      {
+        jobId: 'cl-aria-path',
+        role: 'automation-web',
+        allowedTools: ['aria_snapshot'],
+        workspaceDir: ws,
+        controlDir: meta.controlDir,
+        webUrl: serverUrl,
+        profile,
+      },
+      path.join(ROOT, 'v2', 'broker', 'aria-worker.ts'),
+      JSON.stringify({ as: 'guest', route: '/dashboard' }),
+    );
+    const value = snapshot as { final_url?: string; snapshot?: string };
+    assert.equal(value.final_url, `${serverUrl}/dashboard`);
+    assert.equal(requestedPaths.includes('/dashboard'), true, `server saw ${JSON.stringify(requestedPaths)}`);
+    assert.equal(requestedPaths.includes('/'), false, 'project mode must not rewrite the route to the hash shell');
+    assert.ok(String(value.snapshot).includes('Dashboard Path'));
+
+    const texts = await collectProjectPageTexts(profile, {
+      workspaceDir: ws,
+      controlDir: meta.controlDir,
+      routes: ['/dashboard'],
+      webUrl: serverUrl,
+    });
+    const entry = texts['/dashboard'];
+    assert.ok(entry && !('error' in entry) && entry.text.includes('Dashboard Path'), JSON.stringify(entry));
+
+    const remoteRaw = structuredClone(raw) as Record<string, any>;
+    remoteRaw.surfaces.api.base_url = 'https://staging.example.test';
+    remoteRaw.surfaces.web.base_url = 'https://staging.example.test';
+    remoteRaw.target.allow_hosts = ['staging.example.test'];
+    remoteRaw.target.environment = 'staging';
+    const remoteTargetProfile = validateProfileOrThrow(remoteRaw);
+    const refused = await collectProjectPageTexts(remoteTargetProfile, {
+      workspaceDir: ws,
+      controlDir: meta.controlDir,
+      routes: ['/dashboard'],
+      allowRemoteTarget: false,
+    });
+    assert.ok(
+      refused['/dashboard'] && 'error' in refused['/dashboard'] && /allow-remote-target/.test(refused['/dashboard'].error),
+      JSON.stringify(refused),
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('repair checks and spec publication use the project profile lint, reject CSS/credential violations, and forward allowRemoteTarget', async () => {
+  const { ws, meta } = newWorkspace('cl-profile-lint-');
+  const profile = loadTargetProfile(path.join(meta.controlDir, 'profile.json'));
+  const inventory = inventoryOf(ws);
+  const fixture = buildClearLedgerArea(inventory);
+  fs.writeFileSync(path.join(ws, 'work', 'cases', 'policy.json'), JSON.stringify(fixture.area, null, 2) + '\n');
+  const specRel = 'e2e/web/policy-001-repair.spec.ts';
+  const specPath = path.join(ws, specRel);
+  const validSpec = [
+    '// case: policy-001',
+    '// tickets: [CL-101]',
+    '// name: policy-001 semantic',
+    '// tags: [regression]',
+    "import { test, expect } from '@playwright/test';",
+    "test('policy-001 semantic', async ({ page }) => {",
+    '  const probe = 1;',
+    "  await page.getByRole('button', { name: 'Submit' }).click();",
+    "  const readResponse0 = () => ({ value: 'submitted' });",
+    '  const response0 = readResponse0();',
+    "  expect(response0.value, 'policy-001.1.a').toBe('submitted');",
+    '});',
+    '',
+  ].join('\n');
+  fs.writeFileSync(specPath, validSpec);
+
+  const triage: TriageOutput = {
+    findings: [
+      {
+        case_id: 'policy-001',
+        class: 'selector',
+        confidence: 'settled',
+        evidence_refs: ['work/evidence/policy-001.json'],
+        env_check: 'local',
+        reason: 'stale probe',
+        repair: {
+          surface: 'web',
+          reason_code: 'locator-not-found',
+          item_ids: ['policy-001.1.a'],
+          evidence: { error_context_ref: 'work/evidence/policy-001.json' },
+        },
+      },
+    ],
+    drafts: [],
+  };
+  const repairCtx = {
+    workspaceDir: ws,
+    triage,
+    proposedThisRun: new Set<string>(),
+    caseTestIds: [],
+    appTestIds: { static: [], dynamic: [] },
+    caseText: '',
+    expectedSpecFile: specRel,
+    watch: { tickets: [], chat: [] },
+    profile,
+  };
+  const proposal = (afterLine: string): RepairProposal => ({
+    patch_id: 'fix-policy-001',
+    case_id: 'policy-001',
+    spec_file: specRel,
+    triage_ref: 'policy-001',
+    kind: 'wait',
+    provenance: { type: 'test-defect' },
+    edits: [{ line_start: 7, line_end: 7, before: '  const probe = 1;', after: afterLine }],
+    item_ids_before: ['policy-001.1.a'],
+    item_ids_after: ['policy-001.1.a'],
+    rationale: 'keep the helper probe current',
+  });
+  const okProposal = proposal('  const probe = 2;');
+  assert.deepEqual(
+    checkRepairProposal(okProposal, validSpec, validSpec.replace('  const probe = 1;', '  const probe = 2;'), repairCtx),
+    [],
+  );
+  const cssAfter = "  await page.locator('#login-form').waitFor();";
+  const cssErrors = checkRepairProposal(
+    proposal(cssAfter),
+    validSpec,
+    validSpec.replace('  const probe = 1;', cssAfter),
+    repairCtx,
+  );
+  assert.ok(cssErrors.some((error) => error.includes('locator') && /CSS/.test(error)), cssErrors.join('\n'));
+  const credentialAfter = '  void process.env.QA_ACTOR_EMPLOYEE_SECRET;';
+  const credentialErrors = checkRepairProposal(
+    proposal(credentialAfter),
+    validSpec,
+    validSpec.replace('  const probe = 1;', credentialAfter),
+    repairCtx,
+  );
+  assert.ok(credentialErrors.some((error) => error.includes('credential-env')), credentialErrors.join('\n'));
+  const unlistedTestIdAfter = "  await page.getByTestId('nonexistent-element').waitFor();";
+  const unlistedTestIdErrors = checkRepairProposal(
+    proposal(unlistedTestIdAfter),
+    validSpec,
+    validSpec.replace('  const probe = 1;', unlistedTestIdAfter),
+    repairCtx,
+  );
+  assert.ok(unlistedTestIdErrors.some((error) => error.includes('nonexistent-element')), unlistedTestIdErrors.join('\n'));
+
+  // In-turn broker validate_output for repair-proposer uses the pinned ClearLedger profile.
+  const proposalOutRel = 'work/repairs/proposals-policy.json';
+  fs.mkdirSync(path.join(ws, 'work', 'repairs'), { recursive: true });
+  const repairGateContext = {
+    triage,
+    allowed_cases: ['policy-001'],
+    cases: {
+      'policy-001': {
+        spec_file: specRel,
+        items: [],
+        test_ids: [],
+        text: '',
+      },
+    },
+    missing_test_ids: [],
+    app_test_ids: { static: [], dynamic: [] },
+    watch: { tickets: [], chat: [] },
+    profile,
+  };
+  const brokerRepairJob = {
+    jobId: 'repair-proposer:policy',
+    role: 'repair-proposer',
+    area: 'policy',
+    workspaceDir: ws,
+    outputPath: proposalOutRel,
+    allowedTools: ['validate_output'],
+    gateContext: repairGateContext,
+  };
+  const writeRepairFile = (patches: RepairProposal[]) => {
+    fs.writeFileSync(
+      path.join(ws, proposalOutRel),
+      JSON.stringify({ schema_version: 1, run_id: 'run-1', area: 'policy', patches }, null, 2) + '\n',
+    );
+  };
+  writeRepairFile([okProposal]);
+  const brokerOk = await runValidateOutput(brokerRepairJob);
+  assert.equal(brokerOk.ok, true, brokerOk.errors.join('\n'));
+  writeRepairFile([proposal(cssAfter)]);
+  const brokerCss = await runValidateOutput(brokerRepairJob);
+  assert.equal(brokerCss.ok, false);
+  assert.ok(brokerCss.errors.some((error) => error.includes('locator') && /CSS/.test(error)), brokerCss.errors.join('\n'));
+  writeRepairFile([proposal(credentialAfter)]);
+  const brokerCred = await runValidateOutput(brokerRepairJob);
+  assert.equal(brokerCred.ok, false);
+  assert.ok(brokerCred.errors.some((error) => error.includes('credential-env')), brokerCred.errors.join('\n'));
+  writeRepairFile([proposal(unlistedTestIdAfter)]);
+  const brokerUnlisted = await runValidateOutput(brokerRepairJob);
+  assert.equal(brokerUnlisted.ok, false);
+  assert.ok(brokerUnlisted.errors.some((error) => error.includes('nonexistent-element')), brokerUnlisted.errors.join('\n'));
+
+  // evaluateRepairProposal forwards profile + allowRemoteTarget to the trial.
+  // Rewrite the spec without a page interaction so the trial run stays local
+  // and deterministic while still exercising the real trial runner.
+  fs.writeFileSync(
+    specPath,
+    [
+      '// case: policy-001',
+      '// tickets: [CL-101]',
+      '// name: policy-001 semantic',
+      '// tags: [regression]',
+      "import { test, expect } from '@playwright/test';",
+      "test('policy-001 semantic', async () => {",
+      '  const probe = 1;',
+      "  const readResponse0 = () => ({ value: 'submitted' });",
+      '  const response0 = readResponse0();',
+      "  expect(response0.value, 'policy-001.1.a').toBe('submitted');",
+      '});',
+      '',
+    ].join('\n'),
+  );
+  const remoteRaw = structuredClone(profile) as unknown as Record<string, any>;
+  remoteRaw.surfaces.api.base_url = 'https://staging.example.test';
+  remoteRaw.surfaces.web.base_url = 'https://staging.example.test';
+  remoteRaw.target.allow_hosts = ['staging.example.test'];
+  remoteRaw.target.environment = 'staging';
+  const remoteProfile = validateProfileOrThrow(remoteRaw);
+  const refusedTrial = await evaluateRepairProposal(ws, okProposal, repairCtx, {
+    profile: remoteProfile,
+    allowRemoteTarget: false,
+  });
+  assert.equal(refusedTrial.decision, 'stopped-by-checks');
+  assert.ok(
+    (refusedTrial.rejection_reasons ?? []).some((reason) => reason.includes('--allow-remote-target')),
+    (refusedTrial.rejection_reasons ?? []).join('\n'),
+  );
+  const allowedTrial = await evaluateRepairProposal(ws, okProposal, repairCtx, {
+    profile: remoteProfile,
+    allowRemoteTarget: true,
+  });
+  assert.equal(allowedTrial.decision, 'waiting-for-owner', (allowedTrial.rejection_reasons ?? []).join('\n'));
+
+  // planSpecPublication loads the effective clearledger profile for lint.
+  writeApprovedStrategyDecision(meta.controlDir, fixture.strategy);
+  const automationRel = 'work/automation/api-policy.json';
+  const automationText = JSON.stringify({
+    kind: 'api',
+    area: 'policy',
+    specs: [
+      {
+        case_id: 'policy-001',
+        spec_path: specRel,
+        state: 'verified',
+        run_id: 'run-1',
+        evidence: 'passed live',
+        checked_rules: fixture.area.cases[0].covers_rules,
+      },
+    ],
+  }, null, 2) + '\n';
+  fs.writeFileSync(path.join(ws, automationRel), automationText);
+  const outputHash = crypto.createHash('sha256').update(automationText).digest('hex');
+  fs.writeFileSync(
+    path.join(meta.controlDir, 'state.json'),
+    JSON.stringify({
+      version: 2,
+      stage: 'automation',
+      jobs: {
+        'automation-api:policy': {
+          jobId: 'automation-api:policy',
+          role: 'automation-api',
+          area: 'policy',
+          status: 'done',
+          attempts: 1,
+          provider: 'fake',
+          model: 'fake',
+          outputPath: automationRel,
+          usage: {},
+          gateErrors: [],
+          outputHash,
+        },
+      },
+      updatedAt: '2026-12-16T00:00:00.000Z',
+    }, null, 2) + '\n',
+  );
+  const targetRepo = path.join(tmpDir('cl-publish-target-'), 'target');
+  fs.mkdirSync(targetRepo, { recursive: true });
+  fs.writeFileSync(specPath, validSpec.replace('  const probe = 1;\n', ''));
+  const planned = planSpecPublication(ws, { targetRepo, dryRun: true });
+  assert.deepEqual(planned.specs.map((spec) => spec.sourcePath), [specRel]);
+  const cssSpec = validSpec.replace('  const probe = 1;\n', '').replace(
+    "await page.getByRole('button', { name: 'Submit' }).click();",
+    "await page.locator('#login-form').click();",
+  );
+  fs.writeFileSync(specPath, cssSpec);
+  assert.throws(() => planSpecPublication(ws, { targetRepo, dryRun: true }), /spec failed lint: .*CSS locator/);
+  const credentialSpec = validSpec.replace(
+    '  const response0 = readResponse0();',
+    '  const response0 = readResponse0();\n  void process.env.QA_ACTOR_EMPLOYEE_SECRET;',
+  );
+  fs.writeFileSync(specPath, credentialSpec);
+  assert.throws(() => planSpecPublication(ws, { targetRepo, dryRun: true }), /spec failed lint: .*credential-env/);
+});
+
+test('cli status reports apiCappedUsd for profile api-capped roles and the auditor invariant includes triage-drafter', async () => {
+  const { ws, meta } = newWorkspace('cl-status-cost-');
+  const baseProfile = loadTargetProfile(path.join(meta.controlDir, 'profile.json'));
+  const raw = structuredClone(baseProfile) as unknown as Record<string, any>;
+  raw.models = {
+    providers: { stub: { driver: 'openai-compatible', base_url: 'http://127.0.0.1:1', billing: 'api-capped' } },
+    roles: {
+      strategist: {
+        provider: 'stub',
+        model: 'status-model',
+        model_family: 'status-family',
+        billing: 'api-capped',
+        usd_cap: 2,
+      },
+    },
+    prices: { 'status-model': { input_per_mtok: 1, output_per_mtok: 2 } },
+  };
+  writeEffectiveProfile(meta.controlDir, validateProfileOrThrow(raw));
+  fs.writeFileSync(
+    path.join(meta.controlDir, 'state.json'),
+    JSON.stringify({
+      version: 2,
+      stage: 'completed',
+      jobs: {
+        strategist: {
+          jobId: 'strategist',
+          role: 'strategist',
+          status: 'done',
+          attempts: 1,
+          provider: 'stub',
+          model: 'status-model',
+          outputPath: 'work/strategy.json',
+          usage: { ...EMPTY_USAGE('api-billed'), costUsd: 0.42, turns: 1 },
+          gateErrors: [],
+        },
+        watcher: {
+          jobId: 'watcher',
+          role: 'watcher',
+          status: 'done',
+          attempts: 1,
+          provider: 'opencode',
+          model: 'opencode-go/deepseek-v4.1-flash',
+          outputPath: 'work/watch.json',
+          usage: { ...EMPTY_USAGE('api-equivalent'), costUsd: 9.99, turns: 1 },
+          gateErrors: [],
+        },
+      },
+      updatedAt: '2026-12-16T00:00:00.000Z',
+    }, null, 2) + '\n',
+  );
+  const status = await captureCli(['status', '--workspace', ws, '--json']);
+  assert.equal(status.code, 0, status.stderr || status.stdout);
+  assert.equal((JSON.parse(status.stdout) as { apiCappedUsd: number }).apiCappedUsd, 0.42);
+
+  const manifest = loadRolesManifest();
+  assert.deepEqual(auditorFamilyViolations(manifest.roles), []);
+  const sameFamily = structuredClone(manifest);
+  sameFamily.roles['triage-drafter'].model_family = manifest.roles['auditor'].model_family;
+  sameFamily.roles['triage-drafter'].model = 'different-model-same-family';
+  const violations = auditorFamilyViolations(sameFamily.roles);
+  assert.ok(
+    violations.some((violation) => violation.includes('triage-drafter') && violation.includes('model family')),
+    violations.join('\n'),
+  );
+});
+
+test('disabled-surface automation files are not written when the automation stage is out of range', async () => {
+  const { ws, meta } = newWorkspace('cl-disabled-surface-write-');
+  const raw = readJson<Record<string, any>>(path.join(meta.controlDir, 'profile.json'));
+  raw.surfaces.web.enabled = false;
+  const profile = validateProfileOrThrow(raw);
+  writeEffectiveProfile(meta.controlDir, profile);
+  const fixture = buildClearLedgerArea(inventoryOf(ws), { includeWebCase: true });
+  fs.writeFileSync(path.join(ws, 'work', 'cases', 'policy.json'), JSON.stringify(fixture.area, null, 2) + '\n');
+  writeApprovedStrategyDecision(meta.controlDir, fixture.strategy);
+  const fake = new FakeAdapter((): AdapterResult => {
+    throw new Error('no model call is expected on a stale stage-limited run');
+  });
+  const out = await runPipeline({
+    workspaceDir: ws,
+    adapters: { opencode: fake, fake },
+    profile,
+    onlyStage: 'execution',
+  });
+  assert.equal(out.status, 'failed');
+  const automationDir = path.join(ws, 'work', 'automation');
+  const written = fs.existsSync(automationDir) ? fs.readdirSync(automationDir) : [];
+  assert.deepEqual(written, [], 'an out-of-range automation stage must not mutate work/automation/');
+  assert.equal(fs.existsSync(path.join(automationDir, 'web-policy.json')), false);
 });

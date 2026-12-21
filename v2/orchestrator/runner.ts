@@ -19,7 +19,7 @@ import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile }
 import { resolveActorEnv, scrubSecrets, scrubSecretsDeep } from './actor-env.ts';
 import { planTargetEgress, startTargetProxy } from './target-egress.ts';
 import { runProjectSpecs } from './project-runner.ts';
-import { readOptionalRegularFileBytes, writeRegularFile } from './safe-fs.ts';
+import { readOptionalRegularFileBytes, walkRegularFiles, writeRegularFile } from './safe-fs.ts';
 
 export type RunRecord = {
   runId?: string;
@@ -426,6 +426,7 @@ export async function executeLiveWebSuite(
           extraWrite: o.extraWrite,
           timeoutMs: o.timeoutMs,
           profile,
+          ...(o.omitEnv ? { omitEnv: o.omitEnv } : {}),
         }),
       specPreflight: (spec) => projectSpecPreflightProblems(workspaceDir, spec.relative, profile),
       ...(opts.caseIds !== undefined ? { caseIds: opts.caseIds } : {}),
@@ -495,10 +496,26 @@ export async function executeLiveWebSuite(
   });
   if ('errors' in egress) throw new Error(`target egress refused: ${egress.errors.join('; ')}`);
   const actor = resolveActorEnv(profile);
+  let secrets = actor.secrets;
   Object.assign(envOverrides, actor.env);
   let resetPlanDir: string | null = null;
   let targetProxy: Awaited<ReturnType<typeof startTargetProxy>> = null;
   let result: Awaited<ReturnType<typeof runnerCommand>>;
+  const scrubRunArtifactsOnDisk = (): void => {
+    if (secrets.length === 0) return;
+    for (const file of walkRegularFiles(workspaceDir, 'results', (name) => name === 'playwright.log' || name === 'error-context.md')) {
+      let bytes: Buffer | null;
+      try {
+        bytes = readOptionalRegularFileBytes(workspaceDir, file.relative, { maxBytes: 16 * 1024 * 1024 });
+      } catch {
+        continue;
+      }
+      if (bytes === null) continue;
+      const text = bytes.toString('utf8');
+      const scrubbed = scrubSecrets(text, secrets);
+      if (scrubbed !== text) writeRegularFile(workspaceDir, file.relative, scrubbed);
+    }
+  };
   try {
     targetProxy = await startTargetProxy(profile, {
       allowRemoteTarget: opts.allowRemoteTarget,
@@ -507,6 +524,7 @@ export async function executeLiveWebSuite(
       job: `suite-${opts.label ?? opts.suite ?? 'regression'}`,
       ...(fs.existsSync(path.join(controlDir, 'meta.json')) ? { auditLog: path.join(controlDir, 'egress.jsonl') } : {}),
     });
+    if (targetProxy?.authToken) secrets = [...secrets, targetProxy.authToken];
     Object.assign(envOverrides, targetProxy?.env ?? {});
     const extraRead: string[] = [];
     if (resetPolicy === 'flow-aware') {
@@ -534,37 +552,38 @@ export async function executeLiveWebSuite(
         controlDir: opts.controlDir,
         timeoutMs: opts.timeoutMs ?? LIVE_SUITE_TIMEOUT_MS,
         profile,
-        actorSecrets: actor.secrets,
+        actorSecrets: secrets,
         ...(extraRead.length > 0 ? { extraRead } : {}),
       },
     );
   } finally {
     await targetProxy?.close();
     if (resetPlanDir) fs.rmSync(resetPlanDir, { recursive: true, force: true });
+    scrubRunArtifactsOnDisk();
   }
   const appended = readRunsLines(resultsDir).slice(beforeCount);
-  const tail = scrubSecrets((result.stderr || result.stdout).trim().slice(-400), actor.secrets);
-  if (result.timedOut || result.status !== 0) {
+  const tail = scrubSecrets((result!.stderr || result!.stdout).trim().slice(-400), secrets);
+  if (result!.timedOut || result!.status !== 0) {
     throw new Error(
-      `live runner ${result.timedOut ? 'timed out' : `exited ${result.status}`} after appending ${appended.length} record(s); ` +
+      `live runner ${result!.timedOut ? 'timed out' : `exited ${result!.status}`} after appending ${appended.length} record(s); ` +
         `refusing a partial suite: ${tail}`,
     );
   }
   if (appended.length === 0) {
-    throw new Error(`live runner produced no new records in results/runs.jsonl (exit ${result.status}): ${tail}`);
+    throw new Error(`live runner produced no new records in results/runs.jsonl (exit ${result!.status}): ${tail}`);
   }
-  if (actor.secrets.length > 0) {
+  if (secrets.length > 0) {
     // The runner writes results/runs.jsonl itself inside the jail; the report
     // and export bundle read it later, so its copy is scrubbed on disk too.
     const all = readRunsLines(resultsDir);
-    const cleaned = all.map((line) => scrubSecrets(line, actor.secrets));
+    const cleaned = all.map((line) => scrubSecrets(line, secrets));
     if (cleaned.some((line, index) => line !== all[index])) {
       writeRegularFile(workspaceDir, 'results/runs.jsonl', `${cleaned.join('\n')}\n`);
     }
   }
   const records: RunRecord[] = [];
   for (const line of appended) {
-    try { records.push(scrubSecretsDeep(JSON.parse(line) as RunRecord, actor.secrets)); } catch { /* ignore malformed trailing records */ }
+    try { records.push(scrubSecretsDeep(JSON.parse(line) as RunRecord, secrets)); } catch { /* ignore malformed trailing records */ }
   }
   if (records.length === 0) {
     throw new Error(`live runner appended no valid records to results/runs.jsonl (exit ${result.status})`);

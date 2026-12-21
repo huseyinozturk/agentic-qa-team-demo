@@ -71,7 +71,7 @@ import {
   type ApplyDecisionResult,
   type InboundDecisionEvent,
 } from './decision-delivery.ts';
-import { loadRolesManifest } from './roles.ts';
+import { loadRolesManifest, mergeProfileModels } from './roles.ts';
 import type { BudgetOverride } from './roles.ts';
 import { decideItem, loadInbox, renderInboxMarkdown } from './inbox.ts';
 import { validateAppBuild } from './orchestrator/engine.ts';
@@ -938,9 +938,18 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     const state = loadRunState(meta.controlDir);
     const costs = summarizeCosts(state);
     const manifest = loadRolesManifest();
+    let effectiveRoles = manifest.roles;
+    try {
+      const merged = mergeProfileModels(manifest, resolveCliProfile(ws));
+      if (!('errors' in merged)) effectiveRoles = merged.manifest.roles;
+    } catch {
+      // Keep the manifest roles; recorded state.modelAssignments still wins below.
+    }
+    const billingOf = (roleId: string): string | undefined =>
+      state.modelAssignments?.[roleId]?.billing ?? effectiveRoles[roleId]?.billing;
     // A skipped job's usage counts too: it may have run in an earlier execution.
     const apiCappedUsd = Object.values(state.jobs)
-      .filter((job) => manifest.roles[job.role]?.billing === 'api-capped')
+      .filter((job) => billingOf(job.role) === 'api-capped')
       .reduce((total, job) => total + job.usage.costUsd, 0);
     if (f.has('json')) {
       console.log(JSON.stringify({ meta, state, costs, apiCappedUsd: Number(apiCappedUsd.toFixed(4)) }, null, 2));

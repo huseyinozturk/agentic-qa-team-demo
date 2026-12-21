@@ -119,6 +119,7 @@ import {
 import { collectCaseItems, hasStepBeforeTestId, writeConsolidatedMapping } from './mapping.ts';
 import { buildWatchPacketViaMcp, writeWatchPacket } from './watch-mcp.ts';
 import { runnerCommand, acquireNodeModules, releaseNodeModules } from '../broker/tools.ts';
+import { collectProjectPageTexts } from '../broker/aria.ts';
 import { controlDirFor } from './workspace.ts';
 import { writePrdAnalysis } from '../prd-analysis.ts';
 import { writeRunReport } from '../report.ts';
@@ -1325,7 +1326,11 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   }
   const profile = profileValidation.profile;
   // Refuse a disallowed remote target before any model turn or spec run.
-  assertTargetEgress(profile, { allowRemoteTarget: opts.allowRemoteTarget });
+  assertTargetEgress(profile, {
+    allowRemoteTarget: opts.allowRemoteTarget,
+    ...(profile.surfaces.api.enabled ? { apiUrl: process.env.API_URL } : {}),
+    ...(profile.surfaces.web.enabled ? { webUrl: process.env.WEB_URL } : {}),
+  });
   const stageRange = resolveStageRange(
     {
       from: opts.fromStage,
@@ -1871,8 +1876,40 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       fs.rmSync(path.join(meta.controlDir, 'testability'), { recursive: true, force: true });
       saveRunState(meta.controlDir, state);
     } else {
-      const collector = opts.pageTextCollector ?? defaultPageTextCollector;
-      const pageTextMap = await collector(meta.workspaceDir, missingIds);
+      let pageTextMap: Record<string, string>;
+      if (opts.pageTextCollector) {
+        pageTextMap = await opts.pageTextCollector(meta.workspaceDir, missingIds);
+      } else if (meta.mode === 'project') {
+        const uniqueRoutes = [...new Set(missingIds.flatMap((m) => m.routes ?? []))].sort();
+        const fetched = await collectProjectPageTexts(profile, {
+          workspaceDir: meta.workspaceDir,
+          controlDir: meta.controlDir,
+          allowRemoteTarget: opts.allowRemoteTarget,
+          routes: uniqueRoutes,
+        });
+        const format = (entry: { finalUrl: string; text: string; testIds: string[] } | { error: string } | undefined): string => {
+          if (!entry) return 'page-text unavailable: no result';
+          if ('error' in entry) return `page-text unavailable: ${entry.error}`;
+          return [
+            `page: ${entry.finalUrl}`,
+            '',
+            '== visible text',
+            entry.text.trim() || '(none)',
+            '',
+            '== test ids on the page',
+            entry.testIds.join('\n') || '(none)',
+          ].join('\n');
+        };
+        pageTextMap = {};
+        for (const m of missingIds) {
+          const routes = [...new Set(m.routes ?? [])];
+          pageTextMap[m.test_id] = routes.length
+            ? routes.map((route) => `== route ${route}\n${format(fetched[route])}`).join('\n\n')
+            : 'no route known';
+        }
+      } else {
+        pageTextMap = await defaultPageTextCollector(meta.workspaceDir, missingIds);
+      }
       writeJsonFile(path.join(meta.workspaceDir, preFlowEvidence), { missing: missingIds, page_text: pageTextMap });
       const preFlowGate = (v: unknown) => checkTestabilityGate(v, missingIds, { cases: allCases, stage: 'pre-flow' });
       const runPreFlow = () => runJobWithGate({
@@ -2083,13 +2120,6 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       }
     }
   }
-  for (const output of disabledSurfaceOutputs) {
-    writeRegularFile(
-      meta.workspaceDir,
-      `work/automation/${output.kind}-${output.area}.json`,
-      JSON.stringify(output, null, 2) + '\n',
-    );
-  }
   const autoShards = stageRange.automationKind
     ? allAutoShards.filter((shard) => shard.kind === stageRange.automationKind)
     : allAutoShards;
@@ -2099,6 +2129,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     Object.fromEntries(shard.cases.filter((c) => flowVerification[c.id]).map((c) => [c.id, flowVerification[c.id]]));
   if (inRange('automation')) {
     if (staleInputs.length > 0) return failStale();
+    for (const output of disabledSurfaceOutputs) {
+      writeRegularFile(
+        meta.workspaceDir,
+        `work/automation/${output.kind}-${output.area}.json`,
+        JSON.stringify(output, null, 2) + '\n',
+      );
+    }
     restorePreFlow();
     state.stage = 'automation';
     state.pausedReason = null;
@@ -2529,7 +2566,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     testabilityOut = {
       decisions: [...preFlowOut.decisions.filter((d) => d.verdict !== 'needs-flow-verification'), ...settledDecisions],
     };
-    writeJsonFile(path.join(meta.workspaceDir, 'work', 'testability.json'), testabilityOut);
+    writeRegularFile(meta.workspaceDir, 'work/testability.json', JSON.stringify(testabilityOut, null, 2) + '\n');
   }
     if (stageRange.to === 'execution') {
       writeStageReport();
@@ -2700,7 +2737,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         model: manifest.roles['triage-drafter'].model,
         outputPath: 'work/triage.json',
       });
-      fs.writeFileSync(path.join(meta.workspaceDir, 'work', 'triage.json'), JSON.stringify(triageOut, null, 2) + '\n');
+      writeRegularFile(meta.workspaceDir, 'work/triage.json', JSON.stringify(triageOut, null, 2) + '\n');
       saveRunState(meta.controlDir, state);
     } else {
       const evidencePaths = Object.values(execRes.evidencePackets);
@@ -2909,6 +2946,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         app_test_ids: appTestIds,
         missing_test_ids: missingIds,
         watch: repairWatch,
+        profile,
       },
     });
     if (roleJob.kind !== 'done') {
@@ -2971,7 +3009,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           missingTestIds: missingIds,
           expectedSpecFile: findCaseSpec(meta.workspaceDir, proposal.case_id),
           watch,
-        }, { trialRunner: opts.repairTrialRunner, killGuard: opts.repairKillGuard, controlDir: meta.controlDir });
+        }, {
+          trialRunner: opts.repairTrialRunner,
+          killGuard: opts.repairKillGuard,
+          controlDir: meta.controlDir,
+          profile,
+          allowRemoteTarget: opts.allowRemoteTarget,
+        });
         patches.push(evaluated);
         if (!earlier || !blockedByEarlier) {
           state.repairProposals[proposal.case_id] = { patch_id: evaluated.patch_id, area, execution_id: caseExecution, decision: evaluated.decision ?? 'stopped-by-checks' };
@@ -2979,12 +3023,12 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       }
       writeJsonFile(evaluatedCopy, { raw_sha256: rawHash, execution_id: executionId, spec_sha256: specShas, patches });
     }
-    writeJsonFile(path.join(meta.workspaceDir, outputPath), {
+    writeRegularFile(meta.workspaceDir, outputPath, JSON.stringify({
       schema_version: 1,
       run_id: raw.run_id,
       area,
       patches,
-    } satisfies RepairProposalsOutput);
+    } satisfies RepairProposalsOutput, null, 2) + '\n');
     saveRunState(meta.controlDir, state);
     for (const patch of patches) {
       upsertRepairItem({

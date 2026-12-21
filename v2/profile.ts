@@ -476,6 +476,7 @@ function baseUrlProblem(value: unknown): string | null {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'must use http or https';
   if (url.username !== '' || url.password !== '') return 'must not embed username or password';
   if (!url.hostname) return 'must include a hostname';
+  if (url.hostname.endsWith('.') || url.hostname.includes('..')) return 'must not use a trailing dot or empty hostname label';
   if (url.search !== '' || url.hash !== '') return 'must not include a query or fragment';
   const hostProblem = allowHostProblem(url.host);
   if (hostProblem) return `host ${hostProblem}`;
@@ -502,8 +503,10 @@ function allowHostProblem(value: unknown): string | null {
     return 'port must be an integer from 1 to 65535 without leading zeros';
   }
   if (!host.startsWith('[')) {
-    const name = host.endsWith('.') ? host.slice(0, -1) : host;
-    if (name.length === 0 || name.length > 253 || !name.split('.').every((label) => HOST_LABEL_RE.test(label))) {
+    if (host.endsWith('.') || host.includes('..')) {
+      return 'must not end with a trailing dot or contain empty labels';
+    }
+    if (host.length === 0 || host.length > 253 || !host.split('.').every((label) => HOST_LABEL_RE.test(label))) {
       return 'must be a lowercase ASCII hostname (punycode for IDN) with non-empty labels';
     }
   }
@@ -548,6 +551,7 @@ function providerBaseUrlProblem(value: unknown): string | null {
   if (url.username !== '' || url.password !== '') return 'must not embed username or password';
   if (url.search !== '' || url.hash !== '') return 'must not include a query or fragment';
   if (!url.hostname) return 'must include a hostname';
+  if (url.hostname.endsWith('.') || url.hostname.includes('..')) return 'must not use a trailing dot or empty hostname label';
   if (url.hostname.includes('*')) return 'must not include a wildcard hostname';
   const nonRoutable = nonRoutableProviderHostReason(url.hostname);
   if (nonRoutable) return `must not target ${url.hostname}: the host ${nonRoutable}`;

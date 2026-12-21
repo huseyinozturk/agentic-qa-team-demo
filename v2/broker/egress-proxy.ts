@@ -17,6 +17,8 @@ export type EgressProxyOptions = {
   job: string;
   allowedHosts: string[];
   allowedPorts?: number[];
+  /** Exact (host, port) pairs; when present they replace the host x port cross-product. */
+  allowedTargets?: Array<{ host: string; port: number }>;
   auditLog?: string;
   onEvent?: (entry: EgressAuditEntry) => void;
   port?: number;
@@ -112,7 +114,9 @@ export function providerAllowedHosts(baseUrl: string): string[] {
     throw new Error('provider base_url must not include credentials, query or fragment');
   }
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!host || host.includes('*')) throw new Error('provider base_url has an invalid hostname');
+  if (!host || host.includes('*') || host.endsWith('.') || host.includes('..')) {
+    throw new Error('provider base_url has an invalid hostname');
+  }
   const nonRoutable = nonRoutableProviderHostReason(host);
   if (nonRoutable) throw new Error(`provider base_url host ${host} ${nonRoutable}`);
   if (url.protocol === 'http:' && host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
@@ -218,15 +222,23 @@ export class EgressProxy {
       client.end();
       return;
     }
-    const allowedPort = target ? (this.opts.allowedPorts ?? [443]).includes(target.port) : false;
-    const allowedHost = target ? hostAllowed(target.host, this.opts.allowedHosts) : false;
-    const reason = !target
-      ? 'malformed CONNECT target'
-      : !allowedPort
-        ? 'port is not allowed'
-        : !allowedHost
-          ? 'host is not allowed'
-          : undefined;
+    const allowedTargets = this.opts.allowedTargets;
+    let reason: string | undefined;
+    if (!target) {
+      reason = 'malformed CONNECT target';
+    } else if (allowedTargets !== undefined) {
+      const host = target.host.toLowerCase();
+      const pairAllowed = allowedTargets.some((entry) => entry.port === target!.port && entry.host.toLowerCase() === host);
+      if (!pairAllowed) {
+        const hostKnown = allowedTargets.some((entry) => entry.host.toLowerCase() === host);
+        const portKnown = allowedTargets.some((entry) => entry.port === target!.port);
+        reason = hostKnown && !portKnown ? 'port is not allowed' : 'host is not allowed';
+      }
+    } else {
+      const allowedPort = (this.opts.allowedPorts ?? [443]).includes(target.port);
+      const allowedHost = hostAllowed(target.host, this.opts.allowedHosts);
+      reason = !allowedPort ? 'port is not allowed' : !allowedHost ? 'host is not allowed' : undefined;
+    }
     const entry: EgressAuditEntry = {
       ts: new Date().toISOString(),
       job: this.opts.job,
@@ -268,9 +280,15 @@ export class EgressProxy {
     // The scheme name is case-insensitive (RFC 9110 section 11.1).
     const match = typeof value === 'string' ? /^basic\s+(\S+)\s*$/i.exec(value) : null;
     if (!match) return false;
-    const expected = Buffer.from(`job:${this.opts.authToken!}`, 'utf8');
-    let supplied: Buffer;
-    try { supplied = Buffer.from(match[1], 'base64'); } catch { return false; }
+    const decoded = Buffer.from(match[1], 'base64').toString('utf8');
+    const separator = decoded.indexOf(':');
+    if (separator <= 0) return false;
+    const username = decoded.slice(0, separator);
+    // `job` is the internal native/OpenCode client username; `proxy` is the
+    // runner proxy URL and Playwright structured proxy username.
+    if (username !== 'job' && username !== 'proxy') return false;
+    const expected = Buffer.from(this.opts.authToken!, 'utf8');
+    const supplied = Buffer.from(decoded.slice(separator + 1), 'utf8');
     return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
   }
 

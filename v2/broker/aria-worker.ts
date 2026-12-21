@@ -3,15 +3,32 @@ import { newCustomer, newOrder, routeUrl } from '../../runner/src/pagetext.ts';
 
 const webUrl = (process.env.WEB_URL ?? `http://127.0.0.1:${process.env.WEB_PORT ?? '5173'}`).replace(/\/+$/, '');
 
-const input = JSON.parse(process.env.ARIA_INPUT ?? '{}') as { as: 'guest' | 'customer'; route?: string; new_order?: boolean };
+const input = JSON.parse(process.env.ARIA_INPUT ?? '{}') as {
+  as: 'guest' | 'customer';
+  route?: string;
+  new_order?: boolean;
+  collect_text?: boolean;
+};
 const origin = new URL(webUrl).origin;
 let route = input.route ?? '/';
 // A remote https target is reachable only through the per-run loopback egress
-// proxy passed in HTTPS_PROXY; the runner jail has no other route out.
-const proxyServer = process.env.HTTPS_PROXY ?? '';
+// proxy passed in HTTPS_PROXY; Playwright takes structured credentials so
+// Chromium authenticates CONNECT instead of receiving the raw URL.
+const proxyUrl = process.env.HTTPS_PROXY ?? '';
+const proxy = proxyUrl
+  ? (() => {
+      const parsed = new URL(proxyUrl);
+      return {
+        server: `${parsed.protocol}//${parsed.host}`,
+        ...(parsed.username ? { username: decodeURIComponent(parsed.username) } : {}),
+        ...(parsed.password ? { password: decodeURIComponent(parsed.password) } : {}),
+        bypass: '127.0.0.1,localhost,::1',
+      };
+    })()
+  : null;
 const browser = await chromium.launch({
   headless: true,
-  ...(proxyServer ? { proxy: { server: proxyServer, bypass: '127.0.0.1,localhost,::1' } } : {}),
+  ...(proxy ? { proxy } : {}),
 });
 try {
   const page = await browser.newPage();
@@ -23,7 +40,22 @@ try {
   if (input.new_order && c) {
     route = `/order/${await newOrder(c)}`;
   }
-  const requested = routeUrl(route);
+  // Project mode resolves guest routes as real paths against WEB_URL instead
+  // of TokenMart's `/#/` hash-route rewriter.
+  const projectRoutes = process.env.ARIA_ROUTE_STYLE === 'path';
+  const requested = (() => {
+    if (!projectRoutes) return routeUrl(route);
+    const raw = route.trim();
+    const pathRoute = raw.startsWith('/') && !raw.startsWith('//');
+    const hashRoute = raw.startsWith('#/');
+    if ((!pathRoute && !hashRoute) || /[\s\\]/.test(raw)) return null;
+    try {
+      const url = new URL(raw, webUrl);
+      return url.origin === origin ? url.toString() : null;
+    } catch {
+      return null;
+    }
+  })();
   if (!requested) {
     console.log(JSON.stringify({ ok: false, error: `not an app route: ${route}` }));
   } else {
@@ -63,7 +95,7 @@ try {
           if (new URL(finalUrl).origin !== origin) {
             console.log(JSON.stringify({ ok: false, error: `origin mismatch: expected ${origin}, got ${new URL(finalUrl).origin}` }));
           } else {
-            console.log(JSON.stringify({ ok: true, value: { route, final_url: finalUrl, snapshot, testids, untrusted: true } }));
+            console.log(JSON.stringify({ ok: true, value: { route, final_url: finalUrl, snapshot, testids, ...(input.collect_text ? { text: await page.locator('body').innerText() } : {}), untrusted: true } }));
           }
         }
       }

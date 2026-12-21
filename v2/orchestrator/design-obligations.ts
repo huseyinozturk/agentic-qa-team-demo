@@ -517,6 +517,53 @@ function ruleCoveringCases(out: AreaCasesOutput, ruleId: string): TestCase[] {
   );
 }
 
+function itemCitesSource(item: CaseCheckItem, source: string): boolean {
+  if (Array.isArray(item.sources) && item.sources.includes(source)) return true;
+  return typeof item.source === 'string' && item.source === source;
+}
+
+function stepCitesSource(step: TestCase['steps'][number], source: string): boolean {
+  if (Array.isArray(step.sources) && step.sources.includes(source)) return true;
+  return (step.items ?? []).some((item) => item.kind === 'expectation' && itemCitesSource(item, source));
+}
+
+function stepCarriesLiteral(step: TestCase['steps'][number], spec: TextValueSpec): boolean {
+  for (const item of step.items ?? []) {
+    for (const input of item.input_values ?? []) if (rawMatchesValue(input, spec)) return true;
+    if (item.expected_value !== undefined && rawMatchesValue(item.expected_value, spec)) return true;
+    if (textContainsValue(item.text, spec)) return true;
+  }
+  return false;
+}
+
+/**
+ * The branch outcome signatures for one boundary point of one case: only the
+ * step(s) that carry that point's literal or cite the rule source, and inside
+ * them only expectation items citing the rule where present, preferring
+ * explicit expected_value over free text and ignoring input-value echoes.
+ */
+function branchOutcomeSignatures(caseDef: TestCase, ruleSource: string, spec: TextValueSpec): string[] {
+  let steps = caseDef.steps.filter((step) => stepCitesSource(step, ruleSource) && stepCarriesLiteral(step, spec));
+  if (steps.length === 0) steps = caseDef.steps.filter((step) => stepCarriesLiteral(step, spec));
+  if (steps.length === 0) steps = caseDef.steps.filter((step) => stepCitesSource(step, ruleSource));
+  const items = steps.flatMap((step) =>
+    (step.items ?? []).filter((item) => item.kind === 'expectation' && item.role !== 'unchanged'),
+  );
+  const cited = items.filter((item) => itemCitesSource(item, ruleSource));
+  const pool = cited.length > 0 ? cited : items;
+  const valuedAll = pool.filter((item) => item.expected_value !== undefined);
+  const valued = valuedAll.filter((item) => !rawMatchesValue(item.expected_value as string | number | boolean, spec));
+  const chosenValued = valued.length > 0 ? valued : valuedAll;
+  if (chosenValued.length > 0) {
+    return chosenValued
+      .map((item) => `value:${String(item.expected_value ?? '')}`)
+      .filter((signature) => signature !== 'value:');
+  }
+  return pool
+    .map((item) => `text:${item.text ?? ''}`)
+    .filter((signature) => signature.trim() !== 'text:');
+}
+
 /**
  * A refusal step itself expects a literal denied status: the code appears in
  * the refusal step's `expected` or in one of its expectation items (value or
@@ -947,15 +994,7 @@ function checkAreaDesignObligationsInternal(
           const sideSet = point.valid ? acceptedSideOutcomes : otherSideOutcomes;
           for (const caseDef of covering) {
             markCovered(index, caseDef.id);
-            for (const step of caseDef.steps) {
-              for (const item of step.items ?? []) {
-                if (item.kind !== 'expectation') continue;
-                const signature = item.expected_value !== undefined
-                  ? `value:${String(item.expected_value)}`
-                  : `text:${item.text ?? ''}`;
-                if (signature.trim() !== '' && signature !== 'text:') sideSet.add(signature);
-              }
-            }
+            for (const signature of branchOutcomeSignatures(caseDef, rule.source, literalSpec)) sideSet.add(signature);
           }
           if (covering.length === 0) {
             flag(

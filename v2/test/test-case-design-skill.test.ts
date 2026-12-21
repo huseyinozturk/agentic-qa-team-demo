@@ -475,6 +475,132 @@ test('happy-path-only boundary output is rejected naming the exact missing point
   assert.equal(fullPass.ok, true, fullPass.errors.join('\n'));
 });
 
+test('branch boundary gate accepts a multi-step case covering both sides and rejects identical outcomes hidden by secondary text', () => {
+  const statementText = 'Expenses above $1,000.00 require finance approval.';
+  const rule: AtomicRule = {
+    rule_id: RULE_ID,
+    source: STATEMENT_ID,
+    condition: 'amount is above 100000 cents',
+    expected: 'at most $1,000.00 is approved; above escalates to pending_finance',
+    rule_kind: 'boundary',
+    design: { value: 100000, unit: 'money', step: 1, allowed_side: 'lte', outcome_mode: 'branch' },
+  };
+  const item = (
+    caseId: string,
+    stepNo: number,
+    letter: string,
+    input: number,
+    expected: string,
+    text = 'outcome follows the branch',
+  ): CaseCheckItem => ({
+    id: `${caseId}.${stepNo}.${letter}`,
+    kind: 'expectation',
+    text,
+    sources: [STATEMENT_ID],
+    expected_kind: 'literal',
+    expected_value: expected,
+    input_values: [input],
+  });
+  const checkStep = (caseId: string, stepNo: number, input: number, expected: string, extra: CaseCheckItem[] = []) => ({
+    kind: 'check' as const,
+    action: `submit ${input} cents`,
+    expected: 'branch outcome',
+    sources: [STATEMENT_ID],
+    items: [item(caseId, stepNo, 'a', input, expected), ...extra],
+  });
+  const secondaryEcho = (caseId: string, input: number): CaseCheckItem => ({
+    id: `${caseId}.1.b`,
+    kind: 'expectation',
+    text: `the recorded input was ${input} cents`,
+    sources: [STATEMENT_ID],
+    expected_kind: 'derived',
+    derived_from: 'the submitted input amount',
+  });
+  const shared = {
+    type: 'api' as const,
+    suite: 'regression' as const,
+    group: 'policy-01',
+    tickets: [] as string[],
+    status: 'ready' as const,
+    covers_rules: [RULE_ID],
+    can_fail_rationale: 'A wrong boundary branch sends an expense to the wrong approver.',
+  };
+  const area = (cases: TestCase[]): AreaCasesOutput => ({
+    schema_version: 3,
+    area: 'policy',
+    statement_parts: [
+      {
+        statement_id: STATEMENT_ID,
+        parts: [{ part_id: 'p1', text: statementText, kind: 'testable', rule_ids: [RULE_ID] }],
+      },
+    ],
+    rules: [rule],
+    cases,
+    clarifications: [],
+  });
+  const inventory = [{ id: STATEMENT_ID, file: 'docs/prd.md', text: statementText }];
+  const groups = [{ id: 'policy-01', area: 'policy', title: 'policy', inputs: [STATEMENT_ID], test_types: ['regression' as const], why: 'boundary' }];
+
+  const multiStep: TestCase = {
+    ...shared,
+    id: 'policy-201',
+    title: 'one case tests both sides of the boundary',
+    type: 'regression',
+    design_targets: [
+      { rule_id: RULE_ID, point: '99999' },
+      { rule_id: RULE_ID, point: '100000' },
+      { rule_id: RULE_ID, point: '100001' },
+    ],
+    steps: [
+      checkStep('policy-201', 1, 99999, 'approved'),
+      checkStep('policy-201', 2, 100000, 'approved'),
+      checkStep('policy-201', 3, 100001, 'pending_finance'),
+    ],
+  };
+  assert.equal(validateAreaCasesOutput(area([multiStep])).ok, true);
+  const multiResult = checkAreaDesignObligations(area([multiStep]), PROFILE, inventory);
+  assert.equal(multiResult.ok, true, multiResult.errors.join('\n'));
+  const multiGate = checkAreaCasesGate(area([multiStep]), groups, inventory, new Set(), {
+    minSchemaVersion: 3,
+    profile: PROFILE,
+  });
+  assert.equal(multiGate.ok, true, multiGate.errors.join('\n'));
+
+  const sameOutcomeCases: TestCase[] = [
+    {
+      ...shared,
+      id: 'policy-202',
+      title: 'valid below threshold',
+      type: 'regression',
+      design_targets: [{ rule_id: RULE_ID, point: '100000' }],
+      steps: [checkStep('policy-202', 1, 100000, 'approved', [secondaryEcho('policy-202', 100000)])],
+    },
+    {
+      ...shared,
+      id: 'policy-203',
+      title: 'invalid above threshold but same claimed outcome',
+      type: 'regression',
+      design_targets: [{ rule_id: RULE_ID, point: '100001' }],
+      steps: [checkStep('policy-203', 1, 100001, 'approved', [secondaryEcho('policy-203', 100001)])],
+    },
+    {
+      ...shared,
+      id: 'policy-204',
+      title: 'valid boundary point coverage',
+      type: 'regression',
+      design_targets: [{ rule_id: RULE_ID, point: '99999' }],
+      steps: [checkStep('policy-204', 1, 99999, 'approved', [secondaryEcho('policy-204', 99999)])],
+    },
+  ];
+  assert.equal(validateAreaCasesOutput(area(sameOutcomeCases)).ok, true);
+  const sameOutcome = checkAreaDesignObligations(area(sameOutcomeCases), PROFILE, inventory);
+  assert.equal(sameOutcome.ok, false);
+  assert.ok(
+    sameOutcome.errors.some((error) => error.includes('must cover distinct outcomes across the boundary')),
+    sameOutcome.errors.join('\n'),
+  );
+});
+
 // ---------------------------------------------------------------- anti-dodge
 
 test('detectTriggeredTechniques scans boundary cues, domain states and profile actors', () => {

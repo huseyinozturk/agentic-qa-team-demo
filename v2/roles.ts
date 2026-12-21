@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import type { SchemaName } from './schemas.ts';
 import { PROTECTED_WEB_HARNESS_FILES } from './adapters/sandbox.ts';
-import { relativeImportCandidates } from './orchestrator/mapping-ast.ts';
+import { extractRelativeModuleSpecifiersAst, relativeImportCandidates } from './orchestrator/mapping-ast.ts';
 import { resolveRegularFile } from './orchestrator/safe-fs.ts';
 import {
   validateTargetProfile,
@@ -211,7 +211,7 @@ function roleIdentities(role: RoleSpec): RoleIdentity[] {
 export function auditorFamilyViolations(roles: Record<string, RoleSpec>): string[] {
   const auditor = roles['auditor'];
   if (!auditor) return [];
-  const producers = ['automation-api', 'automation-web', 'analyst', 'strategist'] as const;
+  const producers = ['automation-api', 'automation-web', 'analyst', 'strategist', 'triage-drafter'] as const;
   const auditorIds = roleIdentities(auditor);
   const violations: string[] = [];
   // A fallback whose family can be neither declared nor inferred from its
@@ -1027,9 +1027,6 @@ export function buildOpenCodePermissions(
   return result;
 }
 
-const RELATIVE_IMPORT_RE =
-  /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]+|\.{1,2})['"]/g;
-
 /**
  * The e2e/web files an area auditor shard can read, and so may cite in a
  * `spec:` target: the specs its own mapping names, the helpers they import
@@ -1089,8 +1086,8 @@ export function mappingHelperPaths(workspaceDir: string, specPaths: string[]): s
     } catch {
       continue;
     }
-    for (const match of text.matchAll(RELATIVE_IMPORT_RE)) {
-      for (const candidate of relativeImportCandidates(current, match[1])) {
+    for (const specifier of extractRelativeModuleSpecifiersAst(text, current)) {
+      for (const candidate of relativeImportCandidates(current, specifier)) {
         let stat: fs.Stats;
         try {
           stat = fs.lstatSync(candidate);

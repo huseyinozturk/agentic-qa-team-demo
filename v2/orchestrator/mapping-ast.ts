@@ -255,7 +255,60 @@ function chainHasNot(call: ts.CallExpression): boolean {
 }
 
 function isRelativeImport(value: string): boolean {
-  return value.startsWith('.');
+  return value === '.' || value === '..' || value.startsWith('./') || value.startsWith('../');
+}
+
+type RelativeModuleSpecifierNode = { specifier: string; node: ts.Node };
+
+function moduleSpecifierText(node: ts.Node | undefined): string | null {
+  if (!node) return null;
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
+  return null;
+}
+
+/**
+ * Every static relative module specifier from the AST: `import ... from`,
+ * `export ... from`, `require(...)` and dynamic `import(...)` with a string or
+ * no-substitution template literal. Comments and formatting cannot hide a
+ * specifier from the parser, unlike a regex scan.
+ */
+function collectRelativeModuleSpecifiers(sourceFile: ts.SourceFile): RelativeModuleSpecifierNode[] {
+  const out: RelativeModuleSpecifierNode[] = [];
+  const add = (node: ts.Node | undefined): void => {
+    if (!node) return;
+    const specifier = moduleSpecifierText(node);
+    if (specifier !== null && isRelativeImport(specifier)) out.push({ specifier, node });
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      if (node.moduleSpecifier) add(node.moduleSpecifier);
+    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+      add(node.moduleReference.expression);
+    } else if (ts.isCallExpression(node)) {
+      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require';
+      const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      if (isRequire || isDynamicImport) add(node.arguments[0]);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return out;
+}
+
+export type RelativeModuleSpecifier = { specifier: string; line: number };
+
+/** Relative module specifiers with their 1-based source lines (every occurrence, in source order). */
+export function extractRelativeModuleSpecifiersWithLines(sourceText: string, fileName = 'spec.ts'): RelativeModuleSpecifier[] {
+  const sf = ts.createSourceFile(fileName || 'spec.ts', sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  return collectRelativeModuleSpecifiers(sf).map(({ specifier, node }) => ({
+    specifier,
+    line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+  }));
+}
+
+/** Unique static relative module specifiers of one source file, extracted from the AST. */
+export function extractRelativeModuleSpecifiersAst(sourceText: string, fileName = 'spec.ts'): string[] {
+  return [...new Set(extractRelativeModuleSpecifiersWithLines(sourceText, fileName).map((entry) => entry.specifier))];
 }
 
 // Matches Playwright 1.65.1's `kExtLookups` resolution order so the static
@@ -307,18 +360,10 @@ function resolveLocalImport(absPath: string, specifier: string, workspaceDir: st
 
 function importsOf(sf: ts.SourceFile, absPath: string, workspaceDir: string): string[] {
   const out: string[] = [];
-  const add = (node: ts.Node) => {
-    if (!ts.isStringLiteral(node)) return;
-    if (!isRelativeImport(node.text)) return;
-    const resolved = resolveLocalImport(absPath, node.text, workspaceDir);
+  for (const { specifier } of collectRelativeModuleSpecifiers(sf)) {
+    const resolved = resolveLocalImport(absPath, specifier, workspaceDir);
     if (resolved && !out.includes(resolved)) out.push(resolved);
-  };
-  const visit = (node: ts.Node) => {
-    if (ts.isImportDeclaration(node)) add(node.moduleSpecifier);
-    else if (ts.isExportDeclaration(node) && node.moduleSpecifier) add(node.moduleSpecifier);
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
+  }
   return out;
 }
 

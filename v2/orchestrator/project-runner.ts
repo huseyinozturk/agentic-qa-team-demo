@@ -7,6 +7,7 @@
 // receives the project's resolved `QA_ACTOR_*` test accounts and, for an
 // allowlisted https staging target, a per-run loopback EgressProxy.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { resolveActorEnv, scrubSecrets, scrubSecretsDeep } from './actor-env.ts';
@@ -17,6 +18,7 @@ import {
   readJsonFile,
   readOptionalRegularFileBytes,
   removeRegularFileIfPresent,
+  resolveRegularFile,
   walkRegularFiles,
   writeRegularFile,
 } from './safe-fs.ts';
@@ -32,8 +34,8 @@ export type ProjectRunnerCommandResult = {
 
 export type ProjectRunnerCommand = (
   args: string[],
-  envOverrides: Record<string, string | undefined>,
-  opts: { controlDir?: string; extraWrite?: string[]; timeoutMs?: number },
+  envOverrides: Record<string, string | null | undefined>,
+  opts: { controlDir?: string; extraWrite?: string[]; timeoutMs?: number; omitEnv?: string[] },
 ) => Promise<ProjectRunnerCommandResult>;
 
 export type ProjectSpec = {
@@ -196,16 +198,20 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
     throw new Error('runProjectSpecs requires a specPreflight check before any spec runs');
   }
   const workspaceDir = path.resolve(opts.workspaceDir);
-  const apiUrl = opts.apiUrl ?? process.env.API_URL ?? profile.surfaces.api.base_url;
-  const webUrl = opts.webUrl ?? process.env.WEB_URL ?? profile.surfaces.web.base_url;
+  const apiUrl = profile.surfaces.api.enabled
+    ? (opts.apiUrl ?? process.env.API_URL ?? profile.surfaces.api.base_url)
+    : undefined;
+  const webUrl = profile.surfaces.web.enabled
+    ? (opts.webUrl ?? process.env.WEB_URL ?? profile.surfaces.web.base_url)
+    : undefined;
   // Fail-closed target check before any spec starts, even when no spec runs.
   assertTargetEgress(profile, {
     allowRemoteTarget: opts.allowRemoteTarget,
-    apiUrl,
-    webUrl,
+    ...(apiUrl !== undefined ? { apiUrl } : {}),
+    ...(webUrl !== undefined ? { webUrl } : {}),
   });
   const actor = resolveActorEnv(profile);
-  const secrets = actor.secrets;
+  let secrets = actor.secrets;
   const artifactsDir = path.resolve(opts.artifactsDir);
   // Host-side file operations are confined below this root: the workspace
   // when the output folder lives in it, otherwise the output folder's parent
@@ -224,13 +230,15 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
   if (runsFile) relToRoot(runsFile);
   ensureRegularDirectory(safeRoot, relToRoot(artifactsDir));
 
-  const configName = fs.existsSync(path.join(workspaceDir, 'e2e', 'web', 'playwright.config.mjs'))
-    ? 'playwright.config.mjs'
-    : 'playwright.config.ts';
-  const configPath = path.join(workspaceDir, 'e2e', 'web', configName);
-  if (!fs.existsSync(configPath)) {
-    throw new Error(`project web runner requires e2e/web/playwright.config.mjs or .ts in ${workspaceDir}`);
+  const configRel = resolveRegularFile(workspaceDir, 'e2e/web/playwright.config.mjs')
+    ? 'e2e/web/playwright.config.mjs'
+    : resolveRegularFile(workspaceDir, 'e2e/web/playwright.config.ts')
+      ? 'e2e/web/playwright.config.ts'
+      : null;
+  if (!configRel) {
+    throw new Error(`project web runner requires a regular non-symlink e2e/web/playwright.config.mjs or .ts in ${workspaceDir}`);
   }
+  const configPath = path.join(workspaceDir, ...configRel.split('/'));
   const cliPath = path.join(workspaceDir, 'node_modules', '@playwright', 'test', 'cli.js');
 
   const allSpecs = listProjectSpecs(workspaceDir);
@@ -256,17 +264,22 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
   try {
     proxy = await startTargetProxy(profile, {
       allowRemoteTarget: opts.allowRemoteTarget,
-      apiUrl,
-      webUrl,
+      ...(apiUrl !== undefined ? { apiUrl } : {}),
+      ...(webUrl !== undefined ? { webUrl } : {}),
       job: `project-runner-${opts.label ?? 'suite'}`,
       ...(opts.controlDir ? { auditLog: path.join(opts.controlDir, 'egress.jsonl') } : {}),
     });
-    const baseEnv: Record<string, string | undefined> = {
+    if (proxy?.authToken) secrets = [...secrets, proxy.authToken];
+    const baseEnv: Record<string, string | null | undefined> = {
       ...actor.env,
       ...(proxy?.env ?? {}),
-      API_URL: apiUrl,
-      WEB_URL: webUrl,
+      ...(apiUrl !== undefined ? { API_URL: apiUrl } : {}),
+      ...(webUrl !== undefined ? { WEB_URL: webUrl } : {}),
     };
+    const omittedEnv = [
+      ...(apiUrl === undefined ? ['API_URL'] : []),
+      ...(webUrl === undefined ? ['WEB_URL'] : []),
+    ];
     const batchStartedAt = new Date().toISOString();
     const batchId = `${stamp(batchStartedAt)}_${opts.label ?? 'project'}_web-chromium`;
     const records: RunRecord[] = [];
@@ -277,152 +290,160 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
       seenByCase.set(caseId, occurrence);
       const runId = `${stamp(batchStartedAt)}_${caseId}_${occurrence}_web-chromium`;
       const outDir = path.join(artifactsDir, runId);
-      const pwOutDir = path.join(outDir, 'pw-output');
-      ensureRegularDirectory(safeRoot, relToRoot(pwOutDir));
-      const reportFile = path.join(outDir, 'playwright-report.json');
-      const startedAt = new Date().toISOString();
-      const startedMs = Date.now();
-      let result: ProjectRunnerCommandResult;
-      let refusal: string[] = [];
+      // Playwright writes raw error contexts (DOM snapshots) here; the folder
+      // lives outside the workspace results tree and is always removed below.
+      const pwOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-pw-output-'));
       try {
-        refusal = opts.specPreflight(spec);
-      } catch (error) {
-        refusal = [`spec preflight failed: ${error instanceof Error ? error.message : String(error)}`];
-      }
-      if (refusal.length > 0) {
-        result = { status: null, stdout: '', stderr: '', timedOut: false };
-      } else {
+        const reportFile = path.join(outDir, 'playwright-report.json');
+        const startedAt = new Date().toISOString();
+        const startedMs = Date.now();
+        let result: ProjectRunnerCommandResult;
+        let refusal: string[] = [];
         try {
-          result = await opts.runCommand(
-            [
-              cliPath,
-              'test',
-              path.join(workspaceDir, spec.relative),
-              '--config',
-              configPath,
-              '--reporter=json',
-            ],
-            {
-              ...baseEnv,
-              PW_OUTPUT_DIR: pwOutDir,
-              PLAYWRIGHT_JSON_OUTPUT_NAME: reportFile,
-            },
-            {
-              ...(opts.controlDir ? { controlDir: opts.controlDir } : {}),
-              extraWrite: [artifactsDir],
-              timeoutMs: opts.timeoutMs ?? 180_000,
-            },
-          );
+          refusal = opts.specPreflight(spec);
         } catch (error) {
-          result = {
-            status: null,
-            stdout: '',
-            stderr: error instanceof Error ? error.message : String(error),
-            timedOut: false,
-          };
+          refusal = [`spec preflight failed: ${error instanceof Error ? error.message : String(error)}`];
         }
-      }
-      const durationMs = Date.now() - startedMs;
-      let ok = false;
-      let errors: string[] = [];
-      let reportBytes: Buffer | null = null;
-      let reportError: string | null = null;
-      if (refusal.length === 0) {
-        try {
-          reportBytes = readOptionalRegularFileBytes(safeRoot, relToRoot(reportFile), { maxBytes: 32 * 1024 * 1024 });
-        } catch (error) {
-          reportError = `playwright report is not a readable regular file: ${(error as Error).message}`;
-        }
-      }
-      if (refusal.length > 0) {
-        errors = [`spec refused before execution: ${refusal.join('; ')}`];
-      } else if (reportError !== null) {
-        errors = [reportError];
-      } else if (reportBytes !== null) {
-        try {
-          const report = JSON.parse(reportBytes.toString('utf8')) as PlaywrightReport;
-          const summary = summarizePlaywrightReport(report);
-          if (summary.count === 0) {
-            errors = ['playwright reported no test results for this spec'];
-            ok = false;
-          } else {
-            ok = summary.ok && result.status === 0 && !result.timedOut;
-            errors = summary.errors;
+        if (refusal.length > 0) {
+          result = { status: null, stdout: '', stderr: '', timedOut: false };
+        } else {
+          try {
+            result = await opts.runCommand(
+              [
+                cliPath,
+                'test',
+                path.join(workspaceDir, spec.relative),
+                '--config',
+                configPath,
+                '--reporter=json',
+              ],
+              {
+                ...baseEnv,
+                PW_OUTPUT_DIR: pwOutDir,
+                PLAYWRIGHT_JSON_OUTPUT_NAME: reportFile,
+              },
+              {
+                ...(opts.controlDir ? { controlDir: opts.controlDir } : {}),
+                extraWrite: [artifactsDir, pwOutDir],
+                timeoutMs: opts.timeoutMs ?? 180_000,
+                ...(omittedEnv.length > 0 ? { omitEnv: omittedEnv } : {}),
+              },
+            );
+          } catch (error) {
+            result = {
+              status: null,
+              stdout: '',
+              stderr: error instanceof Error ? error.message : String(error),
+              timedOut: false,
+            };
           }
-        } catch (error) {
-          errors = [`playwright driver wrote an invalid JSON report: ${(error as Error).message}`];
         }
-      } else {
-        const tail = stripAnsi(`${result.stderr}\n${result.stdout}`).trim().slice(-1500);
-        errors = [
-          result.timedOut
-            ? `playwright timed out after ${Date.now() - startedMs}ms${tail ? `: ${tail}` : ''}`
-            : `playwright driver failed: ${tail || `exited with ${result.status}`}`,
+        const durationMs = Date.now() - startedMs;
+        let ok = false;
+        let errors: string[] = [];
+        let reportBytes: Buffer | null = null;
+        let reportError: string | null = null;
+        if (refusal.length === 0) {
+          try {
+            reportBytes = readOptionalRegularFileBytes(safeRoot, relToRoot(reportFile), { maxBytes: 32 * 1024 * 1024 });
+          } catch (error) {
+            reportError = `playwright report is not a readable regular file: ${(error as Error).message}`;
+          }
+        }
+        if (refusal.length > 0) {
+          errors = [`spec refused before execution: ${refusal.join('; ')}`];
+        } else if (reportError !== null) {
+          errors = [reportError];
+        } else if (reportBytes !== null) {
+          try {
+            const report = JSON.parse(reportBytes.toString('utf8')) as PlaywrightReport;
+            const summary = summarizePlaywrightReport(report);
+            if (summary.count === 0) {
+              errors = ['playwright reported no test results for this spec'];
+              ok = false;
+            } else {
+              ok = summary.ok && result.status === 0 && !result.timedOut;
+              errors = summary.errors;
+            }
+          } catch (error) {
+            errors = [`playwright driver wrote an invalid JSON report: ${(error as Error).message}`];
+          }
+        } else {
+          const tail = stripAnsi(`${result.stderr}\n${result.stdout}`).trim().slice(-1500);
+          errors = [
+            result.timedOut
+              ? `playwright timed out after ${Date.now() - startedMs}ms${tail ? `: ${tail}` : ''}`
+              : `playwright driver failed: ${tail || `exited with ${result.status}`}`,
+          ];
+        }
+        removeRegularFileIfPresent(safeRoot, relToRoot(reportFile));
+        const scrubbedErrors = errors.map((error) => scrubSecrets(error, secrets));
+        const errorMessage = ok ? null : scrubbedErrors[0] ?? scrubSecrets(`playwright exited with ${result.status}`, secrets);
+        const logLines = [
+          `spec: ${spec.relative}`,
+          `result: ${ok ? 'PASSED' : 'FAILED'}`,
+          ...scrubbedErrors.map((error, errorIndex) =>
+            scrubbedErrors.length > 1 ? `error ${errorIndex + 1} of ${scrubbedErrors.length}: ${error}` : `error: ${error}`,
+          ),
         ];
-      }
-      removeRegularFileIfPresent(safeRoot, relToRoot(reportFile));
-      const scrubbedErrors = errors.map((error) => scrubSecrets(error, secrets));
-      const errorMessage = ok ? null : scrubbedErrors[0] ?? scrubSecrets(`playwright exited with ${result.status}`, secrets);
-      const logLines = [
-        `spec: ${spec.relative}`,
-        `result: ${ok ? 'PASSED' : 'FAILED'}`,
-        ...scrubbedErrors.map((error, errorIndex) =>
-          scrubbedErrors.length > 1 ? `error ${errorIndex + 1} of ${scrubbedErrors.length}: ${error}` : `error: ${error}`,
-        ),
-      ];
-      const logAbs = path.join(outDir, 'playwright.log');
-      writeRegularFile(safeRoot, relToRoot(logAbs), `${scrubSecrets(logLines.join('\n'), secrets)}\n`);
+        const logAbs = path.join(outDir, 'playwright.log');
+        writeRegularFile(safeRoot, relToRoot(logAbs), `${scrubSecrets(logLines.join('\n'), secrets)}\n`);
 
-      const contextSource = ok || refusal.length > 0 ? null : findErrorContext(pwOutDir);
-      let contextAbs: string | null = null;
-      let pageText: string | null = null;
-      if (contextSource) {
-        let contextBytes: Buffer | null = null;
-        try {
-          contextBytes = readOptionalRegularFileBytes(safeRoot, relToRoot(contextSource), { maxBytes: 4 * 1024 * 1024 });
-        } catch {
-          contextBytes = null;
+        const contextSource = ok || refusal.length > 0 ? null : findErrorContext(pwOutDir);
+        let contextAbs: string | null = null;
+        let pageText: string | null = null;
+        if (contextSource) {
+          let contextBytes: Buffer | null = null;
+          try {
+            const pwRoot = path.dirname(pwOutDir);
+            const pwRelative = toPosix(path.relative(pwRoot, contextSource));
+            contextBytes = readOptionalRegularFileBytes(pwRoot, pwRelative, { maxBytes: 4 * 1024 * 1024 });
+          } catch {
+            contextBytes = null;
+          }
+          if (contextBytes !== null) {
+            contextAbs = path.join(outDir, 'error-context.md');
+            const text = scrubSecrets(contextBytes.toString('utf8'), secrets);
+            writeRegularFile(safeRoot, relToRoot(contextAbs), text);
+            pageText = text.slice(0, 400);
+          }
         }
-        if (contextBytes !== null) {
-          contextAbs = path.join(outDir, 'error-context.md');
-          const text = scrubSecrets(contextBytes.toString('utf8'), secrets);
-          writeRegularFile(safeRoot, relToRoot(contextAbs), text);
-          pageText = text.slice(0, 400);
-        }
+        const relToWorkspace = (abs: string): string => {
+          const relative = path.relative(workspaceDir, abs);
+          return relative && !relative.startsWith('..') && !path.isAbsolute(relative)
+            ? toPosix(relative)
+            : abs;
+        };
+        const record = scrubSecretsDeep(
+          {
+            runId,
+            batchId,
+            startedAt,
+            suite: opts.label ?? 'project',
+            caseId,
+            flow: path.basename(spec.relative),
+            platform: 'web-chromium',
+            surface: 'web',
+            build: process.env.BUILD_ID ?? 'dev',
+            ok,
+            error: errorMessage,
+            logPath: relToWorkspace(logAbs),
+            failureClass: null,
+            durationMs,
+            ...(contextAbs ? { contextPath: relToWorkspace(contextAbs), pageText } : {}),
+            backendMode: 'none',
+            mode: 'live',
+            env: 'local',
+            resetBefore: false,
+            resetReason: 'project-mode',
+          } as RunRecord,
+          secrets,
+        );
+        records.push(record);
+        if (runsFile) appendRegularFile(safeRoot, relToRoot(runsFile), `${JSON.stringify(record)}\n`);
+      } finally {
+        fs.rmSync(pwOutDir, { recursive: true, force: true });
       }
-      const relToWorkspace = (abs: string): string => {
-        const relative = path.relative(workspaceDir, abs);
-        return relative && !relative.startsWith('..') && !path.isAbsolute(relative)
-          ? toPosix(relative)
-          : abs;
-      };
-      const record = scrubSecretsDeep(
-        {
-          runId,
-          batchId,
-          startedAt,
-          suite: opts.label ?? 'project',
-          caseId,
-          flow: path.basename(spec.relative),
-          platform: 'web-chromium',
-          surface: 'web',
-          build: process.env.BUILD_ID ?? 'dev',
-          ok,
-          error: errorMessage,
-          logPath: relToWorkspace(logAbs),
-          failureClass: null,
-          durationMs,
-          ...(contextAbs ? { contextPath: relToWorkspace(contextAbs), pageText } : {}),
-          backendMode: 'none',
-          mode: 'live',
-          env: 'local',
-          resetBefore: false,
-          resetReason: 'project-mode',
-        } as RunRecord,
-        secrets,
-      );
-      records.push(record);
-      if (runsFile) appendRegularFile(safeRoot, relToRoot(runsFile), `${JSON.stringify(record)}\n`);
     }
     return records;
   } finally {
