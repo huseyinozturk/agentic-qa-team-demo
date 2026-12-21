@@ -159,6 +159,8 @@ export function buildOpenCodeSandboxProfile(opts: SandboxProfileOptions): string
     readSubpaths.add(canonical(path.join(repoRoot, 'node_modules')));
     readSubpaths.add(canonical(path.join(home, 'Library', 'Caches', 'ms-playwright')));
   }
+  const nodePrefix = nodeToolchainReadSubpath(home);
+  if (nodePrefix) readSubpaths.add(nodePrefix);
 
   // Metadata-only traversal along ancestors (cannot list or read sibling files)
   const metaLiterals = new Set<string>();
@@ -282,12 +284,14 @@ export function buildRunnerSandboxProfile(opts: RunnerSandboxProfileOptions): st
   const deniedWrites = (opts.denyWriteLiterals ?? PROTECTED_WEB_HARNESS_FILES.map((rel) =>
     path.join(opts.workspaceDir, ...rel.split('/')),
   )).map(canonical);
+  const nodePrefix = nodeToolchainReadSubpath(home);
   const reads = new Set<string>([
     ws,
     jobTmp,
     canonical(path.join(repoRoot, 'node_modules')),
     canonical(path.join(repoRoot, 'runner')),
     canonical(path.join(home, 'Library', 'Caches', 'ms-playwright')),
+    ...(nodePrefix ? [nodePrefix] : []),
     ...(opts.extraReadSubpaths ?? []).map(canonical),
     ...writes,
   ]);
@@ -334,4 +338,18 @@ export function buildRunnerSandboxProfile(opts: RunnerSandboxProfileOptions): st
 
 export function isSandboxExecAvailable(): boolean {
   return process.platform === 'darwin' && fs.existsSync(SANDBOX_EXEC_BIN);
+}
+
+// When Node itself is installed under $HOME (for example GitHub Actions
+// hostedtoolcache or nvm/fnm), Seatbelt's whole-$HOME read deny would block
+// spawning `npx` or reading Node's own toolchain. Grant read-only access to
+// that specific Node prefix directory only — never to $HOME itself.
+function nodeToolchainReadSubpath(home: string): string | null {
+  const execReal = canonical(process.execPath);
+  if (!execReal.startsWith(`${home}${path.sep}`)) return null;
+  const binDir = path.dirname(execReal);
+  if (path.basename(binDir) !== 'bin') return null;
+  const prefix = path.dirname(binDir);
+  if (prefix === home || !prefix.startsWith(`${home}${path.sep}`)) return null;
+  return prefix;
 }

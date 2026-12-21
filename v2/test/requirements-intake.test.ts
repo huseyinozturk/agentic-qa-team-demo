@@ -105,24 +105,18 @@ async function captureMain(
   const err: string[] = [];
   const originalLog = console.log;
   const originalError = console.error;
-  const originalStdoutWrite = process.stdout.write;
   console.log = (...args: unknown[]) => {
     out.push(args.map(String).join(' '));
   };
   console.error = (...args: unknown[]) => {
     err.push(args.map(String).join(' '));
   };
-  process.stdout.write = ((chunk: unknown) => {
-    out.push(String(chunk));
-    return true;
-  }) as typeof process.stdout.write;
   try {
     const code = await main(argv, deps);
     return { code, stdout: out.join('\n'), stderr: err.join('\n') };
   } finally {
     console.log = originalLog;
     console.error = originalError;
-    process.stdout.write = originalStdoutWrite;
   }
 }
 

@@ -105,7 +105,7 @@ export async function runAriaWorker(
     // repository, so it gets the same jail as a spec run plus its own file.
     const jail = runnerJailSpec(job.workspaceDir, root, workerEnv, {
       controlDir: job.controlDir,
-      extraRead: [worker],
+      extraRead: [worker, path.join(ROOT, 'package.json')].filter((file) => fs.existsSync(file)),
       profile,
     });
     const res = await runSandboxedCommand(backend, jail, process.execPath, [worker], workerEnv, { timeoutMs: 120_000 });

@@ -778,7 +778,7 @@ export async function captureScreenInJail(request: CaptureRequest): Promise<unkn
   });
   const jail = runnerJailSpec(request.workspaceDir, request.outDir, env, {
     controlDir: `${path.resolve(request.workspaceDir)}.control`,
-    extraRead: [VISUAL_CAPTURE_WORKER],
+    extraRead: [VISUAL_CAPTURE_WORKER, path.join(ROOT, 'package.json')].filter((file) => fs.existsSync(file)),
   });
   const res = await runSandboxedCommand(backend, jail, process.execPath, [VISUAL_CAPTURE_WORKER], env, {
     timeoutMs: VISUAL_CAPTURE_TIMEOUT_MS,
