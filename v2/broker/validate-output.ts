@@ -19,6 +19,7 @@ import {
   type TestCase,
   type TriageOutput,
 } from '../schemas.ts';
+import { validateTargetProfile, type TargetProfile } from '../profile.ts';
 import type { StatementEntry } from '../orchestrator/workspace.ts';
 import type { TrackerTicket } from '../orchestrator/gates.ts';
 import type { RepairCtx } from '../orchestrator/repair.ts';
@@ -141,9 +142,20 @@ async function validateAnalyst(
     );
   }
   const { checkAreaCasesGate } = await import('../orchestrator/gates.ts');
+  let profile: TargetProfile | undefined;
+  if (gateContext.profile !== undefined) {
+    const validation = validateTargetProfile(gateContext.profile);
+    if ('errors' in validation) {
+      return fail([`validate_output: pinned analyst profile is invalid (${validation.errors.join('; ')})`]);
+    }
+    profile = validation.profile;
+  }
+  const minSchemaVersion = gateContext.min_schema_version === 3 ? 3 : undefined;
   return normalizeGate(
     checkAreaCasesGate(raw, groups as StrategyGroup[], statements as StatementEntry[], new Set(ticketKeys), {
       requireV2: gateContext.require_v2 !== false,
+      ...(minSchemaVersion === undefined ? {} : { minSchemaVersion }),
+      ...(profile === undefined ? {} : { profile }),
     }),
   );
 }

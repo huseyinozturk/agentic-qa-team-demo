@@ -118,6 +118,18 @@ import { runnerCommand, acquireNodeModules, releaseNodeModules } from '../broker
 import { controlDirFor } from './workspace.ts';
 import { writePrdAnalysis } from '../prd-analysis.ts';
 import { writeRunReport } from '../report.ts';
+import {
+  loadBuiltinTokenMartProfile,
+  loadEffectiveProfile,
+  validateTargetProfile,
+  type TargetProfile,
+} from '../profile.ts';
+import {
+  renderWorkspaceSkillGuide,
+  skillVersionHash,
+  WORKSPACE_SKILL_GUIDE_PATH,
+} from '../skills/test-case-design/render.ts';
+import { renderDesignCoverageMarkdown } from './design-obligations.ts';
 
 export type PageTextRouteFetcher = (
   workspaceDir: string,
@@ -130,6 +142,8 @@ export type EngineOptions = {
   workspaceDir: string;
   adapters: AdapterRegistry;
   manifest?: RolesManifest;
+  /** Target profile; defaults to the effective profile in controlDir, then the built-in profile. */
+  profile?: TargetProfile;
   budgetOverride?: BudgetOverride;
   concurrency?: number;
   autoAcceptStrategy?: boolean;
@@ -397,6 +411,13 @@ function declaredContextFiles(
   return reads.flatMap((read) => (read === 'e2e/web/<specs-from-area-mapping>' ? mapped : [read]));
 }
 
+/** A role view that can read the pinned test design guide only when the profile enforces it. */
+function withDesignGuideRead(role: RoleSpec, enforceDesign: boolean): RoleSpec {
+  if (!enforceDesign || !Array.isArray(role.reads)) return role;
+  if (role.reads.includes(WORKSPACE_SKILL_GUIDE_PATH)) return role;
+  return { ...role, reads: [...role.reads, WORKSPACE_SKILL_GUIDE_PATH] };
+}
+
 const routeMode = (route: string): '--signed-in' | '--order' | null =>
   /^\/(?:cart|checkout)(?:\/|$)/.test(route) ? '--signed-in' : /^\/order(?:\/|$)/.test(route) ? '--order' : null;
 
@@ -628,7 +649,7 @@ function resolveEffectiveBudget(
  * A job is finished only for the inputs it saw (D7): the content of every file
  * it reads plus the SHA-256 of its generated prompt.
  */
-function inputHash(workspaceDir: string, contextFiles: string[], prompt: string): string {
+function inputHash(workspaceDir: string, contextFiles: string[], prompt: string, skillVersion?: string): string {
   const root = path.resolve(workspaceDir);
   const files: string[] = [];
   const seen = new Set<string>();
@@ -646,7 +667,10 @@ function inputHash(workspaceDir: string, contextFiles: string[], prompt: string)
   };
   for (const file of contextFiles) add(file);
   files.sort();
-  return crypto.createHash('sha256').update(JSON.stringify({ files, prompt: crypto.createHash('sha256').update(prompt).digest('hex') })).digest('hex');
+  const payload = skillVersion === undefined
+    ? { files, prompt: crypto.createHash('sha256').update(prompt).digest('hex') }
+    : { files, prompt: crypto.createHash('sha256').update(prompt).digest('hex'), skill_version: skillVersion };
+  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
 /** Every spec and local helper under e2e/web/: what a suite run executes. */
@@ -892,6 +916,8 @@ async function runJobWithGate(params: {
   executionId?: string;
   /** Deterministic gate inputs pinned for the role's `validate_output` broker tool. */
   gateContext?: Record<string, unknown>;
+  /** Extra pinned input hash component (e.g. the test design skill version). */
+  inputHashExtra?: string;
 }): Promise<JobRunOutcome> {
   const {
     jobId,
@@ -910,6 +936,7 @@ async function runJobWithGate(params: {
     effectiveBudget,
     executionId,
     gateContext,
+    inputHashExtra,
   } = params;
 
   // Checkpoint hit: skip a job completed cleanly for these exact inputs (and,
@@ -917,7 +944,7 @@ async function runJobWithGate(params: {
   // retry-free prompt so a job that passed on a retry is still reusable.
   const existing = state.jobs[jobId];
   const absOut = path.join(meta.workspaceDir, outputPath);
-  const currentInputHash = inputHash(meta.workspaceDir, contextFiles, buildPrompt([]));
+  const currentInputHash = inputHash(meta.workspaceDir, contextFiles, buildPrompt([]), inputHashExtra);
   if (
     existing &&
     existing.status === 'done' &&
@@ -1220,6 +1247,18 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   // Fail fast, before any model turn: a corrupt or symlinked test data config
   // would otherwise surface only at Stage 6.
   validateWorkspaceTestDataConfig(meta.workspaceDir);
+  const profileCandidate = opts.profile ?? loadEffectiveProfile(meta.controlDir) ?? loadBuiltinTokenMartProfile();
+  const profileValidation = validateTargetProfile(profileCandidate);
+  if ('errors' in profileValidation) {
+    throw new Error(`invalid target profile:\n- ${profileValidation.errors.join('\n- ')}`);
+  }
+  const profile = profileValidation.profile;
+  const enforceDesign = profile.test_design.enforce === true;
+  const designSkillHash = enforceDesign ? skillVersionHash() : undefined;
+  if (enforceDesign) {
+    // Pin the method guide in the workspace before any agent can read it.
+    writeRegularFile(meta.workspaceDir, WORKSPACE_SKILL_GUIDE_PATH, renderWorkspaceSkillGuide());
+  }
   const manifestCandidate = opts.manifest ?? loadRolesManifest();
   const manifestResult = validateRolesManifest(manifestCandidate);
   if (!manifestResult.ok || !manifestResult.manifest) {
@@ -1494,6 +1533,17 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   }
   const areas = [...groupsByArea.keys()].sort();
 
+  const baseAnalystRole = manifest.roles['analyst'];
+  const analystRole = withDesignGuideRead(baseAnalystRole, enforceDesign);
+  const writeDesignCoverageIfNeeded = (cases: AreaCasesOutput[]): void => {
+    if (!cases.some((entry) => entry.schema_version === 3)) return;
+    writeRegularFile(
+      meta.workspaceDir,
+      'work/design-coverage.md',
+      renderDesignCoverageMarkdown(cases, profile, inventory),
+    );
+  };
+
   let allAreaCases: AreaCasesOutput[] = [];
   if (inRange('analyst')) {
     if (staleInputs.length > 0) return failStale();
@@ -1505,18 +1555,24 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       const areaGroups = groupsByArea.get(area)!;
       const jobId = `analyst:${area}`;
       const outputPath = `work/cases/${area}.json`;
-      // A real model must answer in schema v2; the fake adapter keeps
-      // replaying v1 fixtures unless a test asks for v2.
+      // A real model must answer in schema v2 (or v3 when test design is
+      // enforced); the fake adapter keeps replaying v1 fixtures unless a test
+      // asks for v2.
       const requireV2 = opts.requireSchemaV2 ?? opts.adapters[manifest.roles['analyst'].provider]?.id !== 'fake';
       const ticketKeys = [...allTicketKeys];
       const r = await runJobWithGate({
         jobId,
-        role: manifest.roles['analyst'],
+        role: analystRole,
         area,
         outputPath,
-        contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['analyst'], { area }),
-        buildPrompt: (errs) => buildAnalystPrompt(manifest.roles['analyst'], area, areaGroups, outputPath, errs),
-        gate: (v) => checkAreaCasesGate(v, areaGroups, inventory, allTicketKeys, { requireV2 }),
+        contextFiles: declaredContextFiles(meta.workspaceDir, analystRole, { area }),
+        buildPrompt: (errs) => buildAnalystPrompt(analystRole, area, areaGroups, outputPath, errs, profile),
+        gate: (v) =>
+          checkAreaCasesGate(v, areaGroups, inventory, allTicketKeys, {
+            requireV2,
+            ...(enforceDesign ? { minSchemaVersion: 3 as const } : {}),
+            profile,
+          }),
         meta,
         state,
         adapters: opts.adapters,
@@ -1524,11 +1580,16 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
         manifest,
         effectiveBudget,
+        ...(designSkillHash === undefined ? {} : { inputHashExtra: designSkillHash }),
         gateContext: {
           groups: areaGroups,
           statements: inventory,
           ticket_keys: ticketKeys,
           require_v2: requireV2,
+          // The engine gate always runs with this profile (its ticket-key,
+          // route and API patterns), so validate_output must too.
+          profile,
+          ...(enforceDesign ? { min_schema_version: 3 } : {}),
         },
       });
       return { area, jobId, outcome: r };
@@ -1569,6 +1630,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     }
 
     allAreaCases = analysisOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AreaCasesOutput }).value);
+    writeDesignCoverageIfNeeded(allAreaCases);
     if (stageRange.to === 'analyst') {
       return {
         status: 'completed',
@@ -1579,7 +1641,6 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       };
     }
   } else {
-    const analystRole = manifest.roles['analyst'];
     for (const area of areas) {
       const jobId = `analyst:${area}`;
       const relative = `work/cases/${area}.json`;
@@ -1592,7 +1653,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         inputHash: () => inputHash(
           meta.workspaceDir,
           declaredContextFiles(meta.workspaceDir, analystRole, { area }),
-          buildAnalystPrompt(analystRole, area, groupsByArea.get(area)!, relative, []),
+          buildAnalystPrompt(analystRole, area, groupsByArea.get(area)!, relative, [], profile),
+          designSkillHash,
         ),
         promptInputs: 'approved-strategy',
       }));
@@ -1608,6 +1670,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       }
       allAreaCases.push(loaded.value);
     }
+    writeDesignCoverageIfNeeded(allAreaCases);
   }
   const allCases: TestCase[] = allAreaCases.flatMap((a) => a.cases);
   const allClarifications = allAreaCases.flatMap((a) => a.clarifications);

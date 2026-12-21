@@ -1,7 +1,7 @@
 // Strict runtime schemas and validators for all v2 structured handoffs.
 // Agents produce schema-validated JSON; human-readable Markdown and v1 bundles
 // are generated deterministically from these contracts.
-
+import { validateAreaCasesV3Fields, type RuleKind as RuleKindT, type RuleDesign as RuleDesignT } from './schemas-v3.ts'; export { getItemSources, getPrimaryItemSource, RULE_KINDS } from './schemas-v3.ts'; export type { RuleKind, AllowedSide, BoundaryDesign, EquivalencePartition, EquivalenceDesign, StateTransitionDesign, DecisionTableRow, DecisionTableDesign, RbacDesign, IndependentOracleDesign, RuleDesign } from './schemas-v3.ts';
 export type ValidationResult = { ok: boolean; errors: string[] };
 
 const ok = (): ValidationResult => ({ ok: true, errors: [] });
@@ -188,7 +188,7 @@ export type AtomicRule = {
   source: string;
   condition: string;
   expected: string;
-  values_or_states?: string[];
+  values_or_states?: string[]; rule_kind?: RuleKindT; design?: RuleDesignT; design_exempt?: { reason: string };
 };
 
 export type StatementPartKind = 'testable' | 'informational' | 'needs_clarification';
@@ -213,10 +213,10 @@ export type CaseCheckItem = {
   id: string;
   kind: 'setup' | 'expectation';
   text: string;
-  source: string;
+  source?: string;
   expected_kind?: ExpectedKind;
   expected_value?: string | number | boolean;
-  derived_from?: string;
+  derived_from?: string; sources?: string[]; setup_role?: 'fixture' | 'precondition'; role?: 'unchanged'; derived_from_items?: string[]; input_values?: Array<string | number>;
 };
 
 export type CaseStep = {
@@ -252,7 +252,7 @@ export type TestCase = {
   blocked_reason?: string;
   covers_rules: string[];
   special_setup?: string | null;
-  can_fail_rationale: string;
+  can_fail_rationale: string; design_targets?: Array<{ rule_id: string; point: string }>;
   steps: CaseStep[];
 };
 
@@ -267,7 +267,7 @@ export type Clarification = {
 };
 
 export type AreaCasesOutput = {
-  schema_version?: 1 | 2;
+  schema_version?: 1 | 2 | 3;
   area: string;
   statement_parts?: StatementDecomposition[];
   rules: AtomicRule[];
@@ -278,16 +278,16 @@ export type AreaCasesOutput = {
 export function validateAreaCasesOutput(v: unknown): ValidationResult {
   const errors: string[] = [];
   if (!isObj(v)) return fail(['area-cases output must be an object']);
-  const isV2 = v.schema_version === 2;
-  if (v.schema_version !== undefined && v.schema_version !== 1 && v.schema_version !== 2) {
-    errors.push('schema_version must be 1 or 2');
+  const isV2 = v.schema_version === 2; const isV3 = v.schema_version === 3; const isStructured = isV2 || isV3;
+  if (v.schema_version !== undefined && v.schema_version !== 1 && v.schema_version !== 2 && v.schema_version !== 3) {
+    errors.push('schema_version must be 1, 2 or 3');
   }
   if (!isNonEmptyStr(v.area) || !/^[a-z0-9][a-z0-9-]*$/.test(v.area)) {
     errors.push('area must be lowercase kebab-case');
   }
 
   const ruleIds = new Set<string>();
-  if (!Array.isArray(v.rules) || (!isV2 && v.rules.length === 0)) {
+  if (!Array.isArray(v.rules) || (!isStructured && v.rules.length === 0)) {
     errors.push('rules must be a non-empty array');
   } else if (Array.isArray(v.rules)) {
     for (const [i, r] of v.rules.entries()) {
@@ -304,7 +304,7 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
       if (r.values_or_states !== undefined && !isStrArr(r.values_or_states)) {
         errors.push(`rules[${i}].values_or_states must be string array`);
       }
-      if (isV2 && isNonEmptyStr(r.source) && isNonEmptyStr(r.rule_id)) {
+      if (isStructured && isNonEmptyStr(r.source) && isNonEmptyStr(r.rule_id)) {
         const anchored = /^(.+)-R([1-9]\d*)$/.exec(r.rule_id);
         if (!anchored || anchored[1] !== r.source) {
           errors.push(`rules[${i}].rule_id must be anchored to source ${r.source}`);
@@ -426,11 +426,11 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
               if (!isNonEmptyStr(it.text)) {
                 errors.push(`cases[${i}].steps[${j}].items[${k}].text is required`);
               }
-              if (!isNonEmptyStr(it.source)) {
+              if (!isNonEmptyStr(it.source) && !(isV3 && isNonEmptyStrArr(it.sources))) {
                 errors.push(`cases[${i}].steps[${j}].items[${k}].source is required`);
               }
               const validatesExpectedValue =
-                isV2 &&
+                isStructured &&
                 (it.kind === 'expectation' ||
                   it.expected_kind !== undefined ||
                   it.expected_value !== undefined ||
@@ -456,7 +456,7 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
                     );
                   }
                 } else {
-                  if (!isNonEmptyStr(it.derived_from)) {
+                  if (!isNonEmptyStr(it.derived_from) && !(isV3 && Array.isArray(it.derived_from_items) && it.derived_from_items.length > 0)) {
                     errors.push(
                       `cases[${i}].steps[${j}].items[${k}].derived_from is required for derived expectations`,
                     );
@@ -489,7 +489,7 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
       }
       if (!isNonEmptyStr(cl.id) || !/^C\d+$/.test(cl.id)) {
         errors.push(`clarifications[${i}].id must match C<n>`);
-      } else if (isV2 && clarificationIds.has(cl.id)) {
+      } else if (isStructured && clarificationIds.has(cl.id)) {
         errors.push(`duplicate clarification id: ${cl.id}`);
       } else {
         clarificationIds.add(cl.id);
@@ -508,12 +508,12 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
     }
   }
 
-  if (isV2) {
+  if (isStructured) {
     const statementPartIds = new Set<string>();
     const statementIds = new Set<string>();
     let hasTestablePart = false;
     if (!Array.isArray(v.statement_parts) || v.statement_parts.length === 0) {
-      errors.push('statement_parts must be a non-empty array for schema_version 2');
+      errors.push(`statement_parts must be a non-empty array for schema_version ${isV3 ? 3 : 2}`);
     } else {
       for (const [i, decomposition] of v.statement_parts.entries()) {
         if (!isObj(decomposition)) {
@@ -598,11 +598,11 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
       }
     }
     if (hasTestablePart && (!Array.isArray(v.rules) || v.rules.length === 0)) {
-      errors.push('schema_version 2 outputs with testable parts require non-empty rules');
+      errors.push(`schema_version ${isV3 ? 3 : 2} outputs with testable parts require non-empty rules`);
     }
   }
 
-  return errors.length ? fail(errors) : ok();
+  if (isV3) validateAreaCasesV3Fields(v, errors); return errors.length ? fail(errors) : ok();
 }
 
 // ------------------------------------------------------------------ Testability Judge

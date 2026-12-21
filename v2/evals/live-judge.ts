@@ -24,7 +24,8 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { ROOT } from '../../control/lib.ts';
 import { listRegularFiles, readRegularFile, writeRegularFile } from '../orchestrator/safe-fs.ts';
-import type { CaseCheckItem } from '../schemas.ts';
+import { getPrimaryItemSource, type CaseCheckItem } from '../schemas.ts';
+import { isFixtureSetupItem } from '../schemas-v3.ts';
 import {
   DEFAULT_CALIBRATION_SEED,
   allocateQuotas,
@@ -258,7 +259,13 @@ function readStatementTexts(workspaceDir: string): Map<string, string> {
   return texts;
 }
 
-type AreaItem = { area: string; case_id: string; item: CaseCheckItem; case_context?: JudgeCaseContext };
+type AreaItem = {
+  area: string;
+  case_id: string;
+  item: CaseCheckItem;
+  source_id: string;
+  case_context?: JudgeCaseContext;
+};
 
 function buildCaseContext(rawCase: Record<string, unknown>, rawStep: Record<string, unknown>): JudgeCaseContext | undefined {
   const ctx: JudgeCaseContext = {};
@@ -311,9 +318,9 @@ export function sampleHeldOutItems(
       warn(`could not read work/cases/${file.name}; it is not a regular workspace file`);
       continue;
     }
-    let parsed: { area?: unknown; cases?: unknown };
+    let parsed: { area?: unknown; cases?: unknown; schema_version?: unknown };
     try {
-      parsed = JSON.parse(text) as { area?: unknown; cases?: unknown };
+      parsed = JSON.parse(text) as { area?: unknown; cases?: unknown; schema_version?: unknown };
     } catch {
       warn(`work/cases/${file.name} is not valid JSON; its check items are not sampled`);
       continue;
@@ -332,13 +339,14 @@ export function sampleHeldOutItems(
           : []) {
           if (!rawItem || typeof rawItem !== 'object') continue;
           const item = rawItem as CaseCheckItem;
+          if (isFixtureSetupItem(item, parsed.schema_version)) continue;
+          const sourceId = getPrimaryItemSource(item);
           if (
             typeof item.id !== 'string' ||
             !item.id.trim() ||
             typeof item.text !== 'string' ||
             !item.text.trim() ||
-            typeof item.source !== 'string' ||
-            !item.source.trim()
+            !sourceId.trim()
           ) {
             continue;
           }
@@ -347,12 +355,18 @@ export function sampleHeldOutItems(
             continue;
           }
           seen.add(item.id);
-          if (!statements.has(item.source)) {
+          if (!statements.has(sourceId)) {
             unresolved.push(item.id);
             continue;
           }
           const case_context = buildCaseContext(rawCase as Record<string, unknown>, rawStep as Record<string, unknown>);
-          items.push({ area, case_id: caseDef.id, item, ...(case_context ? { case_context } : {}) });
+          items.push({
+            area,
+            case_id: caseDef.id,
+            item,
+            source_id: sourceId,
+            ...(case_context ? { case_context } : {}),
+          });
         }
       }
     }
@@ -398,7 +412,7 @@ export function sampleHeldOutItems(
         area: entry.area,
         case_id: entry.case_id,
         item: entry.item,
-        sources: [{ statement_id: entry.item.source, text: statements.get(entry.item.source)! }],
+        sources: [{ statement_id: entry.source_id, text: statements.get(entry.source_id)! }],
         ...(entry.case_context ? { case_context: entry.case_context } : {}),
       });
     }
@@ -947,7 +961,7 @@ async function runHeldOutLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): Pr
         area: entry.area,
         case_id: entry.case_id,
         item_id: entry.item.id,
-        source: entry.item.source,
+        source: getPrimaryItemSource(entry.item),
       })),
       warnings: [...sample.warnings, ...temperaturePlanWarnings(cli)],
       note: 'no judge call is made; live calls wait for --approved-external-provider (#179)',

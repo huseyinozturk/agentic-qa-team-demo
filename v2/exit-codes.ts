@@ -32,6 +32,7 @@ import { controlDirFor } from './orchestrator/workspace.ts';
 import { listRegularFiles, readJsonFile } from './orchestrator/safe-fs.ts';
 import { expectedPipelineStageFor, stageIndex } from './orchestrator/stages.ts';
 import {
+  getItemSources,
   validateAreaCasesOutput,
   validateAutomationAreaOutput,
   validateDecisionInbox,
@@ -378,7 +379,7 @@ function collectSmokeMetadata(workspaceDir: string, items: DecisionItem[]): Smok
       for (const step of testCase.steps ?? []) {
         const sources = [
           ...(step.sources ?? []),
-          ...(step.items ?? []).map((item) => item.source),
+          ...(step.items ?? []).flatMap((item) => getItemSources(item)),
         ].filter((source): source is string => typeof source === 'string');
         for (const source of sources) {
           meta.allSources.add(source);

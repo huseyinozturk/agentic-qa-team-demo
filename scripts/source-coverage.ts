@@ -25,6 +25,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { lastLiveRun } from '../runner/src/coverage.ts';
 import { getApprovedStrategy } from '../v2/inbox.ts';
+import { getItemSources } from '../v2/schemas.ts';
 import { controlDirFor, loadWorkspaceMeta } from '../v2/orchestrator/workspace.ts';
 
 export type Unit = { id: string; source: string; text: string; cite: boolean };
@@ -162,7 +163,7 @@ type V2CaseFile = {
       sources?: string[];
       unchanged_checks?: string[];
       ui_testids?: string[];
-      items?: { source?: string }[];
+      items?: { source?: string; sources?: string[]; setup_role?: string }[];
     }[];
   }[];
 };
@@ -192,7 +193,9 @@ function loadV2JsonCases(folder: string): Case[] {
         const cites = [
           ...new Set([
             ...(s.sources ?? []).map((src) => src.trim()).filter(Boolean),
-            ...(s.items ?? []).map((it) => (it.source ?? '').trim()).filter(Boolean),
+            ...(s.items ?? [])
+              .flatMap((it) => getItemSources(it).map((source) => source.trim()))
+              .filter((source) => source && !source.startsWith('fixture:') && !source.startsWith('profile:actors.')),
           ]),
         ];
         return {

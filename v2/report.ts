@@ -10,6 +10,9 @@ import { jobHasRun, type JobRecord, type RunState } from './orchestrator/state.t
 import type { AreaCasesOutput, RepairProposalsOutput, TriageOutput } from './schemas.ts';
 import { readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
 import { isKnownTool } from './broker/tools.ts';
+import { loadEffectiveProfile, type TargetProfile } from './profile.ts';
+import { checkAreaDesignObligations } from './orchestrator/design-obligations.ts';
+import { skillVersionHash } from './skills/test-case-design/render.ts';
 import {
   listDirectories,
   listRegularFiles,
@@ -69,8 +72,19 @@ export type RunReportTokenUnitCost = {
   basis: string;
 };
 
+export type RunReportDesign = {
+  skill_version: string;
+  rules: number;
+  points: number;
+  covered_points: number;
+  uncovered_points: number;
+  design_exempt: number;
+};
+
 export type RunReport = {
   jobs: RunReportJobRow[];
+  /** Present only when the pinned test design skill is enforced in this workspace. */
+  design?: RunReportDesign;
   totals: RunReportTotals;
   verifiedCases: number;
   /** Bug drafts the owner approved (or approved with edits) in the Decision Inbox. */
@@ -441,6 +455,49 @@ function partsWithoutRule(workspaceDir: string): RunReport['security']['partsWit
   return out;
 }
 
+function designSummary(workspaceDir: string): RunReportDesign | undefined {
+  const areas: AreaCasesOutput[] = [];
+  for (const file of listRegularFiles(workspaceDir, 'work/cases', '.json')) {
+    const area = readJsonFile<AreaCasesOutput>(workspaceDir, `work/cases/${file.name}`);
+    if (area && typeof area === 'object') areas.push(area);
+  }
+  let profile: TargetProfile | undefined;
+  try {
+    profile = loadEffectiveProfile(controlDirFor(workspaceDir)) ?? undefined;
+  } catch {
+    profile = undefined;
+  }
+  const v3Areas = areas.filter((area) => area.schema_version === 3);
+  if (profile?.test_design.enforce !== true && v3Areas.length === 0) return undefined;
+  const inventory = readJsonFile<{ statements?: Array<{ id?: unknown; text?: unknown }> }>(
+    workspaceDir,
+    'inputs/statement-inventory.json',
+  );
+  const statements = (Array.isArray(inventory?.statements) ? inventory.statements : [])
+    .filter(
+      (statement): statement is { id: string; text: string } =>
+        typeof statement?.id === 'string' && typeof statement.text === 'string',
+    )
+    .map((statement) => ({ id: statement.id, text: statement.text }));
+  const summary: RunReportDesign = {
+    skill_version: skillVersionHash(),
+    rules: 0,
+    points: 0,
+    covered_points: 0,
+    uncovered_points: 0,
+    design_exempt: 0,
+  };
+  for (const area of v3Areas) {
+    const result = checkAreaDesignObligations(area, profile, statements);
+    summary.rules += result.summary.rules;
+    summary.points += result.summary.points;
+    summary.covered_points += result.summary.covered_points;
+    summary.uncovered_points += result.summary.uncovered_points;
+    summary.design_exempt += result.summary.design_exempt;
+  }
+  return summary;
+}
+
 function canonicalEvidenceRef(workspaceDir: string, ref: string): string | null {
   let clean = ref.replaceAll('\\', '/').replace(/#.*$/, '');
   const line = /:(\d+(?:-\d+)?)$/.exec(clean);
@@ -579,9 +636,11 @@ export function buildRunReport(workspaceDir: string, opts: { rolesManifest?: Rol
   const confirmedBugs = confirmedBugCount(workspaceDir);
   const bugDrafts = bugDraftCount(workspaceDir);
   const approvedRepairs = approvedRepairCount(state, workspaceDir);
+  const design = designSummary(workspaceDir);
 
   return {
     jobs,
+    ...(design === undefined ? {} : { design }),
     totals,
     verifiedCases,
     confirmedBugs,
@@ -770,6 +829,12 @@ export function renderRunReportMarkdown(report: RunReport): string {
       security.gateWarnings.jobs.map((job) => `${job.jobId} x${job.warnings.length}: ${job.warnings.join(' / ')}`).join('; ') || '(none)',
     )} |`,
   );
+  if (report.design) {
+    lines.push(`| Design skill_version | ${cell(report.design.skill_version)} |`);
+    lines.push(
+      `| Design coverage | rules ${report.design.rules}; obligation points ${report.design.covered_points}/${report.design.points} covered (${report.design.uncovered_points} uncovered); design_exempt ${report.design.design_exempt} |`,
+    );
+  }
   lines.push('');
   return lines.join('\n');
 }

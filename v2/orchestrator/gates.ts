@@ -6,6 +6,7 @@ import {
   validateWatchOutput,
   validateStrategyOutput,
   validateAreaCasesOutput,
+  getItemSources,
   validateTestabilityOutput,
   validateAutomationAreaOutput,
   validateTriageOutput,
@@ -28,6 +29,7 @@ import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
 import { lintSpecFile } from '../broker/tools.ts';
 import { listRegularFiles, readJsonFile, readRegularFile, resolveRegularFile } from './safe-fs.ts';
 import { auditorAreaWebFiles, loadRolesManifest, resolveRoleReads } from '../roles.ts';
+import { checkAreaDesignObligations, checkRefusalUnchanged } from './design-obligations.ts';
 import {
   profileApiStatementPattern,
   profileKnownBareRoutePattern,
@@ -167,7 +169,7 @@ export function checkStrategyGate(
 // ------------------------------------------------------------------ 3. Area Cases Gate
 
 export type AreaCasesV2Summary = {
-  schema_version: 1 | 2;
+  schema_version: 1 | 2 | 3;
   statements_decomposed: number;
   testable_parts: number;
   informational_parts: number;
@@ -177,7 +179,7 @@ export type AreaCasesV2Summary = {
 };
 
 export function summarizeAreaCasesV2(out: AreaCasesOutput): AreaCasesV2Summary {
-  const schema_version = out.schema_version === 2 ? 2 : 1;
+  const schema_version = out.schema_version === 3 ? 3 : out.schema_version === 2 ? 2 : 1;
   const decompositions = out.statement_parts ?? [];
   let testable_parts = 0;
   let informational_parts = 0;
@@ -282,7 +284,7 @@ export function checkAreaCasesGate(
   areaGroups: StrategyGroup[],
   inventory: StatementEntry[],
   allTicketKeys: Set<string>,
-  opts: { requireV2?: boolean; profile?: TargetProfile } | TargetProfile = {},
+  opts: { requireV2?: boolean; minSchemaVersion?: 2 | 3; profile?: TargetProfile } | TargetProfile = {},
 ): GateResult {
   const schema = validateAreaCasesOutput(raw);
   if (!schema.ok) return fail(schema.errors);
@@ -294,7 +296,19 @@ export function checkAreaCasesGate(
       : undefined;
   const profile = directProfile ?? (opts as { profile?: TargetProfile }).profile;
   const requireV2 = directProfile ? false : (opts as { requireV2?: boolean }).requireV2 === true;
-  if (requireV2 && out.schema_version !== 2) {
+  const minSchemaVersion = directProfile ? undefined : (opts as { minSchemaVersion?: 2 | 3 }).minSchemaVersion;
+  const enforceDesign = profile?.test_design.enforce === true;
+  const isStructured = out.schema_version === 2 || out.schema_version === 3;
+  const requiresV3 = enforceDesign || minSchemaVersion === 3;
+  if (requiresV3) {
+    if (typeof out.schema_version !== 'number' || out.schema_version < 3) {
+      errors.push(
+        enforceDesign
+          ? 'schema_version must be 3 when test_design.enforce is true'
+          : 'schema_version must be 3 for new analyst output',
+      );
+    }
+  } else if (requireV2 && out.schema_version !== 2) {
     errors.push('schema_version must be 2 for new analyst output');
   }
 
@@ -317,8 +331,10 @@ export function checkAreaCasesGate(
     if (allTicketKeys.has(src)) return true;
     return false;
   };
+  const isFixtureCitation = (src: string): boolean => src.startsWith('fixture:');
+  const isProfileActorCitation = (src: string): boolean => src.startsWith('profile:actors.');
 
-  if (out.schema_version === 2) {
+  if (isStructured) {
     const stmtById = new Map(inventory.map((s) => [s.id, s]));
     const ruleById = new Map(out.rules.map((r) => [r.rule_id, r]));
     const clarById = new Map(out.clarifications.map((c) => [c.id, c]));
@@ -366,7 +382,7 @@ export function checkAreaCasesGate(
     }
 
     for (const g of areaGroups) {
-      for (const inp of out.schema_version === 2 ? expandInputs(g.inputs) : g.inputs) {
+      for (const inp of isStructured ? expandInputs(g.inputs) : g.inputs) {
         if (!validStmtIds.has(inp)) continue;
         const decomposition = decompositionById.get(inp);
         if (!decomposition) {
@@ -386,8 +402,35 @@ export function checkAreaCasesGate(
         if (!isValidSource(src)) errors.push(`case ${c.id} step ${j + 1} cites unknown source: ${src}`);
       }
       for (const it of s.items ?? []) {
-        if (!isValidSource(it.source)) {
-          errors.push(`case ${c.id} item ${it.id} cites unknown source: ${it.source}`);
+        for (const src of getItemSources(it)) {
+          if (
+            out.schema_version === 3 &&
+            (isFixtureCitation(src) || isProfileActorCitation(src))
+          ) {
+            const fixtureEligible = it.kind === 'setup' && it.setup_role === 'fixture';
+            if (!fixtureEligible) {
+              errors.push(
+                `case ${c.id} item ${it.id} cites ${src}, which is only allowed on a setup item with setup_role "fixture" in schema_version 3`,
+              );
+            } else if (isFixtureCitation(src)) {
+              if (!/^fixture:[A-Za-z0-9][A-Za-z0-9_.:-]*$/.test(src)) {
+                errors.push(`case ${c.id} item ${it.id} cites malformed fixture id: ${src}`);
+              }
+            } else {
+              // The actor universe is the profile's actors plus anonymous (the
+              // same universe the rbac obligation derives).
+              const actor = src.slice('profile:actors.'.length);
+              if (!profile) {
+                errors.push(`case ${c.id} item ${it.id} cites ${src} but no target profile is pinned`);
+              } else if (actor !== 'anonymous' && !Object.prototype.hasOwnProperty.call(profile.actors, actor)) {
+                errors.push(
+                  `case ${c.id} item ${it.id} cites unknown profile actor in ${src} (known actors: ${['anonymous', ...Object.keys(profile.actors)].join(', ')})`,
+                );
+              }
+            }
+          } else if (!isValidSource(src)) {
+            errors.push(`case ${c.id} item ${it.id} cites unknown source: ${src}`);
+          }
         }
       }
     }
@@ -408,10 +451,10 @@ export function checkAreaCasesGate(
   // and every group with test_type "api" must have API cases covering all its API § inputs.
   const ruleSources = new Set(out.rules.map((r) => r.source));
   for (const g of areaGroups) {
-    for (const inp of out.schema_version === 2 ? expandInputs(g.inputs) : g.inputs) {
-      const decomposition = out.schema_version === 2 ? out.statement_parts?.find((d) => d.statement_id === inp) : undefined;
+    for (const inp of isStructured ? expandInputs(g.inputs) : g.inputs) {
+      const decomposition = isStructured ? out.statement_parts?.find((d) => d.statement_id === inp) : undefined;
       const requiresRule =
-        out.schema_version !== 2 ||
+        !isStructured ||
         (decomposition?.parts.some((part) => part.kind === 'testable') ?? false);
       if (validStmtIds.has(inp) && requiresRule && !ruleSources.has(inp)) {
         errors.push(`group "${g.id}" input "${inp}" has no atomic rule in area "${out.area}"`);
@@ -421,16 +464,16 @@ export function checkAreaCasesGate(
       const apiCases = out.cases.filter((c) => c.group === g.id && c.type === 'api');
       const apiInputs = g.inputs.filter((x) => apiStatementPattern.test(x));
       const requiredApiInputs =
-        out.schema_version === 2
+        isStructured
           ? apiInputs.filter((inp) => {
               const decomposition = out.statement_parts?.find((d) => d.statement_id === inp);
               return !decomposition || decomposition.parts.some((part) => part.kind === 'testable');
             })
           : apiInputs;
-      // v2 waives the API case only when nothing in the group is testable
+      // v2/v3 waive the API case only when nothing in the group is testable
       // (every statement input is informational or a gap).
       const hasTestableGroupInput =
-        out.schema_version !== 2 ||
+        !isStructured ||
         g.inputs.some((inp) => {
           if (!validStmtIds.has(inp)) return true;
           const decomposition = out.statement_parts?.find((d) => d.statement_id === inp);
@@ -452,6 +495,13 @@ export function checkAreaCasesGate(
         }
       }
     }
+  }
+
+  if (out.schema_version === 3) {
+    const designErrors = requiresV3
+      ? checkAreaDesignObligations(out, profile, inventory).errors
+      : checkRefusalUnchanged(out);
+    errors.push(...designErrors);
   }
 
   return errors.length ? fail(errors) : ok();
@@ -1273,7 +1323,7 @@ export function checkAuditGate(raw: unknown, opts: AuditGateOptions = {}): GateR
         if (parsed.kind === 'case') {
           const sources = steps.flatMap((step) => [
             ...(Array.isArray(step?.sources) ? step.sources : []),
-            ...(Array.isArray(step?.items) ? step.items.map((item) => item?.source) : []),
+            ...(Array.isArray(step?.items) ? step.items.flatMap((item) => (item ? getItemSources(item) : [])) : []),
           ]);
           haystacks.push(...jsonStrings(entry.caseDef), ...citedTexts(sources));
         } else {
@@ -1296,7 +1346,12 @@ export function checkAuditGate(raw: unknown, opts: AuditGateOptions = {}): GateR
           haystacks.push(...jsonStrings(foundItem));
           if (foundItem.expected_value !== undefined) haystacks.push(String(foundItem.expected_value));
           for (const value of [foundStep.action, foundStep.expected]) if (typeof value === 'string') haystacks.push(value);
-          haystacks.push(...citedTexts([foundItem.source, ...(Array.isArray(foundStep.sources) ? foundStep.sources : [])]));
+          haystacks.push(
+            ...citedTexts([
+              ...getItemSources(foundItem),
+              ...(Array.isArray(foundStep.sources) ? foundStep.sources : []),
+            ]),
+          );
           const mappingRow = mappingRowsByItem.get(`${parsed.caseId}\u0000${parsed.itemId}`);
           if (mappingRow) {
             haystacks.push(...jsonStrings(mappingRow));

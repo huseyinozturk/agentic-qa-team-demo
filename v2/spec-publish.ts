@@ -37,6 +37,7 @@ import {
   writeRegularFile,
 } from './orchestrator/safe-fs.ts';
 import { parseAuditTarget } from './orchestrator/gates.ts';
+import { getItemSources } from './schemas.ts';
 import { hashSpecInputs } from './orchestrator/engine.ts';
 import { diffSourceHashes } from './orchestrator/stages.ts';
 import { relativeImportCandidates } from './orchestrator/mapping-ast.ts';
@@ -1584,7 +1585,7 @@ export function planSpecPublication(workspaceDir: string, opts: SpecPublishOptio
       if (meta.testCase.flow) flows.push(meta.testCase.flow);
       for (const step of meta.testCase.steps) {
         for (const source of step.sources ?? []) if (typeof source === 'string') sources.push(source);
-        for (const item of step.items ?? []) if (typeof item.source === 'string') sources.push(item.source);
+        for (const item of step.items ?? []) for (const source of getItemSources(item)) sources.push(source);
       }
       const ruleIds = new Set(meta.testCase.covers_rules ?? []);
       for (const rule of meta.rules) if (ruleIds.has(rule.rule_id)) sources.push(rule.source);
