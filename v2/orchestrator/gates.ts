@@ -28,9 +28,22 @@ import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
 import { lintSpecFile } from '../broker/tools.ts';
 import { listRegularFiles, readJsonFile, readRegularFile, resolveRegularFile } from './safe-fs.ts';
 import { auditorAreaWebFiles, loadRolesManifest, resolveRoleReads } from '../roles.ts';
+import {
+  profileApiStatementPattern,
+  profileKnownBareRoutePattern,
+  profileTicketKeyPattern,
+  type TargetProfile,
+} from '../profile.ts';
 export { checkRepairProposal } from './repair.ts';
 
 export type GateResult = { ok: boolean; errors: string[]; warnings?: string[] };
+
+type ProfileOption = TargetProfile | { profile?: TargetProfile } | undefined;
+
+function profileFromOption(option: ProfileOption): TargetProfile | undefined {
+  if (!option || typeof option !== 'object') return undefined;
+  return 'profile' in option ? option.profile : (option as TargetProfile);
+}
 
 const ok = (warnings?: string[]): GateResult => ({ ok: true, errors: [], warnings });
 const fail = (errors: string[], warnings?: string[]): GateResult => ({ ok: false, errors, warnings });
@@ -98,11 +111,13 @@ export function checkStrategyGate(
   inventory: StatementEntry[],
   tickets: TrackerTicket[],
   activeSprints: string[],
+  profileOption?: ProfileOption,
 ): GateResult {
   const schema = validateStrategyOutput(raw);
   if (!schema.ok) return fail(schema.errors);
   const strat = raw as StrategyOutput;
   const errors: string[] = [];
+  const apiStatementPattern = profileApiStatementPattern(profileFromOption(profileOption));
 
   const validStmtIds = new Set(inventory.map((s) => s.id));
   const validTicketKeys = new Set(tickets.map((t) => t.key));
@@ -118,7 +133,7 @@ export function checkStrategyGate(
     }
     // Owner's hard rule 2: every group whose inputs include an API § section or
     // free-text API statement (`API P1`) gets "api".
-    const hasApiInput = g.inputs.some((inp) => /^API (?:§\d+\.\d+|P\d+)$/.test(inp));
+    const hasApiInput = g.inputs.some((inp) => apiStatementPattern.test(inp));
     if (hasApiInput && !g.test_types.includes('api')) {
       errors.push(`group "${g.id}": includes API section(s) without test_type "api" (owner rule: API § => api)`);
     }
@@ -267,23 +282,31 @@ export function checkAreaCasesGate(
   areaGroups: StrategyGroup[],
   inventory: StatementEntry[],
   allTicketKeys: Set<string>,
-  opts: { requireV2?: boolean } = {},
+  opts: { requireV2?: boolean; profile?: TargetProfile } | TargetProfile = {},
 ): GateResult {
   const schema = validateAreaCasesOutput(raw);
   if (!schema.ok) return fail(schema.errors);
   const out = raw as AreaCasesOutput;
   const errors: string[] = [];
-  if (opts.requireV2 && out.schema_version !== 2) {
+  const directProfile =
+    typeof opts === 'object' && opts !== null && 'version' in opts && 'project' in opts
+      ? (opts as TargetProfile)
+      : undefined;
+  const profile = directProfile ?? (opts as { profile?: TargetProfile }).profile;
+  const requireV2 = directProfile ? false : (opts as { requireV2?: boolean }).requireV2 === true;
+  if (requireV2 && out.schema_version !== 2) {
     errors.push('schema_version must be 2 for new analyst output');
   }
 
   const validStmtIds = new Set(inventory.map((s) => s.id));
+  const ticketKeyPattern = profileTicketKeyPattern(profile);
+  const apiStatementPattern = profileApiStatementPattern(profile);
   // A ticket key input stands for every statement extracted from that ticket
   // (bench `AC<n>`, plus `AC-F<n>` and `P<n>` from free-text intake), so each
   // one needs a statement_parts entry and, when testable, a rule.
   const expandInputs = (inputs: string[]): string[] =>
     inputs.flatMap((input) => {
-      if (!/^TM-\d+$/.test(input) && !allTicketKeys.has(input)) return [input];
+      if (!ticketKeyPattern.test(input) && !allTicketKeys.has(input)) return [input];
       const ticketStatementId = ticketStatementIdPattern(input);
       return inventory.filter((entry) => ticketStatementId.test(entry.id)).map((entry) => entry.id);
     });
@@ -396,7 +419,7 @@ export function checkAreaCasesGate(
     }
     if (g.test_types.includes('api')) {
       const apiCases = out.cases.filter((c) => c.group === g.id && c.type === 'api');
-      const apiInputs = g.inputs.filter((x) => /^API (?:§\d+\.\d+|P\d+)$/.test(x));
+      const apiInputs = g.inputs.filter((x) => apiStatementPattern.test(x));
       const requiredApiInputs =
         out.schema_version === 2
           ? apiInputs.filter((inp) => {
@@ -442,12 +465,11 @@ export type MissingTestIdRef = {
   routes?: string[];
 };
 
-const KNOWN_BARE_APP_ROUTE_RE =
-  /^\/(?:signin|cart|checkout|product\/[A-Za-z0-9_-]+|order\/[A-Za-z0-9_-]+)(?:\?[A-Za-z0-9_=&.-]+)?$/;
 const VALID_APP_ROUTE_RE = /^\/([A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*)?$/;
 
-export function extractAppRoutes(value: string): string[] {
+export function extractAppRoutes(value: string, profileOption?: ProfileOption): string[] {
   const routes = new Set<string>();
+  const bareRoutePattern = profileKnownBareRoutePattern(profileFromOption(profileOption));
   const re = /(?:^|[\s("'`])(#?\/[A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*|#\/)/g;
   for (const match of value.matchAll(re)) {
     const raw = match[1].replace(/[.,;:!?]+$/, '');
@@ -456,7 +478,7 @@ export function extractAppRoutes(value: string): string[] {
     const route = isHash ? raw.slice(1) : raw;
     if (!VALID_APP_ROUTE_RE.test(route) || /^\/(?:otp|admin|api|orders)(?:\/|$)/.test(route)) continue;
     if (!isHash) {
-      if (!KNOWN_BARE_APP_ROUTE_RE.test(route)) continue;
+      if (!bareRoutePattern.test(route)) continue;
       // Ignore HTTP verb + API path references such as "POST /checkout" or "GET /cart".
       const prefix = value.slice(Math.max(0, (match.index ?? 0) - 12), (match.index ?? 0) + 1);
       if (/\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s*$/i.test(prefix)) continue;
@@ -466,7 +488,7 @@ export function extractAppRoutes(value: string): string[] {
   return [...routes].sort();
 }
 
-export function extractCaseAppRoutes(c: TestCase): string[] {
+export function extractCaseAppRoutes(c: TestCase, profileOption?: ProfileOption): string[] {
   const routes = new Set<string>();
   const values = [c.title];
   for (const s of c.steps) {
@@ -478,7 +500,7 @@ export function extractCaseAppRoutes(c: TestCase): string[] {
       }
     }
   }
-  for (const r of extractAppRoutes(values.join('\n'))) routes.add(r);
+  for (const r of extractAppRoutes(values.join('\n'), profileOption)) routes.add(r);
   return [...routes].sort();
 }
 

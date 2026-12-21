@@ -823,25 +823,37 @@ test('the repair-proposer prompt is scenario-free, explains the packet, the loca
   assert.ok(prompt.includes('Omit locator_after when the edit does not contain a locator (never set it to null or "").'));
   const locatorSection = prompt.slice(prompt.indexOf('Locator selection:'), prompt.indexOf('Script error or product change:'));
   assert.ok(locatorSection.includes('Omit locator_after'), 'said in the locator selection section');
-  // Target-app wording stays in the four target-app lines, out of this prompt.
+  // Target-app wording stays in the target profile's prompt facts, out of this prompt.
   assert.ok(!/withPaymentMode|\/admin\//.test(prompt), 'no target-app construct in the repair prompt');
   assert.ok(!/baseline-clean|payment-outage|noisy-tickets|change-rename-chat|conflicting-specs|flaky-environment|missing-testids/.test(prompt), 'no scenario name');
   assert.ok(!/\b(signin|cart|catalog|checkout|order|feed)-\d{3}\b/.test(prompt), 'no scenario case id');
   assert.ok(!/\b(PRD|API|DESIGN-NOTES) §\d+\.\d+/.test(prompt), 'no statement id');
   assert.ok(!/\bTM-\d{3}\b/.test(prompt), 'no ticket id');
 
-  // The file header's target-app lines never move with this prompt edit.
+  // The file header's target-app lines never move with this prompt edit; they
+  // now point at the target profile instead of carrying the facts inline.
   const file = fs.readFileSync(path.join(ROOT, 'v2', 'prompts.ts'), 'utf8').split('\n');
-  assert.match(file[1], /^\/\/ Four lines carry this app's facts as Phase 2 target-profile work/);
-  assert.match(file[2], /tracker ticket statuses \(line 66 \/ buildStrategistPrompt\)/);
-  assert.match(file[3], /first-party and third-party items \(line 104 \/ buildAnalystPrompt\)/);
-  assert.match(file[4], /apiCall from e2e\/web\/support\.ts \(line 153 \/ buildAutomationPrompt\)/);
-  assert.match(file[5], /withPaymentMode\("none"\), withShippingMode\("none"\), withSellersMode\("none"\), and/);
-  assert.match(file[6], /\/admin\/ routes \(line 175 \/ buildAutomationPrompt\)\. Those four target-app lines remain unchanged\./);
-  assert.match(file[65], /Every active-sprint or ready-for-test/);
-  assert.match(file[103], /Use only the services each rule needs/);
-  assert.match(file[152], /Use apiSignIn and apiCall from e2e\/web\/support\.ts\./);
-  assert.match(file[174], /withSellersMode\("none"\) and never call \/admin\/ directly\./);
+  assert.match(file[1], /^\/\/ Target-app facts are supplied by the target profile behind/);
+  assert.match(file[2], /TargetProfile\.harness\.prompt_facts; v2\/profiles\/tokenmart\.yaml carries the/);
+  assert.match(file[3], /built-in TokenMart values byte-for-byte/);
+  assert.match(file[4], /formerly lines 66, 104, 153\/154 and 175/);
+  assert.match(file[5], /^\/\/ out of this file\)\. Rendering with the default profile keeps every prompt/);
+  assert.match(file[6], /^\/\/ byte-for-byte identical to the pre-profile prompts\./);
+  assert.match(file[65], /profilePromptFacts\(profile\)\.tracker_statuses/);
+  assert.match(file[103], /profilePromptFacts\(profile\)\.analyst_service_note/);
+  assert.match(file[152], /profilePromptFacts\(profile\)\.api_helper_line/);
+  assert.match(file[153], /profilePromptFacts\(profile\)\.web_locator_line/);
+  assert.match(file[174], /profilePromptFacts\(profile\)\.spec_forbidden_line/);
+  const tokenmartProfile = fs.readFileSync(path.join(ROOT, 'v2', 'profiles', 'tokenmart.yaml'), 'utf8');
+  for (const needle of [
+    'Every active-sprint or ready-for-test / QA-failed / ready-to-release',
+    'Use only the services each rule needs (use first-party items unless testing third-party feeds).',
+    'Use apiSignIn and apiCall from e2e/web/support.ts.',
+    'After every screen navigation, assert an element unique to the destination screen is visible before the next action.',
+    'withSellersMode("none") and never call /admin/ directly.',
+  ]) {
+    assert.ok(tokenmartProfile.includes(needle), `tokenmart profile lacks: ${needle}`);
+  }
 });
 
 // ---------------------------------------------------------------- 5b. pre-trial lint and header guard

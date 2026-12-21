@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadRolesManifest } from '../roles.ts';
+import { loadBuiltinTokenMartProfile } from '../profile.ts';
 
 // Day 16 portfolio documents: every check below reads the real code, manifest
 // or document it guards, and every checker is also run against seeded defects
@@ -17,11 +18,12 @@ const exists = (relative: string): boolean => fs.existsSync(path.join(ROOT, rela
 const squash = (text: string): string => text.replace(/\s+/g, ' ');
 
 const ADR_FILES = [
-  'docs/adr/sandbox-runtime-evaluation.md',
   'docs/adr/llm-judge-implementation.md',
   'docs/adr/pinned-context-vs-agent-skills.md',
-  'docs/adr/tool-agnostic-qa-core-and-surface-adapters.md',
   'docs/adr/repair-proposals-owner-approved.md',
+  'docs/adr/sandbox-runtime-evaluation.md',
+  'docs/adr/tool-agnostic-qa-core-and-surface-adapters.md',
+  'docs/adr/v1-productization-profile-skill-providers.md',
   'docs/adr/visual-human-eye-testing.md',
 ].sort();
 
@@ -53,16 +55,39 @@ const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'sev
 
 // ----------------------------------------------------------------- checkers
 
-/** The four target-app prompt lines, read from the header comment of v2/prompts.ts. */
-type TargetLine = { line: number; builder: string };
-
-// In header order: statuses, first/third-party items, API helpers, service modes and routes.
+/** The five target-app prompt facts, read from the built-in target profile. */
 const TARGET_FACTS: RegExp[] = [
   /active-sprint[\s\S]*ready-for-test[\s\S]*QA-failed[\s\S]*ready-to-release/,
   /first-party items[\s\S]*third-party/,
   /apiSignIn and apiCall from e2e\/web\/support\.ts/,
+  /app-facts\/testids\.json[\s\S]*assert an element unique/,
   /withPaymentMode\("none"\)[\s\S]*withShippingMode\("none"\)[\s\S]*withSellersMode\("none"\)[\s\S]*\/admin\//,
 ];
+
+const PROMPT_FACT_KEYS = [
+  'tracker_statuses',
+  'analyst_service_note',
+  'api_helper_line',
+  'web_locator_line',
+  'spec_forbidden_line',
+] as const;
+
+function profileFactProblems(facts: Record<string, unknown> | undefined): string[] {
+  if (!facts) return ['target profile has no harness.prompt_facts'];
+  const problems: string[] = [];
+  if (Object.keys(facts).length !== TARGET_FACTS.length) {
+    problems.push(`target profile has ${Object.keys(facts).length} prompt facts, expected ${TARGET_FACTS.length}`);
+  }
+  PROMPT_FACT_KEYS.forEach((key, index) => {
+    const value = facts[key];
+    if (typeof value !== 'string' || value.length === 0 || value.trim() !== value || /[\r\n\0]/.test(value)) {
+      problems.push(`prompt fact ${key} is not a non-empty single-line string`);
+      return;
+    }
+    if (!TARGET_FACTS[index].test(value)) problems.push(`prompt fact ${key} no longer carries target fact ${index + 1}`);
+  });
+  return problems;
+}
 
 function promptHeader(source: string): string[] {
   const lines = source.split('\n');
@@ -72,54 +97,6 @@ function promptHeader(source: string): string[] {
     header.push(line);
   }
   return header;
-}
-
-function promptTargetLines(source: string): { lines: TargetLine[]; problems: string[] } {
-  const problems: string[] = [];
-  const sourceLines = source.split('\n');
-  const lines = [...promptHeader(source).join(' ').matchAll(/\(line (\d+) \/ (build[A-Za-z]+Prompt)\)/g)].map((m) => ({
-    line: Number(m[1]),
-    builder: m[2],
-  }));
-  if (lines.length !== TARGET_FACTS.length) problems.push(`header names ${lines.length} target-app lines, expected ${TARGET_FACTS.length}`);
-  lines.forEach(({ line, builder }, index) => {
-    const text = sourceLines[line - 1] ?? '';
-    if (TARGET_FACTS[index] && !TARGET_FACTS[index].test(text)) problems.push(`line ${line} no longer carries target fact ${index + 1}`);
-    let enclosing: string | null = null;
-    for (let i = line - 1; i >= 0; i--) {
-      const match = /^export function (build[A-Za-z]+Prompt)\(/.exec(sourceLines[i]);
-      if (match) {
-        enclosing = match[1];
-        break;
-      }
-    }
-    if (enclosing !== builder) problems.push(`line ${line} is in ${enclosing ?? 'no builder'}, header says ${builder}`);
-  });
-  return { lines, problems };
-}
-
-/** "66, 104, 153 and 175" for the lines the header names. */
-function lineList(lines: TargetLine[]): string {
-  const numbers = lines.map((entry) => String(entry.line));
-  return `${numbers.slice(0, -1).join(', ')} and ${numbers.at(-1)}`;
-}
-
-/**
- * Every four-number "line(s) ..." list in a document must be the header's list, and there must be one.
- * Anchored to "line" or "lines" so an unrelated four-number prose list is not read as line numbers;
- * an Oxford comma is accepted.
- */
-function targetLineDocProblems(name: string, text: string, lines: TargetLine[]): string[] {
-  const expected = lineList(lines);
-  const expectedNumbers = lines.map((entry) => String(entry.line)).join(',');
-  const lists = [...squash(text).matchAll(/\blines?\s*\(?(\d{1,4}),\s*(\d{1,4}),\s*(\d{1,4}),?\s+and\s+(\d{1,4})(?!\d)/gi)].map((m) => ({
-    list: m[0],
-    numbers: m.slice(1, 5).join(','),
-  }));
-  if (lists.length === 0) return [`${name}: does not list the target-app lines as "${expected}"`];
-  return lists
-    .filter((entry) => entry.numbers !== expectedNumbers)
-    .map((entry) => `${name}: names "${entry.list}", the prompts.ts header says "${expected}"`);
 }
 
 /**
@@ -428,24 +405,19 @@ test('the checkers catch seeded defects and accept the honest wording', () => {
     assert.deepEqual(commandSpans(`${fence}node --test v2/test/x.test.ts\n\`\`\`\n`), ['node --test v2/test/x.test.ts'], `fence ${JSON.stringify(fence)}`);
   }
 
-  // Prompt lines that moved, and a document that names the old numbers.
+  // Target-profile facts that moved out of the prompt lines.
+  const facts = loadBuiltinTokenMartProfile().harness.prompt_facts as unknown as Record<string, unknown>;
+  assert.deepEqual(profileFactProblems(facts), []);
+  assert.ok(profileFactProblems({ ...facts, tracker_statuses: '' }).length > 0, 'empty tracker_statuses');
+  assert.ok(profileFactProblems({ ...facts, analyst_service_note: 'first-party items\nsecond line' }).length > 0, 'multiline fact');
+  assert.ok(profileFactProblems({ ...facts, web_locator_line: 'use page.getByTestId only' }).length > 0, 'wrong fact');
+  assert.ok(profileFactProblems({ ...facts, api_helper_line: 'missing helper' }).length > 0, 'missing API helper');
+  assert.ok(profileFactProblems(undefined).length > 0, 'missing prompt facts');
   const prompts = read('v2/prompts.ts');
-  const { lines } = promptTargetLines(prompts);
-  const header = promptHeader(prompts).length;
-  const shifted = prompts.split('\n');
-  shifted.splice(header, 0, '// one more line');
-  assert.ok(promptTargetLines(shifted.join('\n')).problems.length > 0, 'a moved target-app line');
-  const doc = `lines (${lineList(lines)})`;
-  assert.deepEqual(targetLineDocProblems('doc', doc, lines), []);
-  assert.ok(targetLineDocProblems('doc', doc.replace(String(lines[2].line), String(lines[2].line + 1)), lines).length > 0, 'stale line numbers');
-  assert.ok(targetLineDocProblems('doc', `${doc} and later lines ${lineList(lines).replace(String(lines[0].line), String(lines[0].line - 1))}`, lines).length > 0, 'one stale list beside a correct one');
-  assert.ok(targetLineDocProblems('doc', 'no list here', lines).length > 0, 'no list at all');
-  const [l1, l2, l3, l4] = lines.map((entry) => entry.line);
-  assert.deepEqual(targetLineDocProblems('doc', `Lines (${l1}, ${l2}, ${l3}, and ${l4})`, lines), [], 'an Oxford comma is the same list');
-  assert.deepEqual(targetLineDocProblems('doc', `lines ${l1},\n${l2}, ${l3} and ${l4}`, lines), [], 'a list that wraps');
-  // An unrelated four-number prose list is neither a line list nor a stale one.
-  assert.deepEqual(targetLineDocProblems('doc', `${doc}; the run kept 3, 4, 5 and 6 cases`, lines), []);
-  assert.ok(targetLineDocProblems('doc', 'the run kept 3, 4, 5 and 6 cases', lines).length > 0, 'a prose list is not a line list');
+  assert.ok(!prompts.includes('withPaymentMode("none")'), 'prompt source still hardcodes the forbidden-mode line');
+  assert.ok(!prompts.includes('apiSignIn and apiCall from e2e/web/support.ts'), 'prompt source still hardcodes the API helper line');
+  assert.ok(!prompts.includes('first-party items unless testing third-party feeds'), 'prompt source still hardcodes the service note');
+  assert.ok(!prompts.includes('use page.getByTestId(...) ONLY with IDs from app-facts/testids.json'), 'prompt source still hardcodes the web locator line');
 
   // A baseline that drops or invents a role.
   const roles = Object.keys(loadRolesManifest().roles);
@@ -458,7 +430,7 @@ test('the checkers catch seeded defects and accept the honest wording', () => {
 
 // ----------------------------------------------------------------- the real documents
 
-test('all six decision records exist with headings and no numbered names', () => {
+test('all seven decision records exist with headings and no numbered names', () => {
   const files = fs.readdirSync(path.join(ROOT, 'docs', 'adr')).filter((name) => name.endsWith('.md')).sort();
   assert.deepEqual(files, ADR_FILES.map((file) => path.basename(file)));
   for (const file of ADR_FILES) {
@@ -470,23 +442,30 @@ test('all six decision records exist with headings and no numbered names', () =>
   }
 });
 
-test('the four target-app lines come from the prompts.ts header and every document names the same lines', () => {
+test('the target-app facts come from the target profile and every decision record names it', () => {
   const prompts = read('v2/prompts.ts');
-  const { lines, problems } = promptTargetLines(prompts);
-  assert.deepEqual(problems, []);
+  const facts = loadBuiltinTokenMartProfile().harness.prompt_facts as unknown as Record<string, unknown>;
+  assert.deepEqual(profileFactProblems(facts), []);
+  for (const field of ['tracker_statuses', 'analyst_service_note', 'api_helper_line', 'web_locator_line', 'spec_forbidden_line']) {
+    assert.ok(prompts.includes(`profilePromptFacts(profile).${field}`), `prompts.ts no longer reads profile fact ${field}`);
+  }
 
   const adr = read('docs/adr/pinned-context-vs-agent-skills.md');
   for (const line of promptHeader(prompts).slice(1)) assert.ok(adr.includes(line), `the decision record does not quote: ${line}`);
-  for (const { line, builder } of lines) {
-    assert.match(adr, new RegExp(`\\| ${line} \\| \`${builder}\` \\|`), `the decision record table lacks line ${line} / ${builder}`);
-  }
   assert.match(adr, /open Phase 2 work, not solved/);
 
-  const failures = [
+  const failures: string[] = [];
+  for (const file of [
     'docs/adr/tool-agnostic-qa-core-and-surface-adapters.md',
     'docs/architecture-v2.md',
     'v2/BASELINE.md',
-  ].flatMap((file) => targetLineDocProblems(file, read(file), lines));
+    'docs/adr/v1-productization-profile-skill-providers.md',
+  ]) {
+    const text = squash(read(file));
+    if (!/v2\/profiles\/tokenmart\.yaml/.test(text)) failures.push(`${file}: does not name v2/profiles/tokenmart.yaml`);
+    if (!/target profile/i.test(text)) failures.push(`${file}: does not name the target profile`);
+    if (!/prompt_facts/.test(text)) failures.push(`${file}: does not name harness.prompt_facts`);
+  }
   assert.deepEqual(failures, []);
 });
 
