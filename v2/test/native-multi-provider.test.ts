@@ -1672,8 +1672,8 @@ test('the kernel jail denies out-of-scope workspace reads and writes for the too
     assert.equal(res.status, 0, res.stderr);
     const parsed = JSON.parse(res.stdout.trim()) as { allowed?: boolean; allowedError?: string; read: string; write: string };
     assert.equal(parsed.allowed, true, parsed.allowedError);
-    assert.match(parsed.read, /EPERM|EACCES/);
-    assert.match(parsed.write, /EPERM|EACCES/);
+    assert.match(parsed.read, /EPERM|EACCES|ENOENT/);
+    assert.match(parsed.write, /EPERM|EACCES|EROFS|ENOENT/);
     assert.equal(fs.existsSync(path.join(fixture.ws, 'work/kernel-write.txt')), false);
   } finally {
     fixture.cleanup();

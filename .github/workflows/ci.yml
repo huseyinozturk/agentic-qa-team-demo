@@ -31,6 +31,8 @@ jobs:
       - run: npm ci --prefix web
       - run: npx playwright install --with-deps chromium
       - run: ./scripts/ci.sh
+        env:
+          QA_SANDBOX_BACKEND: bwrap
       - run: node --test demo-app/test/*.test.ts
 
   linux-jail-contract:

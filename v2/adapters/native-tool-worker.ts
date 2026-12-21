@@ -178,9 +178,10 @@ function allowedWrite(realPath: string): boolean {
 function readFileTool(params: Record<string, unknown>): Record<string, unknown> {
   const relative = normalizeRelative(params.path);
   const walked = walkNoSymlinks(relative, 'read');
+  const candidate = walked.exists ? walked.lexical : path.resolve(workspaceReal, ...relative.split('/'));
+  if (!allowedRead(candidate)) throw new Error(`read refused: ${relative} is outside the role's declared reads scope`);
   if (!walked.exists) throw new Error(`file does not exist: ${relative}`);
   const real = walked.lexical;
-  if (!allowedRead(real)) throw new Error(`read refused: ${relative} is outside the role's declared reads scope`);
   const stat = fs.lstatSync(real);
   if (!stat.isFile()) throw new Error(`read refused: ${relative} is not a regular file`);
   if (stat.size > (config.maxReadBytes ?? DEFAULT_MAX_READ_BYTES)) {

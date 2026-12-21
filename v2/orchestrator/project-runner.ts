@@ -290,9 +290,10 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
       seenByCase.set(caseId, occurrence);
       const runId = `${stamp(batchStartedAt)}_${caseId}_${occurrence}_web-chromium`;
       const outDir = path.join(artifactsDir, runId);
-      // Playwright writes raw error contexts (DOM snapshots) here; the folder
-      // lives outside the workspace results tree and is always removed below.
-      const pwOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-pw-output-'));
+      // Playwright deletes and recreates its outputDir; keep it a child of the
+      // writable mount so Linux bwrap/container jails do not fail rmdir with EROFS.
+      const pwOutRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-pw-output-'));
+      const pwOutDir = path.join(pwOutRoot, 'output');
       try {
         const reportFile = path.join(outDir, 'playwright-report.json');
         const startedAt = new Date().toISOString();
@@ -324,7 +325,7 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
               },
               {
                 ...(opts.controlDir ? { controlDir: opts.controlDir } : {}),
-                extraWrite: [artifactsDir, pwOutDir],
+                extraWrite: [artifactsDir, pwOutRoot],
                 timeoutMs: opts.timeoutMs ?? 180_000,
                 ...(omittedEnv.length > 0 ? { omitEnv: omittedEnv } : {}),
               },
@@ -359,7 +360,9 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
             const report = JSON.parse(reportBytes.toString('utf8')) as PlaywrightReport;
             const summary = summarizePlaywrightReport(report);
             if (summary.count === 0) {
-              errors = ['playwright reported no test results for this spec'];
+              errors = summary.errors.length > 0
+                ? summary.errors
+                : ['playwright reported no test results for this spec'];
               ok = false;
             } else {
               ok = summary.ok && result.status === 0 && !result.timedOut;
@@ -395,9 +398,8 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
         if (contextSource) {
           let contextBytes: Buffer | null = null;
           try {
-            const pwRoot = path.dirname(pwOutDir);
-            const pwRelative = toPosix(path.relative(pwRoot, contextSource));
-            contextBytes = readOptionalRegularFileBytes(pwRoot, pwRelative, { maxBytes: 4 * 1024 * 1024 });
+            const pwRelative = toPosix(path.relative(pwOutRoot, contextSource));
+            contextBytes = readOptionalRegularFileBytes(pwOutRoot, pwRelative, { maxBytes: 4 * 1024 * 1024 });
           } catch {
             contextBytes = null;
           }
@@ -442,7 +444,7 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
         records.push(record);
         if (runsFile) appendRegularFile(safeRoot, relToRoot(runsFile), `${JSON.stringify(record)}\n`);
       } finally {
-        fs.rmSync(pwOutDir, { recursive: true, force: true });
+        fs.rmSync(pwOutRoot, { recursive: true, force: true });
       }
     }
     return records;

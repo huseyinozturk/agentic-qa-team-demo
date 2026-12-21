@@ -67,7 +67,9 @@ test('OpenCodeAdapter defaults timeout to 900s, refuses placeholder models, pars
     fs.mkdirSync(ctrl, { recursive: true });
 
     const hostTmp = fs.realpathSync(os.tmpdir());
-    const mockBin = path.join(tmp, 'mock-opencode');
+    const binDir = path.join(tmp, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const mockBin = path.join(binDir, 'mock-opencode');
     writeExecutable(
       mockBin,
       `#!/usr/bin/env node
@@ -90,7 +92,7 @@ console.log(JSON.stringify({ type: 'step_finish', part: { cost: 0.03, tokens: { 
     const adapter = new OpenCodeAdapter({
       bin: mockBin,
       sourceOpenCodeDbPath: path.join(tmp, 'missing-host.db'),
-      extraReadSubpaths: [tmp],
+      extraReadSubpaths: [binDir],
     });
     assert.equal(adapter.defaultTimeoutMs, 900_000);
 
