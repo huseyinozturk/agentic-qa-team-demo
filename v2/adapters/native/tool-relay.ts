@@ -79,7 +79,7 @@ export function buildToolWorkerConfig(
     writeLiterals: allowWrite ? scope.writeLiterals : [],
     allowWrite,
     allowEdit,
-    protectedFiles: [...PROTECTED_WEB_HARNESS_FILES],
+    protectedFiles: [...PROTECTED_WEB_HARNESS_FILES, ...(fs.existsSync(path.join(req.workspaceDir, 'e2e', 'web', 'playwright.config.mjs')) ? ['e2e/web/playwright.config.mjs'] : [])],
     mcpTools: req.role.mcp_tools,
     ...(broker ? { brokerUrl: broker.url, brokerToken: broker.token } : {}),
   };

@@ -328,3 +328,77 @@ export function writeRegularFile(root: string, relative: string, content: string
   }
   return abs;
 }
+
+/**
+ * Create (or accept) a directory below `root` without following a planted
+ * link: every existing segment must be a real directory whose real path stays
+ * inside the root. Used by host-side code that writes into folders a jailed
+ * process could also write (for example runner output folders).
+ */
+export function ensureRegularDirectory(root: string, relativeDir: string): string {
+  const lexicalRoot = path.resolve(root);
+  const canonicalRoot = realRoot(lexicalRoot);
+  const abs = lexicalTarget(lexicalRoot, relativeDir);
+  if (!abs) throw new Error(`unsafe output directory: ${relativeDir}`);
+  let current = lexicalRoot;
+  for (const segment of path.relative(lexicalRoot, abs).split(path.sep)) {
+    if (!segment) continue;
+    current = path.join(current, segment);
+    let stat: fs.Stats | null = null;
+    try { stat = fs.lstatSync(current); } catch { /* create below */ }
+    if (stat === null) {
+      fs.mkdirSync(current);
+    } else if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`unsafe output directory: ${path.relative(lexicalRoot, current)}`);
+    }
+    if (!inside(canonicalRoot, fs.realpathSync(current))) {
+      throw new Error(`output path escapes its root: ${path.relative(lexicalRoot, current)}`);
+    }
+  }
+  return abs;
+}
+
+/**
+ * Append to a file below `root` without following a planted link. A symlink
+ * at the target is removed (never appended through); a hard-linked target is
+ * copied to a fresh file first, so the append never reaches another name of
+ * the same inode. The parent path must be real directories inside the root.
+ */
+export function appendRegularFile(root: string, relative: string, content: string): string {
+  const lexicalRoot = path.resolve(root);
+  const abs = lexicalTarget(lexicalRoot, relative);
+  if (!abs) throw new Error(`unsafe output path: ${relative}`);
+  const parentRelative = path.relative(lexicalRoot, path.dirname(abs));
+  if (parentRelative) ensureRegularDirectory(lexicalRoot, parentRelative);
+  let existing: fs.Stats | null = null;
+  try { existing = fs.lstatSync(abs); } catch { /* new file */ }
+  let previous: Buffer | null = null;
+  if (existing?.isSymbolicLink()) {
+    fs.unlinkSync(abs);
+  } else if (existing && !existing.isFile()) {
+    throw new Error(`output path is not a regular file: ${relative}`);
+  } else if (existing && existing.nlink > 1) {
+    previous = readOptionalRegularFileBytes(lexicalRoot, relative) ?? Buffer.alloc(0);
+    fs.unlinkSync(abs);
+  }
+  const flags =
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(abs, flags, 0o644);
+  try {
+    if (previous && previous.byteLength > 0) fs.writeFileSync(fd, previous);
+    fs.writeFileSync(fd, content);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return abs;
+}
+
+/** Remove a file (or a planted link) below `root` only when no parent segment is a link. */
+export function removeRegularFileIfPresent(root: string, relative: string): void {
+  const lexicalRoot = path.resolve(root);
+  const abs = lexicalTarget(lexicalRoot, relative);
+  if (!abs || !noSymlinkSegments(lexicalRoot, path.dirname(abs))) return;
+  let stat: fs.Stats;
+  try { stat = fs.lstatSync(abs); } catch { return; }
+  if (stat.isFile() || stat.isSymbolicLink()) fs.unlinkSync(abs);
+}

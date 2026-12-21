@@ -79,9 +79,15 @@ function loadControlStateFailClosed(controlDir: string): RunState {
   return loadRunState(controlDir);
 }
 
-export function defaultCaseExecutor(workspaceDir: string): CaseExecutor {
+export function defaultCaseExecutor(workspaceDir: string, opts: { allowRemoteTarget?: boolean } = {}): CaseExecutor {
   const controlDir = controlDirFor(workspaceDir);
-  return (dir, caseId) => executeIsolatedWebCase(dir, caseId, { controlDir: fs.existsSync(controlDir) ? controlDir : undefined });
+  return (dir, caseId) =>
+    executeIsolatedWebCase(dir, caseId, {
+      controlDir: fs.existsSync(controlDir) ? controlDir : undefined,
+      // A remote https target is reached on a repair rerun or a retest only
+      // when the caller passed --allow-remote-target, same as `run`.
+      ...(opts.allowRemoteTarget === true ? { allowRemoteTarget: true } : {}),
+    });
 }
 
 export async function runCase(executor: CaseExecutor, workspaceDir: string, caseId: string): Promise<RunRecord> {
@@ -111,7 +117,7 @@ function pendingRepairItem(workspaceDir: string, itemId: string): { proposal: Re
 export async function approveRepairProposal(
   workspaceDir: string,
   itemId: string,
-  opts: { by?: string; rationale?: string; executor?: CaseExecutor } = {},
+  opts: { by?: string; rationale?: string; executor?: CaseExecutor; allowRemoteTarget?: boolean } = {},
 ): Promise<ReturnType<typeof decideItem>> {
   const { proposal, area } = pendingRepairItem(workspaceDir, itemId);
   if (proposal.decision !== 'waiting-for-owner') {
@@ -126,7 +132,11 @@ export async function approveRepairProposal(
   });
   recordRepairDecision(workspaceDir, area, proposal.patch_id, 'approved');
   const executionId = newExecutionId();
-  const result = await runCase(opts.executor ?? defaultCaseExecutor(workspaceDir), workspaceDir, proposal.case_id);
+  const result = await runCase(
+    opts.executor ?? defaultCaseExecutor(workspaceDir, { allowRemoteTarget: opts.allowRemoteTarget }),
+    workspaceDir,
+    proposal.case_id,
+  );
   reopenRepairTransition(workspaceDir, state, { caseId: proposal.case_id, area, executionId, result });
   const record = state.repairProposals?.[proposal.case_id];
   if (record) record.decision = 'approved';

@@ -20,6 +20,8 @@ export type JobRequest = {
    * change what its own validation gate checks.
    */
   gateContext?: Record<string, unknown>;
+  /** CLI `--allow-remote-target`: required before a non-loopback https target may run. */
+  allowRemoteTarget?: boolean;
   provider: ProviderId;
   model: string;
   /** Resolved provider config (driver, base_url, lazy key resolver); never a raw secret. */
@@ -101,7 +103,13 @@ const STRIPPED_API_KEYS = new Set([
 ]);
 
 function isStrippedKey(key: string): boolean {
-  return STRIPPED_API_KEYS.has(key) || /_API_KEY$/i.test(key) || /^QA_KEY_/.test(key);
+  return (
+    STRIPPED_API_KEYS.has(key) ||
+    /_API_KEY$/i.test(key) ||
+    /^QA_KEY_/.test(key) ||
+    /^QA_TEST_CRED_/.test(key) ||
+    /^QA_ACTOR_/.test(key)
+  );
 }
 
 export function cleanSubscriptionEnv(base: NodeJS.ProcessEnv = process.env, extra: Record<string, string> = {}): NodeJS.ProcessEnv {

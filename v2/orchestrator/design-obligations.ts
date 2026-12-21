@@ -614,6 +614,13 @@ export function computeRuleObligations(rule: AtomicRule, profile?: TargetProfile
       if (!['money', 'int', 'date', 'duration'].includes(String(boundary.unit))) {
         throw new Error(`invalid boundary unit ${String(boundary.unit)}`);
       }
+      if (
+        boundary.outcome_mode !== undefined &&
+        boundary.outcome_mode !== 'refusal' &&
+        boundary.outcome_mode !== 'branch'
+      ) {
+        throw new Error(`invalid boundary outcome_mode ${String(boundary.outcome_mode)}`);
+      }
       if (boundary.unit === 'date') {
         if (typeof boundary.value !== 'string' || !isValidCalendarDate(boundary.value)) {
           throw new Error(`invalid boundary date ${String(boundary.value)}`);
@@ -627,18 +634,21 @@ export function computeRuleObligations(rule: AtomicRule, profile?: TargetProfile
       if (!['lte', 'gte', 'lt', 'gt', 'eq'].includes(String(boundary.allowed_side))) {
         throw new Error(`invalid allowed_side ${String(boundary.allowed_side)}`);
       }
+      const branchMode = boundary.outcome_mode === 'branch';
       for (const point of computeBoundaryPoints(boundary)) {
         obligation.points.push({
           point: point.point,
           kind: point.valid ? 'valid' : 'invalid',
-          label: `${point.position} (${point.valid ? 'valid' : 'invalid'})`,
+          label: branchMode
+            ? `${point.position} (branch outcome: ${point.valid ? 'accepted side' : 'other branch'})`
+            : `${point.position} (${point.valid ? 'valid' : 'invalid'})`,
           value: point.value,
           valid: point.valid,
           position: point.position,
-          requires_refusal: !point.valid,
+          requires_refusal: branchMode ? false : !point.valid,
         });
       }
-      obligation.requires_negative_case = true;
+      obligation.requires_negative_case = !branchMode;
     } catch (error) {
       obligation.design_problem = (error as Error).message;
     }
@@ -906,6 +916,7 @@ function checkAreaDesignObligationsInternal(
 
     if (obligation.rule_kind === 'boundary' && !obligation.design_problem) {
       const boundary = design as unknown as BoundaryDesign;
+      const branchMode = boundary.outcome_mode === 'branch';
       if (!obligation.exempt) {
         const display = boundaryDisplayValue(boundary, digits);
         if (!statementText) {
@@ -918,6 +929,8 @@ function checkAreaDesignObligationsInternal(
           );
         }
       }
+      const acceptedSideOutcomes = new Set<string>();
+      const otherSideOutcomes = new Set<string>();
       for (const [index, point] of pointsOut.entries()) {
         const target = findReadyTargetCases(out, rule.rule_id, point.point);
         const literalSpec: TextValueSpec =
@@ -927,6 +940,32 @@ function checkAreaDesignObligationsInternal(
               ? { unit: 'date', value: String(point.value) }
               : { unit: boundary.unit, value: Number(point.value) };
         const withLiteral = target.filter((caseDef) => caseCarriesLiteral(caseDef, literalSpec));
+        if (branchMode) {
+          // Branch outcomes are all positive expectations (no refusal step is
+          // required) and must still show distinct outcomes across the two sides.
+          const covering = withLiteral.filter(hasPositiveExpectation);
+          const sideSet = point.valid ? acceptedSideOutcomes : otherSideOutcomes;
+          for (const caseDef of covering) {
+            markCovered(index, caseDef.id);
+            for (const step of caseDef.steps) {
+              for (const item of step.items ?? []) {
+                if (item.kind !== 'expectation') continue;
+                const signature = item.expected_value !== undefined
+                  ? `value:${String(item.expected_value)}`
+                  : `text:${item.text ?? ''}`;
+                if (signature.trim() !== '' && signature !== 'text:') sideSet.add(signature);
+              }
+            }
+          }
+          if (covering.length === 0) {
+            flag(
+              withLiteral.length > 0
+                ? `rule ${rule.rule_id} boundary branch point ${point.point} needs a positive outcome case`
+                : `rule ${rule.rule_id} missing boundary point ${point.point}`,
+            );
+          }
+          continue;
+        }
         // An accepted point is shown on a positive case; a refused point on a refusal case.
         const covering = withLiteral.filter(point.valid ? hasPositiveExpectation : hasRefusalStep);
         for (const caseDef of covering) markCovered(index, caseDef.id);
@@ -938,7 +977,16 @@ function checkAreaDesignObligationsInternal(
           );
         }
       }
-      if (obligation.requires_negative_case) {
+      if (branchMode) {
+        const hasDistinctSideOutcome =
+          [...acceptedSideOutcomes].some((sig) => !otherSideOutcomes.has(sig)) ||
+          [...otherSideOutcomes].some((sig) => !acceptedSideOutcomes.has(sig));
+        if (acceptedSideOutcomes.size === 0 || otherSideOutcomes.size === 0 || !hasDistinctSideOutcome) {
+          flag(
+            `rule ${rule.rule_id} boundary branch points must cover distinct outcomes across the boundary`,
+          );
+        }
+      } else if (obligation.requires_negative_case) {
         const hasNegative = ruleCoveringCases(out, rule.rule_id).some(
           (caseDef) => caseDef.status === 'ready' && hasRefusalStep(caseDef),
         );

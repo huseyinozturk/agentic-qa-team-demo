@@ -41,7 +41,7 @@ type WorkerRequest = {
 const DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const DEFAULT_MAX_MCP_BYTES = 4 * 1024 * 1024;
-const SECRET_ENV_RE = /^QA_KEY_|_API_KEY$/i;
+const SECRET_ENV_RE = /^(?:QA_KEY_|QA_ACTOR_|QA_TEST_CRED_)|_API_KEY$/i;
 
 function failStart(message: string): never {
   process.stderr.write(`native-tool-worker: ${message}\n`);

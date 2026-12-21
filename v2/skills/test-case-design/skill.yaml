@@ -23,15 +23,22 @@ techniques:
       advanced in UTC days. Determine which sides are valid from allowed_side:
       lte accepts below and at, gte accepts at and above, lt accepts only below,
       gt accepts only above and eq accepts only at. The declared value must be
-      grounded in the cited statement text.
+      grounded in the cited statement text. The optional outcome_mode defaults
+      to refusal: invalid points need refusal cases. With outcome_mode branch,
+      all three points still need literal coverage, each as a positive outcome
+      case (never forcing is_refusal on the non-refusal branch), and the
+      covered points must show at least two distinct outcomes.
     required_case_shape: >-
       Every computed point needs a ready case with design_targets naming
       {rule_id, point} and carrying that literal point value in items[].input_values,
-      items[].expected_value or items[].text. A valid point is covered by a
-      positive case (a non-refusal step with an expectation item) and an invalid
-      point by a refusal case. At least one negative or refusal case is
-      required, and every refusal step carries an expectation item with role
-      unchanged.
+      items[].expected_value or items[].text. In the default refusal mode a valid
+      point is covered by a positive case (a non-refusal step with an expectation
+      item) and an invalid point by a refusal case; at least one negative or
+      refusal case is required, and every refusal step carries an expectation
+      item with role unchanged. In branch mode each point is covered by a case
+      whose expectation items show its outcome (for example an accepted side and
+      an escalated branch), without requiring a refusal step; the rule needs at
+      least two distinct outcomes across its three points.
     gate_error_template: 'rule {rule_id} missing boundary point {point}'
     worked_example:
       scenario: Library loan balance threshold

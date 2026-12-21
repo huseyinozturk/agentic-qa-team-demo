@@ -6,7 +6,13 @@ const webUrl = (process.env.WEB_URL ?? `http://127.0.0.1:${process.env.WEB_PORT 
 const input = JSON.parse(process.env.ARIA_INPUT ?? '{}') as { as: 'guest' | 'customer'; route?: string; new_order?: boolean };
 const origin = new URL(webUrl).origin;
 let route = input.route ?? '/';
-const browser = await chromium.launch({ headless: true });
+// A remote https target is reachable only through the per-run loopback egress
+// proxy passed in HTTPS_PROXY; the runner jail has no other route out.
+const proxyServer = process.env.HTTPS_PROXY ?? '';
+const browser = await chromium.launch({
+  headless: true,
+  ...(proxyServer ? { proxy: { server: proxyServer, bypass: '127.0.0.1,localhost,::1' } } : {}),
+});
 try {
   const page = await browser.newPage();
   const c = input.as === 'customer' ? await newCustomer() : null;

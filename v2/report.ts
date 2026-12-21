@@ -94,6 +94,11 @@ export type RunReportDesign = {
 
 export type RunReport = {
   jobs: RunReportJobRow[];
+  /** Whether Stage 8 audit ran for this workspace; a run stopped before audit says so explicitly. */
+  audit: {
+    status: 'completed' | 'skipped';
+    markdown: string;
+  };
   /** Per-role provider/model/family/billing/cost breakdown; multiProvider is true when non-default/mixed models ran. */
   providers: {
     multiProvider: boolean;
@@ -635,7 +640,12 @@ function jobRows(state: RunState, manifest: RolesManifest): RunReportJobRow[] {
   return rows.sort((a, b) => a.jobId.localeCompare(b.jobId));
 }
 
-export function buildRunReport(workspaceDir: string, opts: { rolesManifest?: RolesManifest } = {}): RunReport {
+export const AUDIT_SKIPPED_MARKDOWN = 'Audit: skipped (stopped before audit — outputs are unaudited)';
+
+export function buildRunReport(
+  workspaceDir: string,
+  opts: { rolesManifest?: RolesManifest; audit?: 'completed' | 'skipped' } = {},
+): RunReport {
   const state = loadState(workspaceDir);
   const controlDir = controlDirFor(workspaceDir);
   let manifest = opts.rolesManifest ?? loadRolesManifest();
@@ -730,9 +740,22 @@ export function buildRunReport(workspaceDir: string, opts: { rolesManifest?: Rol
   const bugDrafts = bugDraftCount(workspaceDir);
   const approvedRepairs = approvedRepairCount(state, workspaceDir);
   const design = designSummary(workspaceDir);
+  const auditCompleted =
+    opts.audit === undefined
+      ? Boolean(
+          state.auditOutputHash ||
+            Object.values(state.jobs ?? {}).some(
+              (job) => job.role === 'auditor' && (job.status === 'done' || job.status === 'skipped'),
+            ),
+        )
+      : opts.audit === 'completed';
+  const audit = auditCompleted
+    ? { status: 'completed' as const, markdown: 'Audit: completed' }
+    : { status: 'skipped' as const, markdown: AUDIT_SKIPPED_MARKDOWN };
 
   return {
     jobs,
+    audit,
     providers: { multiProvider, byRole },
     auditorWaiver: waiverReason === undefined ? null : { reason: waiverReason },
     ...(design === undefined ? {} : { design }),
@@ -812,6 +835,8 @@ function countBreakdown(values: Record<string, number>): string {
 
 export function renderRunReportMarkdown(report: RunReport): string {
   const lines: string[] = ['# Run report', ''];
+  lines.push(report.audit.markdown);
+  lines.push('');
   lines.push('## Totals');
   lines.push('');
   lines.push('| Metric | Value |');
@@ -953,8 +978,12 @@ export function renderRunReportMarkdown(report: RunReport): string {
   return lines.join('\n');
 }
 
-export function writeRunReport(workspaceDir: string, outPath?: string): { report: RunReport; outPath: string } {
-  const report = buildRunReport(workspaceDir);
+export function writeRunReport(
+  workspaceDir: string,
+  outPath?: string,
+  opts: { audit?: 'completed' | 'skipped' } = {},
+): { report: RunReport; outPath: string } {
+  const report = buildRunReport(workspaceDir, opts);
   const markdown = renderRunReportMarkdown(report);
   const target = outPath
     ? path.resolve(outPath)

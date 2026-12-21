@@ -38,6 +38,8 @@ export type StatementEntry = {
 
 export type WorkspaceMeta = {
   version: 2;
+  /** `project` for a target-profile workspace created by initProjectWorkspace; absent for bench workspaces. */
+  mode?: 'project' | 'bench';
   scenario: string;
   clock: string;
   date: string;
@@ -61,7 +63,7 @@ const walk = (dir: string): string[] =>
       })
     : [];
 
-function assertOutsideRepo(dir: string): void {
+export function assertOutsideRepo(dir: string): void {
   const abs = path.resolve(dir);
   const rel = path.relative(ROOT, abs);
   if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
@@ -82,10 +84,10 @@ function copyFile(src: string, dest: string): void {
 export function extractStatementInventory(
   inputsDir: string,
   tickets: IntakeTicket[],
-  opts?: { mode?: IntakeMode },
+  opts?: { mode?: IntakeMode; prefixes?: Record<string, string> },
 ): StatementEntry[] {
   const mode: IntakeMode = opts?.mode === undefined ? 'tagged-only' : validateIntakeMode(opts.mode);
-  return extractInventoryStatements(inputsDir, tickets, mode);
+  return extractInventoryStatements(inputsDir, tickets, mode, opts?.prefixes);
 }
 
 // Mandatory environment contract injected deterministically into every workspace

@@ -16,11 +16,18 @@ export type RuleKind = (typeof RULE_KINDS)[number];
 
 export type AllowedSide = 'lte' | 'gte' | 'lt' | 'gt' | 'eq';
 type OracleOption = { oracle?: string };
+export type BoundaryOutcomeMode = 'refusal' | 'branch';
 export type BoundaryDesign = OracleOption & {
   value: number | string;
   unit: 'money' | 'int' | 'date' | 'duration';
   step: number;
   allowed_side: AllowedSide;
+  /**
+   * `refusal` (default): invalid points are covered by refusal cases.
+   * `branch`: all computed points are covered as positive outcomes across
+   * distinct outcomes without forcing a refusal step on the non-refusal branch.
+   */
+  outcome_mode?: BoundaryOutcomeMode;
 };
 export type EquivalencePartition = { id: string; valid: boolean; representative: string };
 export type EquivalenceDesign = OracleOption & { partitions: EquivalencePartition[] };
@@ -161,7 +168,14 @@ function validateOracleOption(design: PlainObject, where: string, errors: string
 function validateRuleDesignV3(kind: string, design: PlainObject, where: string, errors: string[]): void {
   if (kind !== 'independent_oracle') validateOracleOption(design, where, errors);
   if (kind === 'boundary') {
-    checkUnknownKeys(design, ['value', 'unit', 'step', 'allowed_side', 'oracle'], where, errors);
+    checkUnknownKeys(design, ['value', 'unit', 'step', 'allowed_side', 'oracle', 'outcome_mode'], where, errors);
+    if (
+      design.outcome_mode !== undefined &&
+      design.outcome_mode !== 'refusal' &&
+      design.outcome_mode !== 'branch'
+    ) {
+      errors.push(`${where}.outcome_mode must be one of refusal, branch`);
+    }
     const unit = design.unit;
     if (unit !== 'money' && unit !== 'int' && unit !== 'date' && unit !== 'duration') {
       errors.push(`${where}.unit must be one of money, int, date, duration`);

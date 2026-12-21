@@ -12,6 +12,11 @@ import type { TestCase } from '../schemas.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { PAYMENT_MODES, SHIPPING_MODES, SELLERS_MODES, webIdMatches } from '../../runner/src/weblint.ts';
 import { CONNECTOR_TOOL_DEFINITIONS } from './connectors.ts';
+import { loadBuiltinTokenMartProfile, loadEffectiveProfile, profileTicketKeyPattern, type TargetProfile } from '../profile.ts';
+import { resolveActorEnv, scrubSecrets } from '../orchestrator/actor-env.ts';
+import { startTargetProxy } from '../orchestrator/target-egress.ts';
+import { runProjectSpecs } from '../orchestrator/project-runner.ts';
+import { specCredentialAccessFindings, specLocatorPolicyFindings } from './spec-policy.ts';
 
 export { assertNoWorkspaceSymlinkEscape };
 
@@ -38,6 +43,10 @@ export type BrokerJob = {
    * the agent cannot change what its own validation gate checks.
    */
   gateContext?: Record<string, unknown>;
+  /** The target profile for this job; when absent the broker loads the workspace's effective profile. */
+  profile?: TargetProfile;
+  /** CLI `--allow-remote-target`: required before a non-loopback https target may run. */
+  allowRemoteTarget?: boolean;
 };
 
 export type ToolCallContext = BrokerJob;
@@ -253,10 +262,22 @@ const RUNNER_STACK_PORTS: Array<[string, string]> = [
   ['SHIPPING_PORT', '4023'],
 ];
 
+function addLoopbackUrlPort(ports: Set<number>, value: string | undefined): void {
+  if (!value) return;
+  try {
+    const url = new URL(value);
+    if (['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
+      const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
+      if (Number.isInteger(port) && port > 0 && port < 65_536) ports.add(port);
+    }
+  } catch { /* not a URL */ }
+}
+
 /**
  * Host loopback ports the runner jail may reach: the local stack's ports from
- * the jail's environment. The Linux backends bridge exactly these; Seatbelt
- * allows every loopback port.
+ * the jail's environment plus the per-run loopback proxies (the provider proxy
+ * and a remote-target egress proxy). The Linux backends bridge exactly these;
+ * Seatbelt allows every loopback port.
  */
 export function runnerLoopbackPorts(env: NodeJS.ProcessEnv): number[] {
   const ports = new Set<number>();
@@ -265,13 +286,8 @@ export function runnerLoopbackPorts(env: NodeJS.ProcessEnv): number[] {
     if (Number.isInteger(port) && port > 0 && port < 65_536) ports.add(port);
   };
   for (const [key, fallback] of RUNNER_STACK_PORTS) add(env[key] ?? fallback);
-  for (const key of ['WEB_URL', 'API_URL']) {
-    const value = env[key];
-    if (!value) continue;
-    try {
-      const url = new URL(value);
-      if (['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) add(url.port || (url.protocol === 'https:' ? '443' : '80'));
-    } catch { /* not a URL */ }
+  for (const key of ['WEB_URL', 'API_URL', 'HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) {
+    addLoopbackUrlPort(ports, env[key]);
   }
   return [...ports].sort((a, b) => a - b);
 }
@@ -309,7 +325,12 @@ export function runnerJailSpec(
       path.join(workspaceDir, 'e2e', 'web', '.mock-state'),
       ...(opts.extraWrite ?? []),
     ],
-    denyWriteLiterals: PROTECTED_WEB_HARNESS_FILES.map((rel) => path.join(workspaceDir, ...rel.split('/'))),
+    denyWriteLiterals: [
+      ...PROTECTED_WEB_HARNESS_FILES.map((rel) => path.join(workspaceDir, ...rel.split('/'))),
+      ...(fs.existsSync(path.join(workspaceDir, 'e2e', 'web', 'playwright.config.mjs'))
+        ? [path.join(workspaceDir, 'e2e', 'web', 'playwright.config.mjs')]
+        : []),
+    ],
     allowedLoopbackPorts: runnerLoopbackPorts(env),
     networkMode: 'loopback',
     cwd: workspaceDir,
@@ -356,7 +377,14 @@ export async function runnerCommand(
   workspaceDir: string,
   args: string[],
   envOverrides: Record<string, string | undefined>,
-  opts: { extraRead?: string[]; extraWrite?: string[]; controlDir?: string; timeoutMs?: number } = {},
+  opts: {
+    extraRead?: string[];
+    extraWrite?: string[];
+    controlDir?: string;
+    timeoutMs?: number;
+    profile?: TargetProfile;
+    actorSecrets?: string[];
+  } = {},
 ): Promise<{ status: number | null; stdout: string; stderr: string; timedOut: boolean }> {
   assertNoWorkspaceSymlinkEscape(workspaceDir, [
     path.join(workspaceDir, 'results'),
@@ -374,9 +402,30 @@ export async function runnerCommand(
     const backend = selectSandboxBackend();
     const env = buildRunnerEnv(workspaceDir, jobTmp, envOverrides);
     const job = runnerJailSpec(workspaceDir, jobTmp, env, opts);
-    return await runSandboxedCommand(backend, job, process.execPath, args, env, {
+    const result = await runSandboxedCommand(backend, job, process.execPath, args, env, {
       timeoutMs: opts.timeoutMs ?? 240_000,
     });
+    // Runner output is never trusted to omit test-account values: scrub every
+    // resolved actor credential before the orchestrator, broker or archive sees it.
+    let secrets = opts.actorSecrets;
+    if (!secrets) {
+      let profile: TargetProfile | undefined = opts.profile;
+      if (!profile && opts.controlDir) {
+        try { profile = loadEffectiveProfile(opts.controlDir) ?? undefined; } catch { profile = undefined; }
+      }
+      if (!profile) {
+        try { profile = loadBuiltinTokenMartProfile(); } catch { profile = undefined; }
+      }
+      secrets = resolveActorEnv(profile).secrets;
+    }
+    if (secrets.length > 0) {
+      return {
+        ...result,
+        stdout: scrubSecrets(result.stdout, secrets),
+        stderr: scrubSecrets(result.stderr, secrets),
+      };
+    }
+    return result;
   } finally {
     releaseNodeModules(modulesLease);
     fs.rmSync(jobTmp, { recursive: true, force: true });
@@ -384,6 +433,22 @@ export async function runnerCommand(
 }
 
 const workspaceQueues = new Map<string, Promise<void>>();
+
+/** The effective profile for a broker call, or the built-in TokenMart profile for legacy workspaces. */
+function loadBrokerProfile(ctx: ToolCallContext): TargetProfile {
+  if (ctx.profile) return ctx.profile;
+  const controlDir = ctx.controlDir ?? `${path.resolve(ctx.workspaceDir)}.control`;
+  // A missing profile.json is a bench workspace (the built-in profile). A
+  // corrupt or linked one fails the call: falling back to the bench profile
+  // would lint a project spec without its credential rules and run it through
+  // the bench runner.
+  const effective = loadEffectiveProfile(controlDir);
+  return effective ?? loadBuiltinTokenMartProfile();
+}
+
+function isProjectProfile(profile: TargetProfile): boolean {
+  return profile.project !== 'tokenmart';
+}
 
 export async function withWorkspaceBrokerMutex<T>(workspaceDir: string, fn: () => Promise<T>): Promise<T> {
   const key = path.resolve(workspaceDir);
@@ -502,7 +567,9 @@ export async function runSpecList(ctx: ToolCallContext): Promise<unknown> {
     const relative = path.relative(ctx.workspaceDir, file).split(path.sep).join('/');
     const header = parseSpecHeader(text);
     const cli = path.join(ctx.workspaceDir, 'node_modules', '@playwright', 'test', 'cli.js');
-    const config = path.join('e2e', 'web', 'playwright.config.ts');
+    const config = fs.existsSync(path.join(ctx.workspaceDir, 'e2e', 'web', 'playwright.config.mjs'))
+      ? path.join('e2e', 'web', 'playwright.config.mjs')
+      : path.join('e2e', 'web', 'playwright.config.ts');
     const res = await runnerCommand(
       ctx.workspaceDir,
       [cli, 'test', relative, '--config', config, '--list', '--reporter=json'],
@@ -560,10 +627,21 @@ export function lintSpecFile(
   relative: string,
   allCases: TestCase[],
   allowedCaseIds: Set<string> | null = null,
-  opts?: { flowVerifiedTestIds?: ReadonlySet<string> },
+  opts?: { flowVerifiedTestIds?: ReadonlySet<string>; profile?: TargetProfile } | TargetProfile,
+  profileArg?: TargetProfile,
 ): { file: string; ok: boolean; problems: Array<{ line: number; rule: string; message: string }> } {
   const problems: Array<{ line: number; rule: string; message: string }> = [];
   const add = (line: number, rule: string, message: string) => problems.push({ line, rule, message });
+  const directProfile =
+    opts && typeof opts === 'object' && 'version' in opts && 'project' in opts
+      ? (opts as TargetProfile)
+      : undefined;
+  const profile = directProfile ?? (opts as { profile?: TargetProfile } | undefined)?.profile ?? profileArg;
+  const flowVerifiedOption = directProfile
+    ? undefined
+    : (opts as { flowVerifiedTestIds?: ReadonlySet<string> } | undefined)?.flowVerifiedTestIds;
+  const tokenMartDefaults = !profile || profile.project === 'tokenmart';
+  const semanticFirst = profile?.locators.strategy === 'semantic-first';
   const abs = path.resolve(workspaceDir, relative);
   const e2eDir = path.join(workspaceDir, 'e2e', 'web');
   // realFileWithin alone would accept a symlinked e2e/web (or e2e) folder,
@@ -596,12 +674,19 @@ export function lintSpecFile(
       }
     }
   }
+  const ticketPattern = profile ? profileTicketKeyPattern(profile) : /^TM-\d+$/;
   const ticketsValid =
     header.tickets.length > 0 &&
     ((header.tickets.length === 1 && header.tickets[0] === 'none') ||
-      header.tickets.every((ticket) => /^TM-\d+$/.test(ticket) || knownTrackerKeys.has(ticket)));
+      header.tickets.every((ticket) => ticketPattern.test(ticket) || knownTrackerKeys.has(ticket)));
   if (!ticketsValid) {
-    add(2, 'tickets', 'tickets must be TM-<n>, a known tracker ticket key, or none alone');
+    add(
+      2,
+      'tickets',
+      tokenMartDefaults
+        ? 'tickets must be TM-<n>, a known tracker ticket key, or none alone'
+        : 'tickets must match the target profile ticket key pattern, be a known tracker ticket key, or be none alone',
+    );
   }
   if (!header.name) add(3, 'name', 'name must not be empty');
   if (!header.tags.length) add(4, 'tags', 'tags must not be empty');
@@ -619,16 +704,21 @@ export function lintSpecFile(
   } catch {
     add(1, 'config', 'could not read web lint configuration');
   }
-  const checks: Array<[RegExp, string, string]> = [
-    [/waitForTimeout/, 'forbidden-construct', 'waitForTimeout is not allowed'],
-    [/(['"`])[^'"`\n]*\/admin\//, 'forbidden-construct', '/admin/ calls are not allowed'],
-    [/page\.pause/, 'forbidden-construct', 'page.pause is not allowed'],
-    [/\bwithPaymentMode\s*\(\s*(['"`])none\1/, 'payment-mode', "withPaymentMode('none') is not allowed"],
-    [/\bsetPaymentMode\s*\(/, 'payment-mode', 'setPaymentMode() is not allowed'],
-    [/\bwithShippingMode\s*\(\s*(['"`])none\1/, 'shipping-mode', "withShippingMode('none') is not allowed"],
-    [/\bsetShippingMode\s*\(/, 'shipping-mode', 'setShippingMode() is not allowed'],
-    [/\bwithSellersMode\s*\(\s*(['"`])none\1/, 'sellers-mode', "withSellersMode('none') is not allowed"],
-  ];
+  const checks: Array<[RegExp, string, string]> = tokenMartDefaults
+    ? [
+        [/waitForTimeout/, 'forbidden-construct', 'waitForTimeout is not allowed'],
+        [/(['"`])[^'"`\n]*\/admin\//, 'forbidden-construct', '/admin/ calls are not allowed'],
+        [/page\.pause/, 'forbidden-construct', 'page.pause is not allowed'],
+        [/\bwithPaymentMode\s*\(\s*(['"`])none\1/, 'payment-mode', "withPaymentMode('none') is not allowed"],
+        [/\bsetPaymentMode\s*\(/, 'payment-mode', 'setPaymentMode() is not allowed'],
+        [/\bwithShippingMode\s*\(\s*(['"`])none\1/, 'shipping-mode', "withShippingMode('none') is not allowed"],
+        [/\bsetShippingMode\s*\(/, 'shipping-mode', 'setShippingMode() is not allowed'],
+        [/\bwithSellersMode\s*\(\s*(['"`])none\1/, 'sellers-mode', "withSellersMode('none') is not allowed"],
+      ]
+    : [
+        [/waitForTimeout/, 'forbidden-construct', 'waitForTimeout is not allowed'],
+        [/page\.pause/, 'forbidden-construct', 'page.pause is not allowed'],
+      ];
   const ids = loadWebTestIds(workspaceDir);
   // Flow verification (Day 10): a case judged needs-flow-verification uses its
   // missing test id on purpose, so Stage 6 can capture the post-flow snapshot.
@@ -637,9 +727,9 @@ export function lintSpecFile(
   // orchestrator writes the judge's pre-flow answer back before Stage 5 runs.
   const flowVerifiedIds = new Set<string>();
   const headerCase = allCases.find((c) => c.id === header.caseId);
-  if (opts?.flowVerifiedTestIds !== undefined) {
+  if (flowVerifiedOption !== undefined) {
     if (headerCase) {
-      for (const testId of opts.flowVerifiedTestIds) {
+      for (const testId of flowVerifiedOption) {
         if (hasStepBeforeTestId(headerCase, testId)) flowVerifiedIds.add(testId);
       }
     }
@@ -667,12 +757,95 @@ export function lintSpecFile(
       const match = re.exec(sourceText);
       if (match) add(lineAt(sourceText, match.index), rule, where(message));
     }
-    for (const m of sourceText.matchAll(/\b(?:withPaymentMode|setPaymentMode)\s*\(\s*(['"])([^'"]*)\1/g)) if (!(PAYMENT_MODES as readonly string[]).includes(m[2])) add(lineAt(sourceText, m.index ?? 0), 'payment-mode', where(`payment mode "${m[2]}" is invalid`));
-    for (const m of sourceText.matchAll(/\b(?:withShippingMode|setShippingMode)\s*\(\s*(['"])([^'"]*)\1/g)) if (!(SHIPPING_MODES as readonly string[]).includes(m[2])) add(lineAt(sourceText, m.index ?? 0), 'shipping-mode', where(`shipping mode "${m[2]}" is invalid`));
-    for (const m of sourceText.matchAll(/\bwithSellersMode\s*\(\s*(['"])([^'"]*)\1/g)) if (!(SELLERS_MODES as readonly string[]).includes(m[2])) add(lineAt(sourceText, m.index ?? 0), 'sellers-mode', where(`sellers mode "${m[2]}" is invalid`));
-    for (const m of sourceText.matchAll(/getByTestId\((['"`])([^'"`]+)\1\)/g)) {
-      const id = m[2].includes('${') ? m[2].slice(0, m[2].indexOf('${')) : m[2];
-      if (!webIdMatches(id, ids) && !flowVerifiedIds.has(m[2])) add(lineAt(sourceText, m.index ?? 0), 'testid', where(`selector "${m[2]}" is not in app facts`));
+    if (tokenMartDefaults) {
+      for (const m of sourceText.matchAll(/\b(?:withPaymentMode|setPaymentMode)\s*\(\s*(['"])([^'"]*)\1/g)) if (!(PAYMENT_MODES as readonly string[]).includes(m[2])) add(lineAt(sourceText, m.index ?? 0), 'payment-mode', where(`payment mode "${m[2]}" is invalid`));
+      for (const m of sourceText.matchAll(/\b(?:withShippingMode|setShippingMode)\s*\(\s*(['"])([^'"]*)\1/g)) if (!(SHIPPING_MODES as readonly string[]).includes(m[2])) add(lineAt(sourceText, m.index ?? 0), 'shipping-mode', where(`shipping mode "${m[2]}" is invalid`));
+      for (const m of sourceText.matchAll(/\bwithSellersMode\s*\(\s*(['"])([^'"]*)\1/g)) if (!(SELLERS_MODES as readonly string[]).includes(m[2])) add(lineAt(sourceText, m.index ?? 0), 'sellers-mode', where(`sellers mode "${m[2]}" is invalid`));
+    }
+    if (!tokenMartDefaults || semanticFirst) {
+      // Spec files and their helpers must never read runner-only test-account
+      // credentials: only the protected support module reads QA_ACTOR_*. The
+      // name check is backed by an AST check that refuses every other route
+      // to the runner environment (bracket keys, the global object, require,
+      // constructor walks and environment-exposing Node built-ins).
+      for (const m of sourceText.matchAll(/\bQA_(?:ACTOR|TEST_CRED)_[A-Z0-9_]*/g)) {
+        add(
+          lineAt(sourceText, m.index ?? 0),
+          'credential-env',
+          where(`spec files must not read actor or test-credential variables (${m[0]}); use the support module helpers`),
+        );
+      }
+      try {
+        for (const finding of specCredentialAccessFindings(sourceText, sourceFile)) {
+          add(finding.line, finding.rule, where(finding.message));
+        }
+      } catch (error) {
+        add(1, 'credential-env', where(`could not parse the source for the credential check: ${(error as Error).message}`));
+      }
+    }
+    if (semanticFirst) {
+      const forbid = new Set(profile?.locators.forbid ?? []);
+      const configuredTestIds = profile?.locators.testids;
+      try {
+        for (const finding of specLocatorPolicyFindings(
+          sourceText,
+          { forbid, testidsRestricted: configuredTestIds !== 'all' },
+          sourceFile,
+        )) {
+          add(finding.line, finding.rule, where(finding.message));
+        }
+      } catch (error) {
+        add(1, 'locator', where(`could not parse the source for the locator policy check: ${(error as Error).message}`));
+      }
+      // Semantic locator policy: getByTestId only for the declared allowlist;
+      // CSS/XPath locator() and nth() only when not forbidden.
+      for (const m of sourceText.matchAll(/\bgetByTestId\s*\(/g)) {
+        if (configuredTestIds === 'all') continue;
+        if (configuredTestIds === 'none' || configuredTestIds === undefined) {
+          add(
+            lineAt(sourceText, m.index ?? 0),
+            'testid',
+            where('getByTestId() is not allowed: the target profile declares no allowed test ids'),
+          );
+          continue;
+        }
+        const rest = sourceText.slice((m.index ?? 0) + m[0].length);
+        const literal = /^\s*(['"`])([^'"`]*)\1/.exec(rest);
+        if (!literal) {
+          add(
+            lineAt(sourceText, m.index ?? 0),
+            'testid',
+            where('getByTestId() requires a literal id from the target profile locators.testids'),
+          );
+          continue;
+        }
+        if (!configuredTestIds.includes(literal[2])) {
+          add(
+            lineAt(sourceText, m.index ?? 0),
+            'testid',
+            where(`selector "${literal[2]}" is not in the target profile locators.testids allowlist`),
+          );
+        }
+      }
+      for (const m of sourceText.matchAll(/\blocator\s*\(\s*(?:'([^']*)'|"([^"]*)"|`([^`]*)`)/g)) {
+        const selector = m[1] ?? m[2] ?? m[3] ?? '';
+        const isXpath = /^\s*(?:xpath=|\/\/|\(\/\/|\.\/\/)/i.test(selector) || /xpath=/i.test(selector);
+        if (isXpath && forbid.has('xpath')) {
+          add(lineAt(sourceText, m.index ?? 0), 'locator', where(`XPath locator("${selector}") is forbidden by the target profile`));
+        } else if (!isXpath && forbid.has('css')) {
+          add(lineAt(sourceText, m.index ?? 0), 'locator', where(`CSS locator("${selector}") is forbidden by the target profile`));
+        }
+      }
+      if (forbid.has('nth')) {
+        for (const m of sourceText.matchAll(/\.nth\s*\(/g)) {
+          add(lineAt(sourceText, m.index ?? 0), 'locator', where('.nth() is forbidden by the target profile'));
+        }
+      }
+    } else {
+      for (const m of sourceText.matchAll(/getByTestId\((['"`])([^'"`]+)\1\)/g)) {
+        const id = m[2].includes('${') ? m[2].slice(0, m[2].indexOf('${')) : m[2];
+        if (!webIdMatches(id, ids) && !flowVerifiedIds.has(m[2])) add(lineAt(sourceText, m.index ?? 0), 'testid', where(`selector "${m[2]}" is not in app facts`));
+      }
     }
   };
   scanSource(text, relative);
@@ -744,7 +917,26 @@ export function lintSpecFile(
 export function runSpecLint(ctx: ToolCallContext, files: string[]): unknown {
   const allCases = casesFor(ctx);
   const allowedIds = areaCaseIds(ctx);
-  return { results: files.map((file) => lintSpecFile(ctx.workspaceDir, file, allCases, allowedIds)) };
+  const profile = loadBrokerProfile(ctx);
+  return { results: files.map((file) => lintSpecFile(ctx.workspaceDir, file, allCases, allowedIds, { profile })) };
+}
+
+/**
+ * Pre-run gate for project-mode specs: the runner jail holds runner-only test
+ * accounts, so a spec (or a helper it imports) that reads the runner
+ * environment, or imports code from outside e2e/web, never runs. Returns the
+ * refusal reasons; an empty list lets the spec run.
+ */
+export function projectSpecPreflightProblems(workspaceDir: string, relative: string, profile: TargetProfile): string[] {
+  const lint = lintSpecFile(workspaceDir, relative, [], null, { profile });
+  return lint.problems
+    .filter(
+      (problem) =>
+        problem.rule === 'credential-env' ||
+        (problem.rule === 'file-exists' &&
+          (problem.message.startsWith('imported helper escapes e2e/web') || problem.message.startsWith('spec file does not exist'))),
+    )
+    .map((problem) => `line ${problem.line} ${problem.rule}: ${problem.message}`);
 }
 
 export function urlPort(rawUrl: string | undefined): string | undefined {
@@ -770,6 +962,7 @@ async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<
   const exists = specFiles(ctx.workspaceDir).some((file) => parseSpecHeader(fs.readFileSync(file, 'utf8')).caseId === flow);
   if (!exists) return { case_id: flow, status: 'no-test', duration_ms: 0, failed_item_id: null, error_excerpt: '', evidence_refs: [] };
   const started = Date.now();
+  const profile = loadBrokerProfile(ctx);
   // The agent's own runs never land in the workspace's cumulative
   // results/runs.jsonl (the report and export bundle read it), and their
   // evidence is never taken from a folder that earlier spec code could have
@@ -790,14 +983,70 @@ async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<
     const webPort = urlPort(ctx.webUrl);
     if (webPort) envOverrides.WEB_PORT = webPort;
   }
+  let targetProxy: Awaited<ReturnType<typeof startTargetProxy>> = null;
   try {
     fs.mkdirSync(results, { recursive: true });
+    const before = new Set(walkRegularTree(results));
+    if (isProjectProfile(profile)) {
+      // Project mode runs Playwright directly against the workspace's clean
+      // config: no TokenMart runner, no /admin/reset, no mock services.
+      const records = await runProjectSpecs({
+        workspaceDir: ctx.workspaceDir,
+        controlDir: ctx.controlDir,
+        profile,
+        runCommand: (args, overrides, o) =>
+          runnerCommand(ctx.workspaceDir, args, overrides, {
+            controlDir: ctx.controlDir,
+            extraWrite: o.extraWrite,
+            timeoutMs: o.timeoutMs,
+            profile,
+          }),
+        specPreflight: (spec) => projectSpecPreflightProblems(ctx.workspaceDir, spec.relative, profile),
+        caseIds: [flow],
+        apiUrl: ctx.apiUrl,
+        webUrl: ctx.webUrl,
+        allowRemoteTarget: ctx.allowRemoteTarget,
+        label: `broker-${flow}`,
+        artifactsDir: results,
+        runsFile: path.join(results, 'runs.jsonl'),
+      });
+      const ok = records.length > 0 && records.every((record) => record.ok);
+      const timedOut = records.some((record) => /timed out/i.test(record.error ?? ''));
+      const errors = records.map((record) => record.error).filter((error): error is string => typeof error === 'string' && error.trim() !== '');
+      const errorText = scrubSecrets(
+        errors.join('\n').trim(),
+        resolveActorEnv(profile).secrets,
+      );
+      const evidenceRefs: string[] = [];
+      for (const p of walkRegularTree(results)) {
+        if (!before.has(p) && (path.basename(p) === 'playwright.log' || path.basename(p) === 'error-context.md')) {
+          evidenceRefs.push(path.relative(results, p).split(path.sep).join('/'));
+        }
+      }
+      const id = errorText.match(/\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/)?.[1] ?? null;
+      return {
+        case_id: flow,
+        status: timedOut ? 'timedOut' : ok ? 'passed' : 'failed',
+        duration_ms: Date.now() - started,
+        failed_item_id: ok ? null : id,
+        error_excerpt: ok ? '' : errorText.slice(-1500),
+        evidence_refs: [...new Set(evidenceRefs)].sort(),
+      };
+    }
+    const actor = resolveActorEnv(profile);
+    targetProxy = await startTargetProxy(profile, {
+      allowRemoteTarget: ctx.allowRemoteTarget,
+      apiUrl: ctx.apiUrl ?? process.env.API_URL,
+      webUrl: ctx.webUrl ?? process.env.WEB_URL,
+      job: `broker-${ctx.jobId}-${flow}`,
+      ...(ctx.controlDir ? { auditLog: path.join(ctx.controlDir, 'egress.jsonl') } : {}),
+    });
+    Object.assign(envOverrides, actor.env, targetProxy?.env ?? {});
     const pwOutDir = path.join(results, 'pw-output');
     fs.mkdirSync(pwOutDir, { recursive: true });
     envOverrides.MOCK_RESULTS_DIR = results;
     envOverrides.PW_OUTPUT_DIR = pwOutDir;
     extraWrite.push(results);
-    const before = new Set(walkRegularTree(results));
     // Both paths run the workspace's copy of the runner, exactly like
     // BrokerCaseRunner and executeLiveWebSuite. It must be that copy: the
     // runner takes its ROOT from its own file and spawns `npx playwright` with
@@ -808,7 +1057,7 @@ async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<
       ctx.workspaceDir,
       [path.join('runner', 'src', 'cli.ts'), 'run', '--surface', 'web', '--flow', flow, '--mode', 'live'],
       envOverrides,
-      { controlDir: ctx.controlDir, extraWrite },
+      { controlDir: ctx.controlDir, extraWrite, profile, actorSecrets: actor.secrets },
     );
     const output = `${res.stdout}\n${res.stderr}`;
     const failed = /\bFAIL\s+/.test(output) || res.status !== 0;
@@ -820,8 +1069,9 @@ async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<
         evidenceRefs.push(path.relative(results, p).split(path.sep).join('/'));
       }
     }
-    return { case_id: flow, status, duration_ms: Date.now() - started, failed_item_id: failed ? id : null, error_excerpt: failed ? output.trim().slice(-1500) : '', evidence_refs: [...new Set(evidenceRefs)].sort() };
+    return { case_id: flow, status, duration_ms: Date.now() - started, failed_item_id: failed ? id : null, error_excerpt: failed ? scrubSecrets(output.trim(), actor.secrets).slice(-1500) : '', evidence_refs: [...new Set(evidenceRefs)].sort() };
   } finally {
+    await targetProxy?.close();
     if (ownResults) fs.rmSync(results, { recursive: true, force: true });
   }
 }

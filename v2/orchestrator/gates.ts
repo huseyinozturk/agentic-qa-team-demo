@@ -151,9 +151,11 @@ export function checkStrategyGate(
   // Every active/in-scope story or bug ticket must be grouped or explicitly excluded.
   for (const t of tickets) {
     const inActiveSprint = Boolean(t.sprint && activeSprintSet.has(t.sprint));
-    const inScopeStatus = IN_SCOPE_STATUSES.has(t.status);
+    const statusLower = typeof t.status === 'string' ? t.status.toLowerCase() : '';
+    const typeLower = typeof t.type === 'string' ? t.type.toLowerCase() : '';
+    const inScopeStatus = IN_SCOPE_STATUSES.has(statusLower);
     if (!inActiveSprint && !inScopeStatus) continue;
-    if (t.status === 'done' || t.type === 'chore' || t.type === 'task') continue;
+    if (statusLower === 'done' || typeLower === 'chore' || typeLower === 'task') continue;
 
     const mentionedByKey = coveredInputs.has(t.key) || excludedInputs.has(t.key);
     const ticketStatementId = ticketStatementIdPattern(t.key);
@@ -700,7 +702,7 @@ export function checkAutomationAreaGate(
   expectedCases: TestCase[],
   workspaceDir: string,
   allAreaCases?: TestCase[],
-  opts: { flowVerificationCases?: Set<string> } = {},
+  opts: { flowVerificationCases?: Set<string>; profile?: TargetProfile } = {},
 ): GateResult {
   const schema = validateAutomationAreaOutput(raw);
   if (!schema.ok) return fail(schema.errors);
@@ -796,7 +798,9 @@ export function checkAutomationAreaGate(
     if (!entry.spec_path || !SPEC_PATH_RE.test(entry.spec_path)) continue;
     if (rejectedSpecPaths.has(entry.spec_path) || lintedSpecPaths.has(entry.spec_path)) continue;
     lintedSpecPaths.add(entry.spec_path);
-    const lint = lintSpecFile(workspaceDir, entry.spec_path, allAreaCases ?? expectedCases, expectedIds);
+    const lint = lintSpecFile(workspaceDir, entry.spec_path, allAreaCases ?? expectedCases, expectedIds, {
+      ...(opts.profile === undefined ? {} : { profile: opts.profile }),
+    });
     for (const problem of lint.problems) {
       if (problem.rule === 'mapping') continue;
       if (problem.message.startsWith('AST ') && mappedSpecPaths.has(entry.spec_path)) continue;

@@ -42,6 +42,8 @@ export type JobRecord = {
   priorRetries?: number;
   /** Warnings the gate returned on the job's latest attempt (pass or fail), for the run report. */
   gateWarnings?: string[];
+  /** Why a job was skipped (e.g. surface-out-of-scope for Stage 4 testability). */
+  skipReason?: string;
   /** SHA-256 of every workspace source file the job read when it last completed. */
   sourceHashes?: Record<string, string>;
   /** Workspace-relative paths (files or directories) hashed into `sourceHashes`. */

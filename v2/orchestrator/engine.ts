@@ -128,6 +128,7 @@ import {
   validateTargetProfile,
   type TargetProfile,
 } from '../profile.ts';
+import { assertTargetEgress } from './target-egress.ts';
 import {
   renderWorkspaceSkillGuide,
   skillVersionHash,
@@ -170,6 +171,8 @@ export type EngineOptions = {
   flagsProvider?: () => unknown | Promise<unknown>;
   /** Explicit application build identifier (e.g. from CLI `--app-build` or `QA_APP_BUILD`). */
   appBuild?: string;
+  /** CLI `--allow-remote-target`: required before a non-loopback https target may run. */
+  allowRemoteTarget?: boolean;
   /** Programmatic application build inputs (deployment/version probes), hashed into the Stage 6 checkpoint. */
   appBuildProvider?: () => unknown | Promise<unknown>;
   /** Start stage or role alias for a stage-limited run (`--from`). */
@@ -923,7 +926,7 @@ function sha256Json(value: unknown): string {
  */
 function markJobSkipped(
   state: RunState,
-  job: { jobId: string; role: string; provider: ProviderId; model: string; outputPath: string; area?: string },
+  job: { jobId: string; role: string; provider: ProviderId; model: string; outputPath: string; area?: string; skipReason?: string },
 ): void {
   const existing = state.jobs[job.jobId];
   state.jobs[job.jobId] = {
@@ -931,6 +934,7 @@ function markJobSkipped(
     role: job.role,
     ...(job.area ? { area: job.area } : {}),
     status: 'skipped',
+    ...(job.skipReason ? { skipReason: job.skipReason } : {}),
     attempts: existing?.attempts ?? 0,
     provider: existing?.provider ?? job.provider,
     model: existing?.model ?? job.model,
@@ -969,6 +973,8 @@ async function runJobWithGate(params: {
   gateContext?: Record<string, unknown>;
   /** Extra pinned input hash component (e.g. the test design skill version). */
   inputHashExtra?: string;
+  /** CLI `--allow-remote-target` forwarded to broker runner jobs. */
+  allowRemoteTarget?: boolean;
 }): Promise<JobRunOutcome> {
   const {
     jobId,
@@ -990,6 +996,7 @@ async function runJobWithGate(params: {
     executionId,
     gateContext,
     inputHashExtra,
+    allowRemoteTarget,
   } = params;
 
   // Checkpoint hit: skip a job completed cleanly for these exact inputs (and,
@@ -1107,6 +1114,7 @@ async function runJobWithGate(params: {
         prompt: buildPrompt(priorErrors),
         contextFiles,
         ...(gateContext === undefined ? {} : { gateContext }),
+        ...(allowRemoteTarget === undefined ? {} : { allowRemoteTarget }),
         provider,
         model,
         ...(providerConfig === undefined ? {} : { providerConfig }),
@@ -1306,17 +1314,6 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     prRef: opts.prRef,
   });
   const explicitResetPolicy = opts.resetPolicy === undefined ? undefined : validateResetPolicy(opts.resetPolicy);
-  const stageRange = resolveStageRange({
-    from: opts.fromStage,
-    to: opts.toStage,
-    only: opts.onlyStage,
-    loop: opts.loop,
-  });
-  const fromIdx = stageIndex(stageRange.from);
-  const inRange = (stage: RunStage): boolean => {
-    const index = stageIndex(stage);
-    return fromIdx <= index && index <= stageIndex(stageRange.to);
-  };
   const meta = loadWorkspaceMeta(opts.workspaceDir);
   // Fail fast, before any model turn: a corrupt or symlinked test data config
   // would otherwise surface only at Stage 6.
@@ -1327,6 +1324,25 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     throw new Error(`invalid target profile:\n- ${profileValidation.errors.join('\n- ')}`);
   }
   const profile = profileValidation.profile;
+  // Refuse a disallowed remote target before any model turn or spec run.
+  assertTargetEgress(profile, { allowRemoteTarget: opts.allowRemoteTarget });
+  const stageRange = resolveStageRange(
+    {
+      from: opts.fromStage,
+      to: opts.toStage,
+      only: opts.onlyStage,
+      loop: opts.loop,
+    },
+    profile,
+  );
+  const fromIdx = stageIndex(stageRange.from);
+  const inRange = (stage: RunStage): boolean => {
+    const index = stageIndex(stage);
+    return fromIdx <= index && index <= stageIndex(stageRange.to);
+  };
+  const writeStageReport = (audit: 'skipped' | 'completed' = 'skipped'): void => {
+    writeRunReport(meta.workspaceDir, undefined, { audit });
+  };
   const enforceDesign = profile.test_design.enforce === true;
   const designSkillHash = enforceDesign ? skillVersionHash() : undefined;
   if (enforceDesign) {
@@ -1495,6 +1511,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         providers,
         prices,
         effectiveBudget,
+        allowRemoteTarget: opts.allowRemoteTarget,
       });
       if (wRes.kind !== 'done') {
         state.pausedReason = wRes.kind === 'pending_external' ? wRes.requestPath : wRes.reason;
@@ -1510,6 +1527,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       }
     }
     if (stageRange.to === 'watcher') {
+      writeStageReport();
       return {
         status: 'completed',
         stage: 'watch_and_strategy',
@@ -1544,8 +1562,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       role: manifest.roles['strategist'],
       outputPath: 'work/strategy.json',
       contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['strategist']),
-      buildPrompt: (errs) => buildStrategistPrompt(manifest.roles['strategist'], 'work/strategy.json', errs),
-      gate: (v) => checkStrategyGate(v, inventory, trackerDoc.tickets, trackerDoc.active_sprints ?? []),
+      buildPrompt: (errs) => buildStrategistPrompt(manifest.roles['strategist'], 'work/strategy.json', errs, profile),
+      gate: (v) => checkStrategyGate(v, inventory, trackerDoc.tickets, trackerDoc.active_sprints ?? [], profile),
       meta,
       state,
       adapters: opts.adapters,
@@ -1555,10 +1573,12 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       providers,
       prices,
       effectiveBudget,
+      allowRemoteTarget: opts.allowRemoteTarget,
       gateContext: {
         statements: inventory,
         tickets: trackerDoc.tickets,
         active_sprints: trackerDoc.active_sprints ?? [],
+        profile,
       },
     });
     if (sRes.kind !== 'done') {
@@ -1604,6 +1624,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       };
     }
     if (stageRange.to === 'strategist') {
+      writeStageReport();
       return {
         status: 'completed',
         stage: 'watch_and_strategy',
@@ -1689,6 +1710,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         providers,
         prices,
         effectiveBudget,
+        allowRemoteTarget: opts.allowRemoteTarget,
         ...(designSkillHash === undefined ? {} : { inputHashExtra: designSkillHash }),
         gateContext: {
           groups: areaGroups,
@@ -1741,6 +1763,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     allAreaCases = analysisOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AreaCasesOutput }).value);
     writeDesignCoverageIfNeeded(allAreaCases);
     if (stageRange.to === 'analyst') {
+      writeStageReport();
       return {
         status: 'completed',
         stage: 'analysis',
@@ -1787,7 +1810,15 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
 
   // ------------------------------------------------------------------ Stage 4: Deterministic TestID Diff + Conditional Testability Judge
   const appTestIds = readJson<{ static: string[]; dynamic: string[] }>(path.join(meta.workspaceDir, 'app-facts', 'testids.json'));
-  const missingIds = collectMissingTestIds(allCases, appTestIds);
+  // API-only automation (an explicit automation-api range or a profile whose
+  // web surface is disabled) has no UI test ids to judge: never wake the judge.
+  const testabilityOutOfScope =
+    stageRange.automationKind === 'api' || profile.surfaces.web.enabled === false;
+  // An automation-api range on a profile with a web surface only sets the web
+  // judge aside for this run: its record, trusted pre-flow copy, evidence and
+  // workspace file stay for the next web run (no paid re-ask, no lost answer).
+  const testabilitySetAside = testabilityOutOfScope && profile.surfaces.web.enabled !== false;
+  const missingIds = testabilityOutOfScope ? [] : collectMissingTestIds(allCases, appTestIds);
   const missingTestIdCases = new Set(missingIds.flatMap((m) => m.cases));
   const testabilityRole = manifest.roles['testability-judge'];
   const preFlowEvidence = 'work/missing-testids-evidence.json';
@@ -1810,7 +1841,26 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     state.pausedReason = null;
     saveRunState(meta.controlDir, state);
 
-    if (missingIds.length === 0) {
+    if (testabilityOutOfScope) {
+      if (!testabilitySetAside || !state.jobs['testability-judge']) {
+        markJobSkipped(state, {
+          jobId: 'testability-judge',
+          role: 'testability-judge',
+          provider: testabilityRole.provider,
+          model: testabilityRole.model,
+          outputPath: 'work/testability.json',
+          skipReason: 'surface-out-of-scope',
+        });
+      }
+      if (!testabilitySetAside) {
+        fs.rmSync(path.join(meta.controlDir, 'testability'), { recursive: true, force: true });
+        fs.rmSync(path.join(meta.workspaceDir, preFlowEvidence), { force: true });
+        fs.rmSync(path.join(meta.workspaceDir, postFlowEvidence), { force: true });
+      }
+      preFlowOut = { decisions: [] };
+      testabilityOut = { decisions: [] };
+      saveRunState(meta.controlDir, state);
+    } else if (missingIds.length === 0) {
       markJobSkipped(state, {
         jobId: 'testability-judge',
         role: 'testability-judge',
@@ -1841,6 +1891,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         providers,
         prices,
         effectiveBudget,
+        allowRemoteTarget: opts.allowRemoteTarget,
       });
       let tRes = await runPreFlow();
       if (tRes.kind === 'done' && tRes.reused && !fs.existsSync(preFlowCopy) && !preFlowGate(tRes.value).ok) {
@@ -1869,8 +1920,11 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     // Until Stage 6b settles them, needs-flow-verification decisions stay in the
     // file: spec_lint exempts exactly those case/test id pairs during Stage 5.
     testabilityOut = preFlowOut;
-    writeRegularFile(meta.workspaceDir, 'work/testability.json', JSON.stringify(testabilityOut, null, 2) + '\n');
+    if (!testabilitySetAside) {
+      writeRegularFile(meta.workspaceDir, 'work/testability.json', JSON.stringify(testabilityOut, null, 2) + '\n');
+    }
     if (stageRange.to === 'testability') {
+      writeStageReport();
       return {
         status: 'completed',
         stage: 'testability',
@@ -1884,7 +1938,21 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     // nothing is decided. Otherwise the judge's pre-flow answer is needed: the
     // trusted copy in the control folder, never work/testability.json alone,
     // which holds the settled post-flow view once Stage 6b has run.
-    if (missingIds.length > 0) {
+    if (testabilityOutOfScope) {
+      preFlowOut = { decisions: [] };
+      const testabilityJob = state.jobs['testability-judge'];
+      if (!testabilityJob && staleInputs.length === 0) {
+        markJobSkipped(state, {
+          jobId: 'testability-judge',
+          role: 'testability-judge',
+          provider: testabilityRole.provider,
+          model: testabilityRole.model,
+          outputPath: 'work/testability.json',
+          skipReason: 'surface-out-of-scope',
+        });
+        saveRunState(meta.controlDir, state);
+      }
+    } else if (missingIds.length > 0) {
       pushStale(checkSkippedJob(meta.workspaceDir, state, {
         stage: 'testability',
         jobId: 'testability-judge',
@@ -1947,8 +2015,9 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     // Stage 5's spec_lint exemptions and Stage 6b read the pre-flow answer
     // from the workspace file, so the first of them that runs writes it back
     // exactly as Stage 4 does (only once every upstream check has passed). A
-    // run that starts after Stage 6 keeps the settled file of that execution.
-    restorePreFlowFile = true;
+    // run that starts after Stage 6 keeps the settled file of that execution,
+    // and an automation-api range never rewrites the web judge's file.
+    restorePreFlowFile = !testabilitySetAside;
   }
   const flowDecisions = preFlowOut.decisions.filter((d) => d.verdict === 'needs-flow-verification');
   // A decision covers only the cases that use the id and reach its step
@@ -1965,14 +2034,61 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     for (const caseId of flowCases(d)) (flowVerification[caseId] ??= []).push(d.test_id);
   }
 
-  // ------------------------------------------------------------------ Stage 5: Sharded Automation (API + Web)
+  // ------------------------------------------------------------------ Stage 5: Sharded Automation (enabled surfaces only)
   type AutoShard = { kind: 'api' | 'web'; area: string; cases: TestCase[]; allAreaCases: TestCase[] };
+  const enabledSurfaceKinds: Array<'api' | 'web'> = [];
+  if (profile.surfaces.api.enabled) enabledSurfaceKinds.push('api');
+  if (profile.surfaces.web.enabled) enabledSurfaceKinds.push('web');
   const allAutoShards: AutoShard[] = [];
+  // Cases designed for a disabled surface are reported explicitly as
+  // "designed, not automated" instead of waking a disabled automation role.
+  const disabledSurfaceOutputs: AutomationAreaOutput[] = [];
   for (const areaOut of allAreaCases) {
     const readyApi = areaOut.cases.filter((c) => c.status === 'ready' && c.type === 'api');
     const readyWeb = areaOut.cases.filter((c) => c.status === 'ready' && c.type !== 'api');
-    if (readyApi.length > 0) allAutoShards.push({ kind: 'api', area: areaOut.area, cases: readyApi, allAreaCases: areaOut.cases });
-    if (readyWeb.length > 0) allAutoShards.push({ kind: 'web', area: areaOut.area, cases: readyWeb, allAreaCases: areaOut.cases });
+    if (readyApi.length > 0) {
+      if (profile.surfaces.api.enabled) {
+        allAutoShards.push({ kind: 'api', area: areaOut.area, cases: readyApi, allAreaCases: areaOut.cases });
+      } else {
+        disabledSurfaceOutputs.push({
+          kind: 'api',
+          area: areaOut.area,
+          specs: readyApi.map((c) => ({
+            case_id: c.id,
+            spec_path: null,
+            state: 'not-automated' as const,
+            evidence: 'designed, not automated: api surface disabled in target profile',
+            missing_need: 'api surface disabled in the target profile (designed, not automated)',
+            checked_rules: c.covers_rules ?? [],
+          })),
+        });
+      }
+    }
+    if (readyWeb.length > 0) {
+      if (profile.surfaces.web.enabled) {
+        allAutoShards.push({ kind: 'web', area: areaOut.area, cases: readyWeb, allAreaCases: areaOut.cases });
+      } else {
+        disabledSurfaceOutputs.push({
+          kind: 'web',
+          area: areaOut.area,
+          specs: readyWeb.map((c) => ({
+            case_id: c.id,
+            spec_path: null,
+            state: 'not-automated' as const,
+            evidence: 'designed, not automated: web surface disabled in target profile',
+            missing_need: 'web surface disabled in the target profile (designed, not automated)',
+            checked_rules: c.covers_rules ?? [],
+          })),
+        });
+      }
+    }
+  }
+  for (const output of disabledSurfaceOutputs) {
+    writeRegularFile(
+      meta.workspaceDir,
+      `work/automation/${output.kind}-${output.area}.json`,
+      JSON.stringify(output, null, 2) + '\n',
+    );
   }
   const autoShards = stageRange.automationKind
     ? allAutoShards.filter((shard) => shard.kind === stageRange.automationKind)
@@ -1987,6 +2103,20 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     state.stage = 'automation';
     state.pausedReason = null;
     saveRunState(meta.controlDir, state);
+    for (const output of disabledSurfaceOutputs) {
+      const roleId = output.kind === 'api' ? 'automation-api' : 'automation-web';
+      const role = manifest.roles[roleId];
+      markJobSkipped(state, {
+        jobId: `${roleId}:${output.area}`,
+        role: roleId,
+        provider: role.provider,
+        model: role.model,
+        outputPath: `work/automation/${output.kind}-${output.area}.json`,
+        area: output.area,
+        skipReason: 'surface-out-of-scope',
+      });
+    }
+    saveRunState(meta.controlDir, state);
 
     autoOutcomes = await runPool(autoShards, concurrency, async (shard) => {
       const roleId = shard.kind === 'api' ? 'automation-api' : 'automation-web';
@@ -2000,9 +2130,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         area: shard.area,
         outputPath,
         contextFiles: declaredContextFiles(meta.workspaceDir, role, { area: shard.area }),
-        buildPrompt: (errs) => buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, outputPath, errs, shardFlow),
+        buildPrompt: (errs) => buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, outputPath, errs, shardFlow, profile),
         gate: (v) => checkAutomationAreaGate(v, shard.cases, meta.workspaceDir, shard.allAreaCases, {
           flowVerificationCases: new Set(Object.keys(shardFlow)),
+          profile,
         }),
         meta,
         state,
@@ -2013,6 +2144,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         providers,
         prices,
         effectiveBudget,
+        allowRemoteTarget: opts.allowRemoteTarget,
       });
       return { shard, jobId, outcome: r };
     });
@@ -2052,6 +2184,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     }
 
     if (stageRange.to === 'automation') {
+      writeStageReport();
       return {
         status: 'completed',
         stage: 'automation',
@@ -2075,7 +2208,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         inputHash: () => inputHash(
           meta.workspaceDir,
           declaredContextFiles(meta.workspaceDir, role, { area: shard.area }),
-          buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, relative, [], shardFlowFor(shard)),
+          buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, relative, [], shardFlowFor(shard), profile),
           undefined,
           { provider: role.provider, model: role.model },
         ),
@@ -2125,16 +2258,28 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   let flagsHash = '';
   let appBuildHash = '';
   const caseById = new Map(allCases.map((c) => [c.id, c]));
-  const specCaseOrder = workspaceSpecCaseOrder(meta.workspaceDir);
+  const enabledCaseIds = new Set(
+    allCases
+      .filter((c) => (c.type === 'api' ? profile.surfaces.api.enabled : profile.surfaces.web.enabled))
+      .map((c) => c.id),
+  );
+  const filterByEnabledSurfaces = enabledSurfaceKinds.length < 2;
+  const rawSpecCaseOrder = workspaceSpecCaseOrder(meta.workspaceDir);
+  const specCaseOrder = filterByEnabledSurfaces
+    ? rawSpecCaseOrder.filter((id) => enabledCaseIds.has(id))
+    : rawSpecCaseOrder;
   const suiteSelection: SuiteSelectionResult = selectSuiteCases(allCases, validatedSuite, {
     runnableCaseIds: [...new Set(specCaseOrder)].sort(),
     knownTicketKeys: allTicketKeys,
   });
   const suiteSelectionEmpty =
     suiteSelection.selectedCaseIds !== null && suiteSelection.selectedCaseIds.length === 0;
-  const fullSuiteOrder = suiteSelection.selectedCaseIds === null
+  const rawFullSuiteOrder = suiteSelection.selectedCaseIds === null
     ? workspaceSpecCaseOrder(meta.workspaceDir, { suite: 'regression' })
     : specCaseOrder;
+  const fullSuiteOrder = filterByEnabledSurfaces
+    ? rawFullSuiteOrder.filter((id) => enabledCaseIds.has(id))
+    : rawFullSuiteOrder;
   const orderedCaseIds = predictedSpecSequence(fullSuiteOrder, suiteSelection.selectedCaseIds);
   const testDataPlan = resolveWorkspaceTestDataPlan(meta.workspaceDir, orderedCaseIds, allCases, {
     resetPolicy: explicitResetPolicy,
@@ -2176,7 +2321,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     // test data reset plan are unchanged; otherwise a new execution id runs
     // the selected suite.
     specHash = hashSpecInputs(meta.workspaceDir);
-    const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor ? undefined : defaultLiveFlagsProvider);
+    const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor || profile.project !== 'tokenmart' ? undefined : defaultLiveFlagsProvider);
     flagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, flagsProvider ? await flagsProvider() : undefined);
     const providedBuild = opts.appBuildProvider ? await opts.appBuildProvider() : undefined;
     appBuildHash = hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild, providedBuild);
@@ -2234,8 +2379,11 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           ...(suiteSelection.selectedCaseIds !== null
             ? { caseIds: suiteSelection.selectedCaseIds }
             : { suite: 'regression' }),
+          ...(filterByEnabledSurfaces ? { allowedCaseIds: enabledCaseIds } : {}),
           resetPolicy: testDataPlan.resetPolicy,
           resetPlan: testDataPlan.decisions,
+          profile,
+          allowRemoteTarget: opts.allowRemoteTarget,
         });
     let rerunsByCase: Record<string, RerunAttempt[]> = {};
     if (records.some((record) => !record.ok) && (!opts.suiteExecutor || opts.caseRerunExecutor)) {
@@ -2245,6 +2393,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         executor: opts.caseRerunExecutor,
         maxReruns: opts.maxReruns,
         controlDir: meta.controlDir,
+        ...(opts.caseRerunExecutor ? {} : { profile, allowRemoteTarget: opts.allowRemoteTarget }),
       });
     }
     execRes = buildEvidencePackets(meta.workspaceDir, records, allCases, inventory, rerunsByCase, { executionId: newExecutionId });
@@ -2359,6 +2508,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         providers,
         prices,
         effectiveBudget,
+        allowRemoteTarget: opts.allowRemoteTarget,
         executionId,
       });
       if (postResult.kind !== 'done') {
@@ -2382,6 +2532,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     writeJsonFile(path.join(meta.workspaceDir, 'work', 'testability.json'), testabilityOut);
   }
     if (stageRange.to === 'execution') {
+      writeStageReport();
       return {
         status: 'completed',
         stage: 'execution',
@@ -2411,7 +2562,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       return failStale();
     }
     // The execution is reused only while a fresh Stage 6 would reuse it.
-    const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor ? undefined : defaultLiveFlagsProvider);
+    const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor || profile.project !== 'tokenmart' ? undefined : defaultLiveFlagsProvider);
     const currentFlagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, flagsProvider ? await flagsProvider() : undefined);
     const providedBuild = opts.appBuildProvider ? await opts.appBuildProvider() : undefined;
     const currentAppBuildHash = hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild, providedBuild);
@@ -2580,6 +2731,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         providers,
         prices,
         effectiveBudget,
+        allowRemoteTarget: opts.allowRemoteTarget,
         executionId,
         gateContext: {
           failed_cases: execRes.failingCases,
@@ -2607,6 +2759,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       triageOut = trRes.value as TriageOutput;
     }
     if (stageRange.to === 'triage') {
+      writeStageReport();
       return {
         status: 'completed',
         stage: 'triage',
@@ -2745,6 +2898,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       providers,
       prices,
       effectiveBudget,
+      allowRemoteTarget: opts.allowRemoteTarget,
       executionId,
       gateContext: {
         triage: triageOut,
@@ -2866,6 +3020,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     }
   }
     if (stageRange.to === 'repair') {
+      writeStageReport();
       return {
         status: 'completed',
         stage: 'repair',
@@ -2961,7 +3116,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   }
 
   // ------------------------------------------------------------------ Stage 8: Cross-Model Independent Auditor
-  const allAutomationOutputs = autoOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AutomationAreaOutput }).value);
+  const allAutomationOutputs = [
+    ...autoOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AutomationAreaOutput }).value),
+    ...disabledSurfaceOutputs,
+  ];
   let auditOut: AuditOutput;
 
   if (inRange('audit')) {
@@ -3020,6 +3178,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         providers,
         prices,
         effectiveBudget,
+        allowRemoteTarget: opts.allowRemoteTarget,
         // An area shard audits cases, mapping and specs: its input hash already
         // covers them, so a new execution reopens only the triage shard.
         executionId: isTriage ? executionId : undefined,
@@ -3125,6 +3284,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       providers,
       prices,
       effectiveBudget,
+      allowRemoteTarget: opts.allowRemoteTarget,
       executionId,
       gateContext: { scope: 'all' },
     });
@@ -3145,6 +3305,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     saveRunState(meta.controlDir, state);
   }
     if (stageRange.to === 'audit') {
+      writeStageReport('completed');
       return {
         status: 'completed',
         stage: 'audit',

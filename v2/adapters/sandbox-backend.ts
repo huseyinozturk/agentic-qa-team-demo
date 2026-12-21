@@ -690,6 +690,11 @@ export function planContainerCommand(cmd: string, opts: { hostNode?: boolean; vi
 
 const SECRET_ENV_NAME =
   /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|COOKIE|API_?KEY|ACCESS_KEY|PRIVATE_KEY|AUTH)(?:_|$)|_KEY$/i;
+// Runner-only test accounts are exposed under neutral QA_ACTOR_* names.
+// They pass through jailEnvironment only when the caller explicitly allows
+// actor credentials (the runner jail); agent jails and workers always strip
+// them (cleanSubscriptionEnv strips them even earlier).
+const ACTOR_ENV_NAME = /^QA_ACTOR_[A-Z0-9_]+_(?:USER|SECRET)$/;
 
 /**
  * The environment a jailed process receives: the caller's env without
@@ -697,10 +702,19 @@ const SECRET_ENV_NAME =
  * ...). Per-job values such as HTTPS_PROXY or OPENCODE_CONFIG_CONTENT carry
  * their job tokens in values under neutral names and pass through.
  */
-export function jailEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
+export function jailEnvironment(
+  env: NodeJS.ProcessEnv,
+  opts: { allowActorEnv?: boolean } = {},
+): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
-    if (value === undefined || SECRET_ENV_NAME.test(key)) continue;
+    if (value === undefined) continue;
+    if (/^QA_TEST_CRED_/.test(key) || /^QA_KEY_/.test(key)) continue;
+    if (ACTOR_ENV_NAME.test(key)) {
+      if (opts.allowActorEnv === true) out[key] = value;
+      continue;
+    }
+    if (SECRET_ENV_NAME.test(key)) continue;
     out[key] = value;
   }
   return out;
@@ -711,8 +725,12 @@ export function jailEnvironment(env: NodeJS.ProcessEnv): Record<string, string> 
  * Node, Node's bin folder first on PATH, so `npx` and `npm` are the ones that
  * belong to that Node and not a distro copy in /usr/bin.
  */
-export function bwrapEnvironment(env: NodeJS.ProcessEnv, nodeBinDir: string | null): Record<string, string> {
-  const out = jailEnvironment(env);
+export function bwrapEnvironment(
+  env: NodeJS.ProcessEnv,
+  nodeBinDir: string | null,
+  opts: { allowActorEnv?: boolean } = {},
+): Record<string, string> {
+  const out = jailEnvironment(env, opts);
   if (nodeBinDir) {
     const rest = (out.PATH ?? '').split(path.delimiter).filter((dir) => dir !== '' && path.resolve(dir) !== nodeBinDir);
     out.PATH = [nodeBinDir, ...rest].join(path.delimiter);
@@ -721,9 +739,12 @@ export function bwrapEnvironment(env: NodeJS.ProcessEnv, nodeBinDir: string | nu
 }
 
 /** --env-file text: no PATH (the image's applies), one KEY=VALUE per line. */
-export function containerEnvFileText(env: NodeJS.ProcessEnv): string {
+export function containerEnvFileText(
+  env: NodeJS.ProcessEnv,
+  opts: { allowActorEnv?: boolean } = {},
+): string {
   const lines: string[] = [];
-  for (const [key, value] of Object.entries(jailEnvironment(env))) {
+  for (const [key, value] of Object.entries(jailEnvironment(env, opts))) {
     if (key === 'PATH' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
     if (/[\r\n\0]/.test(value)) throw new Error(`environment variable ${key} contains a line break; a container env file cannot carry it`);
     lines.push(`${key}=${value}`);
@@ -1022,7 +1043,7 @@ export class BwrapBackend implements SandboxBackend {
       prepared = prepareBwrap(job, cmd, args, bridges.bridges);
       child = spawn(this.bin, prepared.args, {
         cwd: n.cwd,
-        env: bwrapEnvironment(env, prepared.nodeBinDir),
+        env: bwrapEnvironment(env, prepared.nodeBinDir, { allowActorEnv: n.kind === 'runner' }),
         stdio: stdio ?? ['ignore', 'pipe', 'pipe'],
         detached: true,
       });
@@ -1104,7 +1125,7 @@ export class SeatbeltBackend implements SandboxBackend {
     try {
       child = spawn(SANDBOX_EXEC_BIN, ['-f', profilePath, cmd, ...args], {
         cwd: n.cwd,
-        env: jailEnvironment(env),
+        env: jailEnvironment(env, { allowActorEnv: n.kind === 'runner' }),
         stdio: stdio ?? ['ignore', 'pipe', 'pipe'],
         detached: true,
       });
@@ -1338,7 +1359,7 @@ export class ContainerBackend implements SandboxBackend {
     let prepared: { args: string[]; createdFiles: string[] } | undefined;
     let child: ChildProcess;
     try {
-      fs.writeFileSync(envFile, containerEnvFileText(env), { mode: 0o600 });
+      fs.writeFileSync(envFile, containerEnvFileText(env, { allowActorEnv: n.kind === 'runner' }), { mode: 0o600 });
       bridges = openLoopbackBridges(n);
       prepared = prepareContainer(job, cmd, args, {
         image: this.image,

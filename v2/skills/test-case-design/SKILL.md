@@ -4,7 +4,7 @@
 
 - id: `test-case-design`
 - version: `1`
-- skill_version_hash: `153198e0fe8a6619ea0638ef9da0272bf152814a2838b35b0b4fd6bee5c51dbb`
+- skill_version_hash: `295626bab3d7bc34e899f6b96e213d38b893294a0aba49040439acaa74cc699d`
 
 Black-box test design techniques whose obligations are computed deterministically and enforced mechanically on Schema v3 Analyst output.
 
@@ -13,8 +13,8 @@ Black-box test design techniques whose obligations are computed deterministicall
 ### 1. `boundary` — Boundary value analysis
 
 - **Trigger:** A statement states a numeric, monetary, duration or calendar-date limit (for example "at least", "at most", "under", "over", "up to", "minimum", "maximum", currency amounts, day counts or comparison operators).
-- **Obligation formula:** For a declared limit value V with positive step S, compute exactly three points in integer arithmetic: below = V - S, at = V and above = V + S. Money values are integer minor units; dates are YYYY-MM-DD calendar dates advanced in UTC days. Determine which sides are valid from allowed_side: lte accepts below and at, gte accepts at and above, lt accepts only below, gt accepts only above and eq accepts only at. The declared value must be grounded in the cited statement text.
-- **Required case shape:** Every computed point needs a ready case with design_targets naming {rule_id, point} and carrying that literal point value in items[].input_values, items[].expected_value or items[].text. A valid point is covered by a positive case (a non-refusal step with an expectation item) and an invalid point by a refusal case. At least one negative or refusal case is required, and every refusal step carries an expectation item with role unchanged.
+- **Obligation formula:** For a declared limit value V with positive step S, compute exactly three points in integer arithmetic: below = V - S, at = V and above = V + S. Money values are integer minor units; dates are YYYY-MM-DD calendar dates advanced in UTC days. Determine which sides are valid from allowed_side: lte accepts below and at, gte accepts at and above, lt accepts only below, gt accepts only above and eq accepts only at. The declared value must be grounded in the cited statement text. The optional outcome_mode defaults to refusal: invalid points need refusal cases. With outcome_mode branch, all three points still need literal coverage, each as a positive outcome case (never forcing is_refusal on the non-refusal branch), and the covered points must show at least two distinct outcomes.
+- **Required case shape:** Every computed point needs a ready case with design_targets naming {rule_id, point} and carrying that literal point value in items[].input_values, items[].expected_value or items[].text. In the default refusal mode a valid point is covered by a positive case (a non-refusal step with an expectation item) and an invalid point by a refusal case; at least one negative or refusal case is required, and every refusal step carries an expectation item with role unchanged. In branch mode each point is covered by a case whose expectation items show its outcome (for example an accepted side and an escalated branch), without requiring a refusal step; the rule needs at least two distinct outcomes across its three points.
 - **Gate error template:** `rule {rule_id} missing boundary point {point}`
 
 #### Worked example

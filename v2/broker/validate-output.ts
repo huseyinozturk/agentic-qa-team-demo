@@ -97,9 +97,23 @@ async function validateStrategist(raw: unknown, gateContext: Record<string, unkn
   if (!Array.isArray(statements) || !Array.isArray(tickets) || !Array.isArray(activeSprints)) {
     return missingContext('strategist', ['statements', 'tickets', 'active_sprints']);
   }
+  let profile: TargetProfile | undefined;
+  if (gateContext.profile !== undefined) {
+    const validation = validateTargetProfile(gateContext.profile);
+    if ('errors' in validation) {
+      return fail([`validate_output: pinned strategist profile is invalid (${validation.errors.join('; ')})`]);
+    }
+    profile = validation.profile;
+  }
   const { checkStrategyGate } = await import('../orchestrator/gates.ts');
   return normalizeGate(
-    checkStrategyGate(raw, statements as StatementEntry[], tickets as TrackerTicket[], activeSprints as string[]),
+    checkStrategyGate(
+      raw,
+      statements as StatementEntry[],
+      tickets as TrackerTicket[],
+      activeSprints as string[],
+      profile,
+    ),
   );
 }
 

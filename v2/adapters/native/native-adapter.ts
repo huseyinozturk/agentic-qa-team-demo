@@ -360,6 +360,7 @@ export async function runNativeJob(req: JobRequest, opts: NativeAdapterOptions =
         workspaceDir: req.workspaceDir,
         controlDir: req.controlDir,
         outputPath: req.outputPath,
+        ...(req.allowRemoteTarget === undefined ? {} : { allowRemoteTarget: req.allowRemoteTarget }),
         ...(req.gateContext === undefined ? {} : { gateContext: req.gateContext }),
       });
       brokerUrl = `http://127.0.0.1:${brokerAddress.port}/`;

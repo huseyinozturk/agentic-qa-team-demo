@@ -2,8 +2,9 @@
 //
 // Usage:
 //   node v2/cli.ts init --scenario <name> --workspace <dir>
-//   node v2/cli.ts run --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]
-//   node v2/cli.ts resume --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]
+//   node v2/cli.ts init --project <file.yaml> [--allow-remote-target] --workspace <dir>
+//   node v2/cli.ts run --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]
+//   node v2/cli.ts resume --workspace <dir> [--app-build <id>] [--concurrency N] [budget flags] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]
 //   node v2/cli.ts status --workspace <dir> [--json]
 //   node v2/cli.ts inbox --workspace <dir> [--json]
 //   node v2/cli.ts decide --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [resume run flags] [--with-visual]
@@ -45,6 +46,8 @@ import { fileURLToPath } from 'node:url';
 import { ROOT } from '../control/lib.ts';
 import { createDefaultAdapters, type AdapterRegistry } from './adapters/index.ts';
 import { initWorkspace, loadWorkspaceMeta, controlDirFor } from './orchestrator/workspace.ts';
+import { initProjectWorkspace } from './orchestrator/project-init.ts';
+import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from './profile.ts';
 import { loadRunState, summarizeCosts } from './orchestrator/state.ts';
 import { runPipeline, type EngineOptions, type EngineOutcome } from './orchestrator/engine.ts';
 import { resolveStageRange } from './orchestrator/stages.ts';
@@ -115,6 +118,7 @@ import type { VisualCompareAdapter, VisualCompareRunOptions } from './visual-com
 function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
     'scenario',
+    'project',
     'workspace',
     'app-build',
     'concurrency',
@@ -165,7 +169,7 @@ function parseFlags(args: string[], command: string) {
     'compare-max-screens',
   ]);
   const allowedByCommand: Record<string, string[]> = {
-    init: ['scenario', 'workspace', 'help'],
+    init: ['scenario', 'project', 'workspace', 'allow-remote-target', 'help'],
     run: [
       'workspace',
       'app-build',
@@ -177,6 +181,7 @@ function parseFlags(args: string[], command: string) {
       'block-on-decision',
       'auto-accept-strategy',
       'allow-fallback',
+      'allow-remote-target',
       'from',
       'to',
       'only',
@@ -200,6 +205,7 @@ function parseFlags(args: string[], command: string) {
       'block-on-decision',
       'auto-accept-strategy',
       'allow-fallback',
+      'allow-remote-target',
       'from',
       'to',
       'only',
@@ -236,6 +242,7 @@ function parseFlags(args: string[], command: string) {
       'concurrency',
       'allow-fallback',
       'auto-accept-strategy',
+      'allow-remote-target',
       'run-usd-cap',
       'role-token-cap',
       'job-turn-cap',
@@ -267,6 +274,7 @@ function parseFlags(args: string[], command: string) {
       'concurrency',
       'allow-fallback',
       'auto-accept-strategy',
+      'allow-remote-target',
       'run-usd-cap',
       'role-token-cap',
       'job-turn-cap',
@@ -327,7 +335,7 @@ function parseFlags(args: string[], command: string) {
       'json',
       'help',
     ],
-    retest: ['workspace', 'cases', 'help'],
+    retest: ['workspace', 'cases', 'allow-remote-target', 'help'],
     export: ['workspace', 'out', 'help'],
     score: ['workspace', 'out', 'help'],
     report: ['workspace', 'out', 'json', 'help'],
@@ -409,20 +417,20 @@ function usage(): void {
   console.error(
     [
       'usage: node v2/cli.ts <command> [options]',
-      '  init    --scenario <name> --workspace <dir>',
-      '  run     --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
-      '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
+      '  init    --scenario <name> --workspace <dir> | --project <file.yaml> [--allow-remote-target] --workspace <dir>',
+      '  run     --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
+      '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  status  --workspace <dir> [--json]',
       '  inbox   --workspace <dir> [--json]',
-      '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
+      '  decide  --workspace <dir> --id <id> --status approved|rejected|edited [--by human:owner] [--rationale "..."] [--file edited.json] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  suggest-cases --workspace <dir> --area <area> [--focus "<text>"] [--source <id> ...] [--ticket <key> ...] [--max-cases N] [--allow-fallback] [--reopen] [--json]',
       '  suggestions --workspace <dir> [--area <area>] [--status pending|accepted|rejected|edited|all] [--json]',
       '  decide-suggestion --workspace <dir> --id <id> --status accepted|rejected|edited [--by human:owner] [--rationale "..."] [--file edited-case.json] [--no-promote] [--json]',
       '  intake-requirements --workspace <dir> [--doc <file> ...] [--design <file> ...] [--tickets <file.json>] [--mode auto|free-text|tagged-only] [--replace] [--json]',
       '  deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]',
-      '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
+      '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]',
-      '  retest  --workspace <dir> --cases <case-id,...>',
+      '  retest  --workspace <dir> --cases <case-id,...> [--allow-remote-target]',
       '  export  --workspace <dir> --out <bundle-dir>',
       '  score   --workspace <dir> [--out <bundle-dir>]',
       '  report  --workspace <dir> [--out <file.md>] [--json]',
@@ -453,6 +461,11 @@ type EngineRunConfig = {
   pipeline: (opts: EngineOptions) => Promise<EngineOutcome>;
 };
 
+/** The workspace's effective target profile, falling back to the built-in profile for bench workspaces. */
+function resolveCliProfile(ws: string): TargetProfile {
+  return loadEffectiveProfile(controlDirFor(ws)) ?? loadBuiltinTokenMartProfile();
+}
+
 /** Shared resume run-flag resolution for `decide --resume` and `ingest-decision --resume`. */
 function buildResumeConfig(
   f: ReturnType<typeof parseFlags>,
@@ -469,12 +482,16 @@ function buildResumeConfig(
     tickets: f.getAll('ticket'),
     prRef: f.get('pr-ref'),
   });
-  resolveStageRange({
-    from: f.get('from'),
-    to: f.get('to'),
-    only: f.get('only'),
-    loop: f.get('loop'),
-  });
+  const profile = resolveCliProfile(ws);
+  resolveStageRange(
+    {
+      from: f.get('from'),
+      to: f.get('to'),
+      only: f.get('only'),
+      loop: f.get('loop'),
+    },
+    profile,
+  );
   const concurrency = Number(f.get('concurrency') ?? '2');
   const roleUsdCaps: Record<string, number> = {};
   for (const raw of f.getAll('role-usd-cap')) {
@@ -498,6 +515,7 @@ function buildResumeConfig(
       concurrency: Number.isFinite(concurrency) && concurrency >= 1 ? concurrency : 2,
       autoAcceptStrategy: f.has('auto-accept-strategy'),
       allowFallback: f.has('allow-fallback'),
+      allowRemoteTarget: f.has('allow-remote-target'),
       budgetOverride: Object.keys(budgetOverride).length > 0 ? budgetOverride : undefined,
       appBuild,
       ...(resetPolicy !== undefined ? { resetPolicy } : {}),
@@ -700,12 +718,16 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
         tickets: f.getAll('ticket'),
         prRef: f.get('pr-ref'),
       });
-      resolveStageRange({
-        from: f.get('from'),
-        to: f.get('to'),
-        only: f.get('only'),
-        loop: f.get('loop'),
-      });
+      const profile = resolveCliProfile(ws);
+      resolveStageRange(
+        {
+          from: f.get('from'),
+          to: f.get('to'),
+          only: f.get('only'),
+          loop: f.get('loop'),
+        },
+        profile,
+      );
       const concurrency = Number(f.get('concurrency') ?? '2');
       const roleUsdCaps: Record<string, number> = {};
       for (const raw of f.getAll('role-usd-cap')) {
@@ -726,6 +748,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
         concurrency: Number.isFinite(concurrency) && concurrency >= 1 ? concurrency : 2,
         autoAcceptStrategy: f.has('auto-accept-strategy'),
         allowFallback: f.has('allow-fallback'),
+        allowRemoteTarget: f.has('allow-remote-target'),
         budgetOverride: Object.keys(budgetOverride).length > 0 ? budgetOverride : undefined,
         appBuild,
         ...(resetPolicy !== undefined ? { resetPolicy } : {}),
@@ -876,12 +899,29 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
 
   if (cmd === 'init') {
     const scenario = f.get('scenario');
+    const project = f.get('project');
     const ws = f.get('workspace');
-    if (!scenario || !ws) {
+    if ((scenario !== undefined && project !== undefined) || (scenario === undefined && project === undefined)) {
+      console.error('v2 error: init requires exactly one of --scenario or --project');
       usage();
-      return 2;
+      return EXIT_CODES.INFRA_OR_PAUSED;
     }
-    const meta = initWorkspace(scenario, ws);
+    if (!ws) {
+      usage();
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    if (project !== undefined) {
+      const meta = initProjectWorkspace({
+        projectPath: project,
+        workspaceDir: ws,
+        allowRemoteTarget: f.has('allow-remote-target'),
+      });
+      console.log(`v2 workspace initialized: ${meta.workspaceDir}`);
+      console.log(`control directory (outside agent scope): ${meta.controlDir}`);
+      console.log(`project: ${meta.scenario} | mode: project`);
+      return 0;
+    }
+    const meta = initWorkspace(scenario as string, ws);
     console.log(`v2 workspace initialized: ${meta.workspaceDir}`);
     console.log(`control directory (outside agent scope): ${meta.controlDir}`);
     console.log(`scenario: ${meta.scenario} | clock: ${meta.clock}`);
@@ -1298,13 +1338,14 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
           hardGate: config.hardGate,
           runOptions: config.runOptions,
           runPipeline: config.pipeline,
+          allowRemoteTarget: f.has('allow-remote-target'),
         });
       } else {
         const usedResumeFlags = resumeOnlyFlags.filter((name) => f.has(name));
         if (usedResumeFlags.length > 0) {
           throw new Error(`resume-only flag(s) require --resume: ${usedResumeFlags.map((name) => `--${name}`).join(', ')}`);
         }
-        result = await applyDecisionAndResume(ws, input, { resume: false });
+        result = await applyDecisionAndResume(ws, input, { resume: false, allowRemoteTarget: f.has('allow-remote-target') });
       }
       const withVisual = resume && f.has('with-visual');
       printDecisionResult(result, { exitLine: !withVisual });
@@ -1349,6 +1390,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
           hardGate: config.hardGate,
           runOptions: config.runOptions,
           runPipeline: config.pipeline,
+          allowRemoteTarget: f.has('allow-remote-target'),
         });
         const withVisual = f.has('with-visual');
         printDecisionResult(result, { exitLine: !withVisual });
@@ -1376,11 +1418,14 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     if (current.status !== 'pending') {
       throw new Error(`${current.id} was already decided (${current.status})`);
     }
+    if (f.has('allow-remote-target') && !(current.kind === 'repair-proposal' && status === 'approved')) {
+      throw new Error('--allow-remote-target without --resume applies only to approving a repair proposal (its case rerun)');
+    }
     if (current.kind === 'repair-proposal') {
       // Code checked exactly this proposal; an owner edit would skip those checks.
       if (status === 'edited' || edited !== undefined) throw new Error('a repair proposal cannot be edited: approve it as checked, or reject it');
       if (status === 'approved') {
-        const updated = await approveRepairProposal(ws, id, { by, rationale });
+        const updated = await approveRepairProposal(ws, id, { by, rationale, allowRemoteTarget: f.has('allow-remote-target') });
         const payload = updated.payload as RepairProposal;
         console.log(`decided ${updated.id}: ${updated.status} by ${updated.decided_by}; applied ${payload.patch_id} and reran ${payload.case_id}; resume the run to re-triage`);
         return 0;
@@ -1407,7 +1452,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       usage();
       return 2;
     }
-    const results = await retestCases(ws, cases);
+    const results = await retestCases(ws, cases, { allowRemoteTarget: f.has('allow-remote-target') });
     for (const result of results) console.log(`${result.caseId}: ${result.ok ? 'confirmed pass' : 'still failing'}${result.error ? ` — ${result.error}` : ''}`);
     return results.every((result) => result.ok) ? 0 : 1;
   }
@@ -1510,7 +1555,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
 export async function approveRepairProposal(
   workspaceDir: string,
   itemId: string,
-  opts: { by?: string; rationale?: string; executor?: CaseExecutor } = {},
+  opts: { by?: string; rationale?: string; executor?: CaseExecutor; allowRemoteTarget?: boolean } = {},
 ): Promise<ReturnType<typeof decideItem>> {
   return approveRepairProposalImpl(workspaceDir, itemId, opts);
 }
@@ -1545,13 +1590,13 @@ export function reopenRepairTransition(
 export async function retestCases(
   workspaceDir: string,
   caseIds: string[],
-  opts: { executor?: CaseExecutor } = {},
+  opts: { executor?: CaseExecutor; allowRemoteTarget?: boolean } = {},
 ): Promise<Array<RunRecord & { executionId: string }>> {
   const ids = [...new Set(caseIds)];
   const invalid = ids.filter((id) => !CASE_ID_RE.test(id));
   if (invalid.length) throw new Error(`invalid case id(s): ${invalid.join(', ')}`);
   const executionId = newExecutionId();
-  const executor = opts.executor ?? defaultCaseExecutor(workspaceDir);
+  const executor = opts.executor ?? defaultCaseExecutor(workspaceDir, { allowRemoteTarget: opts.allowRemoteTarget });
   const results: Array<RunRecord & { executionId: string }> = [];
   for (const caseId of ids) {
     const result = await runCase(executor, workspaceDir, caseId);

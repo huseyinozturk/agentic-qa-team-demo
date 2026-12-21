@@ -1,0 +1,92 @@
+version: 1
+project: clearledger
+sources:
+  docs:
+    - path: docs/PRD.md
+      prefix: PRD
+      kind: prd
+    - path: docs/API.md
+      prefix: API
+      kind: api
+    - path: docs/DESIGN.md
+      prefix: DESIGN
+      kind: design
+  tickets:
+    path: docs/tickets.json
+    key_pattern: '^CL-\d+$'
+  intake_mode: free-text
+  hierarchy:
+    - PRD
+    - API
+    - DESIGN
+    - ticket acceptance criteria
+surfaces:
+  api:
+    base_url: http://127.0.0.1:3100
+    enabled: true
+  web:
+    base_url: http://127.0.0.1:3100
+    enabled: true
+target:
+  allow_hosts:
+    - 127.0.0.1
+    - localhost
+  environment: test
+  routes:
+    - /
+    - /dashboard
+    - /expenses
+    - /approvals
+    - /finance
+actors:
+  employee:
+    user_env: QA_TEST_CRED_EMPLOYEE_USER
+    secret_env: QA_TEST_CRED_EMPLOYEE_PASS
+    role: employee
+  manager:
+    user_env: QA_TEST_CRED_MANAGER_USER
+    secret_env: QA_TEST_CRED_MANAGER_PASS
+    role: manager
+  finance:
+    user_env: QA_TEST_CRED_FINANCE_USER
+    secret_env: QA_TEST_CRED_FINANCE_PASS
+    role: finance
+  anonymous:
+    role: anonymous
+domain:
+  money_minor_units: 2
+  timezone: UTC
+  state_sets:
+    expense_status:
+      - draft
+      - submitted
+      - pending_finance
+      - approved
+      - rejected
+      - reimbursed
+locators:
+  strategy: semantic-first
+  testids:
+    - login-screen
+    - app-shell
+    - dashboard-view
+    - expenses-view
+    - approval-queue-view
+    - finance-queue-view
+    - expense-modal
+    - expense-drawer
+    - toast-region
+  forbid:
+    - css
+    - xpath
+harness:
+  support_module: qa/support.ts
+  prompt_facts:
+    tracker_statuses: 'Every ticket whose status is not Done and whose type is Story or Bug must appear in a strategy group or in excluded with a reason.'
+    analyst_service_note: 'Use only the ClearLedger REST API and browser surfaces declared in the target profile; model money as integer cents and dates in UTC.'
+    api_helper_line: 'These are API cases: open NO browser page. Use apiSignInAs, apiCall and signInAs from e2e/web/support.ts.'
+    web_locator_line: 'These are Web UI cases: prefer getByRole, getByLabel and getByText; use getByTestId only for the nine allowlisted region test ids in app-facts/testids.json. After every screen navigation, assert an element unique to the destination screen is visible before the next action.'
+    spec_forbidden_line: 'NEVER call administrative state endpoints, hardcode credentials, or read QA_ACTOR_* or QA_TEST_CRED_* variables in a spec file; use the helpers in e2e/web/support.ts.'
+test_design:
+  method: test-case-design@1
+  enforce: true
