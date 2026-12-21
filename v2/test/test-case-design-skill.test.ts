@@ -601,6 +601,96 @@ test('branch boundary gate accepts a multi-step case covering both sides and rej
   );
 });
 
+test('branch boundary gate masks echoed point literals so identical outcomes never look distinct', () => {
+  const statementText = 'Expenses above $1,000.00 require finance approval.';
+  const rule: AtomicRule = {
+    rule_id: RULE_ID,
+    source: STATEMENT_ID,
+    condition: 'amount is above 100000 cents',
+    expected: 'at most $1,000.00 is approved; above escalates to finance',
+    rule_kind: 'boundary',
+    design: { value: 100000, unit: 'money', step: 1, allowed_side: 'lte', outcome_mode: 'branch' },
+  };
+  const branchCase = (id: string, point: string, amount: string, outcome: string, value?: string): TestCase => ({
+    id,
+    title: `expense of ${amount}`,
+    type: 'regression',
+    suite: 'regression',
+    group: 'policy-01',
+    tickets: [],
+    status: 'ready',
+    covers_rules: [RULE_ID],
+    can_fail_rationale: 'A wrong boundary branch sends an expense to the wrong approver.',
+    design_targets: [{ rule_id: RULE_ID, point }],
+    steps: [
+      {
+        kind: 'check',
+        action: `submit an expense of ${amount}`,
+        expected: 'branch outcome',
+        sources: [STATEMENT_ID],
+        items: [
+          {
+            id: `${id}.1.a`,
+            kind: 'expectation',
+            text: `an expense of ${amount} is ${outcome}`,
+            sources: [STATEMENT_ID],
+            ...(value === undefined
+              ? { expected_kind: 'derived' as const, derived_from: 'the submitted expense' }
+              : { expected_kind: 'literal' as const, expected_value: value }),
+          },
+        ],
+      },
+    ],
+  });
+  const area = (cases: TestCase[]): AreaCasesOutput => ({
+    schema_version: 3,
+    area: 'policy',
+    statement_parts: [
+      { statement_id: STATEMENT_ID, parts: [{ part_id: 'p1', text: statementText, kind: 'testable', rule_ids: [RULE_ID] }] },
+    ],
+    rules: [rule],
+    cases,
+    clarifications: [],
+  });
+  const inventory = [{ id: STATEMENT_ID, file: 'docs/prd.md', text: statementText }];
+
+  // Free-text outcomes that differ only by the echoed amount are one outcome.
+  const textEcho = [
+    branchCase('policy-301', '99999', '$999.99', 'approved'),
+    branchCase('policy-302', '100000', '$1,000.00', 'approved'),
+    branchCase('policy-303', '100001', '$1,000.01', 'approved'),
+  ];
+  assert.equal(validateAreaCasesOutput(area(textEcho)).ok, true);
+  const textEchoResult = checkAreaDesignObligations(area(textEcho), PROFILE, inventory);
+  assert.equal(textEchoResult.ok, false);
+  assert.ok(
+    textEchoResult.errors.some((error) => error.includes('must cover distinct outcomes across the boundary')),
+    textEchoResult.errors.join('\n'),
+  );
+
+  // An expected_value that embeds the echoed amount is masked the same way.
+  const valueEcho = [
+    branchCase('policy-311', '99999', '$999.99', 'approved', 'approved 999.99'),
+    branchCase('policy-312', '100000', '$1,000.00', 'approved', 'approved 1000.00'),
+    branchCase('policy-313', '100001', '$1,000.01', 'approved', 'approved 1000.01'),
+  ];
+  const valueEchoResult = checkAreaDesignObligations(area(valueEcho), PROFILE, inventory);
+  assert.equal(valueEchoResult.ok, false);
+  assert.ok(
+    valueEchoResult.errors.some((error) => error.includes('must cover distinct outcomes across the boundary')),
+    valueEchoResult.errors.join('\n'),
+  );
+
+  // Genuinely distinct outcomes still pass, whatever form the echoed amount takes.
+  const distinct = [
+    branchCase('policy-321', '99999', '$999.99', 'approved'),
+    branchCase('policy-322', '100000', '100000 cents', 'approved'),
+    branchCase('policy-323', '100001', '$1,000.01', 'escalated to finance'),
+  ];
+  const distinctResult = checkAreaDesignObligations(area(distinct), PROFILE, inventory);
+  assert.equal(distinctResult.ok, true, distinctResult.errors.join('\n'));
+});
+
 // ---------------------------------------------------------------- anti-dodge
 
 test('detectTriggeredTechniques scans boundary cues, domain states and profile actors', () => {

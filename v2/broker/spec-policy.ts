@@ -7,8 +7,10 @@
 // only catches literal values, not an encoded copy). These checks refuse
 // every route to the environment that a lint can see: any `process` use other
 // than `process.env.API_URL` / `process.env.WEB_URL`, the global object,
-// `require`/`eval`/`Function`, constructor walks, and Node built-ins that
-// expose the environment or spawn processes. They also close locator-policy
+// `require`/`eval`/`Function`, constructor walks, Node built-ins that expose
+// the environment or spawn processes, and Playwright launch APIs (or a
+// `launchOptions` fixture override) that start an executable with the runner
+// environment and echo its output back. They also close locator-policy
 // bypasses that a plain regex misses (aliases, element access, page-level
 // selector APIs, frameLocator and non-literal locator selectors).
 //
@@ -53,7 +55,17 @@ const FORBIDDEN_PROPERTIES = new Set([
   'getOwnPropertyNames',
   'getOwnPropertySymbols',
 ]);
-const FORBIDDEN_BINDING_NAMES = new Set([...FORBIDDEN_PROPERTIES, 'env']);
+/**
+ * Playwright methods that start an executable with the runner environment:
+ * `BrowserType.launch*` (any `executablePath`, or Chromium command-prefix
+ * `args`) and `_electron.launch`. The child's stdout comes back in the launch
+ * error, so an encoded copy of a credential would pass literal scrubbing.
+ * Specs get their browser from the runner's fixtures and never launch one.
+ */
+const PROCESS_LAUNCH_PROPERTIES = new Set(['launch', 'launchPersistentContext', 'launchServer']);
+/** `test.use` / `test.extend` keys that change how the runner's browser fixture is launched. */
+const LAUNCH_OPTION_KEYS = new Set(['launchOptions']);
+const FORBIDDEN_BINDING_NAMES = new Set([...FORBIDDEN_PROPERTIES, ...PROCESS_LAUNCH_PROPERTIES, 'env']);
 const OBJECT_ITERATION_METHODS = new Set(['entries', 'values', 'keys']);
 const NUMERIC_INDEX_OPERATORS = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.PlusToken,
@@ -298,7 +310,24 @@ export function specCredentialAccessFindings(sourceText: string, fileName = 'spe
       }
     }
   };
+  const launchMessage = (name: string): string =>
+    `spec code must not use .${name}() (a Playwright launch can start any executable with the runner environment; use the runner's browser fixtures)`;
+  const launchOptionsMessage = (name: string): string =>
+    `spec code must not set ${name} (it can make the runner's browser fixture start any executable with the runner environment)`;
+  const objectKeyName = (name: ts.PropertyName): string | null => {
+    if (ts.isIdentifier(name) || ts.isPrivateIdentifier(name)) return name.text;
+    if (ts.isComputedPropertyName(name)) return literalText(name.expression);
+    return literalText(name);
+  };
   const visit = (node: ts.Node): void => {
+    if (
+      (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node) || ts.isMethodDeclaration(node)) &&
+      node.parent &&
+      ts.isObjectLiteralExpression(node.parent)
+    ) {
+      const key = objectKeyName(node.name);
+      if (key !== null && LAUNCH_OPTION_KEYS.has(key)) add(node, launchOptionsMessage(key));
+    }
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
       if (node.moduleSpecifier) checkModule(node, node.moduleSpecifier);
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
@@ -336,6 +365,8 @@ export function specCredentialAccessFindings(sourceText: string, fileName = 'spe
     } else if (ts.isPropertyAccessExpression(node)) {
       if (FORBIDDEN_PROPERTIES.has(node.name.text)) {
         add(node.name, `spec code must not access .${node.name.text} (it can reach the runner environment)`);
+      } else if (PROCESS_LAUNCH_PROPERTIES.has(node.name.text)) {
+        add(node.name, launchMessage(node.name.text));
       } else {
         checkObjectMember(node, node.expression, node.name.text);
       }
@@ -344,6 +375,8 @@ export function specCredentialAccessFindings(sourceText: string, fileName = 'spe
       if (key !== null) {
         if (FORBIDDEN_PROPERTIES.has(key) || key === 'env') {
           add(node, `spec code must not access ["${key}"] (it can reach the runner environment)`);
+        } else if (PROCESS_LAUNCH_PROPERTIES.has(key)) {
+          add(node, launchMessage(key));
         } else {
           checkObjectMember(node, node.expression, key);
         }

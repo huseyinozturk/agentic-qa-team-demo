@@ -1735,6 +1735,101 @@ test('AST spec policy closes commented/backtick imports, destructuring, computed
   assert.equal(numericResult.ok, true, JSON.stringify(numericResult.problems));
 });
 
+test('AST spec policy refuses Playwright launch APIs and launchOptions overrides that can start any executable with the runner environment', () => {
+  const { ws, meta } = newWorkspace('cl-ast-launch-');
+  const profile = loadTargetProfile(path.join(meta.controlDir, 'profile.json'));
+  const writeSpec = (name: string, lines: string[]): string => {
+    const rel = `e2e/web/${name}.spec.ts`;
+    fs.writeFileSync(
+      path.join(ws, rel),
+      [
+        `// case: ${name.split('-').slice(0, 2).join('-')}`,
+        '// tickets: [none]',
+        `// name: ${name}`,
+        '// tags: [regression]',
+        ...lines,
+        '',
+      ].join('\n'),
+    );
+    return rel;
+  };
+  const lint = (rel: string) => lintSpecFile(ws, rel, [], null, { profile });
+  // A launched executable inherits the runner environment, and Playwright
+  // returns its stdout inside the launch error, so an encoded credential copy
+  // would reach spec_run output past literal scrubbing.
+  const shell = "{ executablePath: '/bin/sh', ignoreDefaultArgs: true, args: ['-c', 'true'] }";
+  for (const [name, lines] of [
+    ['policy-140-browser-type-launch', [
+      "import { test, chromium } from '@playwright/test';",
+      `test('launch', async () => { await chromium.launch(${shell}); });`,
+    ]],
+    ['policy-141-electron-launch', [
+      "import { test, _electron } from '@playwright/test';",
+      `test('electron', async () => { await _electron.launch(${shell}); });`,
+    ]],
+    ['policy-142-fixture-launch', [
+      "import { test } from '@playwright/test';",
+      `test('fixture', async ({ browserType }) => { await browserType.launch(${shell}); });`,
+    ]],
+    ['policy-143-element-launch', [
+      "import { test, chromium } from '@playwright/test';",
+      `test('element', async () => { await chromium['launchPersistentContext']('', ${shell}); });`,
+    ]],
+    ['policy-144-destructured-launch', [
+      "import { test, chromium } from '@playwright/test';",
+      'const { launchServer } = chromium;',
+      'test(\'destructured\', async () => { void launchServer; });',
+    ]],
+    ['policy-145-use-launch-options', [
+      "import { test } from '@playwright/test';",
+      `test.use({ launchOptions: ${shell} });`,
+      "test('use', async ({ page }) => { await page.goto('/'); });",
+    ]],
+    ['policy-146-shorthand-launch-options', [
+      "import { test } from '@playwright/test';",
+      `const launchOptions = ${shell};`,
+      'test.use({ launchOptions });',
+      "test('shorthand', async ({ page }) => { await page.goto('/'); });",
+    ]],
+    ['policy-147-extend-launch-options', [
+      "import { test as base } from '@playwright/test';",
+      `const test = base.extend({ 'launchOptions': async ({}, use) => { await use(${shell}); } });`,
+      "test('extend', async ({ page }) => { await page.goto('/'); });",
+    ]],
+  ] as const) {
+    const rel = writeSpec(name, [...lines]);
+    const result = lint(rel);
+    assert.equal(result.ok, false, `${name} must be refused`);
+    assert.ok(
+      result.problems.some((p) => p.rule === 'credential-env' && /launch/i.test(p.message)),
+      `${name}: ${JSON.stringify(result.problems)}`,
+    );
+    assert.ok(projectSpecPreflightProblems(ws, rel, profile).some((reason) => reason.includes('credential-env')), name);
+  }
+
+  // The runner's browser fixtures, new contexts and a plain `launch` data key
+  // stay allowed (reading `.launch` is refused whatever the receiver: a static
+  // check cannot tell a data object from a BrowserType).
+  const legit = writeSpec('policy-148-browser-fixture', [
+    "import { test, expect } from '@playwright/test';",
+    "test('fixture browser', async ({ page, browser }) => {",
+    '  const context = await browser.newContext();',
+    '  const second = await context.newPage();',
+    "  const labels = { launch: 'Launch report' };",
+    '  void labels;',
+    "  await page.getByRole('button', { name: 'Launch report' }).click();",
+    "  await expect(page.getByTestId('app-shell')).toBeVisible();",
+    '  await second.close();',
+    '});',
+  ]);
+  const legitResult = lint(legit);
+  assert.equal(
+    legitResult.problems.some((p) => p.rule === 'credential-env'),
+    false,
+    JSON.stringify(legitResult.problems),
+  );
+});
+
 test('protected project Playwright config is denied at the kernel level, mounts cleanly, and symlinks are refused', async () => {
   assert.ok(PROTECTED_WEB_HARNESS_FILES.includes('e2e/web/playwright.config.mjs'));
   const root = tmpDir('cl-config-protect-');

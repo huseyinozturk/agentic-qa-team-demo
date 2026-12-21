@@ -297,6 +297,10 @@ type TextValueSpec =
   | { unit: 'text'; value: string };
 
 type NumberToken = {
+  /** Offset of the token (including any leading minus sign) in the original text. */
+  start: number;
+  /** Offset just past the token in the original text. */
+  end: number;
   /** Signed integer part (thousands separators removed). */
   integer: number;
   negative: boolean;
@@ -334,6 +338,8 @@ function scanNumberTokens(text: string): NumberToken[] {
     const before = masked.slice(Math.max(0, start - 4), start);
     const after = masked.slice(end, end + 16);
     tokens.push({
+      start,
+      end,
       integer,
       negative: match[1] === '-',
       fraction: match[3] ?? '',
@@ -351,29 +357,30 @@ function scanNumberTokens(text: string): NumberToken[] {
  * marker only counts when the currency has no minor units.
  */
 function moneyTokenMatches(text: string, targetMinor: number, digits: number): boolean {
-  const factor = minorUnitFactor(digits);
-  for (const token of scanNumberTokens(text)) {
-    const sign = token.negative ? -1 : 1;
-    if (token.minorSuffix && token.fraction === '') {
-      if (sign * token.integer === targetMinor) return true;
-      continue;
-    }
-    let minor: number | null = null;
-    if (digits > 0 && token.fraction.length === digits) {
-      minor = token.integer * factor + Number(token.fraction);
-    } else if (token.fraction === '' && (token.currency || digits === 0)) {
-      minor = token.integer * factor;
-    }
-    if (minor !== null && sign * minor === targetMinor) return true;
+  return scanNumberTokens(text).some((token) => moneyTokenIs(token, targetMinor, digits));
+}
+
+/** One scanned token reads as the money amount `targetMinor` (in minor units). */
+function moneyTokenIs(token: NumberToken, targetMinor: number, digits: number): boolean {
+  const sign = token.negative ? -1 : 1;
+  if (token.minorSuffix && token.fraction === '') return sign * token.integer === targetMinor;
+  let minor: number | null = null;
+  if (digits > 0 && token.fraction.length === digits) {
+    minor = token.integer * minorUnitFactor(digits) + Number(token.fraction);
+  } else if (token.fraction === '' && (token.currency || digits === 0)) {
+    minor = token.integer * minorUnitFactor(digits);
   }
-  return false;
+  return minor !== null && sign * minor === targetMinor;
+}
+
+/** One scanned token is the standalone integer `target`. */
+function integerTokenIs(token: NumberToken, target: number): boolean {
+  return token.fraction === '' && !token.minorSuffix && (token.negative ? -token.integer : token.integer) === target;
 }
 
 /** A whole number appears in the text as a standalone integer ("1,000" counts as 1000). */
 function integerTokenMatches(text: string, target: number): boolean {
-  return scanNumberTokens(text).some(
-    (token) => token.fraction === '' && !token.minorSuffix && (token.negative ? -token.integer : token.integer) === target,
-  );
+  return scanNumberTokens(text).some((token) => integerTokenIs(token, target));
 }
 
 const MONTHS = [
@@ -409,6 +416,43 @@ function dateTokenMatches(text: string, target: string): boolean {
     if (matchesParts(match[3], match[2], match[1])) return true;
   }
   return false;
+}
+
+const BOUNDARY_VALUE_MASK = '<boundary-value>';
+
+/**
+ * Replace every occurrence of the given literals in a text with one
+ * placeholder (numbers with their currency marker or "cents" suffix, dates in
+ * every recognized form). Branch outcome signatures are compared after this,
+ * so an echoed input amount never makes two identical outcomes look distinct.
+ */
+function maskValueLiterals(text: string, specs: TextValueSpec[]): string {
+  let out = text;
+  for (const spec of specs) {
+    if (spec.unit === 'date') {
+      const [year, month, day] = spec.value.split('-').map(Number);
+      const matchesParts = (y: string, m: string, d: string): boolean =>
+        Number(y) === year && monthIndex(m) + 1 === month && Number(d) === day;
+      out = out
+        .replace(new RegExp(`(?<!\\d)${escapeRegExp(spec.value)}(?!\\d)`, 'g'), BOUNDARY_VALUE_MASK)
+        .replace(/\b([A-Za-z]{3,9}\.?)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?!\d)/g, (match, m: string, d: string, y: string) =>
+          matchesParts(y, m, d) ? BOUNDARY_VALUE_MASK : match)
+        .replace(/(?<!\d)(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9}\.?),?\s+(\d{4})(?!\d)/g, (match, d: string, m: string, y: string) =>
+          matchesParts(y, m, d) ? BOUNDARY_VALUE_MASK : match);
+      continue;
+    }
+    if (spec.unit === 'text') continue;
+    const hits = scanNumberTokens(out).filter((token) =>
+      spec.unit === 'money' ? moneyTokenIs(token, spec.value, spec.digits) : integerTokenIs(token, spec.value),
+    );
+    for (const token of hits.reverse()) {
+      out = out.slice(0, token.start) + BOUNDARY_VALUE_MASK + out.slice(token.end);
+    }
+  }
+  return out
+    .replace(/(?:\p{Sc}|\b(?:USD|EUR|GBP|TRY|JPY|CHF|CAD|AUD|INR|CNY))\s?<boundary-value>/gu, BOUNDARY_VALUE_MASK)
+    .replace(/<boundary-value>\s*(?:cents?|minor\s+units?)\b/giu, BOUNDARY_VALUE_MASK)
+    .replace(/<boundary-value>\s?(?:\p{Sc}|(?:USD|EUR|GBP|TRY|JPY|CHF|CAD|AUD|INR|CNY)\b)/gu, BOUNDARY_VALUE_MASK);
 }
 
 function textContainsValue(text: string, spec: TextValueSpec): boolean {
@@ -541,8 +585,16 @@ function stepCarriesLiteral(step: TestCase['steps'][number], spec: TextValueSpec
  * step(s) that carry that point's literal or cite the rule source, and inside
  * them only expectation items citing the rule where present, preferring
  * explicit expected_value over free text and ignoring input-value echoes.
+ * Every boundary point literal (`maskSpecs`) is masked in the signatures, so
+ * "an expense of $999.99 is approved" and "an expense of $1,000.01 is
+ * approved" are one outcome, not two.
  */
-function branchOutcomeSignatures(caseDef: TestCase, ruleSource: string, spec: TextValueSpec): string[] {
+function branchOutcomeSignatures(
+  caseDef: TestCase,
+  ruleSource: string,
+  spec: TextValueSpec,
+  maskSpecs: TextValueSpec[],
+): string[] {
   let steps = caseDef.steps.filter((step) => stepCitesSource(step, ruleSource) && stepCarriesLiteral(step, spec));
   if (steps.length === 0) steps = caseDef.steps.filter((step) => stepCarriesLiteral(step, spec));
   if (steps.length === 0) steps = caseDef.steps.filter((step) => stepCitesSource(step, ruleSource));
@@ -556,11 +608,11 @@ function branchOutcomeSignatures(caseDef: TestCase, ruleSource: string, spec: Te
   const chosenValued = valued.length > 0 ? valued : valuedAll;
   if (chosenValued.length > 0) {
     return chosenValued
-      .map((item) => `value:${String(item.expected_value ?? '')}`)
+      .map((item) => `value:${maskValueLiterals(String(item.expected_value ?? ''), maskSpecs)}`)
       .filter((signature) => signature !== 'value:');
   }
   return pool
-    .map((item) => `text:${item.text ?? ''}`)
+    .map((item) => `text:${maskValueLiterals(item.text ?? '', maskSpecs)}`)
     .filter((signature) => signature.trim() !== 'text:');
 }
 
@@ -978,14 +1030,16 @@ function checkAreaDesignObligationsInternal(
       }
       const acceptedSideOutcomes = new Set<string>();
       const otherSideOutcomes = new Set<string>();
+      const pointSpec = (point: (typeof pointsOut)[number]): TextValueSpec =>
+        boundary.unit === 'money'
+          ? { unit: 'money', value: Number(point.value), digits }
+          : boundary.unit === 'date'
+            ? { unit: 'date', value: String(point.value) }
+            : { unit: boundary.unit, value: Number(point.value) };
+      const allPointSpecs = pointsOut.map(pointSpec);
       for (const [index, point] of pointsOut.entries()) {
         const target = findReadyTargetCases(out, rule.rule_id, point.point);
-        const literalSpec: TextValueSpec =
-          boundary.unit === 'money'
-            ? { unit: 'money', value: Number(point.value), digits }
-            : boundary.unit === 'date'
-              ? { unit: 'date', value: String(point.value) }
-              : { unit: boundary.unit, value: Number(point.value) };
+        const literalSpec = pointSpec(point);
         const withLiteral = target.filter((caseDef) => caseCarriesLiteral(caseDef, literalSpec));
         if (branchMode) {
           // Branch outcomes are all positive expectations (no refusal step is
@@ -994,7 +1048,7 @@ function checkAreaDesignObligationsInternal(
           const sideSet = point.valid ? acceptedSideOutcomes : otherSideOutcomes;
           for (const caseDef of covering) {
             markCovered(index, caseDef.id);
-            for (const signature of branchOutcomeSignatures(caseDef, rule.source, literalSpec)) sideSet.add(signature);
+            for (const signature of branchOutcomeSignatures(caseDef, rule.source, literalSpec, allPointSpecs)) sideSet.add(signature);
           }
           if (covering.length === 0) {
             flag(
