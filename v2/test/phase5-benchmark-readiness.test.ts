@@ -77,7 +77,11 @@ test('buildOpenCodePermissions enforces least-privilege rules for all OpenCode r
   assert.equal((auditor.permission.read as Record<string, string>)['e2e/web/**'], undefined);
 });
 
-test('macOS sandbox-exec isolates OpenCode strictly to workspace, closes all $HOME OpenCode dirs, and blocks prior sessions', () => {
+test('macOS sandbox-exec isolates OpenCode strictly to workspace, closes all $HOME OpenCode dirs, and blocks prior sessions', (t) => {
+  if (process.platform !== 'darwin') {
+    t.skip('Seatbelt is only available on macOS');
+    return;
+  }
   assert.equal(isSandboxExecAvailable(), true, 'sandbox-exec must be available on macOS');
   const home = os.homedir();
   const base = fs.realpathSync(tmpDir('v2-sb-proof-'));
@@ -284,7 +288,11 @@ test('isolated OpenCode XDG home copies ONLY credentials and prevents reading an
   }
 });
 
-test('sandbox-exec seals /private/tmp, /private/var/tmp, host TMPDIR, and sibling job temp dirs while allowing only the job own temp dir', () => {
+test('sandbox-exec seals /private/tmp, /private/var/tmp, host TMPDIR, and sibling job temp dirs while allowing only the job own temp dir', (t) => {
+  if (process.platform !== 'darwin') {
+    t.skip('Seatbelt is only available on macOS');
+    return;
+  }
   assert.equal(isSandboxExecAvailable(), true, 'sandbox-exec must be available on macOS');
   const hostTmp = fs.realpathSync(os.tmpdir());
   const base = fs.realpathSync(tmpDir('v2-sb-tmpjail-'));
