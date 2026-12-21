@@ -317,7 +317,12 @@ techniques:
     required_case_shape: >-
       Setup items that supply the independent inputs carry kind setup and their
       own item ids; each derived expectation item names those setup item ids in
-      derived_from_items and records the calculation in derived_from.
+      derived_from_items and records the calculation in derived_from. In
+      persistent non-reset environments (no administrative reset endpoint), read
+      the pre-test baseline in a setup item and assert exact delta expectations
+      (after minus before equals the expected delta, or remaining headroom
+      before approving) rather than hard-coded absolute totals that collide
+      across repeated runs.
     gate_error_template: 'rule {rule_id} independent oracle expectation item {point} requires expected_kind "derived" and derived_from_items[] naming setup items in the same case'
     worked_example:
       scenario: Library fine total

@@ -80,6 +80,19 @@ local benchmark stack is **bench-only**; allowlisted remote staging support is
 phase; Phase 0 records the surface, host allowlist and environment fields in
 the target profile contract.
 
+### 5. Persistent non-reset environments (delta-based baselines) — real
+
+Real staging and production-like applications do not expose `/admin/reset` or
+wipe state between tests. In persistent environments, budget, balance, and
+count tests that assert hard-coded absolute totals collide across repeated runs
+once prior tests commit spend or records. The pinned
+`v2/skills/test-case-design/skill.yaml` (`independent_oracle`) and project
+`TargetProfile.harness.prompt_facts` therefore direct Analysts and automation
+specs to capture pre-test baselines in setup items and assert exact deltas
+(`after - before === expectedDelta`) or remaining headroom before mutating
+shared monthly/department buckets. This baseline-delta practice is **real**;
+calling `/admin/reset` between specs remains **bench-only**.
+
 ## Consequences
 
 - Project facts are reviewable and testable in one YAML/JSON contract without

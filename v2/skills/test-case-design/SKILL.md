@@ -4,7 +4,7 @@
 
 - id: `test-case-design`
 - version: `1`
-- skill_version_hash: `295626bab3d7bc34e899f6b96e213d38b893294a0aba49040439acaa74cc699d`
+- skill_version_hash: `f129b34c93fc214d828f999c7d9be3b2abb712bc38d9beb566def66699e9520b`
 
 Black-box test design techniques whose obligations are computed deterministically and enforced mechanically on Schema v3 Analyst output.
 
@@ -259,7 +259,7 @@ case:
 
 - **Trigger:** A statement's expected value must be computed from runtime data or a declared calculation rather than copied from the response or screen under test (for example totals, counts, balances or derived status).
 - **Obligation formula:** A rule declared rule_kind independent_oracle, or whose design declares oracle independent (the only accepted oracle value), requires every expectation item in cases covering the rule to have expected_kind derived and a non-empty derived_from_items[] naming valid setup item ids from the same case. Any derived_from_items[] in Schema v3 may only name setup items of its own case.
-- **Required case shape:** Setup items that supply the independent inputs carry kind setup and their own item ids; each derived expectation item names those setup item ids in derived_from_items and records the calculation in derived_from.
+- **Required case shape:** Setup items that supply the independent inputs carry kind setup and their own item ids; each derived expectation item names those setup item ids in derived_from_items and records the calculation in derived_from. In persistent non-reset environments (no administrative reset endpoint), read the pre-test baseline in a setup item and assert exact delta expectations (after minus before equals the expected delta, or remaining headroom before approving) rather than hard-coded absolute totals that collide across repeated runs.
 - **Gate error template:** `rule {rule_id} independent oracle expectation item {point} requires expected_kind "derived" and derived_from_items[] naming setup items in the same case`
 
 #### Worked example
