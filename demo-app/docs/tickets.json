@@ -1,0 +1,157 @@
+{
+  "tickets": [
+    {
+      "key": "CL-101",
+      "title": "Require a receipt reference when submitting expenses of $50.00 or more",
+      "type": "Story",
+      "priority": "Highest",
+      "status": "Done",
+      "sprint": "Sprint 14",
+      "assignee": "Priya Nair",
+      "reporter": "Hannah Wells",
+      "labels": ["policy", "expenses", "submission"],
+      "description": "Employees can currently submit a $50.00+ expense without any receipt reference, which leaves Finance chasing paper after the fact. Add a submission-time check so drafts remain flexible, but submitting $50.00 or more without a non-empty receipt reference is rejected with a clear message. The same check has to hold when the expense is edited and resubmitted.",
+      "acceptance_criteria": [
+        "A draft can be created and edited without a receipt reference regardless of amount.",
+        "Submitting an expense with amountCents below 5000 succeeds without a receipt reference.",
+        "Submitting an expense with amountCents of 5000 or more and no receiptRef returns 400 RECEIPT_REQUIRED and leaves the status as draft.",
+        "A receiptRef containing only whitespace is treated as missing.",
+        "After adding a receipt reference to the draft, submission succeeds and an audit entry is recorded."
+      ]
+    },
+    {
+      "key": "CL-102",
+      "title": "Prevent managers and Finance users from approving their own expenses",
+      "type": "Story",
+      "priority": "Highest",
+      "status": "Done",
+      "sprint": "Sprint 14",
+      "assignee": "Daniel Kim",
+      "reporter": "Hannah Wells",
+      "labels": ["rbac", "approvals", "policy"],
+      "description": "A manager can file their own expense and it currently lands in their own approval queue, which defeats the control. Self-approval must be blocked on the server for both the manager step and the Finance step. The approval queue and detail drawer should not offer approve or reject buttons on the actor's own expense.",
+      "acceptance_criteria": [
+        "A manager approving their own submitted expense receives 403 SELF_APPROVAL_FORBIDDEN and the expense stays submitted with no new audit entry.",
+        "A Finance user approving their own pending_finance expense receives 403 SELF_APPROVAL_FORBIDDEN and the expense is unchanged.",
+        "Self-rejection is rejected with 403 FORBIDDEN.",
+        "The manager approval queue excludes the manager's own submitted expenses from the actionable list.",
+        "The detail drawer hides approve and reject actions on the viewer's own expense."
+      ]
+    },
+    {
+      "key": "CL-103",
+      "title": "CSV export mangles titles and merchants that contain commas or quotation marks",
+      "type": "Bug",
+      "priority": "High",
+      "status": "Done",
+      "sprint": "Sprint 14",
+      "assignee": "Priya Nair",
+      "reporter": "Carol Rivera",
+      "labels": ["finance", "csv", "bug"],
+      "description": "Accounting reported that the monthly CSV export splits rows whenever a merchant name contains a comma, and a title with double quotes shifts the columns. Export needs to follow RFC 4180 escaping and use CRLF line endings. Please also confirm only approved and reimbursed expenses are included and that the optional month filter still works.",
+      "acceptance_criteria": [
+        "Fields containing commas, double quotes, or line breaks are wrapped in double quotes with embedded quotes doubled.",
+        "Header row is exactly id,title,merchant,category,department,amount_usd,expense_date,status,owner_email,reimbursement_ref.",
+        "Rows are separated by CRLF and the export includes only approved and reimbursed expenses.",
+        "amount_usd is formatted with two decimals and no currency symbol.",
+        "Non-Finance roles receive 403 FORBIDDEN; Finance can filter by month and an invalid month returns 400 INVALID_MONTH."
+      ]
+    },
+    {
+      "key": "CL-104",
+      "title": "Show committed and pending spend on department budget bars",
+      "type": "Story",
+      "priority": "Medium",
+      "status": "Done",
+      "sprint": "Sprint 14",
+      "assignee": "Sofia Alvarez",
+      "reporter": "Hannah Wells",
+      "labels": ["budgets", "dashboard", "design"],
+      "description": "The dashboard budget section only showed remaining budget as a number, so managers could not tell how much of the cap was already committed versus how much was tied up in pending requests. Add a stacked bar with a legend, a month picker, and a clear breakdown of committed, pending, and remaining amounts for each department. Pending spend should be visible but must not reduce the remaining budget.",
+      "acceptance_criteria": [
+        "Each department row shows committed amount, cap, pending amount, remaining amount, and percentage of cap used.",
+        "The bar displays a solid committed segment and a striped pending segment limited to the remaining width.",
+        "The progressbar exposes aria-valuenow, aria-valuemin, aria-valuemax, and a department-specific label.",
+        "Changing the month picker reloads budget summaries for the selected YYYY-MM month.",
+        "Committed equals the sum of approved and reimbursed expenses for that department and month; pending equals submitted plus pending_finance."
+      ]
+    },
+    {
+      "key": "CL-105",
+      "title": "Add inline validation and category cap hints to the New Expense modal",
+      "type": "Task",
+      "priority": "Medium",
+      "status": "In Review",
+      "sprint": "Sprint 14",
+      "assignee": "Sofia Alvarez",
+      "reporter": "Hannah Wells",
+      "labels": ["frontend", "forms", "validation"],
+      "description": "The New Expense form currently waits for the server to reject invalid input, which makes simple mistakes feel slow. Add client-side checks with inline error messages, move focus to the first invalid field, show the active category's cap beneath the category selector, and map server-side field errors back to the matching inputs. The server remains the source of truth.",
+      "acceptance_criteria": [
+        "Invalid title, merchant, amount, date, receipt reference, or notes show an inline error below the field and highlight the field.",
+        "Amount validation accepts values like 24.50 or 1,250 and rejects zero, negatives, more than two decimals, values over $10,000.00, and amounts over the selected category cap.",
+        "The category hint updates immediately when the category changes and states the cap in dollars.",
+        "Focus moves to the first invalid field and no API request is sent while client-side errors exist.",
+        "Server errors from details.fields and threshold-specific error codes appear both in the form banner and beside the relevant field."
+      ]
+    },
+    {
+      "key": "CL-106",
+      "title": "Keyboard and screen reader pass on the expense detail drawer",
+      "type": "Task",
+      "priority": "Medium",
+      "status": "To Do",
+      "sprint": "Sprint 14",
+      "assignee": "Marcus Reed",
+      "reporter": "Hannah Wells",
+      "labels": ["accessibility", "qa", "drawer"],
+      "description": "Before we call the expense drawer accessible, we need a focused QA pass with keyboard-only navigation and at least two screen readers. Check focus placement on open, Escape handling, the comment form, action feedback announcements, and the audit timeline. Log any issues as separate bugs and attach the completed checklist to this ticket.",
+      "acceptance_criteria": [
+        "Opening the drawer moves focus into the dialog and closing returns focus to the triggering control.",
+        "Escape closes the drawer, and Tab cycles within the drawer while it is open.",
+        "The comment textarea has an accessible name, the character counter is readable, and empty submissions announce an error.",
+        "Action results and server errors are announced through alert or status regions.",
+        "Completed checklist is attached to the ticket with any follow-up defects linked."
+      ]
+    },
+    {
+      "key": "CL-107",
+      "title": "Bulk reimbursement for approved expenses in the Finance Queue",
+      "type": "Story",
+      "priority": "Low",
+      "status": "To Do",
+      "sprint": "Sprint 14",
+      "assignee": "Daniel Kim",
+      "reporter": "Carol Rivera",
+      "labels": ["finance", "reimbursements", "enhancement"],
+      "description": "When month-end closes, Finance often reimburses a dozen small approved expenses one by one. Add row checkboxes and a select-all control to the Ready to Reimburse table, plus a single confirmation step that reimburses the selected expenses. Each expense should still be recorded individually with its own reference, timestamp, and audit entry.",
+      "acceptance_criteria": [
+        "Each approved row in the Finance Queue has a checkbox with an accessible label that includes the expense title.",
+        "Select all applies only to currently visible approved rows; the action button shows the selected count and total amount.",
+        "Confirming calls reimbursement for each selected expense and reports partial failures without hiding successful results.",
+        "Every reimbursed expense receives its own REIMB-expense-id reference, reimbursedAt timestamp, and reimbursed audit entry.",
+        "The feature is visible only to Finance users and non-Finance requests remain forbidden at the API layer."
+      ]
+    },
+    {
+      "key": "CL-108",
+      "title": "Clarify empty states for filtered expense lists",
+      "type": "Task",
+      "priority": "Low",
+      "status": "Done",
+      "sprint": "Sprint 14",
+      "assignee": "Priya Nair",
+      "reporter": "Sofia Alvarez",
+      "labels": ["frontend", "empty-states", "expenses"],
+      "description": "When filters returned no expenses, the list area was simply blank, which made it look like the page had failed to load. Distinguish between 'no expenses match your filters' with a clear-filters action and 'no expenses yet' with a new-expense call to action for employees. Also show a clear zero-count message in the pagination footer.",
+      "acceptance_criteria": [
+        "Zero results with active filters show 'No expenses match your filters' and a Clear filters button that resets the search box and all selects.",
+        "Zero results without filters show 'No expenses yet' plus descriptive copy; employees also see a New expense button.",
+        "The pagination footer reads 'No expenses to show' when the result total is zero.",
+        "Loading and error states remain distinct from empty states and use role=alert for errors.",
+        "The recent expenses panel on the Dashboard uses the same empty-state pattern when no expenses are visible."
+      ]
+    }
+  ],
+  "active_sprints": ["Sprint 14"]
+}
