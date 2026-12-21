@@ -141,6 +141,7 @@ export class OpenCodeAdapter implements ModelAdapter {
           workspaceDir: req.workspaceDir,
           controlDir: req.controlDir,
           outputPath: req.outputPath,
+          ...(req.allowRemoteTarget === undefined ? {} : { allowRemoteTarget: req.allowRemoteTarget }),
           ...(req.gateContext === undefined ? {} : { gateContext: req.gateContext }),
         });
       }
@@ -172,6 +173,15 @@ export class OpenCodeAdapter implements ModelAdapter {
           : undefined,
         { mappedSpecs: readScope.mappedSpecs, mappedHelpers: readScope.mappedHelpers },
       );
+      // Project workspaces carry a clean Playwright config beside support.ts;
+      // the role's write permissions must deny it just like the bench harness.
+      if (fs.existsSync(path.join(req.workspaceDir, 'e2e', 'web', 'playwright.config.mjs'))) {
+        for (const rules of [perms.permission.write, perms.permission.edit]) {
+          if (rules && typeof rules === 'object' && !Array.isArray(rules)) {
+            (rules as Record<string, string>)['e2e/web/playwright.config.mjs'] = 'deny';
+          }
+        }
+      }
       const env = cleanSubscriptionEnv(process.env, {
         QA_ROLE: req.role.id,
         QA_V2_JOB: req.jobId,

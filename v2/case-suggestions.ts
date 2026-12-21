@@ -19,6 +19,7 @@ import { controlDirFor, type StatementEntry } from './orchestrator/workspace.ts'
 import { readOptionalRegularFileBytes, writeRegularFile } from './orchestrator/safe-fs.ts';
 import { loadRolesManifest, resolveRoleReads, type RoleSpec } from './roles.ts';
 import {
+  getItemSources,
   validateAreaCasesOutput,
   type AreaCasesOutput,
   type AtomicRule,
@@ -772,7 +773,7 @@ export function checkCaseSuggestionsGate(raw: unknown, opts: CaseSuggestionGateO
       if (!ticketKeys.has(ticket)) errors.push(`case ${testCase.id} cites unknown ticket: ${ticket}`);
     }
     for (const [j, step] of testCase.steps.entries()) {
-      const cited = [...step.sources, ...(step.items ?? []).map((item) => item.source)];
+      const cited = [...step.sources, ...(step.items ?? []).flatMap((item) => getItemSources(item))];
       for (const source of new Set(cited)) {
         if (CLARIFICATION_REF_RE.test(source)) {
           errors.push(

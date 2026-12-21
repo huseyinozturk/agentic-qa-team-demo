@@ -4,12 +4,15 @@
 // fresh or partial workspace: a missing optional file is an empty section.
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadRolesManifest, type RolesManifest } from './roles.ts';
+import { loadRolesManifest, mergeProfileModels, type RolesManifest } from './roles.ts';
 import { controlDirFor } from './orchestrator/workspace.ts';
 import { jobHasRun, type JobRecord, type RunState } from './orchestrator/state.ts';
 import type { AreaCasesOutput, RepairProposalsOutput, TriageOutput } from './schemas.ts';
 import { readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
 import { isKnownTool } from './broker/tools.ts';
+import { loadEffectiveProfile, type TargetProfile } from './profile.ts';
+import { checkAreaDesignObligations } from './orchestrator/design-obligations.ts';
+import { skillVersionHash } from './skills/test-case-design/render.ts';
 import {
   listDirectories,
   listRegularFiles,
@@ -24,6 +27,7 @@ export type RunReportJobRow = {
   area: string | null;
   provider: string;
   model: string;
+  family: string;
   billing: string;
   status: JobRecord['status'];
   inputTokens: number;
@@ -36,6 +40,16 @@ export type RunReportJobRow = {
   retries: number;
   reopenedCount: number;
   reopenReason: string | null;
+  costUsd: number;
+};
+
+export type RunReportProviderRow = {
+  role: string;
+  provider: string;
+  model: string;
+  family: string;
+  billing: string;
+  jobs: number;
   costUsd: number;
 };
 
@@ -69,8 +83,31 @@ export type RunReportTokenUnitCost = {
   basis: string;
 };
 
+export type RunReportDesign = {
+  skill_version: string;
+  rules: number;
+  points: number;
+  covered_points: number;
+  uncovered_points: number;
+  design_exempt: number;
+};
+
 export type RunReport = {
   jobs: RunReportJobRow[];
+  /** Whether Stage 8 audit ran for this workspace; a run stopped before audit says so explicitly. */
+  audit: {
+    status: 'completed' | 'skipped';
+    markdown: string;
+  };
+  /** Per-role provider/model/family/billing/cost breakdown; multiProvider is true when non-default/mixed models ran. */
+  providers: {
+    multiProvider: boolean;
+    byRole: RunReportProviderRow[];
+  };
+  /** Present when `models.policy.auditor_family: waived` recorded a valid reason. */
+  auditorWaiver: { reason: string } | null;
+  /** Present only when the pinned test design skill is enforced in this workspace. */
+  design?: RunReportDesign;
   totals: RunReportTotals;
   verifiedCases: number;
   /** Bug drafts the owner approved (or approved with edits) in the Decision Inbox. */
@@ -441,6 +478,49 @@ function partsWithoutRule(workspaceDir: string): RunReport['security']['partsWit
   return out;
 }
 
+function designSummary(workspaceDir: string): RunReportDesign | undefined {
+  const areas: AreaCasesOutput[] = [];
+  for (const file of listRegularFiles(workspaceDir, 'work/cases', '.json')) {
+    const area = readJsonFile<AreaCasesOutput>(workspaceDir, `work/cases/${file.name}`);
+    if (area && typeof area === 'object') areas.push(area);
+  }
+  let profile: TargetProfile | undefined;
+  try {
+    profile = loadEffectiveProfile(controlDirFor(workspaceDir)) ?? undefined;
+  } catch {
+    profile = undefined;
+  }
+  const v3Areas = areas.filter((area) => area.schema_version === 3);
+  if (profile?.test_design.enforce !== true && v3Areas.length === 0) return undefined;
+  const inventory = readJsonFile<{ statements?: Array<{ id?: unknown; text?: unknown }> }>(
+    workspaceDir,
+    'inputs/statement-inventory.json',
+  );
+  const statements = (Array.isArray(inventory?.statements) ? inventory.statements : [])
+    .filter(
+      (statement): statement is { id: string; text: string } =>
+        typeof statement?.id === 'string' && typeof statement.text === 'string',
+    )
+    .map((statement) => ({ id: statement.id, text: statement.text }));
+  const summary: RunReportDesign = {
+    skill_version: skillVersionHash(),
+    rules: 0,
+    points: 0,
+    covered_points: 0,
+    uncovered_points: 0,
+    design_exempt: 0,
+  };
+  for (const area of v3Areas) {
+    const result = checkAreaDesignObligations(area, profile, statements);
+    summary.rules += result.summary.rules;
+    summary.points += result.summary.points;
+    summary.covered_points += result.summary.covered_points;
+    summary.uncovered_points += result.summary.uncovered_points;
+    summary.design_exempt += result.summary.design_exempt;
+  }
+  return summary;
+}
+
 function canonicalEvidenceRef(workspaceDir: string, ref: string): string | null {
   let clean = ref.replaceAll('\\', '/').replace(/#.*$/, '');
   const line = /:(\d+(?:-\d+)?)$/.exec(clean);
@@ -524,13 +604,25 @@ function jobRows(state: RunState, manifest: RolesManifest): RunReportJobRow[] {
     if (!job.usage) continue;
     if (!jobHasRun(job)) continue;
     const usage = job.usage ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, turns: 0, durationMs: 0, costUsd: 0 };
+    const assignment = state.modelAssignments?.[job.role];
+    const roleSpec = manifest.roles[job.role];
+    // A job that ran on the role's fallback reports the fallback's family.
+    const ranOnFallback =
+      roleSpec?.fallback !== undefined &&
+      job.provider === roleSpec.fallback.provider &&
+      job.model === roleSpec.fallback.model &&
+      !(job.provider === roleSpec.provider && job.model === roleSpec.model);
+    const family = ranOnFallback
+      ? roleSpec.fallback?.model_family ?? ''
+      : roleSpec?.model_family ?? assignment?.model_family ?? '';
     rows.push({
       jobId: job.jobId,
       role: job.role,
       area: job.area ?? null,
       provider: job.provider,
       model: job.model,
-      billing: manifest.roles[job.role]?.billing ?? 'subscription',
+      family,
+      billing: manifest.roles[job.role]?.billing ?? assignment?.billing ?? 'subscription',
       status: job.status,
       inputTokens: asNumber(usage.inputTokens),
       outputTokens: asNumber(usage.outputTokens),
@@ -548,12 +640,80 @@ function jobRows(state: RunState, manifest: RolesManifest): RunReportJobRow[] {
   return rows.sort((a, b) => a.jobId.localeCompare(b.jobId));
 }
 
-export function buildRunReport(workspaceDir: string, opts: { rolesManifest?: RolesManifest } = {}): RunReport {
+export const AUDIT_SKIPPED_MARKDOWN = 'Audit: skipped (stopped before audit — outputs are unaudited)';
+
+export function buildRunReport(
+  workspaceDir: string,
+  opts: { rolesManifest?: RolesManifest; audit?: 'completed' | 'skipped' } = {},
+): RunReport {
   const state = loadState(workspaceDir);
   const controlDir = controlDirFor(workspaceDir);
-  const jobs = jobRows(state, opts.rolesManifest ?? loadRolesManifest());
+  let manifest = opts.rolesManifest ?? loadRolesManifest();
+  if (!opts.rolesManifest) {
+    try {
+      const effectiveProfile = loadEffectiveProfile(controlDir);
+      if (effectiveProfile) {
+        const merged = mergeProfileModels(manifest, effectiveProfile);
+        if (merged.ok) manifest = merged.manifest;
+      }
+    } catch {
+      // A corrupt effective profile is reported by the pipeline, not the report.
+    }
+    if (state.modelAssignments) {
+      manifest = structuredClone(manifest);
+      for (const [roleId, assignment] of Object.entries(state.modelAssignments)) {
+        const role = manifest.roles[roleId];
+        if (!role) continue;
+        role.provider = assignment.provider;
+        role.model = assignment.model;
+        role.model_family = assignment.model_family;
+        role.billing = assignment.billing;
+        role.usd_cap = assignment.usd_cap;
+      }
+    }
+  }
+  let waiverReason: string | undefined =
+    typeof state.auditorWaiver === 'string' && state.auditorWaiver.trim() ? state.auditorWaiver : undefined;
+  if (!waiverReason && !opts.rolesManifest) {
+    try {
+      const effectiveProfile = loadEffectiveProfile(controlDir);
+      const policy = effectiveProfile?.models?.policy;
+      if (policy?.auditor_family === 'waived' && typeof policy.waiver_reason === 'string' && policy.waiver_reason.trim()) {
+        waiverReason = policy.waiver_reason;
+      }
+    } catch {
+      // ignore unreadable effective profile
+    }
+  }
+  const jobs = jobRows(state, manifest);
   const attempts = attemptEntries(controlDir);
   const mappingRows = readMappingRows(workspaceDir);
+  const distinctModelPairs = new Set(jobs.map((job) => `${job.provider}\u0000${job.model}`));
+  const multiProvider =
+    distinctModelPairs.size > 1 ||
+    jobs.some((job) => job.provider !== 'opencode' && job.provider !== 'fake' && job.provider !== '');
+  const providerRows = new Map<string, RunReportProviderRow>();
+  for (const job of jobs) {
+    const key = [job.role, job.provider, job.model, job.family, job.billing].join('\u0000');
+    const existing = providerRows.get(key);
+    if (existing) {
+      existing.jobs += 1;
+      existing.costUsd = Number((existing.costUsd + job.costUsd).toFixed(6));
+    } else {
+      providerRows.set(key, {
+        role: job.role,
+        provider: job.provider,
+        model: job.model,
+        family: job.family,
+        billing: job.billing,
+        jobs: 1,
+        costUsd: job.costUsd,
+      });
+    }
+  }
+  const byRole = [...providerRows.values()].sort(
+    (a, b) => a.role.localeCompare(b.role) || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model),
+  );
 
   const totals: RunReportTotals = {
     totalUsd: Number(jobs.reduce((sum, job) => sum + job.costUsd, 0).toFixed(4)),
@@ -579,9 +739,26 @@ export function buildRunReport(workspaceDir: string, opts: { rolesManifest?: Rol
   const confirmedBugs = confirmedBugCount(workspaceDir);
   const bugDrafts = bugDraftCount(workspaceDir);
   const approvedRepairs = approvedRepairCount(state, workspaceDir);
+  const design = designSummary(workspaceDir);
+  const auditCompleted =
+    opts.audit === undefined
+      ? Boolean(
+          state.auditOutputHash ||
+            Object.values(state.jobs ?? {}).some(
+              (job) => job.role === 'auditor' && (job.status === 'done' || job.status === 'skipped'),
+            ),
+        )
+      : opts.audit === 'completed';
+  const audit = auditCompleted
+    ? { status: 'completed' as const, markdown: 'Audit: completed' }
+    : { status: 'skipped' as const, markdown: AUDIT_SKIPPED_MARKDOWN };
 
   return {
     jobs,
+    audit,
+    providers: { multiProvider, byRole },
+    auditorWaiver: waiverReason === undefined ? null : { reason: waiverReason },
+    ...(design === undefined ? {} : { design }),
     totals,
     verifiedCases,
     confirmedBugs,
@@ -658,6 +835,8 @@ function countBreakdown(values: Record<string, number>): string {
 
 export function renderRunReportMarkdown(report: RunReport): string {
   const lines: string[] = ['# Run report', ''];
+  lines.push(report.audit.markdown);
+  lines.push('');
   lines.push('## Totals');
   lines.push('');
   lines.push('| Metric | Value |');
@@ -675,18 +854,34 @@ export function renderRunReportMarkdown(report: RunReport): string {
   lines.push('## Per-job cost and usage');
   lines.push('');
   lines.push(
-    '| Job | Role | Area | Provider | Model | Billing | Status | Input | Output | Cache read | Cache write | Turns | Duration ms | Retries | Reopened | Cost USD |',
+    '| Job | Role | Area | Provider | Model | Family | Billing | Status | Input | Output | Cache read | Cache write | Turns | Duration ms | Retries | Reopened | Cost USD |',
   );
-  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
   if (report.jobs.length === 0) {
-    lines.push('| _(none)_ | | | | | | | | | | | | | | | |');
+    lines.push('| _(none)_ | | | | | | | | | | | | | | | | |');
   }
   for (const job of report.jobs) {
     lines.push(
-      `| ${cell(job.jobId)} | ${cell(job.role)} | ${cell(job.area ?? '-')} | ${cell(job.provider)} | ${cell(job.model)} | ${cell(job.billing)} | ${cell(job.status)} | ${job.inputTokens} | ${job.outputTokens} | ${job.cacheReadTokens} | ${job.cacheCreationTokens} | ${job.turns} | ${job.durationMs} | ${job.retries} | ${job.reopenedCount} | ${job.costUsd.toFixed(4)} |`,
+      `| ${cell(job.jobId)} | ${cell(job.role)} | ${cell(job.area ?? '-')} | ${cell(job.provider)} | ${cell(job.model)} | ${cell(job.family)} | ${cell(job.billing)} | ${cell(job.status)} | ${job.inputTokens} | ${job.outputTokens} | ${job.cacheReadTokens} | ${job.cacheCreationTokens} | ${job.turns} | ${job.durationMs} | ${job.retries} | ${job.reopenedCount} | ${job.costUsd.toFixed(4)} |`,
     );
   }
   lines.push('');
+
+  if (report.providers.multiProvider) {
+    lines.push('## Per-role provider and cost breakdown');
+    lines.push('');
+    lines.push('| Role | Provider | Model | Family | Billing | Jobs | Cost USD |');
+    lines.push('| --- | --- | --- | --- | --- | --- | --- |');
+    if (report.providers.byRole.length === 0) {
+      lines.push('| _(none)_ | | | | | | |');
+    }
+    for (const row of report.providers.byRole) {
+      lines.push(
+        `| ${cell(row.role)} | ${cell(row.provider)} | ${cell(row.model)} | ${cell(row.family)} | ${cell(row.billing)} | ${row.jobs} | ${row.costUsd.toFixed(4)} |`,
+      );
+    }
+    lines.push('');
+  }
 
   lines.push('## Unit costs (D6)');
   lines.push('');
@@ -770,12 +965,25 @@ export function renderRunReportMarkdown(report: RunReport): string {
       security.gateWarnings.jobs.map((job) => `${job.jobId} x${job.warnings.length}: ${job.warnings.join(' / ')}`).join('; ') || '(none)',
     )} |`,
   );
+  if (report.design) {
+    lines.push(`| Design skill_version | ${cell(report.design.skill_version)} |`);
+    lines.push(
+      `| Design coverage | rules ${report.design.rules}; obligation points ${report.design.covered_points}/${report.design.points} covered (${report.design.uncovered_points} uncovered); design_exempt ${report.design.design_exempt} |`,
+    );
+  }
+  if (report.auditorWaiver) {
+    lines.push(`| Auditor family waiver | ${cell(report.auditorWaiver.reason)} |`);
+  }
   lines.push('');
   return lines.join('\n');
 }
 
-export function writeRunReport(workspaceDir: string, outPath?: string): { report: RunReport; outPath: string } {
-  const report = buildRunReport(workspaceDir);
+export function writeRunReport(
+  workspaceDir: string,
+  outPath?: string,
+  opts: { audit?: 'completed' | 'skipped' } = {},
+): { report: RunReport; outPath: string } {
+  const report = buildRunReport(workspaceDir, opts);
   const markdown = renderRunReportMarkdown(report);
   const target = outPath
     ? path.resolve(outPath)

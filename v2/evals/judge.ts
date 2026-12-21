@@ -17,7 +17,7 @@
 //     including the agreement between verdict, score and rubric steps;
 //   - the graded input is framed as untrusted data, never as instructions.
 
-import type { AuditDisagreement, CaseCheckItem } from '../schemas.ts';
+import { getPrimaryItemSource, type AuditDisagreement, type CaseCheckItem } from '../schemas.ts';
 
 export const JUDGE_TEMPERATURE = 0 as const;
 export const JUDGE_RUBRIC_VERSION = 1 as const;
@@ -478,7 +478,7 @@ function userPrompt(input: JudgeInput, rubric: JudgeRubric): string {
             id: input.item.id,
             kind: input.item.kind,
             text: input.item.text,
-            source: input.item.source,
+            source: getPrimaryItemSource(input.item),
             expected_kind: input.item.expected_kind ?? null,
             expected_value: input.item.expected_value ?? null,
             derived_from: input.item.derived_from ?? null,
@@ -521,7 +521,7 @@ export function validateJudgeInput(input: JudgeInput): void {
     if (!isObject(input.item) || !isNonEmptyString(input.item.id) || !isNonEmptyString(input.item.text)) {
       throw new Error('analyst-faithfulness input needs a check item with an id and text');
     }
-    if (!isNonEmptyString(input.item.source)) {
+    if (!isNonEmptyString(getPrimaryItemSource(input.item))) {
       throw new Error(`analyst-faithfulness check item ${input.item.id} needs its source`);
     }
     if (!Array.isArray(input.sources) || input.sources.length === 0) {

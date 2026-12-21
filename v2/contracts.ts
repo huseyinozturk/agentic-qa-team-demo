@@ -14,7 +14,9 @@ function cell(value: string): string {
 }
 
 function billing(role: RoleSpec): string {
-  return role.billing === 'api-capped' ? `api-capped (USD ${role.usd_cap})` : 'subscription';
+  if (role.billing === 'api-capped') return `api-capped (USD ${role.usd_cap})`;
+  if (role.billing === 'self-hosted') return 'self-hosted (USD 0)';
+  return 'subscription';
 }
 
 function channel(role: RoleSpec): string {

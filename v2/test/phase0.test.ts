@@ -99,6 +99,7 @@ test('buildOpenCodePermissions generates area-scoped permissions with Bash denie
     'work/automation/web-cart.json': 'allow',
     'e2e/web/support.ts': 'deny',
     'e2e/web/playwright.config.ts': 'deny',
+    'e2e/web/playwright.config.mjs': 'deny',
     'e2e/web/README.md': 'deny',
   });
   assert.equal(webPerm.permission.bash, 'deny');

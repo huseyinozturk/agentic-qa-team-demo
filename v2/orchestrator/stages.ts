@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { PipelineStage } from './state.ts';
+import type { TargetProfile } from '../profile.ts';
 import { readOptionalRegularFileBytes } from './safe-fs.ts';
 
 export const RUN_STAGES = [
@@ -107,12 +108,17 @@ function parseStageSelector(flag: string, value: unknown): StageSelector {
   return STAGE_ALIASES[value];
 }
 
-export function resolveStageRange(opts: {
-  from?: string;
-  to?: string;
-  only?: string;
-  loop?: string;
-}): StageRange {
+export function resolveStageRange(
+  opts: {
+    from?: string;
+    to?: string;
+    only?: string;
+    loop?: string;
+    profile?: TargetProfile;
+  },
+  profileArg?: TargetProfile,
+): StageRange {
+  const profile = profileArg ?? opts.profile;
   const hasOnly = opts.only !== undefined;
   const hasLoop = opts.loop !== undefined;
   const hasFrom = opts.from !== undefined;
@@ -135,6 +141,13 @@ export function resolveStageRange(opts: {
 
   if (hasOnly) {
     const selector = parseStageSelector('--only', opts.only as string);
+    if (profile && selector.automationKind) {
+      const enabledKind =
+        selector.automationKind === 'api' ? profile.surfaces.api.enabled : profile.surfaces.web.enabled;
+      if (!enabledKind) {
+        throw new Error(`--only ${opts.only} selects a surface disabled by the target profile`);
+      }
+    }
     return {
       from: selector.stage,
       to: selector.stage,
@@ -160,13 +173,31 @@ export function resolveStageRange(opts: {
       `invalid stage range: --from ${opts.from ?? fromSelector.stage} comes after --to ${opts.to ?? toSelector.stage}`,
     );
   }
+  const enabledAutomationKinds: Array<'api' | 'web'> = [];
+  if (profile) {
+    if (profile.surfaces.api.enabled) enabledAutomationKinds.push('api');
+    if (profile.surfaces.web.enabled) enabledAutomationKinds.push('web');
+    if (automationKind) {
+      const surfaceEnabled =
+        automationKind === 'api' ? profile.surfaces.api.enabled : profile.surfaces.web.enabled;
+      if (!surfaceEnabled) {
+        throw new Error(
+          `automation-${automationKind} is disabled by the target profile (enabled surfaces: ${enabledAutomationKinds.join(', ') || 'none'})`,
+        );
+      }
+    }
+  }
   // Stage 6 runs every spec and Stage 8 maps every automation output, so a
   // range that continues past Stage 5 needs both automation roles: one role
-  // alone would leave the other kind's outputs unchecked and unmapped.
+  // alone would leave the other kind's outputs unchecked and unmapped. A
+  // target profile with only one enabled surface is single-kind by design.
   if (automationKind && stageIndex(toSelector.stage) > stageIndex('automation')) {
-    throw new Error(
-      `--from automation-${automationKind} runs one Stage 5 role only; a range that continues past Stage 5 needs both automation roles (use --from automation, or end the range at Stage 5)`,
-    );
+    const singleEnabledKind = enabledAutomationKinds.length === 1 ? enabledAutomationKinds[0] : null;
+    if (singleEnabledKind !== automationKind) {
+      throw new Error(
+        `--from automation-${automationKind} runs one Stage 5 role only; a range that continues past Stage 5 needs both automation roles (use --from automation, or end the range at Stage 5)`,
+      );
+    }
   }
   return {
     from: fromSelector.stage,

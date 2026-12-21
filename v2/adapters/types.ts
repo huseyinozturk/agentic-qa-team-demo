@@ -1,7 +1,7 @@
 // Shared adapter types, subscription-only environment isolation, rate-limit
 // detection, and robust JSON extraction.
 import fs from 'node:fs';
-import type { ProviderId, RoleSpec } from '../roles.ts';
+import type { ModelPrice, ProviderId, ResolvedProviderConfig, RoleSpec } from '../roles.ts';
 
 export type JobRequest = {
   jobId: string;
@@ -20,10 +20,29 @@ export type JobRequest = {
    * change what its own validation gate checks.
    */
   gateContext?: Record<string, unknown>;
+  /** CLI `--allow-remote-target`: required before a non-loopback https target may run. */
+  allowRemoteTarget?: boolean;
   provider: ProviderId;
   model: string;
+  /** Resolved provider config (driver, base_url, lazy key resolver); never a raw secret. */
+  providerConfig?: ResolvedProviderConfig;
+  /** Per-million-token price table entry for `model`, when configured. */
+  modelPrice?: ModelPrice;
   options?: Record<string, unknown>;
   timeoutMs?: number;
+  /** Per-job turn cap (manifest budget); the native tool loop enforces it itself. */
+  jobTurnCap?: number;
+  /**
+   * Tokens this role may still spend: the manifest role_token_cap minus what
+   * the role's earlier jobs already used. The native tool loop stops at it.
+   */
+  roleTokenCap?: number;
+  /**
+   * USD an api-capped role may still spend in this job: the smaller of the
+   * role's and the run's remaining caps. The native tool loop stops before a
+   * turn once its metered cost reaches it, so one job cannot overrun the cap.
+   */
+  usdBudgetRemaining?: number;
 };
 
 export type AdapterUsage = {
@@ -32,7 +51,7 @@ export type AdapterUsage = {
   cacheReadTokens: number;
   cacheCreationTokens: number;
   costUsd: number;
-  basis: 'api-equivalent' | 'fake';
+  basis: 'api-equivalent' | 'api-billed' | 'self-hosted' | 'fake';
   turns: number;
   durationMs: number;
 };
@@ -57,7 +76,9 @@ export interface ModelAdapter {
   run(req: JobRequest): Promise<AdapterResult>;
 }
 
-export const EMPTY_USAGE = (basis: 'api-equivalent' | 'fake' = 'api-equivalent'): AdapterUsage => ({
+export const EMPTY_USAGE = (
+  basis: AdapterUsage['basis'] = 'api-equivalent',
+): AdapterUsage => ({
   inputTokens: 0,
   outputTokens: 0,
   cacheReadTokens: 0,
@@ -68,8 +89,8 @@ export const EMPTY_USAGE = (basis: 'api-equivalent' | 'fake' = 'api-equivalent')
   durationMs: 0,
 });
 
-// Every known API key variable is stripped unconditionally so v2 can NEVER
-// fall back to billed API usage.
+// Every known API key variable and every QA_KEY_* role key is stripped
+// unconditionally: a sandboxed child process must never see a model key.
 const STRIPPED_API_KEYS = new Set([
   'ANTHROPIC_API_KEY',
   'CLAUDE_API_KEY',
@@ -81,16 +102,25 @@ const STRIPPED_API_KEYS = new Set([
   'XAI_API_KEY',
 ]);
 
+function isStrippedKey(key: string): boolean {
+  return (
+    STRIPPED_API_KEYS.has(key) ||
+    /_API_KEY$/i.test(key) ||
+    /^QA_KEY_/.test(key) ||
+    /^QA_TEST_CRED_/.test(key) ||
+    /^QA_ACTOR_/.test(key)
+  );
+}
+
 export function cleanSubscriptionEnv(base: NodeJS.ProcessEnv = process.env, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(base)) {
     if (v === undefined) continue;
-    if (STRIPPED_API_KEYS.has(k)) continue;
-    if (/_API_KEY$/i.test(k)) continue;
+    if (isStrippedKey(k)) continue;
     out[k] = v;
   }
   for (const [k, v] of Object.entries(extra)) {
-    if (STRIPPED_API_KEYS.has(k) || /_API_KEY$/i.test(k)) continue;
+    if (isStrippedKey(k)) continue;
     out[k] = v;
   }
   return out;

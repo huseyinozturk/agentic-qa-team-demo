@@ -163,13 +163,17 @@ unchanged:
 - **Project-tracker tickets `#206`–`#208`: Linux follow-ups.** The bwrap and
   container contract lanes are wired in CI; the remaining Linux operational
   follow-ups and the runner's localhost stack ports are tracked there.
-- **Phase 2 target profile and execution surface adapters.** Four
-  `v2/prompts.ts` lines (66, 104, 153 and 175) still carry this app's facts, and
-  the runner, AST mapper, aria provider and target profile are still coupled to
-  Playwright. Moving them into a replaceable execution surface adapter is Phase
-  2 work, documented in
-  `docs/adr/tool-agnostic-qa-core-and-surface-adapters.md`; it is not solved
-  today.
+- **Phase 2 execution surface adapters.** The target profile contract now
+  exists in `v2/profile.ts` with the built-in TokenMart facts in
+  `v2/profiles/tokenmart.yaml` (`TargetProfile` `harness.prompt_facts`; owner
+  decision 21 Dec 2026, byte-for-byte prompt parity in
+  `v2/test/profile-tokenmart-parity.test.ts`), and the profile drives the
+  prompt target-app lines and the API-statement, ticket-key and route patterns
+  in `v2/orchestrator/gates.ts`. The runner, AST mapper, aria provider and
+  repair-proposal surface patterns are still coupled to Playwright, so the
+  full replaceable execution surface adapter is Phase 2 work and not solved
+  today; documented in `docs/adr/tool-agnostic-qa-core-and-surface-adapters.md`
+  and `docs/adr/v1-productization-profile-skill-providers.md`.
 - **Linux local parity.** The 8 Linux backend cases in
   `v2/test/jail-contract.test.ts` are skipped on macOS. CI has a separate Linux
   job; a local Linux run is not part of this baseline.

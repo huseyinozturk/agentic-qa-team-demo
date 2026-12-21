@@ -134,9 +134,10 @@ flowchart LR
 ```
 
 The adapter supplies four things: the runner, the static assertion mapper and
-linter, the snapshot and locator provider, and the target profile. The target
-profile is still hardcoded in four `v2/prompts.ts` lines (66, 104, 153 and 175)
-and the runner's localhost stack ports are an open follow-up. The
+linter, the snapshot and locator provider, and the target profile. Phase 0
+(owner decision 21 Dec 2026) put the target profile behind `v2/profile.ts`
+and `v2/profiles/tokenmart.yaml`; the runner's localhost stack ports and the
+rest of the adapter boundary remain open. The
 upstream role schemas in `v2/schemas.ts` are surface-free, but the repair
 proposal schema still fixes the `e2e/web/` spec path and the Playwright locator
 pattern, and the `spec_lint` and `aria_snapshot` input schemas in
@@ -174,7 +175,7 @@ work; the ADR is
 | Planted audit defects | Twelve synthetic defects for auditor recall and precision | [v2/evals/audit-defects/defects.ts](../v2/evals/audit-defects/defects.ts), [v2/evals/audit-defects/eval.ts](../v2/evals/audit-defects/eval.ts) |
 | Pre-registered evaluation | Held-out split, metrics, thresholds, stopping rules and limits | [v2/EVAL-PROTOCOL.md](../v2/EVAL-PROTOCOL.md) |
 | Current Playwright execution surface | Runner, AST assertion mapper, aria snapshot provider, target facts, and the repair proposal's spec path and locator patterns (the Phase 2 adapter boundary) | [v2/broker/tools.ts](../v2/broker/tools.ts), [v2/orchestrator/mapping-ast.ts](../v2/orchestrator/mapping-ast.ts), [v2/broker/aria.ts](../v2/broker/aria.ts), [v2/broker/aria-worker.ts](../v2/broker/aria-worker.ts), [v2/prompts.ts](../v2/prompts.ts), [v2/schemas.ts](../v2/schemas.ts), [runner/src/cli.ts](../runner/src/cli.ts) |
-| Target-app facts still in prompts | Tracker statuses, first-party items, sign-in helpers, service modes and forbidden routes; Phase 2 target-profile extraction | [v2/prompts.ts](../v2/prompts.ts) lines 66, 104, 153 and 175 |
+| Target profile contract | Prompt facts in `TargetProfile.harness.prompt_facts`, built-in TokenMart values, profile-driven prompt/gate patterns; remaining surface adapters are Phase 2 | [v2/profile.ts](../v2/profile.ts), [v2/profiles/tokenmart.yaml](../v2/profiles/tokenmart.yaml) |
 
 ## 5. What code decides, in one paragraph
 

@@ -79,32 +79,33 @@ claim that the audit is solved: the measured per-shard peak token count is
 `[measured in consolidated live run]`. No multiplier is claimed until that
 measurement exists.
 
-## Open Phase 2 work: the four target-app lines
+## Target-app facts now live in the target profile
 
-The file header of `v2/prompts.ts` names four lines that carry this app's facts.
-They are quoted here exactly as the header states them (lines 2–7):
+The owner decision of 21 December 2026 moved the target-app facts out of the
+prompt source into the target profile contract (`v2/profile.ts`, built-in
+`v2/profiles/tokenmart.yaml`). The file header of `v2/prompts.ts` now points
+there, and reads (lines 2–7):
 
 ```ts
-// Four lines carry this app's facts as Phase 2 target-profile work (owner decision
-// 7 Dec, roadmap section 8): tracker ticket statuses (line 66 / buildStrategistPrompt);
-// first-party and third-party items (line 104 / buildAnalystPrompt); apiSignIn and
-// apiCall from e2e/web/support.ts (line 153 / buildAutomationPrompt);
-// withPaymentMode("none"), withShippingMode("none"), withSellersMode("none"), and
-// /admin/ routes (line 175 / buildAutomationPrompt). Those four target-app lines remain unchanged.
+// Target-app facts are supplied by the target profile behind
+// TargetProfile.harness.prompt_facts; v2/profiles/tokenmart.yaml carries the
+// built-in TokenMart values byte-for-byte (owner decision 21 Dec 2026 moved
+// the four target-app prompt lines, formerly lines 66, 104, 153/154 and 175,
+// out of this file). Rendering with the default profile keeps every prompt
+// byte-for-byte identical to the pre-profile prompts.
 ```
 
-| Line | Builder | Target-app fact that still lives in the prompt | Status |
-| ---: | --- | --- | --- |
-| 66 | `buildStrategistPrompt` | tracker ticket statuses (`active-sprint`, `ready-for-test`, `QA-failed`, `ready-to-release`) | open Phase 2 work, not solved |
-| 104 | `buildAnalystPrompt` | first-party versus third-party items | open Phase 2 work, not solved |
-| 153 | `buildAutomationPrompt` | `apiSignIn` and `apiCall` from `e2e/web/support.ts` | open Phase 2 work, not solved |
-| 175 | `buildAutomationPrompt` | `withPaymentMode("none")`, `withShippingMode("none")`, `withSellersMode("none")`, and `/admin/` routes | open Phase 2 work, not solved |
-
-Moving these four lines into a target profile is Phase 2 work. The profile
-belongs in the replaceable execution surface adapter, not in the QA core; see
-`docs/adr/tool-agnostic-qa-core-and-surface-adapters.md`. Keeping the lines in
-`v2/prompts.ts` today is honest: a reader can see exactly which app facts the
-current Playwright surface still supplies.
+The facts formerly hardcoded at prompt lines 66, 104, 153/154 and 175 (tracker
+ticket statuses, first-party versus third-party items, `apiSignIn` and
+`apiCall` plus the web locator sentence, and the forbidden service-mode and
+`/admin/` rules) are now `harness.prompt_facts` values in
+`v2/profiles/tokenmart.yaml`. `v2/test/profile-tokenmart-parity.test.ts`
+proves the rendered prompts are byte-for-byte identical with the default
+profile, and a custom profile renders none of the TokenMart facts. The
+replaceable four-method execution surface adapter (runner, static assertion
+mapper, snapshot provider and profile boundary) is still open Phase 2 work, not solved; see
+`docs/adr/tool-agnostic-qa-core-and-surface-adapters.md` and
+`docs/adr/v1-productization-profile-skill-providers.md`.
 
 ## Consequences
 
@@ -114,8 +115,10 @@ current Playwright surface still supplies.
 - New app facts cost an owner edit and a test update, not a model's judgement
   about which file to open. That is slower for a new project and safer for a
   measured one.
-- The four target-app lines remain a known coupling to this app. The ADR does
-  not hide that coupling or call it solved.
+- The target-app facts are now in the target profile rather than the prompt
+  source, while the remaining execution-surface coupling (runner, AST mapper
+  and snapshot provider) stays a known Phase 2 boundary. The ADR does not hide
+  that remaining coupling or call it solved.
 - The auditor's exact per-shard token peak is still unmeasured; the architecture
   claim rests on the pinned file selection, not on a measured reduction.
 

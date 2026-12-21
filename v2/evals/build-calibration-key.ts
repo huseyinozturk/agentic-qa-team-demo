@@ -19,7 +19,8 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { ROOT } from '../../control/lib.ts';
 import { listRegularFiles, readRegularFile, writeRegularFile } from '../orchestrator/safe-fs.ts';
-import type { CaseCheckItem } from '../schemas.ts';
+import { getPrimaryItemSource, type CaseCheckItem } from '../schemas.ts';
+import { isFixtureSetupItem } from '../schemas-v3.ts';
 import {
   DEFAULT_CALIBRATION_SEED,
   ensureRealOutputDir,
@@ -49,6 +50,7 @@ type RealCandidate = {
   area: string;
   case_id: string;
   item: CaseCheckItem;
+  source_id: string;
   source_text: string;
   case_context?: JudgeCaseContext;
 };
@@ -98,9 +100,9 @@ function collectRealCandidates(
       warn(`could not read work/cases/${file.name}; it is not a regular workspace file`);
       continue;
     }
-    let parsed: { area?: unknown; cases?: unknown };
+    let parsed: { area?: unknown; cases?: unknown; schema_version?: unknown };
     try {
-      parsed = JSON.parse(text) as { area?: unknown; cases?: unknown };
+      parsed = JSON.parse(text) as { area?: unknown; cases?: unknown; schema_version?: unknown };
     } catch {
       warn(`work/cases/${file.name} is not valid JSON; its items are not used`);
       continue;
@@ -121,13 +123,14 @@ function collectRealCandidates(
         for (const rawItem of rawItems) {
           if (!rawItem || typeof rawItem !== 'object') continue;
           const item = rawItem as CaseCheckItem;
+          if (isFixtureSetupItem(item, parsed.schema_version)) continue;
+          const sourceId = getPrimaryItemSource(item);
           if (
             typeof item.id !== 'string' ||
             !item.id.trim() ||
             typeof item.text !== 'string' ||
             !item.text.trim() ||
-            typeof item.source !== 'string' ||
-            !item.source.trim()
+            !sourceId.trim()
           ) {
             continue;
           }
@@ -136,7 +139,7 @@ function collectRealCandidates(
             continue;
           }
           seen.add(item.id);
-          const sourceText = statements.get(item.source)?.text;
+          const sourceText = statements.get(sourceId)?.text;
           if (!sourceText) {
             unresolved.push(item.id);
             continue;
@@ -146,6 +149,7 @@ function collectRealCandidates(
             area,
             case_id: caseDef.id,
             item,
+            source_id: sourceId,
             source_text: sourceText,
             ...(case_context ? { case_context } : {}),
           });
@@ -179,9 +183,9 @@ function mismatchSource(
   statements: readonly StatementRecord[],
   seed: string,
 ): { statement: StatementRecord; otherFile: boolean } | null {
-  const ownFile = statements.find((statement) => statement.id === candidate.item.source)?.file ?? '';
+  const ownFile = statements.find((statement) => statement.id === candidate.source_id)?.file ?? '';
   const differentText = statements.filter(
-    (statement) => statement.id !== candidate.item.source && statement.text.trim() !== candidate.source_text.trim(),
+    (statement) => statement.id !== candidate.source_id && statement.text.trim() !== candidate.source_text.trim(),
   );
   const otherFile = differentText.filter((statement) => statement.file !== ownFile);
   const pool = otherFile.length > 0 ? otherFile : differentText;
@@ -234,7 +238,7 @@ function syntheticUnsupported(
     expected_label: 'unsupported',
     source_text: candidate.source_text,
     item_text: candidate.item.text,
-    source_ids: [candidate.item.source],
+    source_ids: [candidate.source_id],
     case_id: candidate.case_id,
     ...(candidate.case_context ? { case_context: candidate.case_context } : {}),
   };
@@ -249,7 +253,7 @@ function syntheticUnsupported(
       source_text: other.statement.text,
       source_ids: [other.statement.id],
       note:
-        `synthetic unsupported: source statement ${candidate.item.source} replaced with ${other.statement.id} ` +
+        `synthetic unsupported: source statement ${candidate.source_id} replaced with ${other.statement.id} ` +
         `${where}, seeded pick; item text unchanged; owner confirms ${other.statement.id} does not support the item`,
     };
   }
@@ -312,7 +316,7 @@ export function buildCalibrationCandidates(
       expected_label: 'supported',
       source_text: candidate.source_text,
       item_text: candidate.item.text,
-      source_ids: [candidate.item.source],
+      source_ids: [candidate.source_id],
       case_id: candidate.case_id,
       ...(candidate.case_context ? { case_context: candidate.case_context } : {}),
       note: `extracted from work/cases/${candidate.area}.json; owner must review the label before calibration`,

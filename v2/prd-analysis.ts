@@ -4,17 +4,22 @@
 // smaller analysis instead of failing.
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  AreaCasesOutput,
-  CaseCheckItem,
-  StatementPart,
-  TestCase,
-  TestabilityOutput,
+import {
+  getItemSources,
+  getPrimaryItemSource,
+  type AreaCasesOutput,
+  type CaseCheckItem,
+  type StatementPart,
+  type TestCase,
+  type TestabilityOutput,
 } from './schemas.ts';
 import { controlDirFor, type StatementEntry } from './orchestrator/workspace.ts';
 import { readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
 import type { RunState } from './orchestrator/state.ts';
 import { latestCaseOutcomes } from './report.ts';
+import { loadEffectiveProfile, type TargetProfile } from './profile.ts';
+import { checkAreaDesignObligations } from './orchestrator/design-obligations.ts';
+import { skillVersionHash } from './skills/test-case-design/render.ts';
 import {
   listRegularFiles,
   readJsonFile,
@@ -112,6 +117,15 @@ export type PrdAnalysisSummary = {
   not_run_cases: number;
 };
 
+export type PrdDesignSummary = {
+  skill_version: string;
+  rules: number;
+  points: number;
+  covered_points: number;
+  uncovered_points: number;
+  design_exempt: number;
+};
+
 export type PrdAnalysis = {
   statements: PrdStatementAnalysis[];
   summary: PrdAnalysisSummary;
@@ -121,6 +135,8 @@ export type PrdAnalysis = {
     missing_feature_bugs: number;
     blocked_cases: number;
   };
+  /** Present only when the pinned test design skill is active in this workspace. */
+  design?: PrdDesignSummary;
 };
 
 type AreaBundle = {
@@ -197,8 +213,12 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
   // source is not a statement (a clarification or a ticket key) falls back to
   // the statements its step cites, so a step citing two statements does not
   // list every item under both.
-  const itemStatements = (item: CaseCheckItem, step: TestCase['steps'][number]): string[] =>
-    statementIds.has(item.source) ? [item.source] : arr<string>(step.sources).filter((source) => statementIds.has(source));
+  const itemStatements = (item: CaseCheckItem, step: TestCase['steps'][number]): string[] => {
+    const primary = getPrimaryItemSource(item);
+    return statementIds.has(primary)
+      ? [primary]
+      : arr<string>(step.sources).filter((source) => statementIds.has(source));
+  };
 
   const blockedByTestability = new Map<string, string>();
   for (const decision of arr<TestabilityOutput['decisions'][number]>(testability.decisions)) {
@@ -241,7 +261,9 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
       for (const caseDef of arr<TestCase>(bundle.output.cases)) {
         const cited = arr<string>(caseDef.covers_rules).some((id) => statementRuleKeys.has(`${bundle.area}\u0000${id}`));
         const citesStatement = arr<TestCase['steps'][number]>(caseDef.steps).some(
-          (step) => arr<string>(step.sources).includes(statement.id) || arr<CaseCheckItem>(step.items).some((item) => item?.source === statement.id),
+          (step) =>
+            arr<string>(step.sources).includes(statement.id) ||
+            arr<CaseCheckItem>(step.items).some((item) => item && getItemSources(item).includes(statement.id)),
         );
         if (cited || citesStatement) coveringCaseIds.add(caseDef.id);
       }
@@ -318,7 +340,7 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
             item_id: item.id,
             kind: item.kind,
             text: item.text,
-            source: item.source,
+            source: getPrimaryItemSource(item),
             expected_value: item.expected_value ?? null,
             expected_kind: item.expected_kind ?? null,
             derived_from: item.derived_from ?? null,
@@ -382,6 +404,34 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
     not_run_cases: [...uniqueCases.values()].filter((c) => c.last_result === 'not run').length,
   };
 
+  let design: PrdDesignSummary | undefined;
+  let effectiveProfile: TargetProfile | undefined;
+  try {
+    effectiveProfile = loadEffectiveProfile(controlDirFor(workspaceDir)) ?? undefined;
+  } catch {
+    effectiveProfile = undefined;
+  }
+  const v3Bundles = bundles.filter((bundle) => bundle.output.schema_version === 3);
+  if (effectiveProfile?.test_design.enforce === true || v3Bundles.length > 0) {
+    const summaryDesign: PrdDesignSummary = {
+      skill_version: skillVersionHash(),
+      rules: 0,
+      points: 0,
+      covered_points: 0,
+      uncovered_points: 0,
+      design_exempt: 0,
+    };
+    for (const bundle of v3Bundles) {
+      const result = checkAreaDesignObligations(bundle.output, effectiveProfile, inventory);
+      summaryDesign.rules += result.summary.rules;
+      summaryDesign.points += result.summary.points;
+      summaryDesign.covered_points += result.summary.covered_points;
+      summaryDesign.uncovered_points += result.summary.uncovered_points;
+      summaryDesign.design_exempt += result.summary.design_exempt;
+    }
+    design = summaryDesign;
+  }
+
   const decisions = arr<TestabilityOutput['decisions'][number]>(testability.decisions);
   return {
     statements,
@@ -392,6 +442,7 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
       missing_feature_bugs: decisions.filter((decision) => decision.verdict === 'missing-feature-bug').length,
       blocked_cases: blockedByTestability.size,
     },
+    ...(design === undefined ? {} : { design }),
   };
 }
 
@@ -440,6 +491,12 @@ export function renderPrdAnalysisMarkdown(analysis: PrdAnalysis): string {
   lines.push(`| Failing cases | ${s.failing_cases} |`);
   lines.push(`| Blocked cases | ${s.blocked_cases} |`);
   lines.push(`| Not-run cases | ${s.not_run_cases} |`);
+  if (analysis.design) {
+    lines.push(`| Design skill_version | ${cell(analysis.design.skill_version)} |`);
+    lines.push(
+      `| Design coverage | rules ${analysis.design.rules}; obligation points ${analysis.design.covered_points}/${analysis.design.points} covered (${analysis.design.uncovered_points} uncovered); design_exempt ${analysis.design.design_exempt} |`,
+    );
+  }
   lines.push(
     `| Testability decisions / test id requests / missing features | ${analysis.testability.decisions} / ${analysis.testability.testid_requests} / ${analysis.testability.missing_feature_bugs} |`,
   );

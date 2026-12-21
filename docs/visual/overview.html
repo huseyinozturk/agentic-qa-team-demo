@@ -230,7 +230,7 @@ h3{margin:0 0 5px;font-size:15px;line-height:1.3;font-weight:680}
       <div class="card">
         <span class="k cri">Defense in depth</span>
         <h3>Two kernel jails, zero shell</h3>
-        <p>No agent has shell access. Untrusted tickets stay tagged as data inside a scoped agent jail, while generated Playwright specs run inside a second, credential-free runner jail.</p>
+        <p>No agent has shell access. Untrusted tickets stay tagged as data inside a scoped agent jail, while generated test specs run inside a second, credential-free runner jail.</p>
       </div>
       <div class="card">
         <span class="k amb">Bounded cost &amp; review</span>
@@ -351,7 +351,7 @@ h3{margin:0 0 5px;font-size:15px;line-height:1.3;font-weight:680}
         <tr><td>strategist</td><td>Groups requirements into business areas and smoke paths</td><td><span class="pill-m">LLM A</span></td><td>Owner approval gate</td></tr>
         <tr><td>analyst</td><td>Turns requirements into rules and 1-to-1 check items (blind to app)</td><td><span class="pill-m">LLM A</span></td><td>100% statement coverage</td></tr>
         <tr><td>testability-judge</td><td>Separates missing test IDs from missing product features</td><td><span class="pill-m">LLM A</span></td><td>Evidence-backed verdicts</td></tr>
-        <tr><td>automation-api / web</td><td>Writes Playwright API and browser specs via typed broker tools</td><td><span class="pill-m">LLM A</span></td><td>8 blocking AST rules + lint</td></tr>
+        <tr><td>automation (one per surface)</td><td>Writes tests for one surface. Today: API + web (Playwright). Next: mobile (Appium, Maestro), Selenium, Cypress</td><td><span class="pill-m">LLM A</span></td><td>8 blocking AST rules + lint</td></tr>
         <tr><td>triage-drafter</td><td>Classifies live failures into bug drafts, env notes, or questions</td><td><span class="pill-m">LLM A</span></td><td>Evidence-grounded claims</td></tr>
         <tr><td>repair-proposer</td><td>Proposes selector fixes for settled script failures (no edit/run)</td><td><span class="pill-m">LLM A</span></td><td>5 D3 checks + SHA-256 lock</td></tr>
         <tr><td>auditor</td><td>Reviews source fidelity, assertion strength, and triage per area</td><td><span class="pill-m b">LLM B</span></td><td>Per-shard kernel read scope</td></tr>
@@ -366,16 +366,16 @@ h3{margin:0 0 5px;font-size:15px;line-height:1.3;font-weight:680}
         <p>Agent jobs run inside <strong>Jail 1</strong> (no shell, stripped secrets, loopback + provider egress proxy). Generated specs run inside <strong>Jail 2</strong> (credential-free) behind the <code>qa-bench</code> MCP broker on macOS Seatbelt or Linux <code>bwrap</code> / hardened containers.</p>
       </div>
       <div class="card">
-        <span class="k cob">Phase 2 extensibility</span>
-        <h3>Playwright today, replaceable surface tomorrow</h3>
-        <p>Roles, traceability, D3 repair checks, and the Decision Inbox encode QA decisions rather than a single runner's API. Cypress, Appium/Maestro, or plain HTTP adapters sit behind one adapter boundary.</p>
+        <span class="k cob">Surface-agnostic core</span>
+        <h3>Any surface, any runner: one adapter boundary</h3>
+        <p>Requirements, check items, gates, triage, audit, and the Decision Inbox encode QA decisions, not one runner's API. Each execution surface plugs in through an adapter: a runner, an assertion mapper, a screen snapshot, and a target profile. Playwright (API + web) is the first adapter and the one measured; mobile with Appium or Maestro, web with Selenium or Cypress, and plain HTTP clients are Phase 2 adapters, not built yet.</p>
       </div>
     </div>
 
     <p class="sec-lbl">Verified numbers — keeping real capabilities separate from benchmark harnesses</p>
     <div class="grid4">
       <div class="stat eme">
-        <b>831 / 831</b>
+        <b>862 / 862</b>
         <span>No-model CI tests passing (0 fail, 8 Linux-only skipped)</span>
         <small>real · ./scripts/ci.sh</small>
       </div>

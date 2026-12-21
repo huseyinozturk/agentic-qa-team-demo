@@ -64,6 +64,8 @@ export type IntakeRequirementsOptions = {
   designs?: string[];
   ticketsFile?: string;
   replace?: boolean;
+  /** Optional statement-prefix overrides keyed by workspace-relative doc path (docs/... or designs/...). */
+  prefixes?: Record<string, string>;
 };
 
 export type IntakeRequirementsResult = {
@@ -1100,6 +1102,7 @@ function extractTaggedDocumentsAndFreeText(
   tickets: IntakeTicket[],
   mode: 'auto' | 'free-text',
   warnings?: string[],
+  prefixOverrides?: Record<string, string>,
 ): StatementEntry[] {
   const entries: StatementEntry[] = [];
   // A repeated ID (a tag used twice, or a ticket statement that matches a
@@ -1121,7 +1124,8 @@ function extractTaggedDocumentsAndFreeText(
   const files = listIntakeDocumentFiles(inputsDir);
   for (const { rel } of files) {
     const category = rel.startsWith('docs/') ? 'docs' : 'designs';
-    const basePrefix = category === 'docs' ? docPrefixFor(rel) : designPrefixFor(rel);
+    const basePrefix =
+      prefixOverrides?.[rel] ?? (category === 'docs' ? docPrefixFor(rel) : designPrefixFor(rel));
     const prefix = claimPrefix(basePrefix, rel, usedPrefixes);
     const text = readIntakeFileText(inputsDir, rel);
     const sections = sectionByLineNumber(text);
@@ -1183,14 +1187,40 @@ function extractTaggedDocumentsAndFreeText(
  * only for documents with no tagged lines and for real-world ticket shapes;
  * `free-text` extracts both tagged and untagged units everywhere.
  */
+const INTAKE_PREFIX_RE = /^[A-Z][A-Z0-9_-]{0,31}$/;
+
+/** Validate declared document statement prefixes keyed by workspace-relative path. */
+function normalizePrefixOverrides(raw: unknown): Record<string, string> | undefined {
+  if (raw === undefined) return undefined;
+  if (!isPlainObject(raw)) throw new Error('prefixes must be an object mapping doc paths to statement prefixes');
+  const out: Record<string, string> = {};
+  for (const [relative, prefix] of Object.entries(raw)) {
+    if (
+      !relative ||
+      relative.includes('\0') ||
+      relative.includes('\\') ||
+      relative.split('/').some((segment) => segment === '' || segment === '.' || segment === '..') ||
+      !(relative.startsWith('docs/') || relative.startsWith('designs/'))
+    ) {
+      throw new Error(`prefixes key "${relative}" must be a workspace-relative docs/ or designs/ path`);
+    }
+    if (typeof prefix !== 'string' || !INTAKE_PREFIX_RE.test(prefix)) {
+      throw new Error(`prefix for ${relative} must match /^[A-Z][A-Z0-9_-]{0,31}$/`);
+    }
+    out[relative] = prefix;
+  }
+  return out;
+}
+
 export function extractInventoryStatements(
   inputsDir: string,
   tickets: IntakeTicket[],
   mode: IntakeMode = 'auto',
+  prefixOverrides?: Record<string, string>,
 ): StatementEntry[] {
   const resolvedMode = validateIntakeMode(mode);
   if (resolvedMode === 'tagged-only') return extractTaggedOnly(inputsDir, tickets);
-  return extractTaggedDocumentsAndFreeText(inputsDir, tickets, resolvedMode);
+  return extractTaggedDocumentsAndFreeText(inputsDir, tickets, resolvedMode, undefined, normalizePrefixOverrides(prefixOverrides));
 }
 
 // ---------------------------------------------------------------- fail-closed workspace intake
@@ -1790,6 +1820,7 @@ export function intakeRequirements(
 
   const docsPaths = validatePathList(opts.docs, 'docs');
   const designPaths = validatePathList(opts.designs, 'designs');
+  const prefixOverrides = normalizePrefixOverrides(opts.prefixes);
   if (opts.ticketsFile !== undefined && (typeof opts.ticketsFile !== 'string' || opts.ticketsFile.trim() === '' || opts.ticketsFile.includes('\0'))) {
     throw new Error('--tickets must be a non-empty path');
   }
@@ -1947,7 +1978,7 @@ export function intakeRequirements(
     statements =
       mode === 'tagged-only'
         ? extractTaggedOnly(inputsDir, effectiveTickets)
-        : extractTaggedDocumentsAndFreeText(inputsDir, effectiveTickets, mode, warnings);
+        : extractTaggedDocumentsAndFreeText(inputsDir, effectiveTickets, mode, warnings, prefixOverrides);
     transactionalWrite(wsAbs, 'inputs/statement-inventory.json', JSON.stringify({ statements }, null, 2) + '\n', undo);
 
     if (meta !== null) {

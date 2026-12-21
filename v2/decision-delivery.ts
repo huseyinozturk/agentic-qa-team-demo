@@ -1600,6 +1600,12 @@ export type ApplyDecisionOptions = {
   runOptions?: Omit<EngineOptions, 'workspaceDir'>;
   runPipeline?: (o: EngineOptions) => Promise<EngineOutcome>;
   caseExecutor?: CaseExecutor;
+  /**
+   * `--allow-remote-target` for the case rerun of an approved repair
+   * proposal. Applies with or without `resume`; a resumed run also reads
+   * `runOptions.allowRemoteTarget`.
+   */
+  allowRemoteTarget?: boolean;
 };
 
 export type ApplyDecisionResult = {
@@ -1723,6 +1729,7 @@ export async function applyDecisionAndResume(
         by: decidedBy,
         rationale,
         ...(opts.caseExecutor ? { executor: opts.caseExecutor as (workspaceDir: string, caseId: string) => Promise<RunRecord> } : {}),
+        ...(opts.allowRemoteTarget === true || opts.runOptions?.allowRemoteTarget === true ? { allowRemoteTarget: true } : {}),
       });
     } else {
       updated = rejectRepairProposal(workspaceDir, event.itemId, { by: decidedBy, rationale });

@@ -1,0 +1,637 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ClearLedger — Team Expense &amp; Reimbursement Portal</title>
+    <meta
+      name="description"
+      content="ClearLedger helps teams capture expenses, route approvals, enforce department budgets, and track reimbursements."
+    />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Cpath d='M9 11h14M9 16h9M9 21h11' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <!-- ============ Auth screen ============ -->
+    <div id="auth-screen" class="auth-screen" data-testid="login-screen">
+      <section class="auth-brand-panel" aria-label="About ClearLedger">
+        <div class="auth-brand-content">
+          <div class="brand brand-on-dark">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 4.5h14a1.5 1.5 0 0 1 1.5 1.5v12A1.5 1.5 0 0 1 19 19.5H5A1.5 1.5 0 0 1 3.5 18V6A1.5 1.5 0 0 1 5 4.5Z" />
+                <path d="M7.5 9h9M7.5 12.5h5.5M7.5 16h7" />
+              </svg>
+            </span>
+            <span class="brand-name">ClearLedger</span>
+          </div>
+
+          <div class="auth-hero">
+            <p class="auth-eyebrow">Team Expense &amp; Reimbursement Portal</p>
+            <h1>Spend clearly.<br />Approve quickly.<br /><span>Close the books calmly.</span></h1>
+            <p class="auth-lede">
+              One shared ledger for employee expenses, manager approvals, finance controls,
+              and monthly department budgets — with a complete audit trail on every dollar.
+            </p>
+          </div>
+
+          <ul class="auth-features">
+            <li>
+              <span class="feature-check" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 10.5 3.5 3.5 7.5-8" /></svg>
+              </span>
+              <div><strong>Policy-aware drafts</strong><span>Category caps and receipt rules checked before submission.</span></div>
+            </li>
+            <li>
+              <span class="feature-check" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 10.5 3.5 3.5 7.5-8" /></svg>
+              </span>
+              <div><strong>Two-step approval over $1,000</strong><span>Managers route large expenses to Finance automatically.</span></div>
+            </li>
+            <li>
+              <span class="feature-check" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 10.5 3.5 3.5 7.5-8" /></svg>
+              </span>
+              <div><strong>Live department budgets</strong><span>Monthly caps enforced before an approval can go through.</span></div>
+            </li>
+          </ul>
+
+          <div class="auth-preview" aria-hidden="true">
+            <div class="preview-header">
+              <span>Engineering · December budget</span>
+              <span class="preview-amount">$4,746.75 left</span>
+            </div>
+            <div class="preview-bar"><span style="width: 5.1%"></span></div>
+            <div class="preview-rows">
+              <div class="preview-row">
+                <span class="preview-dot preview-dot-green"></span>
+                <span class="preview-name">Ergonomic keyboard</span>
+                <span class="preview-pill preview-pill-approved">Approved</span>
+                <span class="preview-value">$189.00</span>
+              </div>
+              <div class="preview-row">
+                <span class="preview-dot preview-dot-violet"></span>
+                <span class="preview-name">Q4 product summit travel</span>
+                <span class="preview-pill preview-pill-finance">Finance</span>
+                <span class="preview-value">$1,450.00</span>
+              </div>
+              <div class="preview-row">
+                <span class="preview-dot preview-dot-blue"></span>
+                <span class="preview-name">Cloud staging environments</span>
+                <span class="preview-pill preview-pill-submitted">Submitted</span>
+                <span class="preview-value">$499.00</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="auth-form-panel">
+        <div class="auth-card">
+          <div class="auth-mobile-brand">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 4.5h14a1.5 1.5 0 0 1 1.5 1.5v12A1.5 1.5 0 0 1 19 19.5H5A1.5 1.5 0 0 1 3.5 18V6A1.5 1.5 0 0 1 5 4.5Z" />
+                <path d="M7.5 9h9M7.5 12.5h5.5M7.5 16h7" />
+              </svg>
+            </span>
+            <span class="brand-name">ClearLedger</span>
+          </div>
+
+          <div class="auth-tabs" role="tablist" aria-label="Account access">
+            <button type="button" class="auth-tab is-active" id="tab-login" role="tab" aria-selected="true" aria-controls="login-form" data-auth-tab="login">Sign in</button>
+            <button type="button" class="auth-tab" id="tab-register" role="tab" aria-selected="false" aria-controls="register-form" data-auth-tab="register">Create account</button>
+          </div>
+
+          <div id="auth-error" class="alert alert-error" role="alert" hidden></div>
+
+          <form id="login-form" class="auth-form" novalidate>
+            <div class="auth-form-head">
+              <h2>Welcome back</h2>
+              <p class="muted">Sign in to review expenses, approvals, and budgets.</p>
+            </div>
+            <div class="field">
+              <label for="login-email">Work email</label>
+              <input id="login-email" name="email" type="email" autocomplete="email" placeholder="you@example.test" required />
+              <p class="field-error" id="login-email-error"></p>
+            </div>
+            <div class="field">
+              <label for="login-password">Password</label>
+              <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="Enter your password" required />
+              <p class="field-error" id="login-password-error"></p>
+            </div>
+            <button type="submit" class="btn btn-primary btn-block" id="login-submit">Sign in</button>
+          </form>
+
+          <form id="register-form" class="auth-form" novalidate hidden>
+            <div class="auth-form-head">
+              <h2>Create your account</h2>
+              <p class="muted">New accounts start with the Employee role in the department you choose.</p>
+            </div>
+            <div class="field">
+              <label for="register-name">Full name</label>
+              <input id="register-name" name="name" type="text" autocomplete="name" placeholder="e.g. Jordan Lee" maxlength="80" required />
+              <p class="field-error" id="register-name-error"></p>
+            </div>
+            <div class="field">
+              <label for="register-email">Work email</label>
+              <input id="register-email" name="email" type="email" autocomplete="email" placeholder="you@example.test" required />
+              <p class="field-error" id="register-email-error"></p>
+            </div>
+            <div class="field">
+              <label for="register-department">Department</label>
+              <select id="register-department" name="department" required>
+                <option value="Engineering">Engineering</option>
+                <option value="Design">Design</option>
+                <option value="Operations">Operations</option>
+              </select>
+              <p class="field-error" id="register-department-error"></p>
+            </div>
+            <div class="field">
+              <label for="register-password">Password</label>
+              <input id="register-password" name="password" type="password" autocomplete="new-password" placeholder="At least 10 characters" required />
+              <p class="field-hint">Use at least 10 characters.</p>
+              <p class="field-error" id="register-password-error"></p>
+            </div>
+            <button type="submit" class="btn btn-primary btn-block" id="register-submit">Create account</button>
+          </form>
+
+          <div class="demo-card" aria-label="Demo accounts">
+            <div class="demo-card-head">
+              <div>
+                <h3>Explore with a demo account</h3>
+                <p class="muted small">Each role sees a different slice of ClearLedger. Pick one to fill the sign-in form.</p>
+              </div>
+            </div>
+            <ul class="demo-list">
+              <li class="demo-account">
+                <div class="demo-account-info">
+                  <span class="role-chip role-employee">Employee</span>
+                  <div><strong>Alice Chen</strong><span>alice@example.test</span></div>
+                </div>
+                <div class="demo-account-action">
+                  <code>EmployeePass123!</code>
+                  <button type="button" class="btn btn-secondary btn-sm" data-demo-email="alice@example.test" data-demo-password="EmployeePass123!">Use</button>
+                </div>
+              </li>
+              <li class="demo-account">
+                <div class="demo-account-info">
+                  <span class="role-chip role-manager">Manager</span>
+                  <div><strong>Bob Patel</strong><span>bob@example.test</span></div>
+                </div>
+                <div class="demo-account-action">
+                  <code>ManagerPass123!</code>
+                  <button type="button" class="btn btn-secondary btn-sm" data-demo-email="bob@example.test" data-demo-password="ManagerPass123!">Use</button>
+                </div>
+              </li>
+              <li class="demo-account">
+                <div class="demo-account-info">
+                  <span class="role-chip role-finance">Finance</span>
+                  <div><strong>Carol Rivera</strong><span>carol@example.test</span></div>
+                </div>
+                <div class="demo-account-action">
+                  <code>FinancePass123!</code>
+                  <button type="button" class="btn btn-secondary btn-sm" data-demo-email="carol@example.test" data-demo-password="FinancePass123!">Use</button>
+                </div>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ============ App shell ============ -->
+    <div id="app-shell" class="app-shell" data-testid="app-shell" hidden>
+      <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+      <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+        <div class="sidebar-top">
+          <div class="brand brand-on-dark">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 4.5h14a1.5 1.5 0 0 1 1.5 1.5v12A1.5 1.5 0 0 1 19 19.5H5A1.5 1.5 0 0 1 3.5 18V6A1.5 1.5 0 0 1 5 4.5Z" />
+                <path d="M7.5 9h9M7.5 12.5h5.5M7.5 16h7" />
+              </svg>
+            </span>
+            <span class="brand-name">ClearLedger</span>
+          </div>
+          <button type="button" class="icon-btn sidebar-close" id="sidebar-close" aria-label="Close navigation">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+
+        <nav class="nav" aria-label="Workspace sections">
+          <p class="nav-label">Workspace</p>
+          <button type="button" class="nav-item" data-view="dashboard" aria-current="page">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5" /><rect x="13.5" y="3.5" width="7" height="7" rx="1.5" /><rect x="3.5" y="13.5" width="7" height="7" rx="1.5" /><rect x="13.5" y="13.5" width="7" height="7" rx="1.5" /></svg>
+            <span>Dashboard</span>
+          </button>
+          <button type="button" class="nav-item" data-view="expenses">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5h12a1.5 1.5 0 0 1 1.5 1.5v14.5l-3-2-3 2-3-2-3 2V5A1.5 1.5 0 0 1 6 3.5Z" /><path d="M9 8.5h6M9 12h6" /></svg>
+            <span id="nav-expenses-label">My Expenses</span>
+          </button>
+          <button type="button" class="nav-item" data-view="approvals" id="nav-approvals" hidden>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11.5 11.2 14l3.8-4.5" /><rect x="4" y="4" width="16" height="16" rx="3" /></svg>
+            <span>Approval Queue</span>
+            <span class="nav-badge" id="nav-approvals-badge" hidden>0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="finance" id="nav-finance" hidden>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2" /><circle cx="12" cy="12" r="2.5" /><path d="M6.5 12h.01M17.5 12h.01" /></svg>
+            <span>Finance Queue</span>
+            <span class="nav-badge" id="nav-finance-badge" hidden>0</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="sidebar-user">
+            <span class="avatar" id="sidebar-avatar" aria-hidden="true">AC</span>
+            <div class="sidebar-user-info">
+              <strong id="sidebar-user-name">Alice Chen</strong>
+              <span id="sidebar-user-meta">Employee · Engineering</span>
+            </div>
+          </div>
+          <button type="button" class="btn btn-sidebar js-sign-out">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4.5H6A1.5 1.5 0 0 0 4.5 6v12A1.5 1.5 0 0 0 6 19.5h3M15 8l4 4-4 4M19 12H9" /></svg>
+            <span>Sign out</span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="app-main">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button type="button" class="icon-btn menu-toggle" id="menu-toggle" aria-label="Open navigation" aria-controls="sidebar" aria-expanded="false">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+            </button>
+            <div class="topbar-titles">
+              <h1 id="topbar-title">Dashboard</h1>
+              <p id="topbar-subtitle">Overview of expenses, approvals, and budgets</p>
+            </div>
+          </div>
+          <div class="topbar-right">
+            <span class="role-chip" id="topbar-role">Employee</span>
+            <span class="topbar-user" id="topbar-user">Alice Chen · Engineering</span>
+          </div>
+        </header>
+
+        <main id="main-content" class="content" tabindex="-1">
+          <div id="global-error" class="alert alert-error" role="alert" hidden></div>
+
+          <!-- Dashboard -->
+          <section id="view-dashboard" class="view" data-testid="dashboard-view" aria-labelledby="dashboard-greeting" hidden>
+            <div class="view-intro">
+              <div>
+                <h2 id="dashboard-greeting">Welcome back</h2>
+                <p id="dashboard-subtitle" class="muted"></p>
+              </div>
+              <button type="button" class="btn btn-primary" data-action="new-expense">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+                New expense
+              </button>
+            </div>
+
+            <div id="kpi-grid" class="kpi-grid"></div>
+
+            <div class="dashboard-grid">
+              <section class="panel budgets-panel" aria-labelledby="budgets-heading">
+                <div class="panel-header">
+                  <div>
+                    <h3 id="budgets-heading">Department budgets</h3>
+                    <p class="panel-sub" id="budgets-sub">Monthly caps, committed spend, and pending requests</p>
+                  </div>
+                  <label class="month-field">
+                    <span>Month</span>
+                    <input type="month" id="budget-month" aria-label="Budget month" />
+                  </label>
+                </div>
+                <div class="budget-legend" aria-hidden="true">
+                  <span><i class="legend-dot legend-committed"></i>Committed (approved &amp; reimbursed)</span>
+                  <span><i class="legend-dot legend-pending"></i>Pending (submitted &amp; finance)</span>
+                </div>
+                <div id="budget-bars" class="budget-bars"></div>
+              </section>
+
+              <section class="panel queue-panel" id="dashboard-queue" aria-live="polite"></section>
+            </div>
+
+            <section class="panel" aria-labelledby="recent-heading">
+              <div class="panel-header">
+                <div>
+                  <h3 id="recent-heading">Recent expenses</h3>
+                  <p class="panel-sub" id="recent-sub">The latest activity you can access</p>
+                </div>
+                <button type="button" class="btn btn-ghost" data-goto="expenses">
+                  View all
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+                </button>
+              </div>
+              <div id="recent-expenses"></div>
+            </section>
+          </section>
+
+          <!-- Expenses -->
+          <section id="view-expenses" class="view" data-testid="expenses-view" aria-labelledby="expenses-heading" hidden>
+            <div class="view-intro">
+              <div>
+                <h2 id="expenses-heading">My Expenses</h2>
+                <p id="expenses-subtitle" class="muted"></p>
+              </div>
+              <button type="button" class="btn btn-primary" data-action="new-expense">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+                New expense
+              </button>
+            </div>
+
+            <div class="panel">
+              <form id="filter-form" class="filters" role="search" aria-label="Filter expenses">
+                <div class="filter-search">
+                  <label for="filter-search" class="sr-only">Search title or merchant</label>
+                  <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></svg>
+                  <input id="filter-search" name="search" type="search" placeholder="Search title or merchant..." autocomplete="off" />
+                </div>
+                <label class="filter-field">
+                  <span>Status</span>
+                  <select id="filter-status" name="status">
+                    <option value="">All statuses</option>
+                    <option value="draft">Draft</option>
+                    <option value="submitted">Submitted</option>
+                    <option value="pending_finance">Pending finance</option>
+                    <option value="approved">Approved</option>
+                    <option value="rejected">Rejected</option>
+                    <option value="reimbursed">Reimbursed</option>
+                  </select>
+                </label>
+                <label class="filter-field">
+                  <span>Category</span>
+                  <select id="filter-category" name="category">
+                    <option value="">All categories</option>
+                    <option value="meals">Meals</option>
+                    <option value="software">Software</option>
+                    <option value="office">Office</option>
+                    <option value="travel">Travel</option>
+                    <option value="other">Other</option>
+                  </select>
+                </label>
+                <label class="filter-field" id="filter-department-wrap" hidden>
+                  <span>Department</span>
+                  <select id="filter-department" name="department">
+                    <option value="">All departments</option>
+                    <option value="Engineering">Engineering</option>
+                    <option value="Design">Design</option>
+                    <option value="Operations">Operations</option>
+                  </select>
+                </label>
+                <button type="button" class="btn btn-ghost filter-clear" id="clear-filters">Clear filters</button>
+              </form>
+              <div id="expenses-error" class="alert alert-error" role="alert" hidden></div>
+              <div id="expenses-table-wrap"></div>
+              <div class="table-footer" id="expenses-pagination"></div>
+            </div>
+          </section>
+
+          <!-- Approval Queue (manager) -->
+          <section id="view-approvals" class="view" data-testid="approval-queue-view" aria-labelledby="approvals-heading" hidden>
+            <div class="view-intro">
+              <div>
+                <h2 id="approvals-heading">Approval Queue</h2>
+                <p class="muted">
+                  Submitted expenses from your department. Expenses over $1,000.00 are escalated to
+                  Finance after your approval.
+                </p>
+              </div>
+              <button type="button" class="btn btn-secondary" id="refresh-approvals">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6" /></svg>
+                Refresh
+              </button>
+            </div>
+
+            <div class="mini-stats" id="approvals-stats"></div>
+            <div id="approvals-error" class="alert alert-error" role="alert" hidden></div>
+
+            <section class="panel" aria-labelledby="approvals-list-heading">
+              <div class="panel-header">
+                <div>
+                  <h3 id="approvals-list-heading">Waiting for your decision</h3>
+                  <p class="panel-sub" id="approvals-count-label"></p>
+                </div>
+              </div>
+              <div id="approvals-table-wrap"></div>
+            </section>
+
+            <section class="panel" aria-labelledby="approvals-finance-heading">
+              <div class="panel-header">
+                <div>
+                  <h3 id="approvals-finance-heading">With Finance</h3>
+                  <p class="panel-sub">Already approved by you and awaiting final Finance approval</p>
+                </div>
+              </div>
+              <div id="approvals-finance-wrap"></div>
+            </section>
+          </section>
+
+          <!-- Finance Queue (finance) -->
+          <section id="view-finance" class="view" data-testid="finance-queue-view" aria-labelledby="finance-heading" hidden>
+            <div class="view-intro">
+              <div>
+                <h2 id="finance-heading">Finance Queue</h2>
+                <p class="muted">
+                  Final approval for escalated expenses, reimbursement tracking, and CSV exports.
+                </p>
+              </div>
+              <div class="finance-actions">
+                <label class="export-month">
+                  <span>Export month</span>
+                  <input type="month" id="export-month" aria-label="Export month" />
+                </label>
+                <button type="button" class="btn btn-secondary" id="export-csv-btn">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M8 11l4 4 4-4M5 19h14" /></svg>
+                  Export CSV
+                </button>
+              </div>
+            </div>
+
+            <div class="mini-stats" id="finance-stats"></div>
+            <div id="finance-error" class="alert alert-error" role="alert" hidden></div>
+
+            <section class="panel" aria-labelledby="finance-pending-heading">
+              <div class="panel-header">
+                <div>
+                  <h3 id="finance-pending-heading">Pending Finance Approval</h3>
+                  <p class="panel-sub">Manager-approved expenses over $1,000.00 awaiting final approval</p>
+                </div>
+              </div>
+              <div id="finance-pending-wrap"></div>
+            </section>
+
+            <section class="panel" aria-labelledby="finance-approved-heading">
+              <div class="panel-header">
+                <div>
+                  <h3 id="finance-approved-heading">Ready to Reimburse</h3>
+                  <p class="panel-sub">Approved expenses waiting for reimbursement to be issued</p>
+                </div>
+              </div>
+              <div id="finance-approved-wrap"></div>
+            </section>
+
+            <p class="export-note muted small">
+              CSV exports include approved and reimbursed expenses. Clear the export month to include
+              every month.
+            </p>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <!-- ============ New / Edit expense modal ============ -->
+    <dialog id="expense-modal" class="modal" data-testid="expense-modal" aria-labelledby="expense-modal-title">
+      <form id="expense-form" class="modal-body" novalidate>
+        <div class="modal-header">
+          <div>
+            <h3 id="expense-modal-title">New expense</h3>
+            <p class="muted small" id="expense-modal-sub">Save as a draft now and submit it for approval when it is ready.</p>
+          </div>
+          <button type="button" class="icon-btn" data-close-dialog="expense-modal" aria-label="Close expense form">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+
+        <div id="expense-form-error" class="alert alert-error" role="alert" hidden></div>
+        <input type="hidden" id="expense-id" />
+
+        <div class="form-grid">
+          <div class="field span-2" data-field="title">
+            <label for="expense-title">Title</label>
+            <input id="expense-title" name="title" type="text" maxlength="120" placeholder="e.g. Client lunch with Harbor Studio" autocomplete="off" required />
+            <p class="field-error" id="err-expense-title" role="alert"></p>
+          </div>
+
+          <div class="field" data-field="merchant">
+            <label for="expense-merchant">Merchant</label>
+            <input id="expense-merchant" name="merchant" type="text" maxlength="80" placeholder="e.g. Green Bowl Kitchen" autocomplete="off" required />
+            <p class="field-error" id="err-expense-merchant" role="alert"></p>
+          </div>
+
+          <div class="field" data-field="category">
+            <label for="expense-category">Category</label>
+            <select id="expense-category" name="category" required>
+              <option value="meals">Meals</option>
+              <option value="software">Software</option>
+              <option value="office">Office</option>
+              <option value="travel">Travel</option>
+              <option value="other">Other</option>
+            </select>
+            <p class="field-hint" id="category-cap-hint">Meals are capped at $75.00 per expense.</p>
+            <p class="field-error" id="err-expense-category" role="alert"></p>
+          </div>
+
+          <div class="field" data-field="amount">
+            <label for="expense-amount">Amount (USD)</label>
+            <div class="money-input">
+              <span aria-hidden="true">$</span>
+              <input id="expense-amount" name="amount" type="text" inputmode="decimal" placeholder="0.00" autocomplete="off" required />
+            </div>
+            <p class="field-error" id="err-expense-amount" role="alert"></p>
+          </div>
+
+          <div class="field" data-field="expenseDate">
+            <label for="expense-date">Expense date</label>
+            <input id="expense-date" name="expenseDate" type="date" required />
+            <p class="field-hint" id="date-window-hint"></p>
+            <p class="field-error" id="err-expense-date" role="alert"></p>
+          </div>
+
+          <div class="field span-2" data-field="receiptRef">
+            <label for="expense-receipt">Receipt reference <span class="optional">optional for drafts</span></label>
+            <input id="expense-receipt" name="receiptRef" type="text" maxlength="80" placeholder="e.g. RCPT-2041" autocomplete="off" />
+            <p class="field-hint">Required to submit expenses of $50.00 or more.</p>
+            <p class="field-error" id="err-expense-receipt" role="alert"></p>
+          </div>
+
+          <div class="field span-2" data-field="notes">
+            <label for="expense-notes">Notes <span class="optional">optional</span></label>
+            <textarea id="expense-notes" name="notes" rows="3" maxlength="500" placeholder="Add context for your approver..."></textarea>
+            <div class="field-meta">
+              <p class="field-error" id="err-expense-notes" role="alert"></p>
+              <span class="char-count" id="notes-count">0 / 500</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-dialog="expense-modal">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="expense-save-btn">Save draft</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- ============ Expense detail drawer ============ -->
+    <dialog id="expense-drawer" class="drawer" data-testid="expense-drawer" aria-labelledby="drawer-title">
+      <div class="drawer-inner">
+        <div class="drawer-header">
+          <div class="drawer-heading">
+            <p class="eyebrow" id="drawer-eyebrow">Expense</p>
+            <h3 id="drawer-title">Expense details</h3>
+          </div>
+          <button type="button" class="icon-btn" data-close-dialog="expense-drawer" aria-label="Close expense details">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+        <div id="drawer-content" class="drawer-content"></div>
+      </div>
+    </dialog>
+
+    <!-- ============ Reject modal ============ -->
+    <dialog id="reject-modal" class="modal modal-small" aria-labelledby="reject-modal-title">
+      <form id="reject-form" class="modal-body" novalidate>
+        <div class="modal-header">
+          <div>
+            <h3 id="reject-modal-title">Reject expense</h3>
+            <p class="muted small" id="reject-context">Explain what needs to change before this can be approved.</p>
+          </div>
+          <button type="button" class="icon-btn" data-close-dialog="reject-modal" aria-label="Close rejection form">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+        <div id="reject-error" class="alert alert-error" role="alert" hidden></div>
+        <div class="field" data-field="reason">
+          <label for="reject-reason">Reason for rejection</label>
+          <textarea id="reject-reason" name="reason" rows="4" maxlength="500" placeholder="e.g. Missing itemized receipt for the amount claimed" required></textarea>
+          <div class="field-meta">
+            <p class="field-error" id="err-reject-reason" role="alert"></p>
+            <span class="char-count" id="reject-char-count">0 / 500</span>
+          </div>
+          <p class="field-hint">Share at least 10 characters so the employee knows what to fix.</p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-dialog="reject-modal">Cancel</button>
+          <button type="submit" class="btn btn-danger" id="reject-submit">Reject expense</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- ============ Confirm modal ============ -->
+    <dialog id="confirm-modal" class="modal modal-small" aria-labelledby="confirm-title">
+      <div class="modal-body">
+        <div class="modal-header">
+          <div>
+            <h3 id="confirm-title">Are you sure?</h3>
+            <p class="muted small" id="confirm-message"></p>
+          </div>
+          <button type="button" class="icon-btn" data-confirm="cancel" aria-label="Close confirmation">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-confirm="cancel">Cancel</button>
+          <button type="button" class="btn btn-danger" data-confirm="ok" id="confirm-ok-btn">Confirm</button>
+        </div>
+      </div>
+    </dialog>
+
+    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true" data-testid="toast-region"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

@@ -19,6 +19,7 @@ import {
   type TestCase,
   type TriageOutput,
 } from '../schemas.ts';
+import { validateTargetProfile, type TargetProfile } from '../profile.ts';
 import type { StatementEntry } from '../orchestrator/workspace.ts';
 import type { TrackerTicket } from '../orchestrator/gates.ts';
 import type { RepairCtx } from '../orchestrator/repair.ts';
@@ -96,9 +97,23 @@ async function validateStrategist(raw: unknown, gateContext: Record<string, unkn
   if (!Array.isArray(statements) || !Array.isArray(tickets) || !Array.isArray(activeSprints)) {
     return missingContext('strategist', ['statements', 'tickets', 'active_sprints']);
   }
+  let profile: TargetProfile | undefined;
+  if (gateContext.profile !== undefined) {
+    const validation = validateTargetProfile(gateContext.profile);
+    if ('errors' in validation) {
+      return fail([`validate_output: pinned strategist profile is invalid (${validation.errors.join('; ')})`]);
+    }
+    profile = validation.profile;
+  }
   const { checkStrategyGate } = await import('../orchestrator/gates.ts');
   return normalizeGate(
-    checkStrategyGate(raw, statements as StatementEntry[], tickets as TrackerTicket[], activeSprints as string[]),
+    checkStrategyGate(
+      raw,
+      statements as StatementEntry[],
+      tickets as TrackerTicket[],
+      activeSprints as string[],
+      profile,
+    ),
   );
 }
 
@@ -141,9 +156,20 @@ async function validateAnalyst(
     );
   }
   const { checkAreaCasesGate } = await import('../orchestrator/gates.ts');
+  let profile: TargetProfile | undefined;
+  if (gateContext.profile !== undefined) {
+    const validation = validateTargetProfile(gateContext.profile);
+    if ('errors' in validation) {
+      return fail([`validate_output: pinned analyst profile is invalid (${validation.errors.join('; ')})`]);
+    }
+    profile = validation.profile;
+  }
+  const minSchemaVersion = gateContext.min_schema_version === 3 ? 3 : undefined;
   return normalizeGate(
     checkAreaCasesGate(raw, groups as StrategyGroup[], statements as StatementEntry[], new Set(ticketKeys), {
       requireV2: gateContext.require_v2 !== false,
+      ...(minSchemaVersion === undefined ? {} : { minSchemaVersion }),
+      ...(profile === undefined ? {} : { profile }),
     }),
   );
 }
@@ -257,6 +283,14 @@ async function validateRepair(
       errors.push(`${patch.patch_id}: edits cannot be applied: ${shortMessage(error)}`);
       continue;
     }
+    let profile: TargetProfile | undefined;
+    if (gateContext.profile !== undefined) {
+      const validation = validateTargetProfile(gateContext.profile);
+      if ('errors' in validation) {
+        return fail([`validate_output: pinned repair-proposer profile is invalid (${validation.errors.join('; ')})`]);
+      }
+      profile = validation.profile;
+    }
     const pinnedTestIds = stringList(pinned.test_ids);
     const repairCtx: RepairCtx = {
       workspaceDir,
@@ -270,6 +304,7 @@ async function validateRepair(
       missingTestIds,
       ...(appTestIds === undefined ? {} : { appTestIds }),
       ...(gateContext.watch === undefined ? {} : { watch: gateContext.watch }),
+      ...(profile === undefined ? {} : { profile }),
     };
     errors.push(...checkRepairProposal(patch, before, after, repairCtx));
   }

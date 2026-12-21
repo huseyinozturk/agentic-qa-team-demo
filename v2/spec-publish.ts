@@ -37,11 +37,13 @@ import {
   writeRegularFile,
 } from './orchestrator/safe-fs.ts';
 import { parseAuditTarget } from './orchestrator/gates.ts';
+import { getItemSources } from './schemas.ts';
 import { hashSpecInputs } from './orchestrator/engine.ts';
 import { diffSourceHashes } from './orchestrator/stages.ts';
-import { relativeImportCandidates } from './orchestrator/mapping-ast.ts';
+import { extractRelativeModuleSpecifiersAst, relativeImportCandidates } from './orchestrator/mapping-ast.ts';
 import { lintSpecFile } from './broker/tools.ts';
 import { PROTECTED_WEB_HARNESS_FILES } from './adapters/sandbox.ts';
+import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from './profile.ts';
 import { parseSpecHeader } from '../runner/src/webflows.ts';
 import { redact } from '../scripts/redact.ts';
 import {
@@ -803,9 +805,7 @@ function checkLocalHelperImports(
   const wsAbs = path.resolve(workspaceDir);
   const specAbs = path.join(wsAbs, specRelative);
   const protectedAbs = new Set(PROTECTED_WEB_HARNESS_FILES.map((rel) => path.resolve(wsAbs, rel)));
-  const importRe = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]|require\(\s*['"](\.[^'"]+)['"]\s*\)/g;
-  for (const match of specText.matchAll(importRe)) {
-    const specifier = match[1] ?? match[2];
+  for (const specifier of extractRelativeModuleSpecifiersAst(specText, specAbs)) {
     if (!specifier) continue;
     const candidates = relativeImportCandidates(specAbs, specifier);
     let resolvedRel: string | null = null;
@@ -1424,6 +1424,7 @@ export function planSpecPublication(workspaceDir: string, opts: SpecPublishOptio
 
   // Validate protected harness integrity and lint config files fail-closed.
   verifyWorkspaceMetaHashes(controlDir, wsAbs, false);
+  const publicationProfile: TargetProfile = loadEffectiveProfile(controlDir) ?? loadBuiltinTokenMartProfile();
   const trustedFlowVerifiedByCase = loadTrustedFlowVerifiedIds(controlDir, wsAbs, state);
 
   if (opts.requireVerified === true) {
@@ -1559,7 +1560,10 @@ export function planSpecPublication(workspaceDir: string, opts: SpecPublishOptio
       // the item mapping check always runs against the right case. Trusted
       // flow-verified testids come from controlDir/testability/pre-flow.json.
       const flowVerifiedTestIds = trustedFlowVerifiedByCase.get(specEntry.case_id) ?? new Set<string>();
-      const lint = lintSpecFile(wsAbs, sourcePath, allCases, new Set([specEntry.case_id]), { flowVerifiedTestIds });
+      const lint = lintSpecFile(wsAbs, sourcePath, allCases, new Set([specEntry.case_id]), {
+        flowVerifiedTestIds,
+        profile: publicationProfile,
+      });
       if (!lint.ok || lint.problems.length > 0) {
         const details = lint.problems
           .slice(0, 8)
@@ -1584,7 +1588,7 @@ export function planSpecPublication(workspaceDir: string, opts: SpecPublishOptio
       if (meta.testCase.flow) flows.push(meta.testCase.flow);
       for (const step of meta.testCase.steps) {
         for (const source of step.sources ?? []) if (typeof source === 'string') sources.push(source);
-        for (const item of step.items ?? []) if (typeof item.source === 'string') sources.push(item.source);
+        for (const item of step.items ?? []) for (const source of getItemSources(item)) sources.push(source);
       }
       const ruleIds = new Set(meta.testCase.covers_rules ?? []);
       for (const rule of meta.rules) if (ruleIds.has(rule.rule_id)) sources.push(rule.source);

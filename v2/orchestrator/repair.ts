@@ -18,11 +18,12 @@ import {
 } from '../schemas.ts';
 import { assertNoWorkspaceSymlinkEscape, PROTECTED_WEB_HARNESS_FILES } from '../adapters/sandbox.ts';
 import { collectCaseItems } from './mapping.ts';
-import { analyzeSpecFile, isExpectFactory, relativeImportCandidates, type AstFinding } from './mapping-ast.ts';
+import { extractRelativeModuleSpecifiersAst, analyzeSpecFile, isExpectFactory, relativeImportCandidates, type AstFinding } from './mapping-ast.ts';
 import { executeIsolatedWebCase, type RunRecord } from './runner.ts';
 import { lintSpecFile } from '../broker/tools.ts';
 import { mappingHelperPaths } from '../roles.ts';
-import { readRegularFile } from './safe-fs.ts';
+import type { TargetProfile } from '../profile.ts';
+import { readRegularFile, writeRegularFile } from './safe-fs.ts';
 
 const ITEM_ID_RE = /\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/g;
 const SPEC_FILE_RE = /^e2e\/web\/[a-z0-9-]+\.spec\.ts$/;
@@ -828,6 +829,10 @@ export type RepairCtx = {
   /** Cases this area's packets asked about; a patch for any other case is stopped. */
   allowedCases?: Set<string>;
   watch?: unknown;
+  /** Target profile used by the pre-trial lint (semantic locators, credential rules). */
+  profile?: TargetProfile;
+  /** Forwarded to the trial execution so a remote target is refused without the flag. */
+  allowRemoteTarget?: boolean;
 };
 
 export function linesOf(source: string, start: number, end: number): string {
@@ -941,13 +946,13 @@ function knownAppId(id: string, app: RepairCtx['appTestIds']): boolean {
 const PRE_TRIAL_LINT_RULES = new Set([
   'header', 'case-id', 'filename', 'tickets', 'name', 'tags', 'tag', 'tag-allowlist', 'config',
   'forbidden-construct', 'payment-mode', 'shipping-mode', 'sellers-mode', 'file-exists',
+  'credential-env', 'locator',
 ]);
 
 type LintProblem = ReturnType<typeof lintSpecFile>['problems'][number];
 
 /** Web lint configuration the pre-trial rules read (tags, smoke/critical allowlist). */
 const WEB_LINT_CONFIG_FILES = ['e2e/e2e.config.json', 'e2e/smoke-allowlist.json'] as const;
-const RELATIVE_IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]+|\.{1,2})['"]/g;
 
 /**
  * The files a spec analysis may see besides the spec itself: the helpers the
@@ -969,7 +974,7 @@ function specAnalysisScope(workspaceDir: string, specFile: string): { helpers: s
  * the answer never depends on which other files exist in the workspace.
  */
 function newImportsOutsideScope(specFile: string, before: string, after: string, allowed: ReadonlySet<string>): string[] {
-  const specifiers = (text: string): Set<string> => new Set([...text.matchAll(RELATIVE_IMPORT_RE)].map((m) => m[1]));
+  const specifiers = (text: string): Set<string> => new Set(extractRelativeModuleSpecifiersAst(text, specFile));
   const existing = specifiers(before);
   // A fixed fake root keeps the candidate list purely lexical.
   const fakeRoot = path.resolve(path.sep, 'repair-scope');
@@ -996,12 +1001,17 @@ function analyzeSpecText(
   text: string,
   caseId: string,
   items: CaseCheckItem[],
-  opts: { lint?: boolean } = {},
+  opts: { lint?: boolean; profile?: TargetProfile; allowRemoteTarget?: boolean } = {},
 ): { findings: AstFinding[]; lint: LintProblem[] } {
   const scope = specAnalysisScope(workspaceDir, specFile);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-repair-ast-'));
   try {
-    for (const rel of new Set<string>([...scope.helpers, ...scope.harness, ...WEB_LINT_CONFIG_FILES])) {
+    for (const rel of new Set<string>([
+      ...scope.helpers,
+      ...scope.harness,
+      ...WEB_LINT_CONFIG_FILES,
+      'inputs/tracker/all-tickets.json',
+    ])) {
       if (rel === specFile) continue;
       // safe-fs: a strict regular file inside the workspace, no symlink in any segment.
       const content = readRegularFile(workspaceDir, rel);
@@ -1014,9 +1024,14 @@ function analyzeSpecText(
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, text);
     const findings = analyzeSpecFile(target, root, items, caseId).findings;
+    const semanticFirst = opts.profile?.locators.strategy === 'semantic-first';
     const lint = opts.lint
-      ? lintSpecFile(root, specFile, [], null).problems
-        .filter((problem) => PRE_TRIAL_LINT_RULES.has(problem.rule) && !problem.message.startsWith('AST '))
+      ? lintSpecFile(root, specFile, [], null, { profile: opts.profile }).problems
+        .filter(
+          (problem) =>
+            (PRE_TRIAL_LINT_RULES.has(problem.rule) || (semanticFirst && problem.rule === 'testid')) &&
+            !problem.message.startsWith('AST '),
+        )
       : [];
     return { findings, lint };
   } finally {
@@ -1034,8 +1049,15 @@ function findingKey(f: AstFinding): string {
  * Deterministic D3 checks (§5.1 c). They run before any trial run; any error
  * makes the decision `stopped-by-checks`.
  */
-export function checkRepairProposal(p: RepairProposal, before: string, after: string, ctx: RepairCtx): string[] {
+export function checkRepairProposal(
+  p: RepairProposal,
+  before: string,
+  after: string,
+  ctx: RepairCtx,
+  opts: { profile?: TargetProfile; allowRemoteTarget?: boolean } = {},
+): string[] {
   if (!p || typeof p !== 'object') return ['repair proposal must be an object'];
+  const profile = opts.profile ?? ctx.profile;
   const errors: string[] = [];
   const add = (message: string) => errors.push(`${p.patch_id}: ${message}`);
   const watch = ctx.watch !== undefined ? ctx.watch : ctx.workspaceDir ? readWatch(ctx.workspaceDir) : undefined;
@@ -1181,7 +1203,10 @@ export function checkRepairProposal(p: RepairProposal, before: string, after: st
     try {
       const items = ctx.caseItems ?? [];
       const baseline = new Set(analyzeSpecText(ctx.workspaceDir, p.spec_file, before, p.case_id, items).findings.filter((f) => f.severity === 'error').map(findingKey));
-      const patched = analyzeSpecText(ctx.workspaceDir, p.spec_file, after, p.case_id, items, { lint: true });
+      const patched = analyzeSpecText(ctx.workspaceDir, p.spec_file, after, p.case_id, items, {
+        lint: true,
+        ...(profile === undefined ? {} : { profile }),
+      });
       for (const f of patched.findings) {
         if (f.severity === 'error' && !baseline.has(findingKey(f))) add(`new blocking AST error: ${f.message}`);
       }
@@ -1253,6 +1278,8 @@ export type EvaluateOptions = {
   trialRunner?: RepairTrialRunner;
   killGuard?: KillGuardRunner;
   controlDir?: string;
+  profile?: TargetProfile;
+  allowRemoteTarget?: boolean;
 };
 
 /**
@@ -1285,7 +1312,15 @@ export async function evaluateRepairProposal(
   const source = before ?? '';
   let after = source;
   try { after = applyToText(source, clean.edits); } catch (error) { errors.push(`${proposal.patch_id}: edits cannot be applied: ${(error as Error).message}`); }
-  errors.push(...checkRepairProposal(proposal, source, after, { ...ctx, workspaceDir: ctx.workspaceDir ?? workspaceDir }));
+  const profile = opts.profile ?? ctx.profile;
+  const allowRemoteTarget = opts.allowRemoteTarget ?? ctx.allowRemoteTarget;
+  const effectiveCtx: RepairCtx = {
+    ...ctx,
+    workspaceDir: ctx.workspaceDir ?? workspaceDir,
+    ...(profile === undefined ? {} : { profile }),
+    ...(allowRemoteTarget === undefined ? {} : { allowRemoteTarget }),
+  };
+  errors.push(...checkRepairProposal(proposal, source, after, effectiveCtx));
 
   // before_sha256 only for an edit whose `before` is exactly its lines.
   const edits = clean.edits.map((edit) => {
@@ -1300,7 +1335,10 @@ export async function evaluateRepairProposal(
   let astFlags: string[] = [];
   if (before !== null) {
     try {
-      astFlags = analyzeSpecText(workspaceDir, proposal.spec_file, after, proposal.case_id, ctx.caseItems ?? [])
+      astFlags = analyzeSpecText(workspaceDir, proposal.spec_file, after, proposal.case_id, ctx.caseItems ?? [], {
+        ...(profile === undefined ? {} : { profile }),
+        ...(allowRemoteTarget === undefined ? {} : { allowRemoteTarget }),
+      })
         .findings.map((f) =>`${f.severity}:${f.rule}:${f.line}: ${f.message}`);
     } catch (error) {
       astFlags = [`error:analysis: ${(error as Error).message}`];
@@ -1333,7 +1371,11 @@ export async function evaluateRepairProposal(
       try {
         const result = opts.trialRunner
           ? await opts.trialRunner(trialWorkspace, clean)
-          : await executeIsolatedWebCase(trialWorkspace, proposal.case_id, { controlDir: opts.controlDir });
+          : await executeIsolatedWebCase(trialWorkspace, proposal.case_id, {
+              controlDir: opts.controlDir,
+              ...(profile === undefined ? {} : { profile }),
+              ...(allowRemoteTarget === undefined ? {} : { allowRemoteTarget }),
+            });
         const ok = result.ok === true;
         verification.rerun = { status: ok ? 'passed' : 'failed', run_ref: ('run_ref' in result && result.run_ref) || `trial:${proposal.case_id}` };
         if (!ok) errors.push(`${proposal.patch_id}: the patched copy fails on the current scenario${result.error ? `: ${result.error}` : ''}`);
@@ -1415,12 +1457,13 @@ export function recordRepairDecision(
   patchId: string,
   decision: 'approved' | 'rejected-by-owner',
 ): void {
-  const file = path.join(workspaceDir, 'work', 'repair-proposals', `${area}.json`);
-  if (!fs.existsSync(file)) return;
-  const doc = readJsonFile(file) as RepairProposalsOutput;
+  const relative = `work/repair-proposals/${area}.json`;
+  const raw = readRegularFile(workspaceDir, relative);
+  if (raw === null) return;
+  const doc = JSON.parse(raw) as RepairProposalsOutput;
   let changed = false;
   for (const patch of doc.patches ?? []) {
     if (patch.patch_id === patchId) { patch.decision = decision; changed = true; }
   }
-  if (changed) fs.writeFileSync(file, JSON.stringify(doc, null, 2) + '\n');
+  if (changed) writeRegularFile(workspaceDir, relative, JSON.stringify(doc, null, 2) + '\n');
 }

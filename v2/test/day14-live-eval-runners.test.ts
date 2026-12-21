@@ -128,13 +128,14 @@ test('the security footer stays four lines and the protected prompt lines keep t
   assert.ok(!prompts[14].startsWith('- '), 'the footer must stay four lines');
   // The strategist guidance is appended in place, never on a new line.
   assert.match(prompts[60], /20-25 inputs/);
-  // Protected target-app lines and their exact line numbers.
-  assert.match(prompts[1], /Four lines carry this app's facts/);
-  assert.match(prompts[6], /admin\/ routes \(line 175/);
-  assert.match(prompts[65], /active-sprint.*ready-for-test.*QA-failed.*ready-to-release/);
-  assert.match(prompts[103], /first-party items.*third-party/);
-  assert.match(prompts[152], /apiSignIn and apiCall from e2e\/web\/support\.ts/);
-  assert.match(prompts[174], /withPaymentMode\("none"\).*withShippingMode\("none"\).*withSellersMode\("none"\).*\/admin\//);
+  // Protected target-app lines keep their exact line numbers and read from the profile.
+  assert.match(prompts[1], /Target-app facts are supplied by the target profile/);
+  assert.match(prompts[6], /byte-for-byte identical to the pre-profile prompts/);
+  assert.match(prompts[65], /profilePromptFacts\(profile\)\.tracker_statuses/);
+  assert.match(prompts[103], /profilePromptFacts\(profile\)\.analyst_service_note/);
+  assert.match(prompts[152], /profilePromptFacts\(profile\)\.api_helper_line/);
+  assert.match(prompts[153], /profilePromptFacts\(profile\)\.web_locator_line/);
+  assert.match(prompts[174], /profilePromptFacts\(profile\)\.spec_forbidden_line/);
 });
 
 // ------------------------------------------------------------------ validate_output

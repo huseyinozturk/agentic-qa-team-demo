@@ -63,9 +63,9 @@ belong to the Phase 2 adapter extraction rather than to the core:
   `v2/schemas.ts`: the `spec_file` pattern `e2e/web/<name>.spec.ts` (line 1042)
   and the `locator_after` pattern `getByTestId|getByRole|getByLabel|getByText`
   (line 1069);
-- the `spec_lint` input schema in `v2/broker/tools.ts` (line 58), whose files
+- the `spec_lint` input schema in `v2/broker/tools.ts` (line 67), whose files
   must match `e2e/web/<name>.spec.ts`;
-- the `aria_snapshot` input schema in `v2/broker/tools.ts` (line 74), which
+- the `aria_snapshot` input schema in `v2/broker/tools.ts` (line 83), which
   takes a hash route of the web app under test.
 
 ## Decision
@@ -89,12 +89,13 @@ tool-agnostic; the adapter supplies exactly four things:
    initializer, supplies the design test ids.
 4. **Target profile.** It names the product's statuses, source hierarchy,
    first-party versus third-party items, sign-in helpers, service-mode helpers
-   and forbidden routes. Today these facts are still hardcoded in four
-   `v2/prompts.ts` lines (66, 104, 153 and 175), and the runner's localhost
-   stack ports are an open follow-up.
-
-The target profile is the honest gap. It is app knowledge, not QA logic, and it
-must move out of the prompt before a second surface can reuse the core.
+   and forbidden routes. Phase 0 (owner decision 21 Dec 2026) moved those
+   facts behind `TargetProfile.harness.prompt_facts` in `v2/profile.ts`, with
+   the built-in TokenMart facts in `v2/profiles/tokenmart.yaml` and
+   byte-for-byte prompt parity tests (`v2/test/profile-tokenmart-parity.test.ts`).
+   The runner, AST mapper, snapshot provider and repair proposal schemas are
+   still Playwright-coupled, so the adapter boundary remains open Phase 2 work,
+   not solved today.
 
 ## Trade-offs
 
@@ -106,8 +107,9 @@ must move out of the prompt before a second surface can reuse the core.
 - **A coupled Phase 1 is a feature.** Keeping `e2e/web/` Playwright-coupled let
   the team measure one surface end to end: AST rules, aria snapshots, locator
   ranking and kill-matrix flags all assume the same tool. The upstream core
-  schemas stay surface-free; the coupling sits in the adapter files, the four
-  prompt lines, the repair proposal's spec path and locator patterns, and the
+  schemas stay surface-free; the coupling sits in the adapter files, the
+  target-profile boundary, the repair proposal's spec path and locator
+  patterns, and the
   `spec_lint` and `aria_snapshot` input schemas listed above.
 - **The mapper is the hard part.** A runner can be wrapped; an assertion
   semantics layer cannot be faked. Cypress and Playwright both have retrying
@@ -125,10 +127,13 @@ must move out of the prompt before a second surface can reuse the core.
    interfaces. Add contract tests before moving code. The repair proposal's
    spec path and locator patterns and the `spec_lint` and `aria_snapshot`
    input schemas move to the adapter, not into the frozen core.
-2. **Extract the target profile.** Move the four `v2/prompts.ts` lines into a
-   typed target-profile file loaded by the adapter. This is a no-behaviour-change
-   refactor; the same prompt text must be produced from the profile, and the
-   existing prompt tests must stay green.
+2. **Extract the target profile.** Done in Phase 0 (21 Dec 2026): the prompt
+   target-app facts moved into a typed target-profile contract loaded by
+   `v2/profile.ts`, with `v2/profiles/tokenmart.yaml` carrying the built-in
+   TokenMart values byte-for-byte and `v2/orchestrator/gates.ts` using the
+   profile's API, ticket and route patterns. The same prompt text is produced
+   from the profile and the parity tests guard it; the remaining adapter
+   methods are still Phase 2 work.
 3. **Name the four adapter methods.** Introduce an internal interface around
    the runner, mapper, snapshot provider and target profile without adding a
    second implementation. The Playwright adapter is the only implementation and
@@ -144,10 +149,13 @@ must move out of the prompt before a second surface can reuse the core.
 ## Consequences
 
 - Today the core is portable in its data model and control flow, but not in its
-  execution. A new surface still needs code in `v2/broker/`, `v2/orchestrator/`,
-  `v2/prompts.ts` and the repair proposal schema in `v2/schemas.ts`.
-- The four target-app prompt lines are a documented Phase 2 item, not a hidden
-  assumption. A reviewer can point at the exact lines.
+  execution. A new surface still needs code in `v2/broker/`,
+  `v2/orchestrator/`, the Playwright-shaped repair proposal schema in
+  `v2/schemas.ts`, and the remaining adapter extraction beyond the Phase 0
+  target profile.
+- The target profile moved into a documented contract in Phase 0; the runner,
+  AST mapper and snapshot provider remain a documented Phase 2 boundary, so a
+  reviewer can still point at the remaining coupling.
 - A future adapter must keep the deterministic guarantees: id-carrying
   assertions, expected-value matching, isolated execution, evidence packets and
   the owner approval gate.

@@ -18,15 +18,16 @@ import { runVerifyGate } from './orchestrator/gates.ts';
 import { loadRolesManifest } from './roles.ts';
 import { buildRunReport, renderRunReportMarkdown } from './report.ts';
 import { buildPrdAnalysis, renderPrdAnalysisMarkdown } from './prd-analysis.ts';
-import type {
-  AreaCasesOutput,
-  AuditOutput,
-  Clarification,
-  StrategyOutput,
-  TestabilityOutput,
-  TicketDraft,
-  TriageOutput,
-  WatchOutput,
+import {
+  getItemSources,
+  type AreaCasesOutput,
+  type AuditOutput,
+  type Clarification,
+  type StrategyOutput,
+  type TestabilityOutput,
+  type TicketDraft,
+  type TriageOutput,
+  type WatchOutput,
 } from './schemas.ts';
 
 const sha = (p: string) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
@@ -86,7 +87,7 @@ function renderAreaCasesMd(areaOut: AreaCasesOutput): string {
       const prefix = uiTags ? `${uiTags} ` : '';
       lines.push(`${idx + 1}. ${prefix}${s.action}${exp}${unch}. Source: ${s.sources.join(', ')}`);
       for (const it of s.items ?? []) {
-        lines.push(`   - [${it.id}] (${it.kind}) ${it.text}. Source: ${it.source}`);
+        lines.push(`   - [${it.id}] (${it.kind}) ${it.text}. Source: ${getItemSources(it).join(', ')}`);
       }
     });
     lines.push('');

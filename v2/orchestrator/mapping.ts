@@ -11,7 +11,13 @@
 //    reading entire spec files.
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AreaCasesOutput, AutomationAreaOutput, CaseCheckItem, TestCase } from '../schemas.ts';
+import {
+  getPrimaryItemSource,
+  type AreaCasesOutput,
+  type AutomationAreaOutput,
+  type CaseCheckItem,
+  type TestCase,
+} from '../schemas.ts';
 import { analyzeSpecFile } from './mapping-ast.ts';
 import { listRegularFiles, readJsonFile } from './safe-fs.ts';
 
@@ -507,7 +513,7 @@ export function checkAndBuildAreaMapping(
           item_id: it.id,
           item_kind: it.kind,
           item_text: it.text,
-          source: it.source,
+          source: getPrimaryItemSource(it),
           assertions: [],
           ast_flags: [],
           expected_value_found: null,
@@ -567,7 +573,7 @@ export function checkAndBuildAreaMapping(
         item_id: it.id,
         item_kind: it.kind,
         item_text: it.text,
-        source: it.source,
+        source: getPrimaryItemSource(it),
         assertions: matched,
         ast_flags: astFlags,
         expected_value_found: ast.expectedValueFound.get(it.id) ?? null,
@@ -701,7 +707,7 @@ export function writeConsolidatedMapping(
           item_id: it.id,
           item_kind: it.kind,
           item_text: it.text,
-          source: it.source,
+          source: getPrimaryItemSource(it),
           assertions: [],
           ast_flags: [],
           expected_value_found: null,

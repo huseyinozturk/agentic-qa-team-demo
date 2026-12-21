@@ -9,9 +9,17 @@ import type { TestCase } from '../schemas.ts';
 import type { SuiteMode } from './suite-selection.ts';
 import type { ResetPolicy, SpecResetDecision } from './test-data.ts';
 import { validateResetPolicy } from './test-data.ts';
-import type { StatementEntry } from './workspace.ts';
+import {
+  controlDirFor,
+  type StatementEntry,
+} from './workspace.ts';
 import { ExecutionBroker } from '../broker/server.ts';
-import { runnerCommand, urlPort } from '../broker/tools.ts';
+import { projectSpecPreflightProblems, runnerCommand, urlPort } from '../broker/tools.ts';
+import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from '../profile.ts';
+import { resolveActorEnv, scrubSecrets, scrubSecretsDeep } from './actor-env.ts';
+import { planTargetEgress, startTargetProxy } from './target-egress.ts';
+import { runProjectSpecs } from './project-runner.ts';
+import { readOptionalRegularFileBytes, walkRegularFiles, writeRegularFile } from './safe-fs.ts';
 
 export type RunRecord = {
   runId?: string;
@@ -94,6 +102,8 @@ export type BrokerRunnerOptions = {
   controlDir?: string;
   apiUrl?: string;
   webUrl?: string;
+  profile?: TargetProfile;
+  allowRemoteTarget?: boolean;
 };
 
 type RpcResponse = {
@@ -119,13 +129,42 @@ async function callBrokerTool(base: string, token: string, args: Record<string, 
   return body.result?.structuredContent;
 }
 
+/**
+ * The lines of `<resultsDir>/runs.jsonl`. Spec code in the runner jail can
+ * write the results folder, so the file is read without following a link
+ * (a planted link reads as no records, never as a host file).
+ */
 function readRunsLines(resultsDir: string): string[] {
-  const runsFile = path.join(resultsDir, 'runs.jsonl');
-  if (!fs.existsSync(runsFile)) return [];
-  return fs.readFileSync(runsFile, 'utf8')
+  const abs = path.resolve(resultsDir);
+  let bytes: Buffer | null;
+  try {
+    bytes = readOptionalRegularFileBytes(path.dirname(abs), `${path.basename(abs)}/runs.jsonl`);
+  } catch {
+    return [];
+  }
+  if (bytes === null) return [];
+  return bytes.toString('utf8')
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
+}
+
+/**
+ * Read a run record's evidence file (log, page snapshot, aria snapshot)
+ * strictly inside the workspace. The paths come from records and the files
+ * from a folder the runner jail can write, so an absolute path outside the
+ * workspace or a planted link is never read into an evidence packet.
+ */
+function readWorkspaceEvidenceText(workspaceDir: string, recordPath: string): string | null {
+  const root = path.resolve(workspaceDir);
+  const relative = path.isAbsolute(recordPath) ? path.relative(root, recordPath) : recordPath;
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+  try {
+    const bytes = readOptionalRegularFileBytes(root, relative.split(path.sep).join('/'), { maxBytes: 16 * 1024 * 1024 });
+    return bytes === null ? null : bytes.toString('utf8');
+  } catch {
+    return null;
+  }
 }
 
 function latestRunForCaseSince(resultsDir: string, caseId: string, startIndex: number): RunRecord | null {
@@ -171,6 +210,8 @@ export class BrokerCaseRunner {
         resultsDir: this.resultsDir,
         apiUrl: this.opts.apiUrl,
         webUrl: this.opts.webUrl,
+        ...(this.opts.profile ? { profile: this.opts.profile } : {}),
+        ...(this.opts.allowRemoteTarget === undefined ? {} : { allowRemoteTarget: this.opts.allowRemoteTarget }),
       });
       try {
         const beforeCount = readRunsLines(this.resultsDir).length;
@@ -236,7 +277,15 @@ export async function executeIsolatedWebCase(
 export async function rerunFailingCases(
   workspaceDir: string,
   failingRecords: RunRecord[],
-  opts: { executor?: CaseRerunExecutor; maxReruns?: number; controlDir?: string; apiUrl?: string; webUrl?: string } = {},
+  opts: {
+    executor?: CaseRerunExecutor;
+    maxReruns?: number;
+    controlDir?: string;
+    apiUrl?: string;
+    webUrl?: string;
+    profile?: TargetProfile;
+    allowRemoteTarget?: boolean;
+  } = {},
 ): Promise<Record<string, RerunAttempt[]>> {
   const maxReruns = opts.maxReruns ?? 2;
   if (!Number.isInteger(maxReruns) || maxReruns <= 0) return {};
@@ -272,7 +321,13 @@ export async function rerunFailingCases(
   return withBrokerCaseRunner(
     workspaceDir,
     (runner) => rerunAll((caseId) => runner.run(caseId)),
-    { controlDir: opts.controlDir, apiUrl: opts.apiUrl, webUrl: opts.webUrl },
+    {
+      controlDir: opts.controlDir,
+      apiUrl: opts.apiUrl,
+      webUrl: opts.webUrl,
+      profile: opts.profile,
+      allowRemoteTarget: opts.allowRemoteTarget,
+    },
   );
 }
 
@@ -333,9 +388,12 @@ export async function executeLiveWebSuite(
     timeoutMs?: number;
     suite?: 'smoke' | 'regression';
     caseIds?: string[];
+    allowedCaseIds?: ReadonlySet<string> | string[];
     label?: string;
     resetPolicy?: ResetPolicy;
     resetPlan?: SpecResetDecision[];
+    profile?: TargetProfile;
+    allowRemoteTarget?: boolean;
   } = {},
 ): Promise<RunRecord[]> {
   // An explicit case list is an exact subset: an empty one is a caller error,
@@ -352,6 +410,50 @@ export async function executeLiveWebSuite(
     if (opts.suite !== undefined) throw new Error('executeLiveWebSuite: caseIds and suite are mutually exclusive');
   }
   const resultsDir = path.join(workspaceDir, 'results');
+  const controlDir = opts.controlDir ?? controlDirFor(workspaceDir);
+  // Fail closed: a corrupt or linked effective profile must never fall back
+  // to the bench runner (and its lint rules) inside a project workspace.
+  const profile = opts.profile ?? loadEffectiveProfile(controlDir) ?? loadBuiltinTokenMartProfile();
+  if (profile.project !== 'tokenmart') {
+    const allowed = opts.allowedCaseIds === undefined ? undefined : new Set(opts.allowedCaseIds);
+    const records = await runProjectSpecs({
+      workspaceDir,
+      controlDir,
+      profile,
+      runCommand: (args, envOverrides, o) =>
+        runnerCommand(workspaceDir, args, envOverrides, {
+          controlDir,
+          extraWrite: o.extraWrite,
+          timeoutMs: o.timeoutMs,
+          profile,
+          ...(o.omitEnv ? { omitEnv: o.omitEnv } : {}),
+        }),
+      specPreflight: (spec) => projectSpecPreflightProblems(workspaceDir, spec.relative, profile),
+      ...(opts.caseIds !== undefined ? { caseIds: opts.caseIds } : {}),
+      ...(allowed === undefined ? {} : { allowedCaseIds: allowed }),
+      apiUrl: opts.apiUrl,
+      webUrl: opts.webUrl,
+      allowRemoteTarget: opts.allowRemoteTarget,
+      label: opts.label ?? opts.suite ?? 'regression',
+      artifactsDir: path.join(resultsDir, 'artifacts'),
+      runsFile: path.join(resultsDir, 'runs.jsonl'),
+      timeoutMs: opts.timeoutMs,
+    });
+    if (opts.caseIds !== undefined) {
+      const selected = new Set(opts.caseIds);
+      const seen = new Set(records.map((record) => record.caseId));
+      const missing = [...selected].filter((id) => !seen.has(id));
+      const extra = [...seen].filter((id) => !selected.has(id));
+      if (missing.length > 0 || extra.length > 0) {
+        throw new Error(
+          `project runner records do not match the selected cases (missing: ${missing.join(', ') || 'none'}; ` +
+            `unexpected: ${extra.join(', ') || 'none'}); refusing a partial suite`,
+        );
+      }
+    }
+    return records;
+  }
+
   const beforeCount = readRunsLines(resultsDir).length;
   // webrun.ts builds each spec's API_URL/WEB_URL from BE_PORT/WEB_PORT, so
   // the ports must travel with the URLs or the URLs are silently ignored.
@@ -385,9 +487,45 @@ export async function executeLiveWebSuite(
         'live',
       ];
   const resetPolicy = opts.resetPolicy === undefined ? undefined : validateResetPolicy(opts.resetPolicy);
+  const runtimeApiUrl = opts.apiUrl ?? process.env.API_URL;
+  const runtimeWebUrl = opts.webUrl ?? process.env.WEB_URL;
+  const egress = planTargetEgress(profile, {
+    allowRemoteTarget: opts.allowRemoteTarget,
+    apiUrl: runtimeApiUrl,
+    webUrl: runtimeWebUrl,
+  });
+  if ('errors' in egress) throw new Error(`target egress refused: ${egress.errors.join('; ')}`);
+  const actor = resolveActorEnv(profile);
+  let secrets = actor.secrets;
+  Object.assign(envOverrides, actor.env);
   let resetPlanDir: string | null = null;
+  let targetProxy: Awaited<ReturnType<typeof startTargetProxy>> = null;
   let result: Awaited<ReturnType<typeof runnerCommand>>;
+  const scrubRunArtifactsOnDisk = (): void => {
+    if (secrets.length === 0) return;
+    for (const file of walkRegularFiles(workspaceDir, 'results', (name) => name === 'playwright.log' || name === 'error-context.md')) {
+      let bytes: Buffer | null;
+      try {
+        bytes = readOptionalRegularFileBytes(workspaceDir, file.relative, { maxBytes: 16 * 1024 * 1024 });
+      } catch {
+        continue;
+      }
+      if (bytes === null) continue;
+      const text = bytes.toString('utf8');
+      const scrubbed = scrubSecrets(text, secrets);
+      if (scrubbed !== text) writeRegularFile(workspaceDir, file.relative, scrubbed);
+    }
+  };
   try {
+    targetProxy = await startTargetProxy(profile, {
+      allowRemoteTarget: opts.allowRemoteTarget,
+      apiUrl: runtimeApiUrl,
+      webUrl: runtimeWebUrl,
+      job: `suite-${opts.label ?? opts.suite ?? 'regression'}`,
+      ...(fs.existsSync(path.join(controlDir, 'meta.json')) ? { auditLog: path.join(controlDir, 'egress.jsonl') } : {}),
+    });
+    if (targetProxy?.authToken) secrets = [...secrets, targetProxy.authToken];
+    Object.assign(envOverrides, targetProxy?.env ?? {});
     const extraRead: string[] = [];
     if (resetPolicy === 'flow-aware') {
       if (!Array.isArray(opts.resetPlan)) {
@@ -413,26 +551,39 @@ export async function executeLiveWebSuite(
       {
         controlDir: opts.controlDir,
         timeoutMs: opts.timeoutMs ?? LIVE_SUITE_TIMEOUT_MS,
+        profile,
+        actorSecrets: secrets,
         ...(extraRead.length > 0 ? { extraRead } : {}),
       },
     );
   } finally {
+    await targetProxy?.close();
     if (resetPlanDir) fs.rmSync(resetPlanDir, { recursive: true, force: true });
+    scrubRunArtifactsOnDisk();
   }
   const appended = readRunsLines(resultsDir).slice(beforeCount);
-  const tail = (result.stderr || result.stdout).trim().slice(-400);
-  if (result.timedOut || result.status !== 0) {
+  const tail = scrubSecrets((result!.stderr || result!.stdout).trim().slice(-400), secrets);
+  if (result!.timedOut || result!.status !== 0) {
     throw new Error(
-      `live runner ${result.timedOut ? 'timed out' : `exited ${result.status}`} after appending ${appended.length} record(s); ` +
+      `live runner ${result!.timedOut ? 'timed out' : `exited ${result!.status}`} after appending ${appended.length} record(s); ` +
         `refusing a partial suite: ${tail}`,
     );
   }
   if (appended.length === 0) {
-    throw new Error(`live runner produced no new records in results/runs.jsonl (exit ${result.status}): ${tail}`);
+    throw new Error(`live runner produced no new records in results/runs.jsonl (exit ${result!.status}): ${tail}`);
+  }
+  if (secrets.length > 0) {
+    // The runner writes results/runs.jsonl itself inside the jail; the report
+    // and export bundle read it later, so its copy is scrubbed on disk too.
+    const all = readRunsLines(resultsDir);
+    const cleaned = all.map((line) => scrubSecrets(line, secrets));
+    if (cleaned.some((line, index) => line !== all[index])) {
+      writeRegularFile(workspaceDir, 'results/runs.jsonl', `${cleaned.join('\n')}\n`);
+    }
   }
   const records: RunRecord[] = [];
   for (const line of appended) {
-    try { records.push(JSON.parse(line) as RunRecord); } catch { /* ignore malformed trailing records */ }
+    try { records.push(scrubSecretsDeep(JSON.parse(line) as RunRecord, secrets)); } catch { /* ignore malformed trailing records */ }
   }
   if (records.length === 0) {
     throw new Error(`live runner appended no valid records to results/runs.jsonl (exit ${result.status})`);
@@ -477,10 +628,20 @@ export function buildEvidencePackets(
   rerunsByCase: Record<string, RerunAttempt[]> = {},
   opts: { executionId?: string } = {},
 ): SuiteExecutionResult {
+  let actorSecrets: string[] = [];
+  try {
+    const profile = loadEffectiveProfile(controlDirFor(workspaceDir)) ?? loadBuiltinTokenMartProfile();
+    actorSecrets = resolveActorEnv(profile).secrets;
+  } catch {
+    actorSecrets = [];
+  }
+  const scrubRecord = (record: RunRecord): RunRecord => scrubSecretsDeep(record, actorSecrets);
+  records = records.map(scrubRecord);
   const byCase = new Map(allCases.map((c) => [c.id, c]));
   const byStmt = new Map(inventory.map((s) => [s.id, s.text]));
   const envFile = path.join(workspaceDir, 'inputs', 'environment.json');
-  const environment = fs.existsSync(envFile) ? JSON.parse(fs.readFileSync(envFile, 'utf8')) : null;
+  const environmentRaw = fs.existsSync(envFile) ? JSON.parse(fs.readFileSync(envFile, 'utf8')) : null;
+  const environment = scrubSecretsDeep(environmentRaw, actorSecrets);
 
   // Aggregate records per unique caseId so multiple specs sharing one caseId
   // never drop a failure (fail wins over pass) or emit duplicate failingCases.
@@ -532,26 +693,26 @@ export function buildEvidencePackets(
 
     let log_tail: string | null = null;
     if (rec.logPath) {
-      const absLog = path.isAbsolute(rec.logPath) ? rec.logPath : path.join(workspaceDir, rec.logPath);
-      if (fs.existsSync(absLog)) {
-        const lines = fs.readFileSync(absLog, 'utf8').split('\n');
-        log_tail = lines.slice(-60).join('\n');
+      const logText = readWorkspaceEvidenceText(workspaceDir, rec.logPath);
+      if (logText !== null) {
+        const lines = logText.split('\n');
+        log_tail = scrubSecrets(lines.slice(-60).join('\n'), actorSecrets);
       }
     }
     let error_context: string | null = null;
     let fullContext: string | null = null;
     if (rec.contextPath) {
-      const absCtx = path.isAbsolute(rec.contextPath) ? rec.contextPath : path.join(workspaceDir, rec.contextPath);
-      if (fs.existsSync(absCtx)) {
-        fullContext = fs.readFileSync(absCtx, 'utf8');
+      const contextText = readWorkspaceEvidenceText(workspaceDir, rec.contextPath);
+      if (contextText !== null) {
+        fullContext = scrubSecrets(contextText, actorSecrets);
         error_context = fullContext.slice(0, 4000);
       }
     }
     if (rec.ariaSnapshotPath) {
-      const absAria = path.isAbsolute(rec.ariaSnapshotPath) ? rec.ariaSnapshotPath : path.join(workspaceDir, rec.ariaSnapshotPath);
-      if (fs.existsSync(absAria)) fullContext = fs.readFileSync(absAria, 'utf8');
+      const ariaText = readWorkspaceEvidenceText(workspaceDir, rec.ariaSnapshotPath);
+      if (ariaText !== null) fullContext = scrubSecrets(ariaText, actorSecrets);
     }
-    if (rec.ariaSnapshot !== undefined && rec.ariaSnapshot !== null) fullContext = rec.ariaSnapshot;
+    if (rec.ariaSnapshot !== undefined && rec.ariaSnapshot !== null) fullContext = scrubSecrets(rec.ariaSnapshot, actorSecrets);
     const ariaRef = fullContext !== null
       ? path.join('work', 'evidence', `${rec.caseId}.aria-snapshot.md`)
       : undefined;
@@ -562,7 +723,7 @@ export function buildEvidencePackets(
     // execution without rerunning the case.
     if (rec.ok && fullContext === null) continue;
 
-    const packet: EvidencePacket = {
+    const packet: EvidencePacket = scrubSecretsDeep({
       case_id: rec.caseId,
       run_record: rec,
       environment,
@@ -575,7 +736,7 @@ export function buildEvidencePackets(
       execution_id: executionId,
       error_context_ref: path.join('work', 'evidence', `${rec.caseId}.json`),
       ...(ariaRef ? { aria_snapshot_ref: ariaRef } : {}),
-    };
+    } as EvidencePacket, actorSecrets);
     const rel = path.join('work', 'evidence', `${rec.caseId}.json`);
     fs.writeFileSync(path.join(workspaceDir, rel), JSON.stringify(packet, null, 2) + '\n');
     if (!rec.ok) evidencePackets[rec.caseId] = rel;

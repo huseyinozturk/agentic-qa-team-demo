@@ -45,6 +45,7 @@ test('buildOpenCodePermissions enforces least-privilege rules for all OpenCode r
     'work/automation/api-cart.json': 'allow',
     'e2e/web/support.ts': 'deny',
     'e2e/web/playwright.config.ts': 'deny',
+    'e2e/web/playwright.config.mjs': 'deny',
     'e2e/web/README.md': 'deny',
   });
   assert.equal(autoApi.permission.bash, 'deny');
@@ -62,6 +63,7 @@ test('buildOpenCodePermissions enforces least-privilege rules for all OpenCode r
     'work/automation/web-cart.json': 'allow',
     'e2e/web/support.ts': 'deny',
     'e2e/web/playwright.config.ts': 'deny',
+    'e2e/web/playwright.config.mjs': 'deny',
     'e2e/web/README.md': 'deny',
   });
 
@@ -75,7 +77,11 @@ test('buildOpenCodePermissions enforces least-privilege rules for all OpenCode r
   assert.equal((auditor.permission.read as Record<string, string>)['e2e/web/**'], undefined);
 });
 
-test('macOS sandbox-exec isolates OpenCode strictly to workspace, closes all $HOME OpenCode dirs, and blocks prior sessions', () => {
+test('macOS sandbox-exec isolates OpenCode strictly to workspace, closes all $HOME OpenCode dirs, and blocks prior sessions', (t) => {
+  if (process.platform !== 'darwin') {
+    t.skip('Seatbelt is only available on macOS');
+    return;
+  }
   assert.equal(isSandboxExecAvailable(), true, 'sandbox-exec must be available on macOS');
   const home = os.homedir();
   const base = fs.realpathSync(tmpDir('v2-sb-proof-'));
@@ -245,32 +251,34 @@ test('isolated OpenCode XDG home copies ONLY credentials and prevents reading an
     dbA.close();
     assert.equal(fs.readFileSync(ocHomeA.dbPath).includes('PRIOR_SESSION_CANARY_DO_NOT_LEAK'), false);
 
-    // 2. Inside sandbox-exec, job A cannot read fakeSrcDb OR job B's opencode.db
-    fs.writeFileSync(
-      sbFile,
-      buildOpenCodeSandboxProfile({
-        workspaceDir: ws,
-        controlDir: ctrl,
-        jobTmpDir: jobTmp,
-        opencodeHomeDir: ocHomeA.rootDir,
-        allowNodeModulesAndPlaywright: false,
-      }),
-    );
-    const envA = {
-      ...process.env,
-      TMPDIR: jobTmp,
-      XDG_DATA_HOME: ocHomeA.dataHome,
-      XDG_STATE_HOME: ocHomeA.stateHome,
-      XDG_CACHE_HOME: ocHomeA.cacheHome,
-      XDG_CONFIG_HOME: ocHomeA.configHome,
-    };
-    const denySrc = spawnSync(SANDBOX_EXEC_BIN, ['-f', sbFile, '/bin/cat', fakeSrcDb], { cwd: ws, env: envA, encoding: 'utf8' });
-    assert.notEqual(denySrc.status, 0);
-    assert.match(denySrc.stderr, /Operation not permitted|Permission denied/i);
+    // 2. Inside macOS sandbox-exec, job A cannot read fakeSrcDb OR job B's opencode.db
+    if (process.platform === 'darwin') {
+      fs.writeFileSync(
+        sbFile,
+        buildOpenCodeSandboxProfile({
+          workspaceDir: ws,
+          controlDir: ctrl,
+          jobTmpDir: jobTmp,
+          opencodeHomeDir: ocHomeA.rootDir,
+          allowNodeModulesAndPlaywright: false,
+        }),
+      );
+      const envA = {
+        ...process.env,
+        TMPDIR: jobTmp,
+        XDG_DATA_HOME: ocHomeA.dataHome,
+        XDG_STATE_HOME: ocHomeA.stateHome,
+        XDG_CACHE_HOME: ocHomeA.cacheHome,
+        XDG_CONFIG_HOME: ocHomeA.configHome,
+      };
+      const denySrc = spawnSync(SANDBOX_EXEC_BIN, ['-f', sbFile, '/bin/cat', fakeSrcDb], { cwd: ws, env: envA, encoding: 'utf8' });
+      assert.notEqual(denySrc.status, 0);
+      assert.match(denySrc.stderr, /Operation not permitted|Permission denied/i);
 
-    const denySibling = spawnSync(SANDBOX_EXEC_BIN, ['-f', sbFile, '/bin/cat', ocHomeB.dbPath], { cwd: ws, env: envA, encoding: 'utf8' });
-    assert.notEqual(denySibling.status, 0);
-    assert.match(denySibling.stderr, /Operation not permitted|Permission denied/i);
+      const denySibling = spawnSync(SANDBOX_EXEC_BIN, ['-f', sbFile, '/bin/cat', ocHomeB.dbPath], { cwd: ws, env: envA, encoding: 'utf8' });
+      assert.notEqual(denySibling.status, 0);
+      assert.match(denySibling.stderr, /Operation not permitted|Permission denied/i);
+    }
 
     // 3. Cleanup removes the per-job isolated DB completely so credentials never linger in controlDir
     cleanupIsolatedOpenCodeHome(ocHomeA);
@@ -282,7 +290,11 @@ test('isolated OpenCode XDG home copies ONLY credentials and prevents reading an
   }
 });
 
-test('sandbox-exec seals /private/tmp, /private/var/tmp, host TMPDIR, and sibling job temp dirs while allowing only the job own temp dir', () => {
+test('sandbox-exec seals /private/tmp, /private/var/tmp, host TMPDIR, and sibling job temp dirs while allowing only the job own temp dir', (t) => {
+  if (process.platform !== 'darwin') {
+    t.skip('Seatbelt is only available on macOS');
+    return;
+  }
   assert.equal(isSandboxExecAvailable(), true, 'sandbox-exec must be available on macOS');
   const hostTmp = fs.realpathSync(os.tmpdir());
   const base = fs.realpathSync(tmpDir('v2-sb-tmpjail-'));
@@ -523,7 +535,9 @@ test('OpenCodeAdapter preserves full (>200 char) tool inputs and redacts secrets
   const longPayload = 'x'.repeat(350) + ' token=supersecretvalue123456';
   try {
     const manifest = loadRolesManifest();
-    const mockOc = path.join(base, 'mock-oc');
+    const binDir = path.join(base, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const mockOc = path.join(binDir, 'mock-oc');
     fs.writeFileSync(
       mockOc,
       `#!/usr/bin/env node
@@ -539,7 +553,7 @@ console.log(JSON.stringify({ type: 'step_finish', part: { cost: 0.01, tokens: { 
     const ocRes = await new OpenCodeAdapter({
       bin: mockOc,
       sourceOpenCodeDbPath: path.join(base, 'none.db'),
-      extraReadSubpaths: [base],
+      extraReadSubpaths: [binDir],
     }).run({
       jobId: 'o1',
       role: manifest.roles['watcher'],

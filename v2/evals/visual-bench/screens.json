@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "screens": [
+    {
+      "screen_id": "catalog",
+      "route": "/",
+      "design_ref": "catalog.png",
+      "viewport": { "width": 1280, "height": 800 },
+      "title": "Catalog"
+    },
+    {
+      "screen_id": "product",
+      "route": "/product/desk-lamp",
+      "design_ref": "product.png",
+      "viewport": { "width": 1280, "height": 800 },
+      "title": "Product detail"
+    },
+    {
+      "screen_id": "cart",
+      "route": "/cart",
+      "design_ref": "cart.png",
+      "viewport": { "width": 1280, "height": 800 },
+      "title": "Cart"
+    },
+    {
+      "screen_id": "catalog-narrow",
+      "route": "/",
+      "design_ref": "catalog-narrow.png",
+      "viewport": { "width": 390, "height": 844 },
+      "title": "Catalog, narrow viewport"
+    }
+  ]
+}
