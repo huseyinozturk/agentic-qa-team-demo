@@ -24,6 +24,8 @@ test('demo-001', async ({ page }) => {
   await page.goto('/');
   await page.getByTestId('go').click();
   await expect(page.getByTestId('out')).toHaveText('done');
+  // Give the out-of-band CDP recorder a brief moment on slow CI runners to attach and grab a frame.
+  await page.waitForTimeout(250);
 });
 `;
 const PAGE = `<button data-testid="go" onclick="document.querySelector('p').textContent='done'">Go</button><p data-testid="out">wait</p>`;

@@ -12,6 +12,7 @@ type Message = {
   method?: string;
   sessionId?: string;
   params?: { targetInfo?: { targetId: string; type: string }; sessionId?: string; data?: string };
+  result?: { data?: string };
 };
 
 const run = process.env.QA_SHOW_RUN ?? '';
@@ -26,6 +27,7 @@ export default class ShowReporter {
   private stopped = false;
   private id = 0;
   private frames = 0;
+  private snapshots = new Set<number>();
   private sources = new Map<string, string[]>();
 
   printsToStdio(): boolean {
@@ -82,19 +84,28 @@ export default class ShowReporter {
         if (this.stopped) return;
         this.open(new WebSocket(webSocketDebuggerUrl));
       } catch {
-        await new Promise((resolve) => setTimeout(resolve, 25));
+        await new Promise((resolve) => setTimeout(resolve, 10));
       }
     }
   }
 
+  private recordFrame(base64Jpeg: string): void {
+    this.frames += 1;
+    const file = `${caseId}-${String(this.frames).padStart(4, '0')}.jpg`;
+    fs.writeFileSync(path.join(run, 'frames', file), Buffer.from(base64Jpeg, 'base64'));
+    this.write({ type: 'frame', caseId, file });
+  }
+
   private open(ws: WebSocket): void {
     this.ws = ws;
-    const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string) => {
+    const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string): number => {
+      const id = ++this.id;
       try {
-        ws.send(JSON.stringify({ id: ++this.id, method, params, ...(sessionId ? { sessionId } : {}) }));
+        ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
       } catch {
         /* the browser went away */
       }
+      return id;
     };
     ws.onopen = () => send('Target.setDiscoverTargets', { discover: true });
     ws.onerror = () => {};
@@ -110,12 +121,16 @@ export default class ShowReporter {
           send('Target.attachToTarget', { targetId: m.params.targetInfo.targetId, flatten: true });
         } else if (m.method === 'Target.attachedToTarget') {
           send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: 1280, maxHeight: 720 }, m.params?.sessionId);
+          // Capture one immediate frame so fast or static pages still produce a picture
+          // even if Chromium closes before startScreencast emits a compositor delta.
+          const snapId = send('Page.captureScreenshot', { format: 'jpeg', quality: 70 }, m.params?.sessionId);
+          this.snapshots.add(snapId);
         } else if (m.method === 'Page.screencastFrame' && m.params?.data) {
           send('Page.screencastFrameAck', { sessionId: m.params.sessionId }, m.sessionId);
-          this.frames += 1;
-          const file = `${caseId}-${String(this.frames).padStart(4, '0')}.jpg`;
-          fs.writeFileSync(path.join(run, 'frames', file), Buffer.from(m.params.data, 'base64'));
-          this.write({ type: 'frame', caseId, file });
+          this.recordFrame(m.params.data);
+        } else if (m.id !== undefined && this.snapshots.has(m.id)) {
+          this.snapshots.delete(m.id);
+          if (m.result?.data && this.frames === 0) this.recordFrame(m.result.data);
         }
       } catch {
         /* never a test failure */
