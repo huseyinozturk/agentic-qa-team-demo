@@ -77,7 +77,12 @@ function ownerLine(value: unknown, label: string, max: number): string {
   return line;
 }
 
-function commit(workspaceDir: string, answers: OwnerAnswers, questions: OnboardingQuestions | null): void {
+function commit(
+  workspaceDir: string,
+  answers: OwnerAnswers,
+  questions: OnboardingQuestions | null,
+  controlFiles: Record<string, string> = {},
+): void {
   const target = openInputsTarget(workspaceDir);
   // Everything is computed and validated before the first byte is written.
   const answersText = serializeOwnerAnswers(answers);
@@ -88,6 +93,7 @@ function commit(workspaceDir: string, answers: OwnerAnswers, questions: Onboardi
     tx.writeWorkspaceFile(OWNER_ANSWERS_FILE, answersText);
     tx.writeWorkspaceFile('inputs/statement-inventory.json', inventory);
     if (questionsText !== null) tx.writeControlFile(ONBOARDING_QUESTIONS_FILE, questionsText);
+    for (const [name, text] of Object.entries(controlFiles)) tx.writeControlFile(name, text);
   });
 }
 
@@ -96,11 +102,12 @@ function newEntry(
   input: { origin: OwnerAnswerOrigin; originRef: string; question: string; answer: string },
   by: string,
   now: string,
+  label = '--answer',
 ): OwnerAnswerEntry {
   if (answers.entries.length >= MAX_OWNER_ANSWERS) throw new Error(`${OWNER_ANSWERS_FILE} already holds ${MAX_OWNER_ANSWERS} entries`);
   const refProblem = originRefProblem(input.originRef);
   if (refProblem) throw new Error(`origin_ref ${refProblem}`);
-  const answer = ownerLine(input.answer, '--answer', MAX_OWNER_ANSWER_CHARS);
+  const answer = ownerLine(input.answer, label, MAX_OWNER_ANSWER_CHARS);
   return {
     id: `${OWNER_ANSWER_PREFIX} A${answers.entries.length + 1}`,
     origin: input.origin,
@@ -114,15 +121,19 @@ function newEntry(
   };
 }
 
-/** Record an approved requirement that no queued question asked for, such as a confirmed discovery. */
+/**
+ * Record an approved requirement that no queued question asked for, such as a
+ * confirmed discovery. `controlFiles` returns further control files that belong
+ * to the same change (v2/discovery/ledger.ts); `label` names the text in errors.
+ */
 export function addOwnerAnswer(
   workspaceDir: string,
   input: { origin: OwnerAnswerOrigin; originRef: string; question: string; answer: string },
-  opts: OwnerAnswerChangeOptions = {},
+  opts: OwnerAnswerChangeOptions & { label?: string; controlFiles?: (entry: OwnerAnswerEntry) => Record<string, string> } = {},
 ): OwnerAnswerEntry {
   const answers = loadOwnerAnswersForChange(workspaceDir);
-  const entry = newEntry(answers, input, approver(opts.by), opts.now ?? new Date().toISOString());
-  commit(workspaceDir, { version: 1, entries: [...answers.entries, entry] }, null);
+  const entry = newEntry(answers, input, approver(opts.by), opts.now ?? new Date().toISOString(), opts.label);
+  commit(workspaceDir, { version: 1, entries: [...answers.entries, entry] }, null, opts.controlFiles?.(entry));
   return entry;
 }
 

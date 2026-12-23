@@ -1390,7 +1390,8 @@ function assertExternalSource(abs: string, label: string, excludedRoots: string[
   }
 }
 
-function excludedSourceRoots(wsAbs: string, ctrlDir: string): string[] {
+/** The folders no external source may come from, as given and by their real paths. */
+export function excludedSourceRoots(wsAbs: string, ctrlDir: string): string[] {
   const roots = new Set<string>([wsAbs, ctrlDir, fs.realpathSync(wsAbs)]);
   try {
     roots.add(fs.realpathSync(ctrlDir));
@@ -1405,7 +1406,8 @@ function foldDestinationName(name: string): string {
   return name.normalize('NFC').toLowerCase();
 }
 
-function readExternalFileBytes(file: string, label: string, excludedRoots: string[]): Buffer {
+/** A regular file from outside `excludedRoots`, read once and without following a link. */
+export function readExternalFileBytes(file: string, label: string, excludedRoots: readonly string[], maxBytes = MAX_INTAKE_FILE_BYTES): Buffer {
   if (typeof file !== 'string' || file.trim() === '' || file.includes('\0')) {
     throw new Error(`${label} must be a non-empty path`);
   }
@@ -1418,8 +1420,8 @@ function readExternalFileBytes(file: string, label: string, excludedRoots: strin
   }
   if (stat.isSymbolicLink()) throw new Error(`${label} ${file} is a symlink (refused)`);
   if (!stat.isFile()) throw new Error(`${label} ${file} is not a regular file`);
-  if (stat.size > MAX_INTAKE_FILE_BYTES) {
-    throw new Error(`${label} ${file} exceeds ${MAX_INTAKE_FILE_BYTES} bytes`);
+  if (stat.size > maxBytes) {
+    throw new Error(`${label} ${file} exceeds ${maxBytes} bytes`);
   }
   let fd: number;
   try {
@@ -1450,18 +1452,18 @@ function readExternalFileBytes(file: string, label: string, excludedRoots: strin
         throw new Error(`${label} ${abs} is inside the workspace or its control directory; intake reads only external files (refused)`);
       }
     }
-    if (opened.size > MAX_INTAKE_FILE_BYTES) {
-      throw new Error(`${label} ${file} exceeds ${MAX_INTAKE_FILE_BYTES} bytes`);
+    if (opened.size > maxBytes) {
+      throw new Error(`${label} ${file} exceeds ${maxBytes} bytes`);
     }
-    const buffer = Buffer.allocUnsafe(MAX_INTAKE_FILE_BYTES + 1);
+    const buffer = Buffer.allocUnsafe(maxBytes + 1);
     let total = 0;
-    while (total <= MAX_INTAKE_FILE_BYTES) {
+    while (total <= maxBytes) {
       const read = fs.readSync(fd, buffer, total, buffer.byteLength - total, null);
       if (read === 0) break;
       total += read;
     }
-    if (total > MAX_INTAKE_FILE_BYTES) {
-      throw new Error(`${label} ${file} exceeds ${MAX_INTAKE_FILE_BYTES} bytes`);
+    if (total > maxBytes) {
+      throw new Error(`${label} ${file} exceeds ${maxBytes} bytes`);
     }
     return Buffer.from(buffer.subarray(0, total));
   } finally {
@@ -1949,6 +1951,12 @@ function requireInventory(workspaceDir: string): Inventory {
  */
 export function loadOwnerAnswersForChange(workspaceDir: string): OwnerAnswers {
   return assertOwnerAnswerInventory(workspaceDir, requireInventory(workspaceDir).statements) ?? { version: 1, entries: [] };
+}
+
+/** Every statement a case may cite today, and the owner answers among them. Fails closed like a change does. */
+export function loadRequirementStatements(workspaceDir: string): { statements: StatementEntry[]; answers: OwnerAnswers | null } {
+  const { statements } = requireInventory(workspaceDir);
+  return { statements, answers: assertOwnerAnswerInventory(workspaceDir, statements) };
 }
 
 /**

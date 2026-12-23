@@ -188,6 +188,19 @@ unchanged:
   only. An unapproved, changed or drifted baseline ends the comparison with exit
   `3`. Version 1 files and the visual bench keep their three checks
   (`v2/test/visual-v2-phase2.test.ts`, `v2/test/visual-bench.test.ts`).
+- What an application has can be compared with its documents before a first run.
+  `discover` (`v2/discovery/`) opens pages in the runner jail, as a guest or as an
+  actor, and reads OpenAPI and GraphQL descriptions, at `$0`. It only navigates:
+  the browser has no network of its own, and the worker fetches nothing but
+  reads that pass the deny-list, the host rules and the limits. Each route, form
+  and operation is documented, only in the application, or in conflict, and waits
+  in `<controlDir>/discovery-ledger.json`, never in the Decision Inbox.
+  `decide-discovery` turns a person's own statement into an owner answer with the
+  origin `discovery`. The Analyst gate rejects every rule, case and check item
+  that names a discovery as its source, and an unconfirmed discovery changes no
+  count, prompt or exit code (`v2/test/discovery-phase3.test.ts`). The bench
+  profile and its prompts are unchanged
+  (`v2/test/profile-tokenmart-parity.test.ts`).
 - Reports and traceability moved from implicit to generated documents
   (`v2/report.ts`, `v2/prd-analysis.ts`,
   `v2/test/day12-reports-audit-gate.test.ts`).
@@ -235,11 +248,12 @@ unchanged:
 - **Live evidence for the newer paths.** No live model run through a native
   provider adapter, on a project without test ids or against a real remote
   environment is recorded here; each needs owner approval.
-- **Onboarding roadmap.** Phases 0, 1a, 1b, 1c, 1d and 2 of
-  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 3 to 5
-  (discovery, performance, more surfaces) are planned or deferred. Signed-in
-  capture has run only against applications on `127.0.0.1`, and the
-  live-baseline comparison only with a fake comparer.
+- **Onboarding roadmap.** Phases 0, 1a, 1b, 1c, 1d, 2 and 3 of
+  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 4 and 5
+  (performance, more surfaces) are planned or deferred. Signed-in capture and the
+  discovery crawl have run only against applications on `127.0.0.1` (a remote
+  staging environment is `[unverified]`), and the live-baseline comparison only
+  with a fake comparer.
 - **Linux local parity.** The 8 Linux backend cases in
   `v2/test/jail-contract.test.ts` are skipped on macOS. CI has a separate Linux
   job; a local Linux run is not part of this baseline.

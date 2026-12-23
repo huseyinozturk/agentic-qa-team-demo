@@ -1,6 +1,6 @@
 // Signed-in captures, jail side: sign a browser in as one test account, prove
-// it, and hand the page to a capture. Used by v2/broker/aria-worker.ts and
-// v2/visual-capture-worker.ts; the host side is
+// it, and hand the page to a capture. Used by v2/broker/aria-worker.ts,
+// v2/visual-capture-worker.ts and v2/discovery/crawler-worker.ts; the host side is
 // v2/orchestrator/capture-session.ts, which describes the whole contract.
 //
 // This module runs only inside the runner jail, so it imports nothing but
@@ -27,6 +27,7 @@ import {
   type Page,
   type Request,
   type Response,
+  type Route,
 } from 'playwright';
 import { actorEnvKey, CAPTURE_SESSION_STARTED, scrubSecrets, secretForms } from '../orchestrator/actor-env.ts';
 import type { TargetProfileAuth, TargetProfileAuthLocator } from '../profile.ts';
@@ -240,6 +241,22 @@ function navigationKind(request: Request, page: Page): 'page' | 'popup' | 'frame
   }
 }
 
+/** What `send` may know about the sign-in when it decides about one request. */
+export type SignInRequest = {
+  /** The page that signs in; every other page is a popup. */
+  page: Page;
+  values: SessionValues;
+  /** The addresses the profile names for the sign-in: its screen, and the request of an API mode. */
+  addresses: readonly string[];
+  /**
+   * Whether the page may send data: only in mode `form`, once the form is being
+   * filled in, and until the page leaves the sign-in route for the first time.
+   */
+  formMaySend: boolean;
+};
+
+export type SendRequest = (route: Route, signIn: SignInRequest) => Promise<void>;
+
 type OriginLock = {
   /** The captured page's first attempt to leave the app's origin, or null. */
   violation(): string | null;
@@ -261,6 +278,7 @@ async function lockToOrigin(
   page: Page,
   origin: string,
   signIn: { underWay: () => boolean; origins: readonly string[] },
+  send: (route: Route) => Promise<void>,
 ): Promise<OriginLock> {
   let violation: string | null = null;
   let blocked = false;
@@ -275,7 +293,7 @@ async function lockToOrigin(
       await route.abort('blockedbyclient');
       return;
     }
-    await route.continue();
+    await send(route);
   });
   page.on('framenavigated', (frame) => {
     // Neither the blank page nor Chromium's error page after an abort is a document of another site.
@@ -351,6 +369,13 @@ export async function waitAtMost(work: Promise<unknown>, ms: number): Promise<vo
   await Promise.race([work, new Promise((resolve) => setTimeout(resolve, ms).unref())]);
 }
 
+/** Whether `work` succeeded within `ms`. An error counts as no, also one that comes later. */
+export async function succeededWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+  let done = false;
+  await waitAtMost(work.then(() => { done = true; }).catch(() => {}), ms);
+  return done;
+}
+
 // ---------------------------------------------------------------- the session
 
 export type SignedInSession = {
@@ -374,6 +399,7 @@ async function signIn(
   credentials: Credentials,
   values: SessionValues,
   contextOptions: BrowserContextOptions,
+  send: SendRequest,
 ): Promise<SignedInSession> {
   const { auth } = input;
   const origin = new URL(input.web_url).origin;
@@ -384,6 +410,8 @@ async function signIn(
   let signingIn = false;
   /** The submitted form led to the sign-in route again. */
   let returned = false;
+  /** The page has shown another route since the sign-in began. It stays true: a page can also rewrite its address back. */
+  let left = false;
   /** The last refusal of a request the sign-in form sent. A page that comes with one proves no sign-in. */
   let refusal: string | null = null;
   const reading = new Set<Promise<unknown>>();
@@ -391,10 +419,19 @@ async function signIn(
   const context = await browser.newContext({ ...contextOptions, serviceWorkers: 'block', acceptDownloads: false });
   const page = await context.newPage();
   const devtools = await context.newCDPSession(page);
+  const isLoginRoute = (): boolean => {
+    try {
+      return routeKey(page.url()) === loginKey;
+    } catch {
+      return false;
+    }
+  };
+  const requestBase = auth.request?.surface === 'api' ? input.api_url : input.web_url;
+  const addresses = [loginUrl, ...(auth.request && requestBase !== undefined ? [surfaceUrl(requestBase, auth.request.path)] : [])];
   const lock = await lockToOrigin(context, page, origin, {
     underWay: () => signingIn,
     origins: [origin, ...(input.api_url === undefined ? [] : [new URL(input.api_url).origin])],
-  });
+  }, (route) => send(route, { page, values, addresses, formMaySend: auth.mode === 'form' && signingIn && !left && isLoginRoute() }));
 
   context.on('request', (request) => {
     values.addHeaders(request.headers());
@@ -427,15 +464,10 @@ async function signIn(
     reading.add(job);
   });
 
-  const isLoginRoute = (): boolean => {
-    try {
-      return routeKey(page.url()) === loginKey;
-    } catch {
-      return false;
-    }
-  };
   page.on('framenavigated', (frame) => {
-    if (signingIn && frame === page.mainFrame() && isLoginRoute()) returned = true;
+    if (!signingIn || frame !== page.mainFrame()) return;
+    if (isLoginRoute()) returned = true;
+    else left = true;
   });
   const markerVisible = async (): Promise<boolean> => {
     try {
@@ -684,8 +716,12 @@ async function signInByRequest(
 export async function runSignedInCapture<T>(opts: {
   targetUrl: string;
   contextOptions?: BrowserContextOptions;
+  /** Extra Chromium switches. */
+  launchArgs?: string[];
+  /** How a request that the origin lock allows is sent; by default the browser sends it. */
+  send?: SendRequest;
   /** Called once after the sign-in, before `targetUrl` opens: a listener added here does not hear the sign-in screen. */
-  beforeOpen?: (page: Page) => void;
+  beforeOpen?: (page: Page, values: SessionValues) => void | Promise<void>;
   capture: (session: SignedInSession) => Promise<T>;
   /** Cuts the scrubbed value to size before it is printed; a value cut earlier could hold half a secret. */
   bound?: (scrubbed: T) => T;
@@ -710,12 +746,13 @@ export async function runSignedInCapture<T>(opts: {
     const proxy = takeBrowserProxy();
     if (proxy?.password) values.add(proxy.password);
     try {
-      browser = await chromium.launch({ headless: true, ...(proxy ? { proxy } : {}) });
+      browser = await chromium.launch({ headless: true, args: opts.launchArgs ?? [], ...(proxy ? { proxy } : {}) });
     } catch (error) {
       throw new SignInError(`the browser did not start: ${firstLine(error)}`);
     }
-    const session = await signIn(browser, input, credentials, values, opts.contextOptions ?? {});
-    opts.beforeOpen?.(session.page);
+    const send: SendRequest = opts.send ?? ((route) => route.continue());
+    const session = await signIn(browser, input, credentials, values, opts.contextOptions ?? {}, send);
+    await opts.beforeOpen?.(session.page, values);
     await session.open(opts.targetUrl);
     const value = await opts.capture(session);
     await session.confirm();

@@ -3,7 +3,7 @@
 // what it captured.
 //
 // One entry point for every feature that needs a signed-in page: the broker's
-// `aria_snapshot`, the visual check, and later discovery and performance runs.
+// `aria_snapshot`, the visual check, the discovery crawl, and later performance runs.
 // The jail side, which drives the browser, is v2/broker/capture-auth.ts.
 //
 // What this module guarantees:
@@ -116,11 +116,12 @@ function realPath(target: string): string {
   }
 }
 
-function createSessionDir(tmpRoot: string, forbidden: string[]): string {
+/** A new private 0700 folder for one jailed browser, never inside a `forbidden` folder. The caller removes it. */
+export function createSessionDir(tmpRoot: string, forbidden: string[]): string {
   const root = realPath(tmpRoot);
   for (const dir of forbidden) {
     if (isInside(realPath(dir), root)) {
-      throw new CaptureSessionError('refusing a signed-in capture: its private folder would be inside the workspace or its control folder');
+      throw new CaptureSessionError('refusing a jailed browser: its private folder would be inside the workspace or its control folder');
     }
   }
   const dir = fs.mkdtempSync(path.join(root, SESSION_DIR_PREFIX)); // mkdtemp creates it with mode 0700
@@ -147,6 +148,8 @@ export type SignedInCaptureOptions = {
   actor: CaptureActor;
   /** Absolute path of a worker that calls `runSignedInCapture` (v2/broker/capture-auth.ts). */
   worker: string;
+  /** Further repository files the worker imports. */
+  extraRead?: string[];
   /** The worker's own input variables; never a credential. */
   workerEnv: Record<string, string>;
   workspaceDir: string;
@@ -199,7 +202,7 @@ export async function runSignedInWorker(opts: SignedInCaptureOptions): Promise<u
     });
     const jail = runnerJailSpec(opts.workspaceDir, sessionDir, env, {
       controlDir,
-      extraRead: [opts.worker, ...CAPTURE_WORKER_FILES],
+      extraRead: [opts.worker, ...CAPTURE_WORKER_FILES, ...(opts.extraRead ?? [])],
       ...(opts.extraWrite ? { extraWrite: opts.extraWrite } : {}),
       profile,
     });

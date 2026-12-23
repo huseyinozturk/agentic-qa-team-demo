@@ -19,6 +19,7 @@ import { readTestabilityDebt, type TestabilityDebtItem } from './orchestrator/te
 import { caseHasCurrentRequirement, sourceFreshnessLookup, type FreshnessLookup } from './orchestrator/source-freshness.ts';
 import { activeAnswerHashes, casesWithChangedAnswers, loadOwnerAnswersFailClosed, type ActiveAnswerHashes } from './owner-answers.ts';
 import { inspectOnboardingQuestions } from './onboarding-questions.ts';
+import { inspectDiscoveryLedger, type DiscoverySummary } from './discovery/ledger.ts';
 import {
   listDirectories,
   listRegularFiles,
@@ -124,6 +125,9 @@ export type RunReportOnboarding = {
 /** Semantic-first runs only: what the app could name better. It never blocks a run. */
 export type RunReportTestabilityDebt = { count: number; items: TestabilityDebtItem[] };
 
+/** What discovery runs found, apart from every other number. `problem`: the ledger exists and cannot be trusted. */
+export type RunReportDiscovery = { summary: DiscoverySummary } | { problem: string };
+
 export type RunReport = {
   jobs: RunReportJobRow[];
   /** Whether Stage 8 audit ran for this workspace; a run stopped before audit says so explicitly. */
@@ -140,6 +144,8 @@ export type RunReport = {
   auditorWaiver: { reason: string } | null;
   /** Verified against a requirement, observed only, awaiting an owner answer. */
   onboarding: RunReportOnboarding;
+  /** Present only when the workspace has a discovery ledger. It never changes `onboarding`. */
+  discovery?: RunReportDiscovery;
   /** Present only when the pinned test design skill is enforced in this workspace. */
   design?: RunReportDesign;
   /** Present only when the run recorded non-blocking testability debt. */
@@ -853,6 +859,7 @@ export function buildRunReport(
   const approvedRepairs = approvedRepairCount(state, workspaceDir);
   const design = designSummary(workspaceDir);
   const debt = testabilityDebt(workspaceDir, state);
+  const discovery = inspectDiscoveryLedger(workspaceDir);
   const auditCompleted =
     opts.audit === undefined
       ? Boolean(
@@ -872,6 +879,7 @@ export function buildRunReport(
     providers: { multiProvider, byRole },
     auditorWaiver: waiverReason === undefined ? null : { reason: waiverReason },
     onboarding: onboardingSummary(workspaceDir),
+    ...(discovery === undefined ? {} : { discovery }),
     ...(design === undefined ? {} : { design }),
     ...(debt === undefined ? {} : { testabilityDebt: debt }),
     totals,
@@ -977,6 +985,29 @@ export function onboardingCountRows(onboarding: RunReportOnboarding): Array<{ la
   ];
 }
 
+/** Numbers only: what the application showed stays in the ledger, outside the workspace. */
+function discoveryLines(discovery: RunReportDiscovery): string[] {
+  const title = ['## Discovery (observed only, not coverage)', ''];
+  if ('problem' in discovery) return [...title, `The discovery ledger cannot be read, so nothing is known about it: ${cell(discovery.problem)}`, ''];
+  const { summary } = discovery;
+  return [
+    ...title,
+    'What the application has, compared with the documents. No item counts as verified; one becomes a requirement only as an owner answer.',
+    '',
+    '| Items | Value |',
+    '| --- | --- |',
+    `| Total | ${summary.items} |`,
+    `| In the documents and the application | ${summary.by_classification.in_docs_and_app} |`,
+    `| Only in the application | ${summary.by_classification.only_in_app} |`,
+    `| In conflict | ${summary.by_classification.conflict} |`,
+    `| Stale (not found any more) | ${summary.by_status.stale} |`,
+    `| Approved as an owner answer | ${summary.by_status.approved} |`,
+    `| Dismissed | ${summary.by_status.dismissed} |`,
+    `| Undocumented or in conflict, waiting for a person | ${summary.awaiting_decision} |`,
+    '',
+  ];
+}
+
 export function renderRunReportMarkdown(report: RunReport): string {
   const lines: string[] = ['# Run report', ''];
   lines.push(report.audit.markdown);
@@ -984,6 +1015,7 @@ export function renderRunReportMarkdown(report: RunReport): string {
   lines.push('## Onboarding coverage summary', '', '| Count | Value | What it means |', '| --- | --- | --- |');
   for (const row of onboardingCountRows(report.onboarding)) lines.push(`| ${row.label} | ${row.count} | ${cell(row.meaning)} |`);
   lines.push('');
+  if (report.discovery) lines.push(...discoveryLines(report.discovery));
   lines.push('## Totals');
   lines.push('');
   lines.push('| Metric | Value |');

@@ -1,7 +1,7 @@
 # Startup onboarding roadmap
 
-*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a, 1b, 1c, 1d
-and 2 are implemented. Every later phase is a decision about order and boundaries,
+*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a, 1b, 1c, 1d, 2
+and 3 are implemented. Every later phase is a decision about order and boundaries,
 not a claim that the code exists.*
 
 ## Context
@@ -71,7 +71,7 @@ unverified input into gates that already ask for rules nobody stated.
 | 1c | Owner answers, source freshness, three-count report | real | 0 | implemented |
 | 1d | Signed-in capture | real | 0 | implemented |
 | 2 | Visual checks without a design; approved live baselines | real | 1c, 1d | implemented |
-| 3 | Discovery before the pipeline | real | 1b, 1c, 1d | planned |
+| 3 | Discovery before the pipeline | real | 1b, 1c, 1d | implemented |
 | 4a | API call profile per screen and step | real | 1d | planned |
 | 4b | Deterministic trace-to-k6 compiler | real | 4a and an approved loopback spike | planned |
 | 4c | Approved small load run; k6 export | real | 4b | planned |
@@ -271,16 +271,15 @@ These rules apply when the target profile sets `test_design.enforce: true`.
   end of the answers file by hand is not noticed and its number can be given out
   again; the recorded answer hashes still keep cases written for the old text
   stale.
-  An approver name is what the caller passes, not a verified identity. No command
-  records an answer with the origin `discovery` yet; Phase 3 adds it.
+  An approver name is what the caller passes, not a verified identity.
   Publication does not wait for open questions, only a release run does.
 
 ### Phase 1d: signed-in capture
 
 - **Signed-in sessions (real).** Page snapshots and visual captures sign in as
   an actor of the target profile, so screens behind a sign-in stop looking like
-  the sign-in page. Discovery (Phase 3) and network traces (Phase 4a) will use
-  the same entry point, `runSignedInWorker` in
+  the sign-in page. The discovery crawl (Phase 3) uses the same entry point, and
+  network traces (Phase 4a) will: `runSignedInWorker` in
   `v2/orchestrator/capture-session.ts`; its jail side is
   `v2/broker/capture-auth.ts`.
 - **`auth` in the target profile (real).** The section is optional and says how
@@ -414,18 +413,105 @@ These rules apply when the target profile sets `test_design.enforce: true`.
 
 ### Phase 3: discovery before the pipeline
 
-- **Standalone module (real),** working name v2/discovery/. A `$0` jailed
-  black-box crawler that only navigates. A deny-list covers sign-out and every
-  mutating action, and routes, hosts and time are capped. Its output is redacted
-  structured data, not raw page content.
-- **Schema intake (real).** OpenAPI and GraphQL schemas are read as an inventory
-  of what exists.
-- **Three-way comparison (real).** Each item is in the documents and the
-  application, only in the application, or in conflict.
+- **Standalone module (real).** `v2/discovery/` runs before the pipeline and
+  only on demand: `discover --workspace <dir>`. It calls no model, starts no
+  role, and no run, gate or exit code waits for it. A run that is refused or
+  fails exits `3` and leaves the ledger as it was. The comparison and the ledger
+  do not know what observed a surface, so another kind of application needs an
+  observer of its own and nothing else.
+- **A crawler that only opens pages (real).** The jailed browser starts at `/`,
+  at the routes of the profile and at up to 50 pages the documents name, and
+  follows links (`v2/discovery/crawler-worker.ts`). It never clicks, types or
+  submits. The browser has no network of its own: the worker's request guard
+  (`v2/discovery/request-guard.ts`) fetches what it allows, so a beacon, a
+  WebSocket or a popup goes nowhere. Allowed are the one document the crawler
+  asked for, and scripts, style sheets and data read with `GET` or `HEAD` from
+  the application, its API and the allowlisted hosts. A page that sends a form,
+  opens a frame or navigates on its own is stopped, and a redirect is judged like
+  any other address.
+- **Deny-list (real).** An address or a link text that names a sign-out, a
+  deletion, a payment or another action is reported and never opened, in English
+  and Turkish, also when it is percent-encoded or written with full-width or
+  invisible characters (`v2/discovery/routes.ts`). The name of an icon counts as
+  a link text. One dangerous link closes the route for the whole crawl: no other
+  link to it is followed, and it leaves the queue. A code file is judged by the
+  folder it is in, never by its own name.
+- **Limits (real).** `--max-routes` (30, at most 200), `--max-depth` (3, at most
+  10) and `--max-duration-ms` (60 seconds, at most 5 minutes; the browser start
+  and the sign-in come on top). A crawl that reached a limit says so, and what it
+  did not see is not called gone. Hosts follow the target profile: a remote one
+  needs `--allow-remote-target`, https and `target.allow_hosts`, and is reached
+  through the run's proxy only.
+- **As a guest or as an actor (real).** `--actor <name>` crawls in the signed-in
+  session of Phase 1d. The request guard also judges the sign-in, by the rules of
+  the crawl. Only in mode `form` may the page send a `POST`, from the moment the
+  form is filled in until the page leaves the sign-in route. The entry page
+  proves the session before and after the crawl; when it ended in between, or when
+  the entry page leads outside the base path, there is no result.
+- **An inventory, not page content (real).** The result holds routes, HTTP
+  status, titles, headings, names of controls and field labels. What a field
+  holds is never read. Session values are replaced in the jail, for a guest too;
+  a page whose session values cannot be read counts as failed and nothing of it is
+  kept. The host accepts only the exact structure and cleans every text again.
+  Everything is `observed_only`; there is no field for an expected value.
+- **Schema intake (real).** `--schema <file>` reads OpenAPI 3.x, Swagger 2.0 and
+  GraphQL SDL as an inventory of operations and parameter names
+  (`v2/discovery/schema-intake.ts`). Examples, defaults, enums, responses and
+  descriptions are never read into the result. A symlink, a file over 5 MiB, a
+  broken or empty description, a prototype key and a file inside the workspace or
+  its control folder, by any path, are refused; a reference to another file is
+  counted, not followed. Of a server address only the path counts, and a variable
+  in that path gives no path. `--no-crawl` reads descriptions only; the addresses
+  of the application then come from the enabled surfaces of the target profile.
+- **Three-way comparison (real).** Each item is `in_docs_and_app`, `only_in_app`
+  or `conflict` (`v2/discovery/diff.ts`). Addresses, operation names and the
+  statement inventory decide this without a model. Text on a page never does. An
+  outdated document documents nothing.
 - **Separate ledger (real).** Findings live in
-  `<controlDir>/discovery-ledger.json`, not in the Decision Inbox. An approved
-  finding becomes an `owner-answers` entry.
-- **Hard rule (real).** Discovery never supplies an `expected_value`.
+  `<controlDir>/discovery-ledger.json` (`v2/discovery/ledger.ts`), not in the
+  Decision Inbox, and no role can read them. `discovery-ledger` lists them. An id
+  is made of the route or operation, never of page text, so a decision stays with
+  its item. An item turns `stale` only when a complete run proves it gone, and a
+  dismissed item opens again only when its class, its presence or its parameters
+  change. The ledger records whether an item was `seen` or `missing`: an observer
+  that missed it never counts as one that still has it.
+- **A person promotes a finding (real).** `decide-discovery --status approved
+  --statement "<text>"` turns the person's own sentence into an `owner-answers`
+  entry with the origin `discovery`, in one transaction with the statement
+  inventory and the ledger. Nothing that was observed is copied into it. The
+  answer is the truth: revoking it makes the item pending again. `--status
+  dismissed` changes the ledger only. A bench workspace takes no approval.
+- **Hard rule (real).** Discovery never supplies an `expected_value`. The Analyst
+  gate rejects a rule, a case, a check item or a clarification that names a
+  discovery id, `discovery:...` or the ledger in any field, even when the
+  inventory was edited by hand to hold it (`v2/orchestrator/gates.ts`). Only the
+  quoted text of a statement part is left out, because its words are the
+  document's own. The strategy gate rejects the same names as inputs. The word
+  "discovery" alone is ordinary prose.
+- **Its own lines in the report (real).** The run report shows the numbers of the
+  ledger in a separate section without any page text. They never change
+  *verified against a requirement* or the other two counts.
+- **Known limits (real).** The deny-list knows words: a link that changes
+  something with a `GET` under a neutral name (for example `/orders/7/ship`) is
+  opened, so crawl a test environment. It also closes harmless routes: a "Cancel"
+  link to `/orders`, or a link to `/orders?action=delete`, keeps `/orders` closed
+  for the rest of the crawl when it is not open yet. A sign-in form that posts to
+  an address with such a word, for example `/login/submit`, cannot sign in. While
+  the form is being sent, a script of the sign-in page can send a `POST` of its
+  own to the application or its API. What appears only after a click, such as a
+  menu, a tab or a dialog, is not seen, and one record speaks for all records of
+  a route. Images, event streams, WebSockets and service workers are not loaded,
+  so a page that needs them shows less. An application that answers HTTP 200 for
+  every address hides a documented page that is gone. A route also counts as
+  documented when one statement uses all words of its address; the reason in the
+  ledger says so. It never means that the page behaves as documented. A full web
+  address in a document counts only on the application's own origin or after an
+  HTTP method. The gate recognizes a citation, not a value that a person copied
+  by hand. A signed-in crawl fails when its entry page sends a form or opens a
+  refused address while it loads. Other personal data in headings and names is
+  not removed: use test accounts. An approver name is what the caller passes, not
+  a verified identity. The crawl was tested on macOS against applications on
+  `127.0.0.1`; a crawl of a real remote staging environment is `[unverified]`.
 
 ### Phase 4: performance as its own module
 
@@ -486,7 +572,7 @@ adapters and local fixtures.
 | 1c | An expectation that cites only stale sources is rejected; a changed answer marks its cases stale; an observed item is never counted as verified; an open onboarding question cannot pass the release gate |
 | 1d | No session value appears in a prompt, artifact, report or archive; a failed sign-in is an error, never a guest snapshot |
 | 2 | A baseline without an approval, with changed bytes or for another declaration is refused; a stale design is never compared as current; on-screen instructions change no result; a clean comparison clears no hygiene finding; no baseline raises the verified count |
-| 3 | A case that takes `expected_value` from discovery is rejected; sign-out, delete and form submission are never triggered; route, host and time caps hold; page text cannot change a decision |
+| 3 | A case that takes `expected_value` from discovery is rejected; sign-out, delete and form submission are never triggered, on pages where an ordinary browser does trigger them; route, depth, host and time caps hold; page text cannot change a decision; no session value or credential reaches the inventory or the ledger; a linked, oversized or broken schema or ledger is refused; an unconfirmed discovery changes no count and no exit code |
 | 4a | No secret reaches the disk; a standalone trace is never attributed to a check item |
 | 4b | A dynamic value without an extraction rule stops the compiler; a script that differs from its trace fails the 1-user check |
 | 4c | A run without a matching approval, script hash and host is refused; an environment variable cannot raise a cap |

@@ -35,7 +35,8 @@ import { auditorAreaWebFiles, loadRolesManifest, resolveRoleReads } from '../rol
 import { checkAreaDesignObligations, checkRefusalUnchanged } from './design-obligations.ts';
 import { locatorPolicy } from './locator-policy.ts';
 import { isOwnerAnswerStatementId } from '../owner-answers.ts';
-import { checkSourceFreshness } from './source-freshness.ts';
+import { decompositionCitations, discoveryCitations, namesDiscovery } from '../discovery/ids.ts';
+import { checkSourceFreshness, isUnconfirmedDiscovery } from './source-freshness.ts';
 import {
   profileApiStatementPattern,
   profileKnownBareRoutePattern,
@@ -124,8 +125,15 @@ export function checkStrategyGate(
   const schema = validateStrategyOutput(raw);
   if (!schema.ok) return fail(schema.errors);
   const strat = raw as StrategyOutput;
-  const errors: string[] = [];
+  // What was observed is no input: neither under its own name nor as a statement of an edited inventory.
+  const errors: string[] = unconfirmedDiscoveries(inventory);
   const apiStatementPattern = profileApiStatementPattern(profileFromOption(profileOption));
+  for (const [where, input] of [
+    ...strat.groups.flatMap((g) => g.inputs.map((inp) => [`group "${g.id}"`, inp])),
+    ...strat.excluded.map((e) => ['excluded', e.input]),
+  ]) {
+    if (namesDiscovery(input)) errors.push(`${where}: input ${JSON.stringify(input)} names a discovery, which is no requirement source`);
+  }
 
   const validStmtIds = new Set(inventory.map((s) => s.id));
   const validTicketKeys = new Set(tickets.map((t) => t.key));
@@ -183,6 +191,31 @@ export function checkStrategyGate(
 }
 
 // ------------------------------------------------------------------ 3. Area Cases Gate
+
+/**
+ * What was observed is not what is required: a rule, a case or a clarification
+ * that names a discovery (`DISC-...`, `discovery:...`, the ledger), or takes an
+ * expected value from one, is refused, even when the inventory was edited by
+ * hand to hold such a statement. A discovery becomes citable only as the owner
+ * answer a person wrote for it (v2/discovery/ledger.ts).
+ */
+function checkNoDiscoverySource(out: AreaCasesOutput, inventory: StatementEntry[]): string[] {
+  const named = [
+    ...decompositionCitations(out.statement_parts),
+    ...out.rules.flatMap((rule) => discoveryCitations(rule, `rule ${rule.rule_id}`)),
+    ...out.cases.flatMap((testCase) => discoveryCitations(testCase, `case ${testCase.id}`)),
+    ...out.clarifications.flatMap((entry) => discoveryCitations(entry, `clarification ${entry.id}`)),
+  ];
+  return [
+    ...named.map((where) => `${where} takes a discovery as its source; what the application does is no requirement: cite a documented source or an owner answer (OWNER-ANS A<n>)`),
+    ...unconfirmedDiscoveries(inventory),
+  ];
+}
+
+/** Inventory entries that say they come from a discovery although no person has stated them. */
+function unconfirmedDiscoveries(inventory: readonly StatementEntry[]): string[] {
+  return inventory.filter(isUnconfirmedDiscovery).map((statement) => `statement ${statement.id} comes from a discovery but is no owner answer (fail-closed)`);
+}
 
 export type AreaCasesV2Summary = {
   schema_version: 1 | 2 | 3;
@@ -337,6 +370,8 @@ export function checkAreaCasesGate(
   } else if (requireV2 && out.schema_version !== 2) {
     errors.push('schema_version must be 2 for new analyst output');
   }
+
+  errors.push(...checkNoDiscoverySource(out, inventory));
 
   const validStmtIds = new Set(inventory.map((s) => s.id));
   const ticketKeyPattern = profileTicketKeyPattern(profile);

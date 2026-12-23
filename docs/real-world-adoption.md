@@ -183,7 +183,7 @@ this has been considered, even though the concrete answer is project-specific.
 | The target app never changes, so bench runs pass no build identifier and the Stage 6 checkpoint's `appBuildHash` stays constant (`hashAppBuildInputs` in `v2/orchestrator/engine.ts`) | The app is frozen | CI names the deployed build with `--app-build` or `QA_APP_BUILD` (optionally `inputs/app-build.json`, or the engine's `appBuildProvider` option); a changed build reruns Stage 6 |
 | Requirements are read only from tagged lines such as `§1.2` (`extractStatementInventory`) | We wrote and tagged the sources | `v2/requirements-intake.ts`, `extractStatementInventory` intake modes and `intake-requirements` extract free-text documents, designs and real-world tickets (including untagged acceptance criteria and descriptions), with deterministic statement IDs, provenance, redaction and fail-closed workspace intake |
 | The Decision Inbox is a local JSON file (`v2/inbox.ts`) | One person, one machine | `v2/decision-delivery.ts` renders pending decisions for a pull request check, chat or tracker (the `deliver-decisions` CLI writes them with the file connector; integrations post them with the webhook connector), records receipts in an idempotent ledger, ingests `/qa decide` comments or structured events, and resumes the waiting run with `ingest-decision --resume` or `decide --resume` |
-| The runner reaches only loopback by default | Everything runs on one machine | `--allow-remote-target` lets the runner reach an HTTPS test environment whose host the target profile lists in `target.allow_hosts`, through a proxy created for the run (`v2/orchestrator/target-egress.ts`); plain HTTP and unlisted hosts are refused. `visual-check` takes the same flag |
+| The runner reaches only loopback by default | Everything runs on one machine | `--allow-remote-target` lets the runner reach an HTTPS test environment whose host the target profile lists in `target.allow_hosts`, through a proxy created for the run (`v2/orchestrator/target-egress.ts`); plain HTTP and unlisted hosts are refused. `visual-check` and `discover` take the same flag |
 | A signed-in page snapshot is the bench app's own sign-in: a new customer with a one-time code from a local mailbox (`v2/broker/aria-worker.ts`) | The bench app creates its own accounts | The target profile's `auth` section and test accounts from environment variables: `aria_snapshot` and `screens.json` take an `actor` (`v2/orchestrator/capture-session.ts`) |
 | Messy onboarding fixture (`v2/test/fixtures/onboarding-messy/`: no test ids, untagged prose, an outdated design note, thin tickets; documents only, no running app) | Tests the first day at a new customer at `$0` | The customer's own documents and application, following the [onboarding roadmap](adr/startup-onboarding-roadmap.md) |
 | `--auto-accept-strategy` | Unattended bench runs | None; a person approves the strategy |
@@ -687,8 +687,23 @@ tests, no test ids) is decided in the
   wrong price that was already there stays unnoticed. Tested at `$0` with fake
   comparers (`v2/test/visual-v2-phase2.test.ts`); how well a vision model finds
   regressions is `[not measured: pending owner approval]`.
-- **Open — The rest of onboarding (real):** discovery and performance work are
-  planned as Phases 3 to 5 of the
+- **Implemented — Discovery before the pipeline (real):** Phase 3 of the
+  onboarding roadmap, for a product that does more than its documents say.
+  `discover --workspace <dir> [--actor <name>] [--schema <file> ...]` lists the
+  routes, forms and API operations of the application and compares them with the
+  documents: documented, only in the application, or in conflict. It opens pages
+  and never clicks, types or submits; addresses that name a sign-out, a deletion
+  or another action are reported and not opened. `discovery-ledger` shows what
+  was found and `decide-discovery` settles it. An approval needs a requirement in
+  the person's own words, which becomes an owner answer that cases can cite. What
+  the application does is never an expected result, so a case that cites a
+  discovery is rejected, and nothing found changes a count or an exit code. Use a
+  test environment and a test account: a link that changes something under a
+  harmless name cannot be recognized. Tested at `$0` against local applications
+  (`v2/test/discovery-phase3.test.ts`); a crawl of a real remote staging
+  environment is `[unverified]` and needs the owner's approval.
+- **Open — The rest of onboarding (real):** performance work and further surfaces
+  are Phases 4 and 5 of the
   [onboarding roadmap](adr/startup-onboarding-roadmap.md). Test design that
   never invents a refusal rule (Phase 1b) is implemented.
 - **Partly done — Visual ("human-eye") testing:** Recorded in

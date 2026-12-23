@@ -17,15 +17,24 @@
 import { getItemSources, type AreaCasesOutput, type AtomicRule, type TestCase } from '../schemas.ts';
 import { isDeferredPart } from '../schemas-v3.ts';
 import { isSourceFreshness, type SourceFreshness } from '../profile.ts';
-import { OWNER_ANSWERS_FILE, OWNER_ANSWER_PREFIX } from '../owner-answers.ts';
+import { namesDiscovery } from '../discovery/ids.ts';
+import { OWNER_ANSWERS_FILE, OWNER_ANSWER_PREFIX, isOwnerAnswerStatementId } from '../owner-answers.ts';
 import type { StatementEntry } from './workspace.ts';
 
 export type FreshnessLookup = (source: string) => SourceFreshness | null;
 
+/** An inventory entry that says it comes from a discovery and is no owner answer: only an edit by hand can write one. */
+export function isUnconfirmedDiscovery(statement: StatementEntry): boolean {
+  return statement.origin === 'discovery' && !isOwnerAnswerStatementId(statement.id);
+}
+
 /** The freshness of a cited source, or null when the citation is no requirement source. */
 export function sourceFreshnessLookup(inventory: readonly StatementEntry[], ticketKeys: ReadonlySet<string>): FreshnessLookup {
-  const byId = new Map(inventory.map((statement) => [statement.id, statement.status ?? 'current']));
+  const stated = inventory.filter((statement) => !isUnconfirmedDiscovery(statement));
+  const byId = new Map(stated.map((statement) => [statement.id, statement.status ?? 'current']));
   return (source) => {
+    // An observation supports nothing, whatever the inventory says about it.
+    if (namesDiscovery(source)) return null;
     const status = byId.get(source);
     // An unreadable status never counts as current; the gate also reports it.
     if (status !== undefined) return isSourceFreshness(status) ? status : 'stale';

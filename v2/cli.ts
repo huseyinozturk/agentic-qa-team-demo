@@ -17,6 +17,9 @@
 //   node v2/cli.ts owner-answers --workspace <dir> [--status active|revoked|all] [--json]
 //   node v2/cli.ts owner-answers --workspace <dir> --edit <answer-id> --answer "<text>" [--by human:owner] [--json]
 //   node v2/cli.ts owner-answers --workspace <dir> --revoke <answer-id> [--json]
+//   node v2/cli.ts discover --workspace <dir> [--web-url <url>] [--actor <name>] [--schema <file> ...] [--max-routes N] [--max-depth N] [--max-duration-ms N] [--no-crawl] [--allow-remote-target] [--json]
+//   node v2/cli.ts discovery-ledger --workspace <dir> [--status pending|approved|dismissed|stale|all] [--json]
+//   node v2/cli.ts decide-discovery --workspace <dir> --id <id> --status approved|dismissed [--statement "<text>"] [--by human:<name>] [--rationale "..."] [--json]
 //   node v2/cli.ts deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]
 //   node v2/cli.ts ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [resume run flags] [--with-visual]
 //   node v2/cli.ts publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]
@@ -36,6 +39,11 @@
 // cannot be read exit 3. publish-specs exits 0 on success (including
 // --dry-run), 2 when blocked by a pending human decision, and 3 on invalid
 // input, lint, symlink, git or other infrastructure errors.
+//
+// `discover` (v2/discovery/discover.ts) looks at the application before the
+// pipeline: it opens pages, sends nothing and reads API descriptions. Its three
+// commands exit 0, or 3 when something was refused or failed. What it finds never
+// changes the code of a run.
 //
 // Visual checks (v2/visual-check.ts) are advisory: `visual-check` exits 0 for
 // ok, advisory findings or a skip without visual references, and 3 on invalid
@@ -137,6 +145,14 @@ import {
 } from './visual-check.ts';
 import { approveVisualBaseline, listVisualBaselines, renderVisualBaselinesMarkdown } from './visual-baselines.ts';
 import type { VisualCompareAdapter, VisualCompareRunOptions } from './visual-compare.ts';
+import { discover, type DiscoverOptions, type DiscoverResult } from './discovery/discover.ts';
+import {
+  DISCOVERY_STATUSES,
+  currentDiscoveryLedger,
+  decideDiscoveryItem,
+  renderDiscoveryLedgerMarkdown,
+  summarizeDiscovery,
+} from './discovery/ledger.ts';
 
 function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
@@ -193,6 +209,12 @@ function parseFlags(args: string[], command: string) {
     'answer',
     'edit',
     'revoke',
+    'actor',
+    'schema',
+    'max-routes',
+    'max-depth',
+    'max-duration-ms',
+    'statement',
   ]);
   const allowedByCommand: Record<string, string[]> = {
     init: ['scenario', 'project', 'workspace', 'allow-remote-target', 'help'],
@@ -365,6 +387,21 @@ function parseFlags(args: string[], command: string) {
     'onboarding-questions': ['workspace', 'status', 'json', 'help'],
     'answer-question': ['workspace', 'id', 'answer', 'by', 'json', 'help'],
     'owner-answers': ['workspace', 'status', 'edit', 'revoke', 'answer', 'by', 'json', 'help'],
+    discover: [
+      'workspace',
+      'web-url',
+      'actor',
+      'schema',
+      'max-routes',
+      'max-depth',
+      'max-duration-ms',
+      'no-crawl',
+      'allow-remote-target',
+      'json',
+      'help',
+    ],
+    'discovery-ledger': ['workspace', 'status', 'json', 'help'],
+    'decide-discovery': ['workspace', 'id', 'status', 'statement', 'by', 'rationale', 'json', 'help'],
     retest: ['workspace', 'cases', 'allow-remote-target', 'help'],
     export: ['workspace', 'out', 'help'],
     score: ['workspace', 'out', 'help'],
@@ -397,13 +434,15 @@ function parseFlags(args: string[], command: string) {
     multipleFlags.add('doc');
     multipleFlags.add('design');
   }
-  const singleOnlyFlags = new Set<string>(
-    command === 'intake-requirements'
-      ? ['workspace', 'tickets', 'mode', 'status']
-      : command === 'visual-baseline'
-        ? ['workspace', 'screen', 'by', 'app-build']
-        : [],
-  );
+  if (command === 'discover') multipleFlags.add('schema');
+  const singleOnly: Record<string, string[]> = {
+    'intake-requirements': ['workspace', 'tickets', 'mode', 'status'],
+    'visual-baseline': ['workspace', 'screen', 'by', 'app-build'],
+    discover: ['workspace', 'web-url', 'actor', 'max-routes', 'max-depth', 'max-duration-ms'],
+    'discovery-ledger': ['workspace', 'status'],
+    'decide-discovery': ['workspace', 'id', 'status', 'statement', 'by', 'rationale'],
+  };
+  const singleOnlyFlags = new Set<string>(singleOnly[command] ?? []);
   const options = Object.fromEntries(
     allowed.map((name) => [
       name,
@@ -467,6 +506,9 @@ function usage(): void {
       '  onboarding-questions --workspace <dir> [--status open|answered|dismissed|all] [--json]',
       '  answer-question --workspace <dir> --id <question-id> --answer "<text>" [--by human:owner] [--json]',
       '  owner-answers --workspace <dir> [--status active|revoked|all] [--json] | --edit <answer-id> --answer "<text>" [--by human:owner] [--json] | --revoke <answer-id> [--json]',
+      '  discover --workspace <dir> [--web-url <url>] [--actor <name>] [--schema <file> ...] [--max-routes N] [--max-depth N] [--max-duration-ms N] [--no-crawl] [--allow-remote-target] [--json]',
+      '  discovery-ledger --workspace <dir> [--status pending|approved|dismissed|stale|all] [--json]',
+      '  decide-discovery --workspace <dir> --id <id> --status approved|dismissed [--statement "<text>"] [--by human:<name>] [--rationale "..."] [--json]',
       '  deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]',
       '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]',
@@ -494,6 +536,8 @@ export type CliDeps = {
    * default cost stays `$0`.
    */
   visualComparer?: VisualCompareAdapter;
+  /** One discovery run (`discover`); injectable for tests. */
+  discover?: (opts: DiscoverOptions) => Promise<DiscoverResult>;
 };
 
 type EngineRunConfig = {
@@ -732,6 +776,83 @@ function visualBaselineCommand([action, ...args]: string[]): number {
   }
 }
 
+/** A whole number as it was typed; its range is checked where it is used. */
+function wholeNumber(f: ReturnType<typeof parseFlags>, name: string): number | undefined {
+  const raw = f.get(name);
+  if (raw === undefined) return undefined;
+  if (!/^\d{1,9}$/.test(raw)) throw new Error(`--${name} must be a whole number`);
+  return Number(raw);
+}
+
+function printDiscovery(result: DiscoverResult): void {
+  const { summary, changes, crawl } = result;
+  const classes = summary.by_classification;
+  if (crawl) {
+    const blocked = crawl.blocked_requests;
+    console.log(`crawl as ${crawl.as}: ${crawl.routes.length} route(s) opened${crawl.complete ? '' : `, incomplete (${crawl.limits_reached.join(', ')})`}`);
+    console.log(`stopped before they left the browser: ${blocked.writes} write(s), ${blocked.navigations} navigation(s), ${blocked.denied} denied address(es), ${blocked.off_origin} off-origin request(s)`);
+  }
+  for (const schema of result.schemas) console.log(`${schema.file}: ${schema.operations.length} operation(s) declared (${schema.format})`);
+  console.log(`discovery ledger: ${summary.items} item(s): ${classes.in_docs_and_app} in documents and application, ${classes.only_in_app} only in the application, ${classes.conflict} in conflict, ${summary.by_status.stale} stale`);
+  console.log(`this run: ${changes.added.length} new, ${changes.reopened.length} reopened, ${changes.returned.length} returned, ${changes.stale.length} gone stale`);
+  for (const warning of result.warnings) console.log(`warning: ${warning}`);
+  if (summary.awaiting_decision > 0) console.log(`${summary.awaiting_decision} item(s) wait for a person: discovery-ledger --status pending, then decide-discovery`);
+  console.log('observed only: nothing here is a requirement or an expected result');
+}
+
+/** `discover`, `discovery-ledger` and `decide-discovery`; every refusal is exit 3. */
+async function discoveryCommand(cmd: string, args: string[], deps: CliDeps): Promise<number> {
+  try {
+    const f = parseFlags(args, cmd);
+    if (f.has('help')) {
+      usage();
+      return EXIT_CODES.GREEN;
+    }
+    const ws = f.get('workspace');
+    if (!ws) throw new Error('--workspace is required');
+    const asJson = f.has('json');
+    if (cmd === 'discover') {
+      const [webUrl, actor] = [f.get('web-url'), f.get('actor')];
+      const limits = { maxRoutes: wholeNumber(f, 'max-routes'), maxDepth: wholeNumber(f, 'max-depth'), maxDurationMs: wholeNumber(f, 'max-duration-ms') };
+      const result = await (deps.discover ?? discover)({
+        workspaceDir: ws,
+        crawl: !f.has('no-crawl'),
+        schemas: f.getAll('schema'),
+        limits,
+        ...(webUrl === undefined ? {} : { webUrl }),
+        ...(actor === undefined ? {} : { actor }),
+        ...(f.has('allow-remote-target') ? { allowRemoteTarget: true } : {}),
+      });
+      if (asJson) console.log(JSON.stringify(result, null, 2));
+      else printDiscovery(result);
+      return EXIT_CODES.GREEN;
+    }
+    // A mistyped path must not read as an empty ledger.
+    openInputsTarget(ws);
+    if (cmd === 'discovery-ledger') {
+      const status = listStatus(f.get('status'), DISCOVERY_STATUSES);
+      const ledger = currentDiscoveryLedger(ws);
+      const items = (ledger?.items ?? []).filter((item) => status === 'all' || item.status === status);
+      if (asJson) console.log(JSON.stringify({ version: 1, exists: ledger !== null, summary: summarizeDiscovery(ledger?.items ?? []), items }, null, 2));
+      else process.stdout.write(renderDiscoveryLedgerMarkdown(items));
+      return EXIT_CODES.GREEN;
+    }
+    const [id, status] = [f.get('id'), f.get('status')];
+    if (id === undefined || status === undefined) throw new Error('--id and --status are required');
+    const result = decideDiscoveryItem(ws, id, { status, statement: f.get('statement'), by: f.get('by'), rationale: f.get('rationale') });
+    if (asJson) console.log(JSON.stringify(result, null, 2));
+    else if (result.entry === null) console.log(`dismissed ${result.item.id} by ${result.item.decided_by}`);
+    else {
+      console.log(`approved ${result.item.id} by ${result.item.decided_by} as ${result.entry.id}: ${result.entry.answer}`);
+      console.log('the next run reads the new requirement from the strategist on; until then dependent results are stale');
+    }
+    return EXIT_CODES.GREEN;
+  } catch (error) {
+    console.error(`v2 error: ${(error as Error).message}`);
+    return EXIT_CODES.INFRA_OR_PAUSED;
+  }
+}
+
 const MAX_LISTED_QUESTIONS = 10;
 
 /** Open onboarding questions of a finished run; only a release waits for them. */
@@ -792,6 +913,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
   }
 
   if (cmd === 'visual-baseline') return visualBaselineCommand(rest);
+  if (cmd === 'discover' || cmd === 'discovery-ledger' || cmd === 'decide-discovery') return discoveryCommand(cmd, rest, deps);
 
   if (cmd === 'run' || cmd === 'resume') {
     let f: ReturnType<typeof parseFlags>;
@@ -1835,6 +1957,9 @@ if (isMain) {
         argv[0] === 'owner-answers' ||
         argv[0] === 'visual-check' ||
         argv[0] === 'visual-baseline' ||
+        argv[0] === 'discover' ||
+        argv[0] === 'discovery-ledger' ||
+        argv[0] === 'decide-discovery' ||
         (argv[0] === 'decide' && argv.includes('--resume'));
       flushAndExit(usesExitContract ? EXIT_CODES.INFRA_OR_PAUSED : 1);
     });
