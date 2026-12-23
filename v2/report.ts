@@ -8,6 +8,7 @@ import { loadRolesManifest, mergeProfileModels, type RolesManifest } from './rol
 import { controlDirFor } from './orchestrator/workspace.ts';
 import { jobHasRun, type JobRecord, type RunState } from './orchestrator/state.ts';
 import type { AreaCasesOutput, RepairProposalsOutput, TriageOutput } from './schemas.ts';
+import { isDeferredPart } from './schemas-v3.ts';
 import { readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
 import { isKnownTool } from './broker/tools.ts';
 import { loadEffectiveProfile, type TargetProfile } from './profile.ts';
@@ -472,7 +473,8 @@ function partsWithoutRule(workspaceDir: string): RunReport['security']['partsWit
       if (!decomposition || !Array.isArray(decomposition.parts)) continue;
       for (const part of decomposition.parts) {
         if (!part) continue;
-        if (part.kind === 'informational') out.informational += 1;
+        // A deferred part is a requirement whose rule no promoted case has brought yet.
+        if (part.kind === 'informational' && !isDeferredPart(part)) out.informational += 1;
         else if (part.kind === 'needs_clarification') out.needsClarification += 1;
         else {
           out.testable += 1;

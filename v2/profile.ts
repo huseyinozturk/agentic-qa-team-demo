@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { readOptionalRegularFileBytes } from './orchestrator/safe-fs.ts';
 import { nonRoutableProviderHostReason } from './broker/egress-proxy.ts';
+import { isLanguagePackId, LANGUAGE_PACK_IDS, type LanguagePackId } from './orchestrator/cue-packs.ts';
 
 export const MAX_TARGET_PROFILE_BYTES = 512 * 1024;
 
@@ -147,7 +148,7 @@ const ACTOR_KEYS = new Set(['user_env', 'secret_env', 'role']);
 const DOMAIN_KEYS = new Set(['money_minor_units', 'timezone', 'state_sets']);
 const LOCATORS_KEYS = new Set(['strategy', 'testids', 'forbid']);
 const HARNESS_KEYS = new Set(['support_module', 'prompt_facts']);
-const TEST_DESIGN_KEYS = new Set(['method', 'enforce']);
+const TEST_DESIGN_KEYS = new Set(['method', 'enforce', 'languages']);
 const MODELS_KEYS = new Set(['providers', 'roles', 'prices', 'policy']);
 const PROVIDER_CONFIG_KEYS = new Set(['driver', 'base_url', 'api_key_env', 'billing', 'headers']);
 const MODEL_FALLBACK_KEYS = new Set(['provider', 'model', 'model_family', 'family', 'options']);
@@ -261,6 +262,11 @@ export type TargetProfileHarness = {
 export type TargetProfileTestDesign = {
   method?: string;
   enforce: boolean;
+  /**
+   * Cue packs for the language of the source documents (`en`, `tr`). Left out,
+   * the checks read English; the field then stays out of the pinned profile.
+   */
+  languages?: LanguagePackId[];
 };
 
 export type TargetProfile = {
@@ -1044,6 +1050,24 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
         add('test_design.method', 'must be a non-empty single-line string');
       } else {
         out.method = rawTestDesign.method;
+      }
+    }
+    if (rawTestDesign.languages !== undefined) {
+      const rawLanguages = rawTestDesign.languages;
+      if (!Array.isArray(rawLanguages) || rawLanguages.length === 0) {
+        add('test_design.languages', `must be a non-empty array of ${LANGUAGE_PACK_IDS.join(', ')}`);
+      } else {
+        const languages: LanguagePackId[] = [];
+        for (const [index, language] of rawLanguages.entries()) {
+          if (!isLanguagePackId(language)) {
+            add(`test_design.languages[${index}]`, `must be one of ${LANGUAGE_PACK_IDS.join(', ')}`);
+          } else if (languages.includes(language)) {
+            add(`test_design.languages[${index}]`, `duplicate language "${language}"`);
+          } else {
+            languages.push(language);
+          }
+        }
+        out.languages = languages;
       }
     }
     testDesign = out;

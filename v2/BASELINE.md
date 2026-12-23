@@ -146,6 +146,15 @@ unchanged:
   missing test id is non-blocking testability debt. The frozen `testid-only`
   bench profile is unchanged (`v2/test/locator-policy-phase1a.test.ts`,
   `v2/test/profile-tokenmart-parity.test.ts`).
+- Enforced test design is open-world: a refusal case needs a source that closes
+  the rule and agrees with its allowed actors, actors and states must be
+  grounded, events must come from a cited source, and vague wording
+  becomes a standard owner question, in English and Turkish
+  (`v2/orchestrator/rule-closure.ts`, `v2/orchestrator/vagueness.ts`,
+  `v2/orchestrator/cue-packs.ts`). Case suggestions work in Schema v3 areas
+  (`v2/case-suggestions-v3.ts`). The bench profile does not enforce test design
+  and is unchanged (`v2/test/open-world-design-phase1b.test.ts`,
+  `v2/test/profile-tokenmart-parity.test.ts`).
 - Reports and traceability moved from implicit to generated documents
   (`v2/report.ts`, `v2/prd-analysis.ts`,
   `v2/test/day12-reports-audit-gate.test.ts`).
@@ -193,10 +202,10 @@ unchanged:
 - **Live evidence for the newer paths.** No live model run through a native
   provider adapter, on a project without test ids or against a real remote
   environment is recorded here; each needs owner approval.
-- **Onboarding roadmap.** Phase 0 and Phase 1a of
-  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 1b to 5
-  (open-world test design, owner answers and source freshness, signed-in
-  capture, visual checks without a design, discovery, performance) are planned.
+- **Onboarding roadmap.** Phases 0, 1a and 1b of
+  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 1c to 5
+  (owner answers and source freshness, signed-in capture, visual checks without
+  a design, discovery, performance) are planned or deferred.
 - **Linux local parity.** The 8 Linux backend cases in
   `v2/test/jail-contract.test.ts` are skipped on macOS. CI has a separate Linux
   job; a local Linux run is not part of this baseline.

@@ -27,6 +27,25 @@ import {
 } from './schemas.ts';
 import type { AdapterRegistry, AdapterResult, JobRequest } from './adapters/index.ts';
 import { checkAreaCasesGate, type GateResult } from './orchestrator/gates.ts';
+import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from './profile.ts';
+import { renderWorkspaceSkillGuide, WORKSPACE_SKILL_GUIDE_PATH } from './skills/test-case-design/render.ts';
+import {
+  checkSuggestionV3,
+  deferredStatementIds,
+  knownAreaRules,
+  renameCaseInContext,
+  ruleQuestion,
+  sameRuleDefinition,
+  sliceSuggestionContext,
+  standaloneV3Output,
+  suggestionNeedsV3,
+  suggestionV3TaskLines,
+  SUGGESTION_V3_CONTEXT_KEYS,
+  v3AreaProblems,
+  withoutDesignEnforcement,
+  type RuleQuestion,
+  type SuggestionV3Context,
+} from './case-suggestions-v3.ts';
 import { redact } from '../scripts/redact.ts';
 
 // ---------------------------------------------------------------- constants & types
@@ -60,6 +79,8 @@ export type CaseSuggestionItem = {
   case_digest: string;
   case: TestCase;
   rules: AtomicRule[];
+  /** Schema v3 only: the statement parts and owner questions the rules need. */
+  v3_context?: SuggestionV3Context;
 };
 
 export type CaseSuggestionsLedger = {
@@ -110,9 +131,19 @@ function canonicalString(value: unknown): string {
   return JSON.stringify(canonicalize(value)) ?? 'null';
 }
 
-/** Canonical SHA-256 over the proposed TestCase and its covered AtomicRules. */
-export function caseDigest(testCase: TestCase, rules: AtomicRule[]): string {
-  return crypto.createHash('sha256').update(canonicalString({ case: testCase, rules })).digest('hex');
+/** Canonical SHA-256 over the proposed TestCase, its covered AtomicRules and, for Schema v3, their context. */
+export function caseDigest(testCase: TestCase, rules: AtomicRule[], v3Context?: SuggestionV3Context): string {
+  const content = v3Context === undefined ? { case: testCase, rules } : { case: testCase, rules, v3_context: v3Context };
+  return crypto.createHash('sha256').update(canonicalString(content)).digest('hex');
+}
+
+/** The schema check of one suggestion on its own, in the schema version it was written for. */
+function validateStandaloneSuggestion(area: string, testCase: unknown, rules: unknown, v3Context?: SuggestionV3Context) {
+  return validateAreaCasesOutput(
+    v3Context === undefined
+      ? { area, rules, cases: [testCase], clarifications: [] }
+      : standaloneV3Output(area, testCase, rules, v3Context),
+  );
 }
 
 function findPrototypeKey(value: unknown, label = '$'): string | null {
@@ -280,7 +311,7 @@ function validateCaseSuggestionsLedgerObject(raw: unknown): LedgerValidation {
       continue;
     }
     for (const key of Object.keys(entry)) {
-      if (!(SUGGESTION_ITEM_KEYS as readonly string[]).includes(key)) errors.push(`${label} has unknown field ${key}`);
+      if (key !== 'v3_context' && !(SUGGESTION_ITEM_KEYS as readonly string[]).includes(key)) errors.push(`${label} has unknown field ${key}`);
     }
     for (const key of SUGGESTION_ITEM_KEYS) {
       if (!Object.hasOwn(entry, key)) errors.push(`${label}.${key} is required`);
@@ -372,6 +403,19 @@ function validateCaseSuggestionsLedgerObject(raw: unknown): LedgerValidation {
     }
     if (!isPlainObject(entry.case)) errors.push(`${label}.case must be an object`);
     if (!Array.isArray(entry.rules)) errors.push(`${label}.rules must be an array`);
+    if (entry.v3_context !== undefined) {
+      const context = entry.v3_context;
+      if (!isPlainObject(context)) {
+        errors.push(`${label}.v3_context must be an object`);
+      } else {
+        for (const key of Object.keys(context)) {
+          if (!(SUGGESTION_V3_CONTEXT_KEYS as readonly string[]).includes(key)) errors.push(`${label}.v3_context has unknown field ${key}`);
+        }
+        if (context.schema_version !== 3) errors.push(`${label}.v3_context.schema_version must be 3`);
+        if (!Array.isArray(context.statement_parts)) errors.push(`${label}.v3_context.statement_parts must be an array`);
+        if (!Array.isArray(context.clarifications)) errors.push(`${label}.v3_context.clarifications must be an array`);
+      }
+    }
 
     const basicOk =
       typeof entry.id === 'string' &&
@@ -386,16 +430,12 @@ function validateCaseSuggestionsLedgerObject(raw: unknown): LedgerValidation {
     if (basicOk) {
       const testCase = entry.case as unknown as TestCase;
       const rules = entry.rules as AtomicRule[];
-      const check = validateAreaCasesOutput({
-        area: entry.area,
-        rules,
-        cases: [testCase],
-        clarifications: [],
-      });
+      const v3Context = entry.v3_context as SuggestionV3Context | undefined;
+      const check = validateStandaloneSuggestion(entry.area as string, testCase, rules, v3Context);
       if (!check.ok) {
         errors.push(`${label}: ${check.errors.join('; ')}`);
       } else {
-        const expected = caseDigest(testCase, rules);
+        const expected = caseDigest(testCase, rules, v3Context);
         if (entry.case_digest !== expected) {
           errors.push(`${label}.case_digest does not match the stored case and rules`);
         }
@@ -561,6 +601,14 @@ export function renderSuggestionsMarkdown(items: CaseSuggestionItem[]): string {
       );
     }
   }
+  // Accepting a Schema v3 suggestion also registers the owner questions its rules ask.
+  // A decided one adds nothing any more: it is in the area already, or it was refused.
+  const questions = items.filter((item) => item?.status === 'pending').flatMap((item) =>
+    (item.v3_context?.clarifications ?? []).map(
+      (entry) => `- ${markdownCell(item.id, 160)}: ${markdownCell(entry.title, 300)}${entry.gap ? ` (${markdownCell(entry.gap, 600)})` : ''}`,
+    ),
+  );
+  if (questions.length > 0) lines.push('', '## Owner questions these suggestions add', '', ...questions);
   return lines.join('\n') + '\n';
 }
 
@@ -707,6 +755,21 @@ export type CaseSuggestionGateOptions = {
    * definition, or its promotion would fail on a conflicting rule.
    */
   existingRules?: AtomicRule[];
+  /** The owner questions those rules ask (Schema v3): the same rule asks the same question. */
+  existingQuestions?: RuleQuestion[];
+  /** The target profile; with `test_design.enforce` it switches the gate to Schema v3, which requires it. */
+  profile?: TargetProfile;
+  minSchemaVersion?: 3;
+  /**
+   * The area's current `work/cases/<area>.json`, or null when it has none.
+   * Required in Schema v3 mode: a suggestion is checked merged into it.
+   */
+  existingArea?: AreaCasesOutput | null;
+  /**
+   * Statements with parts that a stored suggestion already leaves to another
+   * one. Set for a person's edit of it; a model may not defer a part itself.
+   */
+  deferredStatements?: ReadonlySet<string>;
 };
 
 const CLARIFICATION_REF_RE = /^Clarification C\d+$/;
@@ -720,6 +783,10 @@ const CLARIFICATION_REF_RE = /^Clarification C\d+$/;
  * citations (clarifications are not carried into a promoted case), every case
  * storable on its own with the rules it covers, and no redefinition of a rule
  * already defined for the area.
+ *
+ * In Schema v3 mode every case is also merged into the area's current cases
+ * file and must pass the full Analyst gate there, design obligations included,
+ * so an accepted suggestion can always be promoted.
  */
 export function checkCaseSuggestionsGate(raw: unknown, opts: CaseSuggestionGateOptions): GateResult {
   if (!opts || typeof opts !== 'object' || typeof opts.area !== 'string') {
@@ -742,7 +809,18 @@ export function checkCaseSuggestionsGate(raw: unknown, opts: CaseSuggestionGateO
   const ticketKeys = new Set<string>(opts.ticketKeys);
   const errors: string[] = [];
   if (out.area !== opts.area) errors.push(`area must be ${opts.area}, got ${out.area}`);
-  if (opts.requireV2 === true && out.schema_version !== 2) {
+  const v3Mode = opts.minSchemaVersion === 3 || suggestionNeedsV3(opts.profile, opts.existingArea);
+  if (v3Mode && opts.existingArea === undefined) {
+    return { ok: false, errors: ['gate options.existingArea is required for schema_version 3 (fail-closed)'] };
+  }
+  if (v3Mode && opts.profile === undefined) {
+    return { ok: false, errors: ['gate options.profile is required for schema_version 3 (fail-closed)'] };
+  }
+  if (v3Mode) {
+    if (out.schema_version !== 3) {
+      return { ok: false, errors: [...errors, 'schema_version must be 3: this area uses the enforced test design schema'] };
+    }
+  } else if (opts.requireV2 === true && out.schema_version !== 2) {
     errors.push('schema_version must be 2 for new analyst output');
   }
   const maxCases = opts.maxCases ?? DEFAULT_MAX_CASES;
@@ -755,7 +833,16 @@ export function checkCaseSuggestionsGate(raw: unknown, opts: CaseSuggestionGateO
   // The pipeline analyst gate without groups: unknown statement or ticket
   // citations in rules, steps and check items, v2 statement parts, and every
   // rule covered by a case. Its schema_version check is reported above.
-  const base = checkAreaCasesGate(raw, [], opts.inventory, ticketKeys, { requireV2: false });
+  // The design obligations need the area's other cases and run per case below.
+  const base = checkAreaCasesGate(raw, [], opts.inventory, ticketKeys, {
+    requireV2: false,
+    ...(v3Mode && opts.profile ? { profile: withoutDesignEnforcement(opts.profile) } : {}),
+    // Parts copied from the area list the rules it already has.
+    ...(v3Mode && opts.existingArea ? { areaRules: opts.existingArea.rules } : {}),
+    ...(v3Mode
+      ? { deferredStatements: new Set([...deferredStatementIds(opts.existingArea?.statement_parts), ...(opts.deferredStatements ?? [])]) }
+      : {}),
+  });
   for (const error of base.errors) if (!errors.includes(error)) errors.push(error);
 
   const rulesById = new Map(out.rules.map((rule) => [rule.rule_id, rule]));
@@ -764,10 +851,21 @@ export function checkCaseSuggestionsGate(raw: unknown, opts: CaseSuggestionGateO
       errors.push(`case ${testCase.id} must cover at least one rule: a suggestion is promoted together with the rules it covers`);
     } else if (testCase.covers_rules.every((ruleId) => rulesById.has(ruleId))) {
       const covered = [...new Set(testCase.covers_rules)].map((ruleId) => rulesById.get(ruleId)!);
-      const standalone = validateAreaCasesOutput({ area: out.area, rules: covered, cases: [testCase], clarifications: [] });
+      const v3Context = v3Mode ? sliceSuggestionContext(out, testCase.id, covered, opts.existingArea ?? null) : undefined;
+      const standalone = validateStandaloneSuggestion(out.area, testCase, covered, v3Context);
       if (!standalone.ok) {
         errors.push(`case ${testCase.id} cannot be stored as a standalone suggestion: ${standalone.errors.join('; ')}`);
+      } else if (v3Context && !opts.existingArea?.cases.some((entry) => entry.id === testCase.id)) {
+        // A case id the area already has is skipped by the caller, not merged.
+        const promoted = checkSuggestionV3(
+          { area: out.area, testCase, rules: covered, context: v3Context },
+          { existing: opts.existingArea ?? null, inventory: opts.inventory, ticketKeys, profile: opts.profile },
+        );
+        for (const error of promoted.errors) errors.push(`case ${testCase.id} cannot be promoted: ${error}`);
       }
+    } else {
+      const unknown = testCase.covers_rules.filter((ruleId) => !rulesById.has(ruleId));
+      errors.push(`case ${testCase.id} covers rules that are not in rules[]: ${unknown.join(', ')}; a suggestion carries every rule it covers`);
     }
     for (const ticket of testCase.tickets) {
       if (!ticketKeys.has(ticket)) errors.push(`case ${testCase.id} cites unknown ticket: ${ticket}`);
@@ -803,15 +901,20 @@ export function checkCaseSuggestionsGate(raw: unknown, opts: CaseSuggestionGateO
   for (const rule of opts.existingRules ?? []) {
     if (rule && typeof rule.rule_id === 'string' && !known.has(rule.rule_id)) known.set(rule.rule_id, rule);
   }
+  const questionOf = new Map((opts.existingQuestions ?? []).map((entry) => [entry.rule_id, entry.question]));
   for (const rule of out.rules) {
     const prior = known.get(rule.rule_id);
-    if (prior && canonicalString(prior) !== canonicalString(rule)) {
+    const isSame = (before: AtomicRule): boolean =>
+      v3Mode
+        ? sameRuleDefinition(before, rule, questionOf.get(rule.rule_id), ruleQuestion(rule, out.clarifications))
+        : canonicalString(before) === canonicalString(rule);
+    if (prior && !isSame(prior)) {
       errors.push(
         `rule ${rule.rule_id} redefines a rule already defined for area ${opts.area}; reuse its exact definition or choose a new rule_id`,
       );
     }
   }
-  return errors.length > 0 ? { ok: false, errors } : { ok: true, errors: [] };
+  return errors.length > 0 ? { ok: false, errors: [...new Set(errors)] } : { ok: true, errors: [] };
 }
 
 // ---------------------------------------------------------------- prompt
@@ -827,6 +930,8 @@ export type CaseSuggestionPromptInputs = {
   existingRules?: AtomicRule[];
   ledgerItems?: CaseSuggestionItem[];
   requireSchemaV2?: boolean;
+  /** Set in Schema v3 mode: the profile and the area file the suggestions extend. */
+  schemaV3?: { profile: TargetProfile; existingArea: AreaCasesOutput | null };
   priorErrors?: string[];
 };
 
@@ -871,7 +976,12 @@ export function buildCaseSuggestionPrompt(role: RoleSpec, input: CaseSuggestionP
   const existingRules = [...(input.existingRules ?? [])].sort((a, b) => a.rule_id.localeCompare(b.rule_id));
   lines.push('Rules already defined for this area (reuse a rule_id only with exactly this definition; otherwise choose a new rule_id):');
   if (existingRules.length === 0) lines.push('- (none)');
-  else for (const rule of existingRules) lines.push(`- ${rule.rule_id} [${rule.source}]: when ${rule.condition} -> ${rule.expected}`);
+  else {
+    for (const rule of existingRules) {
+      // A v3 rule is reused with its whole typed design, so show all of it.
+      lines.push(input.schemaV3 ? `- ${JSON.stringify(rule)}` : `- ${rule.rule_id} [${rule.source}]: when ${rule.condition} -> ${rule.expected}`);
+    }
+  }
   lines.push('');
   lines.push('Suggestion history from previous runs:');
   lines.push('Do not re-propose pending, accepted or edited suggestions:');
@@ -883,7 +993,9 @@ export function buildCaseSuggestionPrompt(role: RoleSpec, input: CaseSuggestionP
   lines.push('');
   lines.push('Task:');
   lines.push(`1. Propose NEW exploratory and edge-case test cases for area "${input.area}" that complement the existing coverage above; honour the focus, sources, tickets and max case count.`);
-  if (input.requireSchemaV2 === true) {
+  if (input.schemaV3) {
+    lines.push(...suggestionV3TaskLines(input.area, input.schemaV3.profile, input.schemaV3.existingArea, active.flatMap((item) => (item.promoted ? [] : item.v3_context?.clarifications ?? []))));
+  } else if (input.requireSchemaV2 === true) {
     lines.push('2. Return strict AreaCasesOutput JSON with schema_version: 2 and statement_parts[] decomposing every source statement you rely on (exact text preserved in order). Rules are anchored as "<statement id>-R1", "<statement id>-R2", ...; every expectation check item includes expected_kind:"literal" with expected_value or expected_kind:"derived" with derived_from.');
   } else {
     lines.push('2. Return strict AreaCasesOutput JSON (schema_version 1 or 2) with rules[] and cases[]; when using schema_version 2 include statement_parts[] decomposing every source statement you rely on.');
@@ -1030,10 +1142,18 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
   const analyst = manifest.roles['analyst'];
   if (!analyst) throw new Error('roles manifest has no analyst role');
   const outputRelative = `work/case-suggestions/${area}.json`;
+  const allAreaCases = loadAllAreaCasesFailClosed(wsAbs);
+  const existingArea = allAreaCases.get(area)?.value ?? null;
+  const storedProfile = loadEffectiveProfile(ctrl);
+  const v3Profile = suggestionNeedsV3(storedProfile, existingArea) ? storedProfile ?? loadBuiltinTokenMartProfile() : null;
   // Keep the analyst's security profile verbatim; only its write target moves
   // to the reviewable suggestion artifact, so it can never overwrite cases.
+  // Schema v3 adds the pinned method guide, as the pipeline analyst has it.
   const role: RoleSpec = {
     ...analyst,
+    ...(v3Profile && Array.isArray(analyst.reads) && !analyst.reads.includes(WORKSPACE_SKILL_GUIDE_PATH)
+      ? { reads: [...analyst.reads, WORKSPACE_SKILL_GUIDE_PATH] }
+      : {}),
     writes: [outputRelative],
     gate: 'checkCaseSuggestionsGate',
   };
@@ -1070,7 +1190,7 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
   }
   const allowFallback = opts.allowFallback === true;
   const reopen = opts.reopen === true;
-  const requireV2 = opts.requireSchemaV2 ?? initialAdapter.id !== 'fake';
+  const requireV2 = v3Profile === null && (opts.requireSchemaV2 ?? initialAdapter.id !== 'fake');
 
   const inventory = loadStatementInventoryFailClosed(wsAbs);
   const ticketKeys = loadTicketKeysFailClosed(wsAbs);
@@ -1085,8 +1205,11 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
       if (!ticketKeys.has(ticket)) throw new Error(`unknown ticket key in focus list: ${ticket}`);
     }
   }
-  const allAreaCases = loadAllAreaCasesFailClosed(wsAbs);
-  const existingArea = allAreaCases.get(area)?.value ?? null;
+  if (v3Profile) {
+    const blocked = v3AreaProblems(area, { existing: existingArea, inventory, ticketKeys, profile: v3Profile });
+    if (blocked.length > 0) throw new Error(blocked.join('; '));
+    writeRegularFile(wsAbs, WORKSPACE_SKILL_GUIDE_PATH, renderWorkspaceSkillGuide());
+  }
   const ledger = loadCaseSuggestionsFailClosed(wsAbs);
   // Case ids are unique across every work/cases file, not only this area's.
   const existingCaseIds = new Set<string>();
@@ -1094,12 +1217,10 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
   const rulesByIdExisting = new Map((existingArea?.rules ?? []).map((rule) => [rule.rule_id, rule]));
   // Rules a new suggestion must not redefine: the area file's, then those of
   // this area's open (pending, accepted or edited) suggestions.
-  const knownRules = new Map(rulesByIdExisting);
-  for (const item of ledger.items) {
-    if (item.area !== area || item.status === 'rejected') continue;
-    for (const rule of item.rules) if (!knownRules.has(rule.rule_id)) knownRules.set(rule.rule_id, rule);
-  }
-  const existingRules = [...knownRules.values()].sort((a, b) => a.rule_id.localeCompare(b.rule_id));
+  const { rules: existingRules, questions: existingQuestions } = knownAreaRules(
+    existingArea,
+    ledger.items.filter((item) => item.area === area && item.status !== 'rejected'),
+  );
   const existingCasesForPrompt = (existingArea?.cases ?? []).map((testCase) => {
     const covered = testCase.covers_rules
       .map((ruleId) => rulesByIdExisting.get(ruleId))
@@ -1108,7 +1229,11 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
     return {
       id: testCase.id,
       title: testCase.title,
-      digest: covered.length === testCase.covers_rules.length ? caseDigest(testCase, covered) : undefined,
+      // The digest a suggestion of this very case would get, context included.
+      digest:
+        covered.length === testCase.covers_rules.length
+          ? caseDigest(testCase, covered, v3Profile && existingArea ? sliceSuggestionContext(existingArea, testCase.id, covered, existingArea) : undefined)
+          : undefined,
     };
   });
 
@@ -1169,6 +1294,7 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
           existingRules,
           ledgerItems: ledger.items.filter((item) => item.area === area),
           requireSchemaV2: requireV2,
+          ...(v3Profile ? { schemaV3: { profile: v3Profile, existingArea } } : {}),
           priorErrors,
         }),
         contextFiles: resolveRoleReads(role, { area }),
@@ -1179,7 +1305,13 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
           statements: inventory,
           ticket_keys: [...ticketKeys],
           require_v2: requireV2,
-          case_suggestions: { area, max_cases: maxCases, existing_rules: existingRules },
+          case_suggestions: {
+            area,
+            max_cases: maxCases,
+            existing_rules: existingRules,
+            ...(v3Profile ? { existing_area: existingArea, existing_questions: existingQuestions } : {}),
+          },
+          ...(v3Profile ? { profile: v3Profile, min_schema_version: 3 } : {}),
         },
         provider,
         model,
@@ -1247,6 +1379,7 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
         ticketKeys,
         requireV2,
         existingRules,
+        ...(v3Profile ? { profile: v3Profile, minSchemaVersion: 3 as const, existingArea, existingQuestions } : {}),
       });
       if (!gate.ok) {
         priorErrors = gate.errors;
@@ -1268,22 +1401,17 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
     );
   }
 
-  // Persist the validated raw suggestion output under <controlDir>/case-suggestions/<area>.json.
+  // The raw output is stored beside the ledger once the ledger is saved; an
+  // unsafe directory stops the run before either is written.
   const controlSuggestionsDir = path.join(ctrl, 'case-suggestions');
-  try {
-    const st = fs.lstatSync(controlSuggestionsDir);
-    if (st.isSymbolicLink() || !st.isDirectory()) {
+  const hasSuggestionsDir = (): boolean => {
+    const st = fs.lstatSync(controlSuggestionsDir, { throwIfNoEntry: false });
+    if (st && (st.isSymbolicLink() || !st.isDirectory())) {
       throw new Error('control case-suggestions directory is a symlink or not a directory (fail-closed)');
     }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      fs.mkdirSync(controlSuggestionsDir, { mode: 0o755 });
-    } else {
-      throw error;
-    }
-  }
-  const persistedOutputRel = `case-suggestions/${area}.json`;
-  writeControlFileAtomic(ctrl, persistedOutputRel, JSON.stringify(validatedOutput, null, 2) + '\n', 'suggestion output');
+    return st !== undefined;
+  };
+  hasSuggestionsDir();
 
   const nowIso = new Date().toISOString();
   const areaRulesById = new Map<string, AtomicRule>();
@@ -1302,7 +1430,8 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
       .map((ruleId) => areaRulesById.get(ruleId))
       .filter((rule): rule is AtomicRule => Boolean(rule))
       .sort((a, b) => a.rule_id.localeCompare(b.rule_id));
-    const digest = caseDigest(candidateCase, coveredRules);
+    const v3Context = v3Profile ? sliceSuggestionContext(validatedOutput, candidateCase.id, coveredRules, existingArea) : undefined;
+    const digest = caseDigest(candidateCase, coveredRules, v3Context);
     if (existingCaseIds.has(candidateCase.id)) {
       skippedExistingIds.push(candidateCase.id);
       continue;
@@ -1342,6 +1471,8 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
       rejected.case = cloneJson(candidateCase);
       rejected.rules = cloneJson(coveredRules);
       rejected.case_digest = digest;
+      if (v3Context) rejected.v3_context = v3Context;
+      else delete rejected.v3_context;
       reopened.push(rejected);
       ledgerChanged = true;
       continue;
@@ -1369,6 +1500,7 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
       case_digest: digest,
       case: cloneJson(candidateCase),
       rules: cloneJson(coveredRules),
+      ...(v3Context ? { v3_context: v3Context } : {}),
     };
     ledger.items.push(item);
     added.push(item);
@@ -1380,6 +1512,10 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
     if (!checked.ok) throw new Error(`refusing to write invalid case suggestions ledger: ${checked.errors.join('; ')}`);
     saveCaseSuggestionsAtomic(ctrl, ledger);
   }
+  // Only now: a run whose ledger is refused leaves no output behind.
+  if (!hasSuggestionsDir()) fs.mkdirSync(controlSuggestionsDir, { mode: 0o755 });
+  const persistedOutputRel = `case-suggestions/${area}.json`;
+  writeControlFileAtomic(ctrl, persistedOutputRel, JSON.stringify(validatedOutput, null, 2) + '\n', 'suggestion output');
 
   return {
     area,
@@ -1524,6 +1660,28 @@ export function decideCaseSuggestion(workspaceDir: string, opts: DecideCaseSugge
   let newCase: TestCase = item.case;
   let newRules: AtomicRule[] = item.rules;
   let newDigest = item.case_digest;
+  let newContext = item.v3_context;
+  const existingArea = currentFile?.value ?? null;
+  const storedProfile = shouldPromote || opts.status === 'edited' ? loadEffectiveProfile(ctrl) : null;
+  const areaNeedsV3 = suggestionNeedsV3(storedProfile, existingArea);
+  if (shouldPromote && areaNeedsV3 && newContext === undefined) {
+    throw new Error(
+      `${item.id} was written for an older schema, but area ${item.area} needs schema_version 3; reject it and run suggest-cases again`,
+    );
+  }
+  const v3Inputs =
+    newContext === undefined
+      ? null
+      : {
+          existing: existingArea,
+          inventory: shouldPromote || opts.status === 'edited' ? loadStatementInventoryFailClosed(wsAbs) : [],
+          ticketKeys: shouldPromote || opts.status === 'edited' ? loadTicketKeysFailClosed(wsAbs) : new Set<string>(),
+          profile: storedProfile ?? loadBuiltinTokenMartProfile(),
+        };
+  if (shouldPromote && v3Inputs) {
+    const blocked = v3AreaProblems(item.area, v3Inputs);
+    if (blocked.length > 0) throw new Error(blocked.join('; '));
+  }
 
   if (opts.status === 'edited') {
     const editedCase = opts.editedCase;
@@ -1532,50 +1690,51 @@ export function decideCaseSuggestion(workspaceDir: string, opts: DecideCaseSugge
     if (!isPlainObject(editedCase)) throw new Error('editedCase must be a plain JSON object');
     const rulesForValidation: unknown = opts.editedRules !== undefined ? opts.editedRules : item.rules;
     if (!Array.isArray(rulesForValidation)) throw new Error('editedRules must be an array of atomic rules');
-    const check = validateAreaCasesOutput({
-      area: item.area,
-      rules: rulesForValidation,
-      cases: [editedCase],
-      clarifications: [],
-    });
+    const check = validateStandaloneSuggestion(item.area, editedCase, rulesForValidation, newContext);
     if (!check.ok) throw new Error(`edited case is invalid: ${check.errors.slice(0, 10).join('; ')}`);
     const candidateCase = editedCase as unknown as TestCase;
     const candidateRules = rulesForCase(candidateCase, rulesForValidation as AtomicRule[]);
     // A person's edit meets the same citation and rule-conflict checks as the
     // Analyst's output: known statement ids and ticket keys, no clarification
     // citations, and no conflicting redefinition of existing area rules.
-    const existingRulesForEdit: AtomicRule[] = [];
-    const seenEditRuleIds = new Set<string>();
-    for (const r of currentFile?.value.rules ?? []) {
-      if (!seenEditRuleIds.has(r.rule_id)) {
-        seenEditRuleIds.add(r.rule_id);
-        existingRulesForEdit.push(r);
-      }
-    }
-    for (const sibling of ledger.items) {
-      if (sibling.id === item.id || sibling.area !== item.area || sibling.status === 'rejected') continue;
-      for (const r of sibling.rules) {
-        if (!seenEditRuleIds.has(r.rule_id)) {
-          seenEditRuleIds.add(r.rule_id);
-          existingRulesForEdit.push(r);
-        }
-      }
+    const known = knownAreaRules(
+      existingArea,
+      ledger.items.filter((sibling) => sibling.id !== item.id && sibling.area === item.area && sibling.status !== 'rejected'),
+    );
+    if (newContext) {
+      newContext = sliceSuggestionContext(
+        renameCaseInContext(newContext, item.case.id, candidateCase.id),
+        candidateCase.id,
+        candidateRules,
+        existingArea,
+      );
     }
     const citations = checkCaseSuggestionsGate(
-      {
-        ...(shouldPromote && currentFile?.value.schema_version === 2 ? { schema_version: 2 as const } : {}),
-        area: item.area,
-        rules: candidateRules,
-        cases: [candidateCase],
-        clarifications: [],
-      },
+      newContext
+        ? standaloneV3Output(item.area, candidateCase, candidateRules, newContext)
+        : {
+            ...(shouldPromote && currentFile?.value.schema_version === 2 ? { schema_version: 2 as const } : {}),
+            area: item.area,
+            rules: candidateRules,
+            cases: [candidateCase],
+            clarifications: [],
+          },
       {
         area: item.area,
         maxCases: MAX_MAX_CASES,
         inventory: loadStatementInventoryFailClosed(wsAbs),
         ticketKeys: loadTicketKeysFailClosed(wsAbs),
-        existingRules: existingRulesForEdit,
+        existingRules: known.rules,
         requireV2: shouldPromote && currentFile?.value.schema_version === 2,
+        ...(newContext && v3Inputs
+          ? {
+              profile: v3Inputs.profile,
+              minSchemaVersion: 3 as const,
+              existingArea,
+              existingQuestions: known.questions,
+              deferredStatements: deferredStatementIds(newContext.statement_parts),
+            }
+          : {}),
       },
     );
     if (!citations.ok) throw new Error(`edited case is invalid: ${citations.errors.slice(0, 10).join('; ')}`);
@@ -1591,7 +1750,7 @@ export function decideCaseSuggestion(workspaceDir: string, opts: DecideCaseSugge
     }
     newCase = cloneJson(candidateCase);
     newRules = cloneJson(candidateRules);
-    newDigest = caseDigest(newCase, newRules);
+    newDigest = caseDigest(newCase, newRules, newContext);
   }
 
   let promotedContent: string | null = null;
@@ -1608,8 +1767,16 @@ export function decideCaseSuggestion(workspaceDir: string, opts: DecideCaseSugge
     }
     const owner = caseIdOwnerArea(allAreaCases, newCase.id);
     if (owner !== null) throw new Error(`case ${newCase.id} already exists in work/cases/${owner}.json`);
-    const existing = currentFile?.value ?? null;
-    if (existing === null) {
+    const existing = existingArea;
+    if (newContext && v3Inputs) {
+      const promoted = checkSuggestionV3({ area: item.area, testCase: newCase, rules: newRules, context: newContext }, v3Inputs);
+      const check = validateAreaCasesOutput(promoted.merged);
+      const problems = [...promoted.errors, ...(promoted.errors.length === 0 ? check.errors : [])];
+      if (problems.length > 0) {
+        throw new Error(`merged area cases for ${item.area} failed the Schema v3 gate: ${problems.slice(0, 10).join('; ')}`);
+      }
+      promotedContent = JSON.stringify(promoted.merged, null, 2) + '\n';
+    } else if (existing === null) {
       const fresh: AreaCasesOutput = {
         area: item.area,
         rules: newRules.map((rule) => cloneJson(rule)),
@@ -1687,6 +1854,7 @@ export function decideCaseSuggestion(workspaceDir: string, opts: DecideCaseSugge
     item.case = newCase;
     item.rules = newRules;
     item.case_digest = newDigest;
+    if (newContext) item.v3_context = newContext;
   }
   item.status = opts.status;
   item.decided_by = by;

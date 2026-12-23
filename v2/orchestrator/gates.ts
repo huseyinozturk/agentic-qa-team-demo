@@ -15,6 +15,8 @@ import {
   type StrategyOutput,
   type StrategyGroup,
   type AreaCasesOutput,
+  type AtomicRule,
+  type ClosureOption,
   type StatementPart,
   type TestCase,
   type AutomationAreaOutput,
@@ -23,6 +25,7 @@ import {
   type AuditOutput,
   type CaseCheckItem,
 } from '../schemas.ts';
+import { isDeferredPart } from '../schemas-v3.ts';
 import type { StatementEntry, WorkspaceMeta } from './workspace.ts';
 import { checkAndBuildAreaMapping, collectCaseItems, hasStepBeforeTestId, readMappingRows, writeMappingFiles, type SpecMappingRow } from './mapping.ts';
 import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
@@ -287,7 +290,17 @@ export function checkAreaCasesGate(
   areaGroups: StrategyGroup[],
   inventory: StatementEntry[],
   allTicketKeys: Set<string>,
-  opts: { requireV2?: boolean; minSchemaVersion?: 2 | 3; profile?: TargetProfile } | TargetProfile = {},
+  opts:
+    | {
+        requireV2?: boolean;
+        minSchemaVersion?: 2 | 3;
+        profile?: TargetProfile;
+        /** Rules the area already has outside this output (a case suggestion); statement parts may list them. */
+        areaRules?: AtomicRule[];
+        /** Statements whose parts may wait for another case suggestion; nobody else may leave a part deferred. */
+        deferredStatements?: ReadonlySet<string>;
+      }
+    | TargetProfile = {},
 ): GateResult {
   const schema = validateAreaCasesOutput(raw);
   if (!schema.ok) return fail(schema.errors);
@@ -339,7 +352,9 @@ export function checkAreaCasesGate(
 
   if (isStructured) {
     const stmtById = new Map(inventory.map((s) => [s.id, s]));
-    const ruleById = new Map(out.rules.map((r) => [r.rule_id, r]));
+    const areaRules = directProfile ? [] : ((opts as { areaRules?: AtomicRule[] }).areaRules ?? []);
+    const deferredStatements = directProfile ? undefined : (opts as { deferredStatements?: ReadonlySet<string> }).deferredStatements;
+    const ruleById = new Map([...areaRules, ...out.rules].map((r) => [r.rule_id, r]));
     const clarById = new Map(out.clarifications.map((c) => [c.id, c]));
     const decompositionById = new Map((out.statement_parts ?? []).map((d) => [d.statement_id, d]));
     const referencedGapClarifications = new Set<string>();
@@ -352,6 +367,11 @@ export function checkAreaCasesGate(
       }
       errors.push(...checkStatementPartsCoverage(decomposition.statement_id, statement.text, decomposition.parts));
       for (const part of decomposition.parts) {
+        if (isDeferredPart(part) && !deferredStatements?.has(decomposition.statement_id)) {
+          errors.push(
+            `statement "${decomposition.statement_id}" part "${part.part_id}" is marked deferred, which only a promoted case suggestion may do; mark it testable with its rule, needs_clarification, or informational with its own reason`,
+          );
+        }
         if (part.kind === 'testable') {
           for (const rid of part.rule_ids ?? []) {
             const rule = ruleById.get(rid);
@@ -378,6 +398,14 @@ export function checkAreaCasesGate(
       }
     }
 
+    // A v3 permission or lifecycle rule asks the owner about what its source
+    // leaves open; the statement itself stays testable.
+    if (out.schema_version === 3) {
+      for (const rule of out.rules) {
+        const asked = (rule.design as ClosureOption | undefined)?.clarification_id;
+        if (asked !== undefined && clarById.get(asked)?.kind === 'gap') referencedGapClarifications.add(asked);
+      }
+    }
     for (const clarification of out.clarifications) {
       if (clarification.kind === 'gap' && !referencedGapClarifications.has(clarification.id)) {
         errors.push(`gap clarification ${clarification.id} is not referenced by any needs_clarification statement part`);
@@ -500,14 +528,18 @@ export function checkAreaCasesGate(
     }
   }
 
+  let warnings: string[] | undefined;
   if (out.schema_version === 3) {
-    const designErrors = requiresV3
-      ? checkAreaDesignObligations(out, profile, inventory).errors
-      : checkRefusalUnchanged(out);
-    errors.push(...designErrors);
+    if (requiresV3) {
+      const design = checkAreaDesignObligations(out, profile, inventory);
+      errors.push(...design.errors);
+      if (design.warnings.length > 0) warnings = design.warnings;
+    } else {
+      errors.push(...checkRefusalUnchanged(out));
+    }
   }
 
-  return errors.length ? fail(errors) : ok();
+  return errors.length ? fail(errors, warnings) : ok(warnings);
 }
 
 // ------------------------------------------------------------------ 4. Deterministic TestID Diff

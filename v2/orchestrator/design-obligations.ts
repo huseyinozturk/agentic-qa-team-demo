@@ -4,7 +4,7 @@
 // money math (integer minor units only) and UTC calendar-day math for dates.
 // Every obligation is derived from the rule's typed `design` plus the target
 // profile (actor universe and money minor-unit exponent).
-import type { TargetProfile } from '../profile.ts';
+import { UNSAFE_TEXT_RE, type TargetProfile } from '../profile.ts';
 import {
   type AreaCasesOutput,
   type AtomicRule,
@@ -17,7 +17,26 @@ import {
   type StateTransitionDesign,
   type TestCase,
 } from '../schemas.ts';
-import { isMeaningfulExemptReason } from '../schemas-v3.ts';
+import { DEFERRED_PART_REASON, isMeaningfulExemptReason } from '../schemas-v3.ts';
+import {
+  activeCuePacks,
+  comparableText,
+  escapeRegExp,
+  normalizeSourceText,
+  textNames,
+  textNamesActor,
+  textStatesTerm,
+  type LanguageCuePack,
+} from './cue-packs.ts';
+import {
+  profileActorUniverse,
+  profileStateWords,
+  resolveRuleClosure,
+  transitionPairKey,
+  type CitedText,
+  type RuleClosure,
+} from './rule-closure.ts';
+import { checkVagueStatements, partSpans, type PartSpan, type VagueStatementCheck } from './vagueness.ts';
 import { skillVersionHash } from '../skills/test-case-design/render.ts';
 
 export type TriggeredTechnique = 'boundary' | 'state_transition' | 'rbac';
@@ -68,6 +87,8 @@ export type RuleObligation = {
   design_exempt?: { reason: string };
   exempt: boolean;
   design_problem?: string;
+  /** rbac and state_transition: which refusals the cited text states and which are open. */
+  closure?: RuleClosure;
 };
 
 export type DesignCoveragePoint = ObligationPoint & {
@@ -111,6 +132,9 @@ export type DesignCoverageSummary = {
 export type DesignGateResult = {
   ok: boolean;
   errors: string[];
+  /** Hints that never fail the gate. */
+  warnings: string[];
+  vague_statements: VagueStatementCheck[];
   rules: DesignCoverageRule[];
   refusal_steps: RefusalStepCoverage[];
   waivers: DesignWaiver[];
@@ -122,68 +146,49 @@ export type StatementTextInput =
   | Record<string, string>
   | Map<string, string>;
 
-// Monetary, numeric, duration and calendar-date limit cues: any currency
-// symbol, percentages, comparison words and operators, numeric ranges, time
-// and length units, and ISO calendar dates.
-const BOUNDARY_CUE_RE = new RegExp(
-  [
-    '\\p{Sc}',
-    '%',
-    '\\b(?:cents?|percent)\\b',
-    '\\bat\\s+(?:least|most)\\b',
-    '\\b(?:over|under|above|below|between|within)\\b',
-    '\\bexceed(?:s|ed|ing)?\\b',
-    '\\b(?:more|less|fewer|greater)\\s+than\\b',
-    '\\bup\\s+to\\b',
-    '\\b(?:minimum|maximum|min|max)\\b',
-    '\\blimit(?:s|ed)?\\b',
-    '\\b(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?|characters?)\\b',
-    '\\b\\d{4}-\\d{2}-\\d{2}\\b',
-    '\\b\\d+\\s*(?:-|–|to)\\s*\\d+\\b',
-    '<=|>=|≥|≤|>|<',
-  ].join('|'),
-  'iu',
-);
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/** Whole-token, case-insensitive match for state words and actor names. */
-function containsWholeToken(text: string, token: string, opts: { plural?: boolean } = {}): boolean {
-  if (typeof token !== 'string' || token.trim() === '') return false;
-  // `_` and `-` inside a profile word also match a space or the other separator
-  // ("store_manager" matches "store manager" and "store-manager").
-  const escaped = token
-    .trim()
-    .split(/[_\s-]+/)
-    .map((part) => escapeRegExp(part))
-    .join('[\\s_-]+');
-  const suffix = opts.plural ? '(?:s|es)?' : '';
-  const re = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}${suffix}(?![\\p{L}\\p{N}_])`, 'iu');
-  return re.test(text);
-}
-
 /**
  * Anti-dodge trigger scan: which design techniques a testable statement's
- * text calls for. A rule that declares `rule_kind: "plain"` on a triggered
- * statement is rejected unless it has a non-empty `design_exempt.reason`.
+ * text calls for, read with the profile's language cue packs. A rule that
+ * declares `rule_kind: "plain"` on a triggered statement is rejected unless it
+ * has a non-empty `design_exempt.reason`.
  */
 export function detectTriggeredTechniques(
   statementText: string,
   profile?: TargetProfile,
 ): TriggeredTechnique[] {
   if (typeof statementText !== 'string' || statementText.trim() === '') return [];
-  const out: TriggeredTechnique[] = [];
-  if (BOUNDARY_CUE_RE.test(statementText)) out.push('boundary');
-  const stateWords = Object.values(profile?.domain?.state_sets ?? {}).flat();
-  if (stateWords.some((word) => containsWholeToken(statementText, word))) out.push('state_transition');
-  // An actor is named by its profile key or its declared role, singular or plural.
-  const actorWords = Object.entries(profile?.actors ?? {}).flatMap(([key, actor]) =>
-    typeof actor?.role === 'string' && actor.role.trim() !== '' ? [key, actor.role] : [key],
+  const text = normalizeSourceText(statementText);
+  const states = profileStateWords(profile);
+  const found = new Set<TriggeredTechnique>();
+  for (const pack of activeCuePacks(profile)) {
+    const folded = pack.fold(text);
+    if (pack.boundary.test(folded)) found.add('boundary');
+    if (
+      states.some((word) => textNames(text, word, pack, { inflected: pack.profileWords.inflectedStates })) ||
+      pack.stateTransition.some((cue) => cue.test(folded))
+    ) {
+      found.add('state_transition');
+    }
+    // An actor is named by its profile key or its declared role, singular or
+    // plural, and in another language by that language's words for it.
+    const namesActor = Object.entries(profile?.actors ?? {}).some(([key, actor]) =>
+      pack.profileWords.actorAliases
+        ? textNamesActor(text, key, profile, [pack])
+        : [key, actor?.role ?? ''].some((word) => textNames(text, word, pack)),
+    );
+    if (namesActor || pack.rbac.some((cue) => cue.test(folded))) found.add('rbac');
+  }
+  return (['boundary', 'state_transition', 'rbac'] as const).filter((technique) => found.has(technique));
+}
+
+/** Techniques the wording hints at without proving it; reported as a warning only. */
+export function detectAdvisoryTechniques(statementText: string, profile?: TargetProfile): Array<'equivalence' | 'decision_table'> {
+  if (typeof statementText !== 'string') return [];
+  const text = normalizeSourceText(statementText);
+  const packs = activeCuePacks(profile);
+  return (['equivalence', 'decision_table'] as const).filter((technique) =>
+    packs.some((pack) => pack.advisory[technique].some((cue) => cue.test(pack.fold(text)))),
   );
-  if (actorWords.some((word) => containsWholeToken(statementText, word, { plural: true }))) out.push('rbac');
-  return out;
 }
 
 function moneyDigits(profile?: TargetProfile): number {
@@ -516,16 +521,26 @@ function caseCarriesLiteral(caseDef: TestCase, spec: TextValueSpec): boolean {
   return false;
 }
 
-function boundaryValueGrounded(statementText: string, design: BoundaryDesign, digits: number): boolean {
+/** The declared limit appears in the statement, as written or in the notation of an active language. */
+function boundaryValueGrounded(
+  statementText: string,
+  design: BoundaryDesign,
+  digits: number,
+  profile: TargetProfile | undefined,
+): boolean {
+  const readings = [statementText];
+  for (const pack of activeCuePacks(profile)) {
+    if (pack.normalizeValues) readings.push(pack.normalizeValues(statementText));
+  }
+  return readings.some((text) => textHoldsBoundaryValue(text, design, digits));
+}
+
+function textHoldsBoundaryValue(statementText: string, design: BoundaryDesign, digits: number): boolean {
   if (design.unit === 'money') {
     return moneyTokenMatches(statementText, Number(design.value), digits);
   }
   if (design.unit === 'date') return dateTokenMatches(statementText, String(design.value));
   return integerTokenMatches(statementText, Number(design.value));
-}
-
-function deriveActorUniverse(profile?: TargetProfile): string[] {
-  return Array.from(new Set(['anonymous', ...Object.keys(profile?.actors ?? {})])).sort();
 }
 
 function findReadyTargetCases(
@@ -675,8 +690,12 @@ function independentFlipChecks(conditions: string[], rows: DecisionTableDesign['
   });
 }
 
-/** Compute every deterministic obligation of one rule (pure; no statement grounding). */
-export function computeRuleObligations(rule: AtomicRule, profile?: TargetProfile): RuleObligation {
+/**
+ * Compute every deterministic obligation of one rule (pure; no statement
+ * grounding). `closure` says which refusals the cited text states; without it
+ * the rule is read as closed, which gives the most points it can ever have.
+ */
+export function computeRuleObligations(rule: AtomicRule, profile?: TargetProfile, closure?: RuleClosure | null): RuleObligation {
   const ruleKind = (rule.rule_kind ?? 'plain') as RuleKind;
   const design = rule.design as Record<string, unknown> | undefined;
   const exemptReason =
@@ -698,7 +717,9 @@ export function computeRuleObligations(rule: AtomicRule, profile?: TargetProfile
     state_transition_forbidden_mode: 'none',
     ...(exemptReason === undefined ? {} : { design_exempt: { reason: exemptReason } }),
     exempt,
+    ...(closure ? { closure } : {}),
   };
+  const isRefused = (point: string): boolean => !closure || closure.refused.includes(point);
 
   if (ruleKind === 'plain' || ruleKind === 'independent_oracle') return obligation;
 
@@ -804,8 +825,10 @@ export function computeRuleObligations(rule: AtomicRule, profile?: TargetProfile
     for (const state of states) {
       for (const event of events) {
         if (transitionKeys.has(`${state}\u0000${event}`)) continue;
+        const point = transitionPairKey(state, event);
+        if (!isRefused(point)) continue;
         forbidden.push({
-          point: `${state}->${event}`,
+          point,
           kind: 'forbidden',
           label: `forbidden pair (${state}, ${event})`,
           from: state,
@@ -818,7 +841,7 @@ export function computeRuleObligations(rule: AtomicRule, profile?: TargetProfile
     obligation.points.push(...forbidden);
     obligation.state_transition_forbidden_mode =
       forbidden.length === 0 ? 'none' : forbidden.length <= 6 ? 'all' : 'per_from';
-    obligation.requires_negative_case = true;
+    obligation.requires_negative_case = !closure || forbidden.length > 0;
     return obligation;
   }
 
@@ -854,8 +877,10 @@ export function computeRuleObligations(rule: AtomicRule, profile?: TargetProfile
     }
     const allowed = new Set(rbac.allowed_actors);
     const statusCodes = [401, 403, ...(typeof rbac.denied_status === 'number' ? [rbac.denied_status] : [])];
-    for (const actor of deriveActorUniverse(profile)) {
+    // An allowed actor that only the cited text names gets a point too.
+    for (const actor of Array.from(new Set([...profileActorUniverse(profile), ...(closure ? allowed : [])])).sort()) {
       const isAllowed = allowed.has(actor);
+      if (!isAllowed && !isRefused(actor)) continue;
       obligation.points.push({
         point: actor,
         kind: isAllowed ? 'allowed' : 'denied',
@@ -866,7 +891,7 @@ export function computeRuleObligations(rule: AtomicRule, profile?: TargetProfile
         ...(isAllowed ? {} : { status_codes: Array.from(new Set(statusCodes)) }),
       });
     }
-    obligation.requires_negative_case = true;
+    obligation.requires_negative_case = !closure || closure.refused.length > 0;
     return obligation;
   }
 
@@ -899,6 +924,169 @@ function buildStatementTextMap(out: AreaCasesOutput, statements?: StatementTextI
     }
   }
   return map;
+}
+
+/** The texts a rule is read from: its own source first, then every statement in `design.sources`. */
+function citedTexts(rule: AtomicRule, texts: ReadonlyMap<string, string>): { cited: CitedText[]; unknown: string[] } {
+  const extra = (rule.design as { sources?: unknown } | undefined)?.sources;
+  const ids = new Set([rule.source, ...(Array.isArray(extra) ? extra.filter((id): id is string => typeof id === 'string') : [])]);
+  const cited: CitedText[] = [];
+  const unknown: string[] = [];
+  for (const id of ids) {
+    const text = texts.get(id);
+    if (text !== undefined) cited.push({ id, text });
+    else if (id !== rule.source) unknown.push(id);
+  }
+  return { cited, unknown };
+}
+
+const sameTerm = (a: string, b: string, packs: readonly LanguageCuePack[]): boolean => {
+  const plain = (value: string): string => comparableText(value.replace(/[_\s-]+/g, ' '), packs);
+  return plain(a) === plain(b);
+};
+
+/**
+ * Every actor and state of a design comes from a cited text or from the target
+ * profile. An event comes from a cited text only: a profile lists the states an
+ * object can be in, not what may happen to it.
+ */
+function groundingProblems(rule: AtomicRule, cited: readonly CitedText[], profile?: TargetProfile): string[] {
+  const packs = activeCuePacks(profile);
+  if (rule.rule_kind === 'rbac') {
+    const universe = new Set(profileActorUniverse(profile));
+    return ((rule.design as RbacDesign).allowed_actors ?? [])
+      .filter((actor) => !universe.has(actor) && !cited.some((statement) => textNamesActor(statement.text, actor, profile, packs)))
+      .map((actor) => `rbac allowed_actors names actor "${actor}" outside the target profile actor universe and absent from every cited source`);
+  }
+  if (rule.rule_kind !== 'state_transition') return [];
+  const design = rule.design as StateTransitionDesign;
+  const declared = profileStateWords(profile);
+  const missing = (terms: unknown, contiguous: boolean): string[] =>
+    (Array.isArray(terms) ? terms : []).filter(
+      (term): term is string =>
+        typeof term === 'string' && !cited.some((statement) => textStatesTerm(statement.text, term, packs, { contiguous })),
+    );
+  return [
+    ...missing(design.states, true)
+      .filter((term) => !declared.some((word) => sameTerm(word, term, packs)))
+      .map((term) => `state_transition names state "${term}", which is in no cited source and not in the profile's domain.state_sets`),
+    ...missing(design.events, false).map(
+      (term) => `state_transition names event "${term}", which is in no cited source; an event comes from the cited text, never from domain.state_sets`,
+    ),
+  ];
+}
+
+/** What a rule must still do about actors or transitions that no cited source decides. */
+function closureProblems(rule: AtomicRule, closure: RuleClosure, out: AreaCasesOutput): string[] {
+  const problems = [...closure.problems];
+  if (closure.unstated.length === 0 || problems.length > 0) return problems;
+  const open = closure.unstated.join(', ');
+  const topic = rule.rule_kind === 'rbac' ? `"${(rule.design as RbacDesign).action}"` : 'this lifecycle';
+  if (closure.status === 'ambiguous') {
+    problems.push(
+      `is unclear about ${open}: "${closure.cue}" in cited statement ${closure.cue_source} may refuse them or something else; ` +
+        'copy the closing phrase into design.closure_quote, or set design.closure "open" and ask the owner through design.clarification_id',
+    );
+    return problems;
+  }
+  const clarification = out.clarifications.find((entry) => entry.id === closure.clarification_id && entry.kind === 'gap');
+  if (!clarification) {
+    problems.push(
+      `has no cited source that says whether ${open} ${closure.unstated.length === 1 ? 'is' : 'are'} refused for ${topic}; ` +
+        `write no refusal case for them, add a kind "gap" clarification that cites ${rule.source} and asks the owner, and name it in design.clarification_id`,
+    );
+  } else if (!(clarification.sources ?? []).includes(rule.source)) {
+    problems.push(`asks about ${open} in clarification ${clarification.id}, whose sources must include ${rule.source}`);
+  }
+  return problems;
+}
+
+/**
+ * Refusal cases that no source backs: a ready case that refuses an actor or a
+ * transition the rule leaves open. A blocked case may wait for the answer.
+ */
+function ungroundedRefusals(
+  out: AreaCasesOutput,
+  closures: ReadonlyMap<string, RuleClosure>,
+): Array<{ rule_id: string; message: string }> {
+  const found: Array<{ rule_id: string; message: string }> = [];
+  const ruleById = new Map(out.rules.map((rule) => [rule.rule_id, rule]));
+  for (const caseDef of out.cases) {
+    if (caseDef.status !== 'ready') continue;
+    const targets = caseDef.design_targets ?? [];
+    const reported = new Set<string>();
+    for (const target of targets) {
+      const closure = closures.get(target.rule_id);
+      if (!closure?.unstated.includes(target.point)) continue;
+      reported.add(target.rule_id);
+      found.push({
+        rule_id: target.rule_id,
+        message: `case ${caseDef.id} targets ${target.point} of rule ${target.rule_id}, but no cited source says that it is refused; ask the owner instead`,
+      });
+    }
+    const candidates = new Set([...caseDef.covers_rules, ...targets.map((target) => target.rule_id)]);
+    for (const [index, step] of caseDef.steps.entries()) {
+      if (step.is_refusal !== true) continue;
+      const rules = [...candidates].map((id) => ruleById.get(id)).filter((rule): rule is AtomicRule => rule !== undefined);
+      const citing = rules.filter((rule) => stepCitesSource(step, rule.source));
+      const owners = citing.length > 0 ? citing : rules;
+      const backed = owners.some((rule) => {
+        const closure = closures.get(rule.rule_id);
+        if (!closure || closure.unstated.length === 0) return true;
+        return targets.some((target) => target.rule_id === rule.rule_id && closure.refused.includes(target.point));
+      });
+      if (owners.length === 0 || backed || owners.some((rule) => reported.has(rule.rule_id))) continue;
+      found.push({
+        rule_id: owners[0].rule_id,
+        message: `case ${caseDef.id} step ${index + 1} is a refusal, but rule ${owners[0].rule_id} cites no source that states it; ask the owner instead`,
+      });
+    }
+  }
+  return found;
+}
+
+/**
+ * The statement text a plain rule answers for. A clause of its own that waits
+ * for the owner is not the rule's business; a part cut out of the middle of a
+ * clause ("Invoices" + "are limited to 500 dollars") still is, or the split
+ * would hide the limit.
+ */
+function triggerText(out: AreaCasesOutput, statementId: string, statement: string, packs: readonly LanguageCuePack[]): string {
+  const parts = (out.statement_parts ?? []).find((entry) => entry.statement_id === statementId)?.parts ?? [];
+  const spans = partSpans(statement, parts);
+  if (!spans || !parts.some((part) => part.kind === 'testable')) return statement;
+  const text = normalizeSourceText(statement);
+  const isJoiner = (word: string | undefined): boolean =>
+    word !== undefined && packs.some((pack) => pack.clauseJoiners.test(pack.fold(word)));
+  const wordsOf = (span: PartSpan): string[] => text.slice(span.at, span.end).match(/[\p{L}\p{N}]+/gu) ?? [];
+  /**
+   * A sentence mark stands between the two parts, or a word that joins two
+   * clauses. "Files and" + "images up to 5 MB are accepted" is one clause: a
+   * side shorter than three words is no clause of its own.
+   */
+  const isClauseEdge = (left: PartSpan | undefined, right: PartSpan | undefined): boolean => {
+    if (!left || !right || /[;:\n]|[.!?](?=\s|$)/u.test(text.slice(left.end, right.at))) return true;
+    const [before, after] = [wordsOf(left), wordsOf(right)];
+    if (!isJoiner(before.at(-1)) && !isJoiner(after[0])) return false;
+    return [before, after].every((side) => side.filter((word) => !isJoiner(word)).length >= 3);
+  };
+
+  const kept: string[] = [];
+  for (let start = 0; start < spans.length; ) {
+    const waits = spans[start].part.kind === 'needs_clarification';
+    let end = start + 1;
+    while (waits && spans[end]?.part.kind === 'needs_clarification') end += 1;
+    const isOwnClause = waits && isClauseEdge(spans[start - 1], spans[start]) && isClauseEdge(spans[end - 1], spans[end]);
+    if (!isOwnClause) kept.push(...spans.slice(start, end).map((span) => span.part.text));
+    start = end;
+  }
+  return kept.join(' ');
+}
+
+/** The statement was read as holding no requirement at all, so no rule can come from it. */
+function hasNoTestablePart(out: AreaCasesOutput, statementId: string): boolean {
+  const parts = (out.statement_parts ?? []).find((entry) => entry.statement_id === statementId)?.parts ?? [];
+  return parts.length > 0 && !parts.some((part) => part.kind === 'testable');
 }
 
 /** Every Schema v3 refusal step needs an expectation item with role "unchanged". */
@@ -940,6 +1128,8 @@ function checkAreaDesignObligationsInternal(
   areaLabel: string,
 ): DesignGateResult {
   const errors: string[] = [];
+  const warnings: string[] = [];
+  const closures = new Map<string, RuleClosure>();
   const rulesOut: DesignCoverageRule[] = [];
   const waivers: DesignWaiver[] = [];
   const refusalSteps: RefusalStepCoverage[] = [];
@@ -972,7 +1162,8 @@ function checkAreaDesignObligationsInternal(
   }
 
   for (const rule of out.rules) {
-    const obligation = computeRuleObligations(rule, profile);
+    const { cited, unknown: unknownSources } = citedTexts(rule, statementTexts);
+    const obligation = computeRuleObligations(rule, profile, resolveRuleClosure(rule, cited, profile));
     const ruleErrors: string[] = [];
     const flag = (message: string): void => {
       ruleErrors.push(message);
@@ -981,16 +1172,31 @@ function checkAreaDesignObligationsInternal(
     const statementText = statementTexts.get(rule.source) ?? '';
     const design = rule.design as Record<string, unknown> | undefined;
 
+    if (hasNoTestablePart(out, rule.source)) {
+      flag(`rule ${rule.rule_id} cites statement ${rule.source}, which has no testable part; mark the part it comes from testable or drop the rule`);
+    }
     if (obligation.rule_kind === 'plain' && !obligation.exempt) {
-      const triggered = detectTriggeredTechniques(statementText, profile);
+      const ruleText = triggerText(out, rule.source, statementText, activeCuePacks(profile));
+      const triggered = detectTriggeredTechniques(ruleText, profile);
       if (triggered.length > 0) {
         flag(
           `rule ${rule.rule_id} cites statement ${rule.source} that triggers ${triggered.join(', ')} but declares rule_kind "plain" without design_exempt.reason`,
         );
       }
+      const hinted = detectAdvisoryTechniques(ruleText, profile);
+      if (hinted.length > 0) {
+        warnings.push(`rule ${rule.rule_id} is plain, but statement ${rule.source} reads like ${hinted.join(' or ')}`);
+      }
     }
+    for (const id of unknownSources) flag(`rule ${rule.rule_id} design.sources cites unknown statement ${id}`);
     if (obligation.design_problem) {
       flag(`rule ${rule.rule_id} ${obligation.design_problem}`);
+    }
+    if (obligation.closure && !obligation.design_problem) {
+      if (!obligation.exempt) closures.set(rule.rule_id, obligation.closure);
+      for (const problem of [...groundingProblems(rule, cited, profile), ...closureProblems(rule, obligation.closure, out)]) {
+        flag(`rule ${rule.rule_id} ${problem}`);
+      }
     }
     if (obligation.exempt && obligation.design_exempt) {
       waivers.push({
@@ -1022,7 +1228,7 @@ function checkAreaDesignObligationsInternal(
           flag(
             `rule ${rule.rule_id} boundary value ${display} cannot be grounded: cited statement ${rule.source} has no text`,
           );
-        } else if (!boundaryValueGrounded(statementText, boundary, digits)) {
+        } else if (!boundaryValueGrounded(statementText, boundary, digits, profile)) {
           flag(
             `rule ${rule.rule_id} boundary value ${display} does not appear in cited statement ${rule.source}`,
           );
@@ -1180,11 +1386,8 @@ function checkAreaDesignObligationsInternal(
       }
     } else if (obligation.rule_kind === 'rbac' && !obligation.design_problem) {
       const rbac = design as unknown as RbacDesign;
-      const universe = new Set(deriveActorUniverse(profile));
-      for (const actor of rbac.allowed_actors ?? []) {
-        if (!universe.has(actor)) {
-          flag(`rule ${rule.rule_id} rbac allowed_actors names actor "${actor}" outside the target profile actor universe`);
-        }
+      if (pointsOut.length === 0) {
+        flag(`rule ${rule.rule_id} rbac names no allowed actor, and no cited source refuses one`);
       }
       const baseCodes = [401, 403, ...(typeof rbac.denied_status === 'number' ? [rbac.denied_status] : [])];
       const acceptedCodes = Array.from(new Set(baseCodes));
@@ -1267,10 +1470,28 @@ function checkAreaDesignObligationsInternal(
     });
   }
 
+  for (const { rule_id, message } of ungroundedRefusals(out, closures)) {
+    errors.push(message);
+    rulesOut.find((entry) => entry.rule_id === rule_id)?.errors.push(message);
+  }
+
+  const vagueness = checkVagueStatements(out, statementTexts, profile);
+  errors.push(...vagueness.errors);
+  warnings.push(...vagueness.warnings);
+
   summary.refusal_steps = refusalSteps.length;
   summary.refusal_steps_ok = refusalSteps.filter((entry) => entry.ok).length;
 
-  return { ok: errors.length === 0, errors, rules: rulesOut, refusal_steps: refusalSteps, waivers, summary };
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    vague_statements: vagueness.statements,
+    rules: rulesOut,
+    refusal_steps: refusalSteps,
+    waivers,
+    summary,
+  };
 }
 
 /** Verify every Schema v3 design obligation of one area output. */
@@ -1284,13 +1505,16 @@ export function checkAreaDesignObligations(
 
 /**
  * One Markdown table cell from untrusted text (design_exempt reasons, partition,
- * row, state and event names come from model output): every control or line
- * separator character becomes a space, backslashes are escaped before pipes so
- * a trailing `\` cannot unescape the pipe, and `<` cannot open an HTML tag.
+ * row, state and event names come from model output): every control, line
+ * separator, bidi or zero-width character becomes a space, backslashes are
+ * escaped before pipes so a trailing `\` cannot unescape the pipe, and `<`
+ * cannot open an HTML tag.
  */
+const UNSAFE_CELL_RE = new RegExp(`(?:${UNSAFE_TEXT_RE.source})+`, 'gu');
+
 export function markdownCell(value: unknown): string {
   return String(value ?? '')
-    .replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g, ' ')
+    .replace(UNSAFE_CELL_RE, ' ')
     .replaceAll('\\', '\\\\')
     .replaceAll('|', '\\|')
     .replaceAll('<', '&lt;');
@@ -1310,8 +1534,10 @@ export function renderDesignCoverageMarkdown(
   const rules: DesignCoverageRule[] = [];
   const waivers: DesignWaiver[] = [];
   const refusalSteps: RefusalStepCoverage[] = [];
-  for (const result of results) {
+  const vagueStatements: Array<VagueStatementCheck & { area: string }> = [];
+  for (const [index, result] of results.entries()) {
     rules.push(...result.rules);
+    vagueStatements.push(...result.vague_statements.map((entry) => ({ ...entry, area: outputs[index].area ?? 'area' })));
     waivers.push(...result.waivers);
     refusalSteps.push(...result.refusal_steps);
     summary.rules += result.summary.rules;
@@ -1345,7 +1571,10 @@ export function renderDesignCoverageMarkdown(
     lines.push('| _(none)_ | | | | | | |');
   }
   for (const rule of rules) {
-    const pointsText =
+    const openText = (rule.closure?.unstated ?? [])
+      .map((point) => `${point}[open${rule.closure?.clarification_id ? `: ${rule.closure.clarification_id}` : ''}]`)
+      .join(', ');
+    const decidedText =
       rule.points.length > 0
         ? rule.points
             .map((point) => `${point.point}${point.kind === 'valid' || point.kind === 'transition' || point.kind === 'row' || point.kind === 'allowed' ? '' : `[${point.kind}]`}`)
@@ -1353,6 +1582,7 @@ export function renderDesignCoverageMarkdown(
         : rule.oracle_required
           ? `derived_from_items (${rule.oracle_cases?.join(', ') || 'no covering case'})`
           : '-';
+    const pointsText = openText === '' ? decidedText : decidedText === '-' ? openText : `${decidedText}, ${openText}`;
     const coveredCases =
       rule.points.length > 0
         ? Array.from(new Set(rule.points.flatMap((point) => point.covered_by))).sort().join(', ') || '-'
@@ -1376,6 +1606,24 @@ export function renderDesignCoverageMarkdown(
     lines.push('| --- | --- | --- | --- |');
     for (const waiver of waivers) {
       lines.push(`| ${cell(waiver.area)} | ${cell(waiver.rule_id)} | ${cell(waiver.source)} | ${cell(waiver.reason)} |`);
+    }
+  }
+  if (vagueStatements.length > 0) {
+    lines.push('');
+    lines.push('## Vague statements');
+    lines.push('');
+    lines.push('| Area | Statement | Wording | Questions to the owner | Handled by | Status |');
+    lines.push('| --- | --- | --- | --- | --- | --- |');
+    for (const entry of vagueStatements) {
+      const handled =
+        [
+          ...entry.clarification_ids,
+          ...entry.exempt_reasons.map((reason) => `read as concrete: ${reason}`),
+          ...entry.informational_reasons.map((reason) => (reason === DEFERRED_PART_REASON ? reason : `read as no requirement: ${reason}`)),
+        ].join(', ') || '-';
+      lines.push(
+        `| ${cell(entry.area)} | ${cell(entry.statement_id)} | ${cell(entry.cues.map((cue) => cue.cue).join(', '))} | ${cell(entry.axes.join(', '))} | ${cell(handled)} | ${entry.status} |`,
+      );
     }
   }
   lines.push('');

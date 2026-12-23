@@ -4,7 +4,7 @@
 
 - id: `test-case-design`
 - version: `1`
-- skill_version_hash: `f129b34c93fc214d828f999c7d9be3b2abb712bc38d9beb566def66699e9520b`
+- skill_version_hash: `1fe105506903cc96d4adb3fb6347087b433db1a000851997bee547c5cfbc20ad`
 
 Black-box test design techniques whose obligations are computed deterministically and enforced mechanically on Schema v3 Analyst output.
 
@@ -97,15 +97,15 @@ cases:
 ### 3. `state_transition` — State transition analysis
 
 - **Trigger:** A statement names lifecycle states or state-changing events, or the target profile declares domain state sets whose words appear in the statement.
-- **Obligation formula:** Compute every declared valid transition (from, event, to) and every forbidden complement (from, event) in (states x events) minus transitions. When the number of forbidden pairs is at most six, every forbidden pair must be covered as a refusal case; when it is greater than six, every from-state with forbidden pairs needs at least one refused forbidden event. Valid transitions must also be covered.
-- **Required case shape:** A valid transition uses design_targets point "<from>-><event>-><to>" on a ready positive case. A forbidden pair uses design_targets point "<from>-><event>" on a ready refusal case whose step has is_refusal true and an expectation item with role unchanged.
+- **Obligation formula:** Every state must appear in a cited statement (inflected forms count) or in the target profile's domain state sets. Every event must appear in a cited statement: a state set lists states, not what may happen. Compute every declared valid transition (from, event, to) and the complement (from, event) in (states x events) minus transitions. A complement pair is forbidden only when a cited statement refuses it: a closing phrase such as "nothing else" or "no other event" refuses every pair, "a sent invoice cannot be edited" refuses the pair it names, and "only draft invoices can be edited" refuses that event in the other states. When the number of forbidden pairs is at most six, every forbidden pair must be covered as a refusal case; when it is greater than six, every from-state with forbidden pairs needs at least one refused forbidden event. A pair no cited statement decides gets no refusal case: design.clarification_id names a gap clarification that cites the rule source and asks the owner. Valid transitions must always be covered.
+- **Required case shape:** A valid transition uses design_targets point "<from>-><event>-><to>" on a ready positive case. A forbidden pair uses design_targets point "<from>-><event>" on a ready refusal case whose step has is_refusal true and an expectation item with role unchanged. When the lifecycle is spread over several statements, design.sources lists the others, including the one that holds the closing phrase.
 - **Gate error template:** `rule {rule_id} missing forbidden transition {point} as a refusal case`
 
 #### Worked example
 
 ```yaml
 scenario: Repair request lifecycle
-statement: A repair request is created in draft, moves to submitted on submit, and nothing else changes its state.
+statement: A repair request is created in draft, moves to submitted on submit, and nothing else, such as an archive or withdraw action, changes its state.
 statement_id: REPAIR-POLICY-1
 rule_id: REPAIR-POLICY-1-R1
 design:
@@ -120,6 +120,7 @@ design:
     - from: draft
       event: submit
       to: submitted
+  closure_quote: nothing else
 valid_transition_points:
   - draft->submit->submitted
 forbidden_pair_points:
@@ -191,8 +192,8 @@ cases:
 ### 5. `rbac` — Role-based access control matrix
 
 - **Trigger:** A statement names an action that only some actors may perform, or names an actor from the target profile.
-- **Obligation formula:** Derive the full actor universe deterministically from the target profile's actors plus anonymous. Every allowed actor must have a positive case and every denied actor must have a refusal case carrying a literal 401 or 403 status code (or the declared denied_status) in its refusal step. At least one negative or refusal case is required.
-- **Required case shape:** Each actor uses design_targets naming {rule_id, point: actor}. A positive case has a non-refusal expectation; a denied case has is_refusal true on a step, and that refusal step carries the literal status code in its expected text or in one of its expectation items.
+- **Obligation formula:** Derive the full actor universe deterministically from the target profile's actors plus anonymous; an allowed actor outside it must be named in a cited statement. Every allowed actor must have a positive case. Another actor is denied only when a cited statement refuses it: "only", "nobody else" or a permission table with a cell for every actor refuses all others, while "viewers cannot" refuses the actor it names. Every denied actor must have a refusal case carrying a literal 401 or 403 status code (or the declared denied_status) in its refusal step. "Admins can delete invoices" alone refuses nobody: the actors it leaves out get no refusal case, and design.clarification_id names a gap clarification that cites the rule source and asks the owner whether they are refused.
+- **Required case shape:** Each actor uses design_targets naming {rule_id, point: actor}. A positive case has a non-refusal expectation; a denied case has is_refusal true on a step, and that refusal step carries the literal status code in its expected text or in one of its expectation items. When a refusing phrase does not clearly belong to the rule, design.closure_quote copies the words that close it, or design.closure is open and the owner is asked.
 - **Gate error template:** `rule {rule_id} missing denied actor {point} refusal case with literal status code`
 
 #### Worked example
@@ -207,6 +208,7 @@ design:
   allowed_actors:
     - librarian
   denied_status: 403
+  closure_quote: every other actor is refused
 actor_universe:
   - anonymous
   - librarian

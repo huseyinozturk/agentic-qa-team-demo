@@ -1,8 +1,8 @@
 # Startup onboarding roadmap
 
-*Owner-approved consensus plan, 23 Dec 2026. Phase 0 and Phase 1a are
-implemented with this record. Every later phase is a decision about order and
-boundaries, not a claim that the code exists.*
+*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a and 1b are
+implemented. Every later phase is a decision about order and boundaries, not a
+claim that the code exists.*
 
 ## Context
 
@@ -67,7 +67,7 @@ unverified input into gates that already ask for rules nobody stated.
 |---|---|---|---|---|
 | 0 | Document alignment; messy onboarding fixture | documents real, fixture bench-only | none | implemented |
 | 1a | One locator policy; start without test ids | real | 0 | implemented |
-| 1b | Open-world test design | real | 0 | planned |
+| 1b | Open-world test design | real | 0 | implemented |
 | 1c | Owner answers, source freshness, three-count report | real | 0 | planned |
 | 1d | Signed-in capture | real | 0 | planned |
 | 2 | Visual checks without a design; approved live baselines | real | 1c, 1d | planned |
@@ -133,17 +133,67 @@ code formatting because the files do not exist yet.
 
 ### Phase 1b: open-world test design
 
-- **Stated closure (real).** A refusal case is required only when a source
-  closes the rule ("only", "nobody else"). "Admins can delete invoices" alone
-  produces an owner question, not a refusal test.
-- **Grounded actors, states and events (real).** Each one must appear in a
-  cited source or in the target profile.
-- **Vagueness detector (real).** Verbs such as "manage" or "handle" and
-  unmeasurable words such as "quickly" lead to a standard set of questions.
-- **Language cue packs (real).** The cue patterns move into one pack per
-  language, chosen in the profile. English and Turkish come first.
-- **Schema v3 suggestions (real).** `case-suggestions` writes and promotes
-  Schema v3 cases.
+These rules apply when the target profile sets `test_design.enforce: true`.
+
+- **Stated closure (real).** `v2/orchestrator/rule-closure.ts` reads from the
+  cited text which actors or transitions a permission or lifecycle rule
+  refuses. "Only admins can delete invoices" requires a refusal case for every
+  other actor. "Admins can delete invoices" requires none: the rule names a gap
+  clarification in `design.clarification_id` that asks the owner about the
+  others, and a refusal case for them is rejected. "Viewers cannot" refuses
+  viewers only, and `design.closure: "open"` never lifts that refusal. When a
+  denial does not say what it refuses, the rule quotes it in
+  `design.closure_quote` or declares itself open. A quote must be the source's
+  own whole words; letter case, also of Turkish capitals, does not matter.
+- **Allowed actors must match the source (real).** A phrase that names who is
+  let through is compared with `allowed_actors`: "Only viewers can delete
+  invoices" contradicts a rule for admins, and so does a "Yes" cell for an actor
+  the rule leaves out. An actor the text lets through is never refused. Turkish
+  word order counts: "Sadece yöneticiler … silebilir" and "Yöneticiler dışında
+  hiç kimse … silemez" limit who acts, while "Yöneticiler sadece faturaları
+  silebilir" limits what admins do and leaves the rule open.
+- **Grounded actors, states and events (real).** An actor or a state must appear
+  in a cited source or in the target profile (`actors`, `domain.state_sets`). An
+  event must appear in a cited source: a state set does not say what may happen.
+  Turkish words match through their inflection endings only, so "açıklama"
+  (explanation) does not ground the state "açık" (open). A rule can cite further
+  statements in `design.sources[]`, for example the sentence that closes a
+  transition table.
+- **No limit is lost in a split (real).** A rule needs a testable part in the
+  statement it cites. A part that waits for the owner is left out of the
+  technique check only when it is a clause of its own.
+- **Vagueness detector (real).** `v2/orchestrator/vagueness.ts` finds verbs such
+  as "manage" or "handle" and unmeasurable words such as "quickly". The vague
+  part becomes a gap clarification that cites the statement and whose `asks`
+  lists the standard questions: operations, actors, states and limits, or
+  threshold and conditions. A wording that is split over two parts belongs to
+  both. A vague part stays testable only with a `vague_exempt.reason` that
+  repeats words or numbers of the source, which the design coverage report
+  shows. A vague part stays informational only with a reason why it is no
+  requirement, and the report marks it `informational (warning)`.
+- **Language cue packs (real).** `v2/orchestrator/cue-packs.ts` holds one pack
+  per language. The profile chooses with `test_design.languages`; English
+  (`en`) is the default and Turkish (`tr`) is the second pack. An unknown,
+  repeated or empty list is refused.
+- **Schema v3 suggestions (real).** `suggest-cases` works in Schema v3 when the
+  profile enforces test design or the area file already uses it
+  (`v2/case-suggestions-v3.ts`). Each suggestion is checked as it will be
+  promoted: merged into the area's current cases and run through the full
+  Analyst gate, also in the broker's `validate_output`. An area with an older
+  schema must be redone by the Analyst first. When several cases share the
+  rules of one statement, each case is promoted with its own rules. The other
+  parts are kept as deferred, count as uncovered in the reports, and become
+  testable when their case is promoted. A model cannot defer a part itself.
+- **Known limits (real).** The packs match words, not meaning. A phrase they do
+  not know leaves a rule open, which costs a question; it never creates a
+  refusal test. A cue word used in another sense can ask for a waiver. A denial
+  that names an actor ("Viewers cannot see deleted invoices") counts as a
+  refusal of the rule that cites it, even when it is about another action; such
+  a rule cites a narrower statement or carries a `design_exempt.reason`. "Only
+  managers", when the profile knows no manager, and "only signed-in users",
+  when the rule leaves out somebody who signs in, are reported as unclear. A
+  reason that repeats a word of the source can still be a weak reason, so a
+  person reads the exemptions in the design coverage report.
 
 ### Phase 1c: owner answers, source freshness and an honest report
 
@@ -287,10 +337,12 @@ adapters and local fixtures.
 - Semantic locators depend on visible names. A renamed button or another UI
   language fails a spec, so prompts tell the writer to pin the locale, and a
   changed designed name is a finding, not a repair.
-- Until Phase 1b lands, a project with `test_design.enforce: true` can still be
-  asked for refusal cases that no source states. Until Phase 1c lands, an
-  outdated document counts like a current one. Review the first cases of a new
-  project with that in mind.
+- A project with thin documents gets questions instead of invented refusal
+  tests. The number of open questions grows with the gaps in the documents, and
+  until Phase 1c an answer still has to be written into a source document before
+  a case can cite it.
+- Until Phase 1c lands, an outdated document counts like a current one. Review
+  the first cases of a new project with that in mind.
 - Each phase is a separate change with its own review. Nothing here approves a
   live model run, a crawl of a customer's system or a load run.
 

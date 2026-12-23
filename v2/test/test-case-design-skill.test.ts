@@ -903,7 +903,7 @@ test('RBAC derives the full actor universe from profile.actors plus anonymous', 
 // ---------------------------------------------------------------- state transitions
 
 function stateTransitionArea(): AreaCasesOutput {
-  const statementText = 'A request starts in draft, moves to submitted on submit, and no other event changes it.';
+  const statementText = 'A request starts in draft, moves to submitted on submit, and no other event, such as archive or withdraw, changes it.';
   const shared = {
     group: 'requests-01',
     tickets: [],
@@ -1054,7 +1054,7 @@ test('state transition obligations compute valid transitions and forbidden pairs
 });
 
 test('state transition gate requires forbidden refusal cases and role unchanged items with item ids', () => {
-  const statementText = 'A request starts in draft, moves to submitted on submit, and no other event changes it.';
+  const statementText = 'A request starts in draft, moves to submitted on submit, and no other event, such as archive or withdraw, changes it.';
   const pass = checkAreaDesignObligations(stateTransitionArea(), PROFILE, inventoryFor(statementText));
   assert.equal(pass.ok, true, pass.errors.join('\n'));
 
@@ -2042,7 +2042,7 @@ test('state transition: a valid transition targeted only by a refusal case is no
     caseDef.design_targets?.some((target) => target.point === 'draft->submit->submitted'),
   )!;
   validCase.steps = [refusalStep(validCase.id)];
-  const result = checkAreaDesignObligations(area, PROFILE, inventoryFor('A request starts in draft, moves to submitted on submit, and no other event changes it.'));
+  const result = checkAreaDesignObligations(area, PROFILE, inventoryFor('A request starts in draft, moves to submitted on submit, and no other event, such as archive or withdraw, changes it.'));
   assert.ok(
     result.errors.includes(`rule ${RULE_ID} missing state transition draft->submit->submitted as a positive case`),
     result.errors.join('\n'),

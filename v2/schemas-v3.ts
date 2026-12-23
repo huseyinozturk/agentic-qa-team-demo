@@ -2,6 +2,7 @@
 // validation. Kept in a separate module so v2/schemas.ts keeps the exact
 // source line numbers its decision record cites; v2/schemas.ts re-exports the
 // public surface and calls validateAreaCasesV3Fields only for schema_version 3.
+import { UNSAFE_TEXT_RE } from './profile.ts';
 
 export const RULE_KINDS = [
   'boundary',
@@ -31,14 +32,28 @@ export type BoundaryDesign = OracleOption & {
 };
 export type EquivalencePartition = { id: string; valid: boolean; representative: string };
 export type EquivalenceDesign = OracleOption & { partitions: EquivalencePartition[] };
-export type StateTransitionDesign = OracleOption & {
+/**
+ * How a permission or lifecycle rule treats what its source leaves unsaid.
+ * `closure` is normally read from the cited text; a rule sets it to quote the
+ * closing phrase (`closure_quote`) or to say that a refusing phrase is about
+ * something else (`open`). `clarification_id` names the gap question about the
+ * actors or transitions no source decides. `sources` lists further statements
+ * the model is read from, such as the other rows of a transition table.
+ */
+export type ClosureOption = {
+  closure?: 'stated' | 'open';
+  closure_quote?: string;
+  clarification_id?: string;
+  sources?: string[];
+};
+export type StateTransitionDesign = OracleOption & ClosureOption & {
   states: string[];
   events: string[];
   transitions: Array<{ from: string; event: string; to: string }>;
 };
 export type DecisionTableRow = { id: string; when: Record<string, boolean | string>; then: string };
 export type DecisionTableDesign = OracleOption & { conditions: string[]; rows: DecisionTableRow[] };
-export type RbacDesign = OracleOption & { action: string; allowed_actors: string[]; denied_status?: number };
+export type RbacDesign = OracleOption & ClosureOption & { action: string; allowed_actors: string[]; denied_status?: number };
 export type IndependentOracleDesign = OracleOption & { method?: string };
 export type RuleDesign =
   | BoundaryDesign
@@ -47,6 +62,10 @@ export type RuleDesign =
   | DecisionTableDesign
   | RbacDesign
   | IndependentOracleDesign;
+
+/** What a vague statement leaves out; each axis is one standard question to the owner. */
+export const VAGUENESS_AXES = ['operations', 'actors', 'states', 'limits', 'threshold', 'conditions'] as const;
+export type VaguenessAxis = (typeof VAGUENESS_AXES)[number];
 
 type ItemSourceFields = { source?: string; sources?: string[] };
 
@@ -113,6 +132,51 @@ export function isMeaningfulExemptReason(value: unknown): value is string {
   return (text.match(/\p{L}{2,}/gu) ?? []).length >= 2;
 }
 
+/** Words that say a source is fine without saying what it states (English and folded Turkish). */
+const HOLLOW_REASON_WORDS = new Set(
+  (
+    'the a an is are was were be been this that it its as of in on at to for by and or not no with from than then so we you they ' +
+    'already concrete clear clearly source sources statement statements text wording word words requirement requirements rule rules ' +
+    'part parts spec specification document documentation docs prd owner owners product team approved approves approve approval confirmed ' +
+    'confirms confirm ok okay fine good enough sufficient sufficiently explicit explicitly specific specifically precise precisely defined ' +
+    'definition obvious obviously known understood vague vagueness exempt exempted waived waiver reason testable test tested valid correct self ' +
+    'explanatory evident standard normal usual usually here there given stated states state says said say makes make made mean means meaning ' +
+    'meant measurable measured only just very quite all any need needed needs question questions reviewed accepted accept has have does do can ' +
+    'zaten somut net acik açik açikça kaynak kaynakta kaynağin kaynaği ifade ifadesi metin metinde metni madde kural gereksinim belge doküman ' +
+    'sahibi sahip onayladi onayli onaylandi onay yeterli yeterince belli belirli kesin tanimli tanimlanmiş anlaşilir ve veya bir bu şu o da de ' +
+    'ile için gibi olarak olan var yok değil tamam uygun doğru geçerli standart normal ürün ekip test edilebilir ölçülebilir çok daha en'
+  ).split(' '),
+);
+
+/** The words and numbers of a reason that point at something, folded for comparison. */
+export function informativeWords(text: string): string[] {
+  const folded = text.normalize('NFC').replace(/[İIı]/gu, 'i').toLowerCase();
+  return Array.from(new Set(folded.match(/[\p{L}\p{N}]+/gu) ?? [])).filter((word) => !HOLLOW_REASON_WORDS.has(word));
+}
+
+/** At least two informative words: "already concrete" and "owner approved" explain nothing. */
+export function isConcreteVagueReason(value: unknown): value is string {
+  return isMeaningfulExemptReason(value) && informativeWords(value).length >= 2;
+}
+
+/**
+ * The reason of a part whose rule is not in this output: a promoted case brings
+ * only its own rules, and the other parts of the statement wait for theirs.
+ */
+export const DEFERRED_PART_REASON = 'Deferred: the rule of this part comes with another case suggestion.';
+
+export function isDeferredPart(part: { kind?: unknown; reason?: unknown }): boolean {
+  return part.kind === 'informational' && part.reason === DEFERRED_PART_REASON;
+}
+
+const MAX_MODEL_NOTE_CHARS = 400;
+
+/** Model text that reaches prompts and Markdown reports: one bounded line without hidden characters. */
+function checkNoteText(value: string, where: string, errors: string[]): void {
+  if (value.length > MAX_MODEL_NOTE_CHARS) errors.push(`${where} must be at most ${MAX_MODEL_NOTE_CHARS} characters`);
+  if (UNSAFE_TEXT_RE.test(value)) errors.push(`${where} must be a single line without control, bidi or zero-width characters`);
+}
+
 type PlainObject = Record<string, unknown>;
 
 const RULE_KIND_SET = new Set<string>(RULE_KINDS);
@@ -162,6 +226,29 @@ function validateOracleLikeDesign(design: PlainObject, where: string, errors: st
 function validateOracleOption(design: PlainObject, where: string, errors: string[]): void {
   if (design.oracle !== undefined && design.oracle !== 'independent') {
     errors.push(`${where}.oracle must be "independent" when present`);
+  }
+}
+
+const CLOSURE_KEYS = ['closure', 'closure_quote', 'clarification_id', 'sources'];
+
+function validateClosureOption(design: PlainObject, where: string, errors: string[]): void {
+  if (design.closure !== undefined && design.closure !== 'stated' && design.closure !== 'open') {
+    errors.push(`${where}.closure must be stated or open (a closure is never assumed)`);
+  }
+  if (design.closure_quote !== undefined) {
+    if (!isNonEmptyStr(design.closure_quote)) errors.push(`${where}.closure_quote must be a non-empty string`);
+    else if (design.closure === 'open') errors.push(`${where}.closure_quote must not be set when closure is open`);
+    if (typeof design.closure_quote === 'string') checkNoteText(design.closure_quote, `${where}.closure_quote`, errors);
+  }
+  if (
+    design.clarification_id !== undefined &&
+    (typeof design.clarification_id !== 'string' || !/^C\d+$/.test(design.clarification_id))
+  ) {
+    errors.push(`${where}.clarification_id must match C<n>`);
+  }
+  if (design.sources !== undefined) {
+    if (!isNonEmptyStrArr(design.sources)) errors.push(`${where}.sources must be a non-empty array of strings`);
+    else if (new Set(design.sources).size !== design.sources.length) errors.push(`${where}.sources must not contain duplicates`);
   }
 }
 
@@ -217,7 +304,8 @@ function validateRuleDesignV3(kind: string, design: PlainObject, where: string, 
     return;
   }
   if (kind === 'state_transition') {
-    checkUnknownKeys(design, ['states', 'events', 'transitions', 'oracle'], where, errors);
+    checkUnknownKeys(design, ['states', 'events', 'transitions', 'oracle', ...CLOSURE_KEYS], where, errors);
+    validateClosureOption(design, where, errors);
     let states: string[] | null = null;
     let events: string[] | null = null;
     if (!isNonEmptyStrArr(design.states)) {
@@ -308,9 +396,11 @@ function validateRuleDesignV3(kind: string, design: PlainObject, where: string, 
     return;
   }
   if (kind === 'rbac') {
-    checkUnknownKeys(design, ['action', 'allowed_actors', 'denied_status', 'oracle'], where, errors);
+    checkUnknownKeys(design, ['action', 'allowed_actors', 'denied_status', 'oracle', ...CLOSURE_KEYS], where, errors);
+    validateClosureOption(design, where, errors);
     if (!isNonEmptyStr(design.action)) errors.push(`${where}.action is required`);
-    if (!isNonEmptyStrArr(design.allowed_actors)) {
+    // An empty list is a source that only refuses ("Viewers cannot delete invoices").
+    if (!Array.isArray(design.allowed_actors) || !design.allowed_actors.every((actor) => isNonEmptyStr(actor))) {
       errors.push(`${where}.allowed_actors must be an array of non-empty strings`);
     } else if (new Set(design.allowed_actors).size !== design.allowed_actors.length) {
       errors.push(`${where}.allowed_actors must not contain duplicates`);
@@ -368,6 +458,47 @@ export function validateAreaCasesV3Fields(raw: PlainObject, errors: string[]): v
             `rules[${i}].design_exempt.reason must explain the waiver (at least two words and 10 characters, not a placeholder such as n/a)`,
           );
         }
+      }
+    }
+  }
+
+  const gapIds = new Set<string>();
+  for (const [i, cl] of (Array.isArray(raw.clarifications) ? raw.clarifications : []).entries()) {
+    if (!isObj(cl)) continue;
+    if (cl.kind === 'gap' && isNonEmptyStr(cl.id)) gapIds.add(cl.id);
+    if (cl.sources !== undefined && !isNonEmptyStrArr(cl.sources)) {
+      errors.push(`clarifications[${i}].sources must be a non-empty array of strings when provided`);
+    }
+    if (cl.asks === undefined) continue;
+    if (cl.kind !== 'gap') errors.push(`clarifications[${i}].asks is only allowed on a gap clarification`);
+    if (!isNonEmptyStrArr(cl.asks) || !cl.asks.every((axis) => (VAGUENESS_AXES as readonly string[]).includes(axis))) {
+      errors.push(`clarifications[${i}].asks must be a non-empty array of ${VAGUENESS_AXES.join(', ')}`);
+    } else if (new Set(cl.asks).size !== cl.asks.length) {
+      errors.push(`clarifications[${i}].asks must not contain duplicates`);
+    }
+  }
+  for (const [i, r] of rules.entries()) {
+    if (!isObj(r) || !isObj(r.design) || !isNonEmptyStr(r.design.clarification_id)) continue;
+    if (!gapIds.has(r.design.clarification_id)) {
+      errors.push(`rules[${i}].design.clarification_id must reference a gap clarification: ${r.design.clarification_id}`);
+    }
+  }
+  for (const [i, decomposition] of (Array.isArray(raw.statement_parts) ? raw.statement_parts : []).entries()) {
+    if (!isObj(decomposition) || !Array.isArray(decomposition.parts)) continue;
+    for (const [j, part] of decomposition.parts.entries()) {
+      if (!isObj(part) || part.vague_exempt === undefined) continue;
+      const label = `statement_parts[${i}].parts[${j}].vague_exempt`;
+      if (part.kind !== 'testable') errors.push(`${label} is only allowed on testable parts`);
+      if (!isObj(part.vague_exempt)) {
+        errors.push(`${label} must be an object`);
+      } else {
+        checkUnknownKeys(part.vague_exempt, ['reason'], label, errors);
+        if (!isConcreteVagueReason(part.vague_exempt.reason)) {
+          errors.push(
+            `${label}.reason must explain what the source makes concrete, in the source's own words ("already concrete" or "owner approved" explains nothing)`,
+          );
+        }
+        if (typeof part.vague_exempt.reason === 'string') checkNoteText(part.vague_exempt.reason, `${label}.reason`, errors);
       }
     }
   }

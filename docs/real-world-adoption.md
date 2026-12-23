@@ -503,6 +503,22 @@ tests, no test ids) is decided in the
   Analyst runs and persisted under `<controlDir>/case-suggestions/<area>.json`,
   so unpromoted exploratory suggestions never invalidate an earlier verify stamp
   or `publish-specs --require-verified`.
+  **Schema v3 areas (`v2/case-suggestions-v3.ts`):** when the target profile
+  sets `test_design.enforce: true`, or the area file already has
+  `schema_version: 3`, a suggestion is a Schema v3 case. The ledger item then
+  also carries its context (`v3_context`: the statement parts and the owner
+  questions its rules need), and the digest covers it. The gate merges each
+  suggestion into the area's current cases and runs the full Analyst gate with
+  every design obligation, so each accepted case can be promoted on its own: a
+  case that brings a new rule covers all points of that rule. When the rules of
+  one statement are split over several cases, the parts whose rule is not there
+  yet are stored as deferred and count as uncovered until their case is promoted. Promotion repeats
+  that check before the atomic write, stores a shared rule once and gives a
+  question or part id that is already taken a free one. An area file with an
+  older schema, or one that fails the current gate, is refused before any model
+  turn; run the Analyst for the area again. A pending suggestion written for an
+  older schema cannot enter a v3 area and is rejected by hand. An edit through
+  `--file` keeps the item's context, so it cannot add a new rule or question.
 - **Closed — Requirements intake:** `v2/requirements-intake.ts` implements
   deterministic free-text and hybrid requirements intake with three modes:
   `tagged-only` (the exact bench extraction), `auto` (tagged statements first;

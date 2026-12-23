@@ -13,6 +13,7 @@ import {
   type TestCase,
   type TestabilityOutput,
 } from './schemas.ts';
+import { isDeferredPart } from './schemas-v3.ts';
 import { controlDirFor, type StatementEntry } from './orchestrator/workspace.ts';
 import { readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
 import type { RunState } from './orchestrator/state.ts';
@@ -308,7 +309,7 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
       for (const bundle of bundles) {
         const areaRules = new Map(arr<AreaCasesOutput['rules'][number]>(bundle.output.rules).map((rule) => [rule.rule_id, rule]));
         for (const part of parts.filter((candidate) => candidate.area === bundle.area)) {
-          if (part.kind !== 'testable') continue;
+          if (part.kind !== 'testable' && !isDeferredPart(part)) continue;
           if (!partHasRulesInArea(part, areaRules)) {
             uncoveredParts.push(part.text);
           }

@@ -1,7 +1,7 @@
 // Strict runtime schemas and validators for all v2 structured handoffs.
 // Agents produce schema-validated JSON; human-readable Markdown and v1 bundles
 // are generated deterministically from these contracts.
-import { validateAreaCasesV3Fields, type RuleKind as RuleKindT, type RuleDesign as RuleDesignT } from './schemas-v3.ts'; export { getItemSources, getPrimaryItemSource, RULE_KINDS } from './schemas-v3.ts'; export type { RuleKind, AllowedSide, BoundaryDesign, EquivalencePartition, EquivalenceDesign, StateTransitionDesign, DecisionTableRow, DecisionTableDesign, RbacDesign, IndependentOracleDesign, RuleDesign } from './schemas-v3.ts';
+import { validateAreaCasesV3Fields, type RuleKind as RuleKindT, type RuleDesign as RuleDesignT, type VaguenessAxis as VaguenessAxisT } from './schemas-v3.ts'; export { getItemSources, getPrimaryItemSource, RULE_KINDS, VAGUENESS_AXES } from './schemas-v3.ts'; export type { RuleKind, AllowedSide, BoundaryDesign, EquivalencePartition, EquivalenceDesign, StateTransitionDesign, DecisionTableRow, DecisionTableDesign, RbacDesign, IndependentOracleDesign, RuleDesign, ClosureOption, VaguenessAxis } from './schemas-v3.ts';
 import { LOCATOR_METHODS, startsWithLocatorCall, type LocatorMethod } from './orchestrator/locator-policy.ts';
 import { uiTargetProblems, type UiTarget } from './ui-targets.ts';
 export type { UiTarget } from './ui-targets.ts';
@@ -201,7 +201,7 @@ export type StatementPart = {
   text: string;
   kind: StatementPartKind;
   rule_ids?: string[];
-  reason?: string;
+  reason?: string; vague_exempt?: { reason: string };
   clarification_id?: string;
 };
 
@@ -269,7 +269,7 @@ export type Clarification = {
   kind: 'conflict' | 'gap';
   sources?: string[];
   resolution?: string;
-  gap?: string;
+  gap?: string; asks?: VaguenessAxisT[];
   blocks_cases?: string[];
 };
 
@@ -321,8 +321,8 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
   }
 
   if (!Array.isArray(v.cases) || v.cases.length === 0) {
-    // v2 allows an empty cases[] only when no rule exists (every part is informational or a gap).
-    const emptyCasesAllowed = isV2 && Array.isArray(v.cases) && Array.isArray(v.rules) && v.rules.length === 0;
+    // v2 and v3 allow an empty cases[] only when no rule exists (every part is informational or a gap).
+    const emptyCasesAllowed = isStructured && Array.isArray(v.cases) && Array.isArray(v.rules) && v.rules.length === 0;
     if (!emptyCasesAllowed) {
       errors.push('cases must be a non-empty array');
     }
@@ -364,7 +364,7 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
         errors.push(`cases[${i}].covers_rules must list covered rule_ids`);
       } else {
         for (const rid of c.covers_rules) {
-          if (Array.isArray(v.rules) && (ruleIds.size > 0 || isV2) && !ruleIds.has(rid)) {
+          if (Array.isArray(v.rules) && !ruleIds.has(rid)) {
             errors.push(`cases[${i}].covers_rules references unknown rule_id: ${rid}`);
           }
         }

@@ -90,7 +90,7 @@ export function buildAnalystPrompt(
     'Task:',
     analystFirstTaskLine(profile),
     '   - Mark each part as testable (with one or more rule_ids), informational (with a non-empty reason, such as a generic example or cross-reference), or needs_clarification (with clarification_id for a kind:"gap" clarification).',
-    '   - Every input statement must have a decomposition, and every kind:"gap" clarification must be referenced by a needs_clarification part.',
+    `   - Every input statement must have a decomposition, and every kind:"gap" clarification must be referenced by a needs_clarification part${profile.test_design.enforce === true ? " or by a rule's design.clarification_id" : ''}.`,
     '2. Write smallest atomic rules (one condition, one expected outcome) in rules[]. Every rule_id MUST be anchored to its statement as "<statement id>-R1", "<statement id>-R2", and so on. Cover every value, state, cause, direction, and boundary (just below/at/above limits; seconds before/after time limits).',
     '3. Write test cases in cases[] covering every rule_id in rules[].',
     '   - Every group with test_type "api" MUST have type:"api" cases citing every API statement of that group.',
@@ -309,7 +309,7 @@ function semanticRepairText(policy: LocatorPolicy): RepairLocatorText {
 }
 
 /** How the Analyst names the elements of a UI step. */
-function analystUiElementLines(policy: LocatorPolicy): string[] {
+export function analystUiElementLines(policy: LocatorPolicy): string[] {
   if (!policy.semanticFirst) return ['   - List UI element test IDs needed by each UI step in ui_testids[].'];
   return [
     '   - Name the UI elements each UI step uses in ui_targets[]: {"role":"<ARIA role>","name":"<accessible name>"}, or {"role":"textbox","label":"<visible label>"} for a form field; add "route":"/<path>" when the source names the screen.',
@@ -503,7 +503,7 @@ function analystFirstTaskLine(profile: TargetProfile): string {
     : ANALYST_FIRST_TASK_BASE;
 }
 
-function analystGapLines(profile: TargetProfile): string[] {
+export function analystGapLines(profile: TargetProfile): string[] {
   if (profile.test_design.enforce !== true) return [''];
   return [
     '',
@@ -513,10 +513,13 @@ function analystGapLines(profile: TargetProfile): string[] {
     '- rules[]: every rule adds rule_kind (boundary|equivalence|state_transition|decision_table|rbac|independent_oracle|plain) and, for every non-plain kind, typed design; a plain rule on a triggered statement adds design_exempt:{"reason":"..."}.',
     '- cases[]: cases add design_targets: [{"rule_id":"<rule id>","point":"<computed point>"}].',
     '- steps[].items[]: every item uses sources: ["<source id>", ...] (source, if present, equals sources[0]); setup items may add setup_role and expectation items may add role:"unchanged"; derived expectations add derived_from_items:["<same-case setup item id>"]; boundary and equivalence items add input_values:["<literal>"] or [<number>].',
+    '- rules[].design of an rbac or state_transition rule may add closure:"stated|open", closure_quote:"<exact closing words, one line>", clarification_id:"C<n>" and sources:["<further statement id>"].',
+    '- clarifications[]: a kind:"gap" entry adds sources:["<statement id>"] and, for vague wording, asks:["operations","actors","states","limits","threshold","conditions"] (only the ones that apply). It must be referenced by a needs_clarification part or by a rule\'s design.clarification_id.',
+    '- statement_parts[].parts[]: a testable part whose vague wording the source makes concrete adds vague_exempt:{"reason":"<how, in the words of the source>"}.',
   ];
 }
 
-function analystShapeLine(profile: TargetProfile): string {
+export function analystShapeLine(profile: TargetProfile): string {
   const shape = locatorPolicy(profile).semanticFirst
     ? ANALYST_SHAPE_BASE.replace('"ui_testids":[]', '"ui_targets":[{"role":"<ARIA role>","name":"<accessible name>","route":"/<path>"}]')
     : ANALYST_SHAPE_BASE;

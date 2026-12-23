@@ -149,6 +149,8 @@ type FixtureStatements = {
   date: StatementEntry;
   rbac: StatementEntry;
   transition: StatementEntry;
+  withdraw: StatementEntry;
+  transitionClosure: StatementEntry;
   budget: StatementEntry;
 };
 
@@ -165,6 +167,8 @@ function fixtureStatements(inventory: StatementEntry[]): FixtureStatements {
     date: pickStatement(inventory, /90 days ago is allowed, 91 days ago is rejected/i, 'date window'),
     rbac: pickStatement(inventory, /Mark an .*expense as reimbursed.*Finance: Yes/i, 'reimburse permission'),
     transition: pickStatement(inventory, /Action: Submit; Actor: Owner; To: .*submitted/i, 'draft submit transition'),
+    withdraw: pickStatement(inventory, /Action: Withdraw; Actor: Owner; To: .*draft/i, 'submitted withdraw transition'),
+    transitionClosure: pickStatement(inventory, /Any transition attempted from a status that is not valid.*409 INVALID_STATE/i, 'refused transitions'),
     budget: pickStatement(inventory, /409 BUDGET_EXCEEDED.*completely unchanged/i, 'budget refusal'),
   };
 }
@@ -325,6 +329,8 @@ function buildClearLedgerArea(inventory: StatementEntry[], opts: { includeWebCas
           { from: 'draft', event: 'submit', to: 'submitted' },
           { from: 'submitted', event: 'withdraw', to: 'draft' },
         ],
+        // The withdraw row and the sentence that refuses every other pair.
+        sources: [st.withdraw.id, st.transitionClosure.id],
       },
     },
     {

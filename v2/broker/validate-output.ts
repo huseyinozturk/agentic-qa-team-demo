@@ -11,7 +11,9 @@
 // a static import would close a module cycle. Type imports are erased.
 import { readJsonFile, readRegularFile } from '../orchestrator/safe-fs.ts';
 import {
+  validateAreaCasesOutput,
   validateRepairProposalsOutput,
+  type AreaCasesOutput,
   type AtomicRule,
   type CaseCheckItem,
   type RepairProposal,
@@ -21,6 +23,7 @@ import {
 } from '../schemas.ts';
 import { validateTargetProfile, type TargetProfile } from '../profile.ts';
 import { locatorPolicy } from '../orchestrator/locator-policy.ts';
+import type { RuleQuestion } from '../case-suggestions-v3.ts';
 import type { StatementEntry } from '../orchestrator/workspace.ts';
 import type { TrackerTicket } from '../orchestrator/gates.ts';
 import type { RepairCtx } from '../orchestrator/repair.ts';
@@ -118,6 +121,12 @@ async function validateStrategist(raw: unknown, gateContext: Record<string, unkn
   );
 }
 
+function isRuleQuestionList(value: unknown): boolean {
+  return (
+    Array.isArray(value) && value.every((entry) => isRecord(entry) && typeof entry.rule_id === 'string' && isRecord(entry.question))
+  );
+}
+
 async function validateAnalyst(
   raw: unknown,
   gateContext: Record<string, unknown>,
@@ -128,6 +137,15 @@ async function validateAnalyst(
   if (!Array.isArray(groups) || !Array.isArray(statements) || ticketKeys === null) {
     return missingContext('analyst', ['groups', 'statements', 'ticket_keys']);
   }
+  let profile: TargetProfile | undefined;
+  if (gateContext.profile !== undefined) {
+    const validation = validateTargetProfile(gateContext.profile);
+    if ('errors' in validation) {
+      return fail([`validate_output: pinned analyst profile is invalid (${validation.errors.join('; ')})`]);
+    }
+    profile = validation.profile;
+  }
+  const minSchemaVersion = gateContext.min_schema_version === 3 ? 3 : undefined;
   // A standalone case-suggestion job (v2/case-suggestions.ts) pins its own
   // gate parameters: run the exact gate that decides whether it is accepted.
   if (gateContext.case_suggestions !== undefined) {
@@ -144,6 +162,25 @@ async function validateAnalyst(
         'case_suggestions.existing_rules',
       ]);
     }
+    // Schema v3 checks a suggestion merged into the area's current cases, so
+    // that file (or an explicit null) and the profile are pinned as well.
+    const existingArea = suggestion.existing_area;
+    const v3 = minSchemaVersion === 3 || profile?.test_design.enforce === true || existingArea !== undefined;
+    if (
+      v3 &&
+      (profile === undefined ||
+        minSchemaVersion !== 3 ||
+        existingArea === undefined ||
+        (existingArea !== null && !validateAreaCasesOutput(existingArea).ok) ||
+        !isRuleQuestionList(suggestion.existing_questions))
+    ) {
+      return missingContext('analyst schema v3 case-suggestion', [
+        'profile',
+        'min_schema_version',
+        'case_suggestions.existing_area',
+        'case_suggestions.existing_questions',
+      ]);
+    }
     const { checkCaseSuggestionsGate } = await import('../case-suggestions.ts');
     return normalizeGate(
       checkCaseSuggestionsGate(raw, {
@@ -151,21 +188,20 @@ async function validateAnalyst(
         maxCases: suggestion.max_cases,
         inventory: statements as StatementEntry[],
         ticketKeys: ticketKeys,
-        requireV2: gateContext.require_v2 !== false,
+        requireV2: !v3 && gateContext.require_v2 !== false,
         existingRules: suggestion.existing_rules as AtomicRule[],
+        ...(v3
+          ? {
+              profile,
+              minSchemaVersion: 3 as const,
+              existingArea: existingArea as AreaCasesOutput | null,
+              existingQuestions: suggestion.existing_questions as RuleQuestion[],
+            }
+          : {}),
       }),
     );
   }
   const { checkAreaCasesGate } = await import('../orchestrator/gates.ts');
-  let profile: TargetProfile | undefined;
-  if (gateContext.profile !== undefined) {
-    const validation = validateTargetProfile(gateContext.profile);
-    if ('errors' in validation) {
-      return fail([`validate_output: pinned analyst profile is invalid (${validation.errors.join('; ')})`]);
-    }
-    profile = validation.profile;
-  }
-  const minSchemaVersion = gateContext.min_schema_version === 3 ? 3 : undefined;
   return normalizeGate(
     checkAreaCasesGate(raw, groups as StrategyGroup[], statements as StatementEntry[], new Set(ticketKeys), {
       requireV2: gateContext.require_v2 !== false,
