@@ -21,6 +21,12 @@
 // `smoke-only` lets a pending findings decision through only when every
 // reference it carries resolves cleanly to known non-smoke metadata. A smoke
 // reference, a strategy decision, or an unresolved reference blocks.
+//
+// Under a semantic-first profile a well-formed pending `testid-request` is
+// testability debt: it blocks under no policy and never excuses a failing test,
+// the same answer spec publication gives. A malformed one, and every one under
+// a testid-only, missing or unreadable profile, still waits for a person.
+//
 // A release-candidate hard gate always enforces the effective policy `all`,
 // even when the caller passed `smoke-only`: the gate holds when the caller
 // requested it (`opts.hardGate`, the CLI's `--suite release`) or when the
@@ -29,6 +35,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { EngineOutcome } from './orchestrator/engine.ts';
 import { controlDirFor } from './orchestrator/workspace.ts';
+import { pendingTestIdRequestIsDebt, storedLocatorPolicy } from './orchestrator/locator-policy.ts';
 import { listRegularFiles, readJsonFile } from './orchestrator/safe-fs.ts';
 import { expectedPipelineStageFor, stageIndex } from './orchestrator/stages.ts';
 import {
@@ -561,6 +568,14 @@ function classifyItem(item: DecisionItem, meta: SmokeMetadata): Classification {
   }
 }
 
+/** Pending test id requests that are advice for the application team, not a question for the owner. */
+function testabilityDebtItems(workspaceDir: string, pending: DecisionItem[]): Set<DecisionItem> {
+  const requests = pending.filter((item) => item.stage === 'findings' && item.kind === 'testid-request');
+  if (requests.length === 0) return new Set();
+  const policy = storedLocatorPolicy(controlDirFor(workspaceDir));
+  return new Set(requests.filter((item) => pendingTestIdRequestIsDebt(policy, item.payload)));
+}
+
 // ---------------------------------------------------------------- resolution
 
 function failingCaseIds(outcome: EngineOutcome): { failed: boolean; cases: string[]; hasUncoveredFailure: boolean } {
@@ -678,18 +693,14 @@ export function inspectPendingDecisions(
   }
   const intact = workspaceRootIntact && inboxState.intact && controlMetaIntact && meta.intact;
 
-  let blockingItems: DecisionItem[] = [];
-  let nonBlockingItems: DecisionItem[] = [];
-  if (effectivePolicy === 'all') {
-    blockingItems = pendingItems;
-  } else if (!meta.intact || !meta.hasCaseMetadata) {
-    // Fail closed: without trustworthy metadata every pending item blocks.
-    blockingItems = pendingItems;
-  } else {
-    for (const item of pendingItems) {
-      if (classifyItem(item, meta).tie === 'non-smoke') nonBlockingItems.push(item);
-      else blockingItems.push(item);
-    }
+  const blockingItems: DecisionItem[] = [];
+  const nonBlockingItems: DecisionItem[] = [];
+  const debt = testabilityDebtItems(workspaceDir, pendingItems);
+  // Fail closed: without trustworthy metadata every other pending item blocks.
+  const everyItemBlocks = effectivePolicy === 'all' || !meta.intact || !meta.hasCaseMetadata;
+  for (const item of pendingItems) {
+    if (debt.has(item) || (!everyItemBlocks && classifyItem(item, meta).tie === 'non-smoke')) nonBlockingItems.push(item);
+    else blockingItems.push(item);
   }
 
   return {
@@ -787,30 +798,33 @@ export function resolvePipelineExitCode(
     return resolution(EXIT_CODES.AWAITING_DECISION, 'awaiting_decision', policy);
   }
 
-  const pending = findingItems.filter((item) => item.status === 'pending');
+  const allPending = findingItems.filter((item) => item.status === 'pending');
+  const debt = testabilityDebtItems(workspaceDir!, allPending);
+  const debtIds = [...debt].map((item) => item.id);
+  const pending = allPending.filter((item) => !debt.has(item));
   const failing = failingCaseIds(outcome);
 
   if (pending.length === 0) {
-    if (failing.failed) return resolution(EXIT_CODES.FAILURE, 'failing_tests', policy);
-    return resolution(EXIT_CODES.GREEN, 'all_decisions_resolved', policy);
+    if (failing.failed) return resolution(EXIT_CODES.FAILURE, 'failing_tests', policy, [], debtIds);
+    return resolution(EXIT_CODES.GREEN, debt.size > 0 ? 'non_blocking_decisions_only' : 'all_decisions_resolved', policy, [], debtIds);
   }
 
   const pendingIds = pending.map((item) => item.id);
   if (policy === 'all') {
-    return resolution(EXIT_CODES.AWAITING_DECISION, 'awaiting_decision', policy, pendingIds);
+    return resolution(EXIT_CODES.AWAITING_DECISION, 'awaiting_decision', policy, pendingIds, debtIds);
   }
 
   // policy === 'smoke-only'
   const meta = collectSmokeMetadata(workspaceDir!, items);
   if (!meta.intact) {
-    return resolution(EXIT_CODES.AWAITING_DECISION, 'awaiting_smoke_decision_unreadable_metadata', policy, pendingIds);
+    return resolution(EXIT_CODES.AWAITING_DECISION, 'awaiting_smoke_decision_unreadable_metadata', policy, pendingIds, debtIds);
   }
   if (!meta.hasCaseMetadata) {
-    return resolution(EXIT_CODES.AWAITING_DECISION, 'awaiting_smoke_decision_unknown_cases', policy, pendingIds);
+    return resolution(EXIT_CODES.AWAITING_DECISION, 'awaiting_smoke_decision_unknown_cases', policy, pendingIds, debtIds);
   }
 
   const blocking: string[] = [];
-  const nonBlocking: string[] = [];
+  const nonBlocking: string[] = [...debtIds];
   const covered = new Set<string>();
   let smokeTied = false;
   for (const item of pending) {

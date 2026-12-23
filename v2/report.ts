@@ -13,6 +13,8 @@ import { isKnownTool } from './broker/tools.ts';
 import { loadEffectiveProfile, type TargetProfile } from './profile.ts';
 import { checkAreaDesignObligations } from './orchestrator/design-obligations.ts';
 import { skillVersionHash } from './skills/test-case-design/render.ts';
+import { storedLocatorPolicy } from './orchestrator/locator-policy.ts';
+import { readTestabilityDebt, type TestabilityDebtItem } from './orchestrator/testability-debt.ts';
 import {
   listDirectories,
   listRegularFiles,
@@ -92,6 +94,9 @@ export type RunReportDesign = {
   design_exempt: number;
 };
 
+/** Semantic-first runs only: what the app could name better. It never blocks a run. */
+export type RunReportTestabilityDebt = { count: number; items: TestabilityDebtItem[] };
+
 export type RunReport = {
   jobs: RunReportJobRow[];
   /** Whether Stage 8 audit ran for this workspace; a run stopped before audit says so explicitly. */
@@ -108,6 +113,8 @@ export type RunReport = {
   auditorWaiver: { reason: string } | null;
   /** Present only when the pinned test design skill is enforced in this workspace. */
   design?: RunReportDesign;
+  /** Present only when the run recorded non-blocking testability debt. */
+  testabilityDebt?: RunReportTestabilityDebt;
   totals: RunReportTotals;
   verifiedCases: number;
   /** Bug drafts the owner approved (or approved with edits) in the Decision Inbox. */
@@ -478,6 +485,13 @@ function partsWithoutRule(workspaceDir: string): RunReport['security']['partsWit
   return out;
 }
 
+function testabilityDebt(workspaceDir: string, state: RunState): RunReportTestabilityDebt | undefined {
+  // A corrupt effective profile is reported by the pipeline.
+  if (storedLocatorPolicy(controlDirFor(workspaceDir)).missingTestId !== 'testability-debt') return undefined;
+  const items = readTestabilityDebt(workspaceDir, state.executionSummary?.executionId);
+  return items.length > 0 ? { count: items.length, items } : undefined;
+}
+
 function designSummary(workspaceDir: string): RunReportDesign | undefined {
   const areas: AreaCasesOutput[] = [];
   for (const file of listRegularFiles(workspaceDir, 'work/cases', '.json')) {
@@ -740,6 +754,7 @@ export function buildRunReport(
   const bugDrafts = bugDraftCount(workspaceDir);
   const approvedRepairs = approvedRepairCount(state, workspaceDir);
   const design = designSummary(workspaceDir);
+  const debt = testabilityDebt(workspaceDir, state);
   const auditCompleted =
     opts.audit === undefined
       ? Boolean(
@@ -759,6 +774,7 @@ export function buildRunReport(
     providers: { multiProvider, byRole },
     auditorWaiver: waiverReason === undefined ? null : { reason: waiverReason },
     ...(design === undefined ? {} : { design }),
+    ...(debt === undefined ? {} : { testabilityDebt: debt }),
     totals,
     verifiedCases,
     confirmedBugs,
@@ -975,7 +991,20 @@ export function renderRunReportMarkdown(report: RunReport): string {
     lines.push(`| Auditor family waiver | ${cell(report.auditorWaiver.reason)} |`);
   }
   lines.push('');
+  if (report.testabilityDebt) lines.push('## Testability debt (not blocking)', '', ...testabilityDebtLines(report.testabilityDebt));
   return lines.join('\n');
+}
+
+/** The body of the testability debt section, shared with the exported bundle. */
+export function testabilityDebtLines(debt: RunReportTestabilityDebt): string[] {
+  return [
+    `${debt.count} suggestion(s) for the application team. The run result and spec publication do not depend on them.`,
+    '',
+    '| Kind | Cases | Observed in this run | Suggestion |',
+    '| --- | --- | --- | --- |',
+    ...debt.items.map((item) => `| ${cell(item.kind)} | ${cell(item.case_ids.join(', '))} | ${cell(item.evidence)} | ${cell(item.suggestion)} |`),
+    '',
+  ];
 }
 
 export function writeRunReport(

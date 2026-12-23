@@ -402,3 +402,59 @@ export function removeRegularFileIfPresent(root: string, relative: string): void
   try { stat = fs.lstatSync(abs); } catch { return; }
   if (stat.isFile() || stat.isSymbolicLink()) fs.unlinkSync(abs);
 }
+
+/**
+ * Write a file below `root` in one step: the bytes go to a new file in the same
+ * directory, which is then renamed over the target, so a reader sees the old
+ * file or the new one and never a part. Unlike `writeRegularFile`, a symlink or
+ * a special file anywhere in the path, the target included, is refused.
+ */
+export function writeRegularFileAtomic(root: string, relative: string, content: string | Uint8Array): string {
+  const lexicalRoot = path.resolve(root);
+  const abs = lexicalTarget(lexicalRoot, relative);
+  if (!abs) throw new Error(`unsafe output path: ${relative}`);
+  const parent = path.dirname(abs);
+  const parentRelative = path.relative(lexicalRoot, parent);
+  if (parentRelative) ensureRegularDirectory(lexicalRoot, parentRelative);
+  const checkTarget = (): void => {
+    const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) throw new Error(`output path is not a regular file: ${relative}`);
+  };
+  checkTarget();
+  const temporary = path.join(parent, `.${path.basename(abs)}.${globalThis.crypto.randomUUID()}.tmp`);
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(temporary, flags, 0o644);
+  try {
+    try {
+      fs.writeFileSync(fd, content);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    // Checked again right before the rename: neither may have become a link meanwhile.
+    if (!noSymlinkSegments(lexicalRoot, parent)) throw new Error(`unsafe output directory: ${parentRelative}`);
+    checkTarget();
+    fs.renameSync(temporary, abs);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
+  return abs;
+}
+
+/**
+ * Remove a regular file below `root`; an absent one is fine. A symlink or a
+ * special file anywhere in the path, the target included, is refused with an
+ * error, so a planted link is reported instead of followed or cleaned up.
+ */
+export function unlinkRegularFile(root: string, relative: string): void {
+  const lexicalRoot = path.resolve(root);
+  const abs = lexicalTarget(lexicalRoot, relative);
+  if (!abs) throw new Error(`unsafe path: ${relative}`);
+  if (!noSymlinkSegments(lexicalRoot, abs)) throw new Error(`${relative}: a symlink in the path is refused`);
+  const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isFile()) throw new Error(`${relative}: not a regular file`);
+  if (!inside(realRoot(lexicalRoot), fs.realpathSync(abs))) throw new Error(`${relative}: path escapes the workspace`);
+  fs.unlinkSync(abs);
+}

@@ -68,9 +68,22 @@ proposal. The five check groups are:
    `test-data` edits are accepted. Locators may move up the hierarchy
    (`getByTestId` > `getByRole` > `getByLabel` > `getByText`), never down, and a
    design test id may not be dropped without a replacement. CSS and XPath
-   locators are refused.
-3. **Watch provenance for app changes.** A renamed test id or accessible name
-   is an app change, not a script error, unless a test-relevant ticket or a
+   locators are refused. A `semantic-first` target profile has its own rules
+   (`v2/orchestrator/locator-policy.ts`, `v2/orchestrator/repair-locators.ts`):
+   - The hierarchy is `getByRole` > `getByLabel` > `getByPlaceholder` >
+     `getByText`. With a test id allowlist or `testids: all`, `getByTestId`
+     comes last, after `getByText`; without test ids a repair may not write it.
+   - Every locator an edit removes needs an allowed one in its place, a legacy
+     test id included. `getByAltText` and `getByTitle` count like `getByText`
+     when a repair replaces them, but a repair may not write them.
+   - An ARIA role never becomes another role, and an accessible name the design
+     states may not disappear. A text, label or placeholder locator may gain a
+     role with the same name. A partly written name may be completed to a
+     designed one by whole words only ("Save" to "Save supplier"). A `/regex/`
+     name equals a written name only when it stands for exactly that text.
+3. **Watch provenance for app changes.** A renamed test id or accessible name,
+   or a changed role under a `semantic-first` profile, is an app change, not a
+   script error, unless a test-relevant ticket or a
    relevant chat message in `work/watch.json` announces it. Without that
    provenance the proposal is stopped and becomes a finding for development.
 4. **Pre-trial validation.** The patched text must parse, pass `lintSpecFile`,

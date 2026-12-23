@@ -1,8 +1,13 @@
 # V1 productization: target profile, Test Case Design Skill and model providers
 
-*Owner-approved 21 Dec 2026. Phase 0 implements the target-profile contract;
-the provider adapters, skill enforcement switch and remote-target runner flag
-are recorded decisions for later phases, not claimed as implemented here.*
+*Owner-approved 21 Dec 2026; status updated 23 Dec 2026. All four decisions of
+that day are implemented: the target-profile contract, the native provider
+adapters, the enforced Test Case Design Skill for project runs and the
+remote-target runner flag. They are verified with deterministic tests and
+loopback stubs; this repository records no live model run through a native
+adapter and no run against a real remote environment. "Phase 0" below is the
+first step of this decision, not a phase of the
+[onboarding roadmap](startup-onboarding-roadmap.md).*
 
 ## Context
 
@@ -25,7 +30,18 @@ zero-dependency Node HTTP over `v2/broker/egress-proxy.ts`, a sandboxed tool
 worker for broker calls, and the optional `opencode` adapter kept for
 subscription-backed runs. No provider is mandatory; a company can use its own
 approved provider or keep its subscription account. This is a **real**
-productization decision; the adapters are not implemented in Phase 0.
+productization decision.
+
+Implemented: the four drivers and their shared client live in
+`v2/adapters/native/`, the jailed tool worker in
+`v2/adapters/native-tool-worker.ts`, and a profile assigns models to roles
+through `mergeProfileModels` in `v2/roles.ts`. API keys stay in the
+orchestrator process, a provider is reachable only at its own `base_url`, and a
+native driver never runs under subscription billing: it is either `api-capped`
+with a USD cap or `self-hosted`. Tests run against loopback stubs
+(`v2/test/native-multi-provider.test.ts`,
+`v2/test/native-provider-hardening.test.ts`). Live runs through a native
+adapter: `[not measured: pending owner approval]`.
 
 ### 2. Target profile contract and TokenMart profile — real boundary, bench-only parity
 
@@ -67,8 +83,13 @@ frozen TokenMart bench keeps it off by default
 (`test_design.enforce: false`); a future TokenMart run that enables it must be
 labelled `tuned` so it is never compared as an untuned baseline run. The
 project-mode policy is **real**; the default-off frozen bench profile and
-`tuned` labelling are **bench-only**. Phase 0 stores the flag in the profile;
-enforcement is wired in a later phase.
+`tuned` labelling are **bench-only**.
+
+Implemented: with the flag on, `v2/prompts.ts` adds the pinned skill to the
+Analyst prompt and asks for Schema v3, and the area-cases gate checks the
+design obligations computed in `v2/orchestrator/design-obligations.ts`
+(`v2/test/test-case-design-skill.test.ts`). Known gaps for thinly documented
+projects are Phase 1b of the onboarding roadmap.
 
 ### 4. Loopback and allowlisted HTTPS staging targets — real, with bench-only loopback default
 
@@ -76,9 +97,14 @@ The runner accepts both loopback stacks and allowlisted HTTPS staging targets
 behind `--allow-remote-target`, with all traffic going through the runner's
 egress proxy and host allowlist. The existing loopback-only default for the
 local benchmark stack is **bench-only**; allowlisted remote staging support is
-**real**. The flag and runner egress changes are implemented in a later
-phase; Phase 0 records the surface, host allowlist and environment fields in
-the target profile contract.
+**real**.
+
+Implemented: `v2/orchestrator/target-egress.ts` allows a non-loopback target
+only with `--allow-remote-target`, only over HTTPS and only for a host that
+`target.allow_hosts` names exactly. The runner stays in its loopback-only jail
+and reaches that host through a proxy created for the run. Visual checks do not
+support remote targets yet, and page snapshots of a project target are
+guest-only.
 
 ### 5. Persistent non-reset environments (delta-based baselines) — real
 
@@ -100,10 +126,11 @@ calling `/admin/reset` between specs remains **bench-only**.
 - `v2/prompts.ts` and `v2/orchestrator/gates.ts` default to the built-in
   TokenMart profile, so existing callers and frozen benchmark outputs are
   unchanged and guarded by byte-for-byte parity tests.
-- The provider adapters, skill enforcement wiring and remote-target runner
-  flag remain explicit later-phase work; this decision record claims no
-  provider call, skill enforcement or remote run has been implemented in
-  Phase 0.
+- The provider adapters, skill enforcement and remote-target flag are
+  implemented and tested at `$0`. What remains open is evidence and scope: live
+  runs through a native adapter, a run against a real remote environment, and
+  the execution surface adapters of
+  [tool-agnostic core](tool-agnostic-qa-core-and-surface-adapters.md).
 - The target profile is versioned (`version: 1`) so a later schema change is
   an explicit migration rather than a silent reinterpretation of existing
   project files.

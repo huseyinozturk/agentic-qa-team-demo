@@ -1,0 +1,17 @@
+{
+  "tickets": [
+    {
+      "key": "SUP-1",
+      "title": "Buyers can add a supplier",
+      "type": "Story",
+      "status": "Done",
+      "description": "Add supplier dialog on the suppliers page. See the notes."
+    },
+    {
+      "key": "SUP-2",
+      "title": "Fix the thing with inactive suppliers",
+      "type": "Bug",
+      "status": "To Do"
+    }
+  ]
+}

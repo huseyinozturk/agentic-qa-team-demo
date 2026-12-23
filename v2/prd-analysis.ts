@@ -20,6 +20,8 @@ import { latestCaseOutcomes } from './report.ts';
 import { loadEffectiveProfile, type TargetProfile } from './profile.ts';
 import { checkAreaDesignObligations } from './orchestrator/design-obligations.ts';
 import { skillVersionHash } from './skills/test-case-design/render.ts';
+import { locatorPolicy } from './orchestrator/locator-policy.ts';
+import { readTestabilityDebt } from './orchestrator/testability-debt.ts';
 import {
   listRegularFiles,
   readJsonFile,
@@ -131,9 +133,12 @@ export type PrdAnalysis = {
   summary: PrdAnalysisSummary;
   testability: {
     decisions: number;
+    /** Requests that wait for the application team; always 0 under a semantic-first profile. */
     testid_requests: number;
     missing_feature_bugs: number;
     blocked_cases: number;
+    /** Semantic-first only: suggestions this execution proved, which block nothing. */
+    testability_debt?: number;
   };
   /** Present only when the pinned test design skill is active in this workspace. */
   design?: PrdDesignSummary;
@@ -220,9 +225,18 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
       : arr<string>(step.sources).filter((source) => statementIds.has(source));
   };
 
+  let effectiveProfile: TargetProfile | undefined;
+  try {
+    effectiveProfile = loadEffectiveProfile(controlDirFor(workspaceDir)) ?? undefined;
+  } catch {
+    effectiveProfile = undefined;
+  }
+  // A semantic-first case runs without the test id, so a request blocks nothing.
+  const testIdsBlock = locatorPolicy(effectiveProfile).missingTestId === 'blocking';
   const blockedByTestability = new Map<string, string>();
   for (const decision of arr<TestabilityOutput['decisions'][number]>(testability.decisions)) {
     if (decision.verdict !== 'testid-request' && decision.verdict !== 'missing-feature-bug') continue;
+    if (decision.verdict === 'testid-request' && !testIdsBlock) continue;
     for (const caseId of arr<string>(decision.blocks_cases)) blockedByTestability.set(caseId, decision.verdict);
   }
 
@@ -405,12 +419,6 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
   };
 
   let design: PrdDesignSummary | undefined;
-  let effectiveProfile: TargetProfile | undefined;
-  try {
-    effectiveProfile = loadEffectiveProfile(controlDirFor(workspaceDir)) ?? undefined;
-  } catch {
-    effectiveProfile = undefined;
-  }
   const v3Bundles = bundles.filter((bundle) => bundle.output.schema_version === 3);
   if (effectiveProfile?.test_design.enforce === true || v3Bundles.length > 0) {
     const summaryDesign: PrdDesignSummary = {
@@ -438,9 +446,10 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
     summary,
     testability: {
       decisions: decisions.length,
-      testid_requests: decisions.filter((decision) => decision.verdict === 'testid-request').length,
+      testid_requests: testIdsBlock ? decisions.filter((decision) => decision.verdict === 'testid-request').length : 0,
       missing_feature_bugs: decisions.filter((decision) => decision.verdict === 'missing-feature-bug').length,
       blocked_cases: blockedByTestability.size,
+      ...(testIdsBlock ? {} : { testability_debt: readTestabilityDebt(workspaceDir, state.executionSummary?.executionId).length }),
     },
     ...(design === undefined ? {} : { design }),
   };
@@ -500,6 +509,7 @@ export function renderPrdAnalysisMarkdown(analysis: PrdAnalysis): string {
   lines.push(
     `| Testability decisions / test id requests / missing features | ${analysis.testability.decisions} / ${analysis.testability.testid_requests} / ${analysis.testability.missing_feature_bugs} |`,
   );
+  if (analysis.testability.testability_debt !== undefined) lines.push(`| Testability debt (not blocking) | ${analysis.testability.testability_debt} |`);
   lines.push('');
 
   for (const statement of analysis.statements) {

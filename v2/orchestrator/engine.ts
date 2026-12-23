@@ -73,6 +73,7 @@ import {
 import {
   areaOfCase,
   buildRepairPackets,
+  caseDesignText,
   evaluateRepairProposal,
   findCaseSpec,
   ROUTE_FINDING,
@@ -106,7 +107,7 @@ import {
 } from './test-data.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
-import { readJsonFile, readOptionalRegularFileBytes, resolveRegularFile, walkRegularFiles, writeRegularFile } from './safe-fs.ts';
+import { readJsonFile, readOptionalRegularFileBytes, resolveRegularFile, unlinkRegularFile, walkRegularFiles, writeRegularFile, writeRegularFileAtomic } from './safe-fs.ts';
 import {
   diffSourceHashes,
   resolveStageRange,
@@ -136,6 +137,8 @@ import {
   WORKSPACE_SKILL_GUIDE_PATH,
 } from '../skills/test-case-design/render.ts';
 import { renderDesignCoverageMarkdown } from './design-obligations.ts';
+import { locatorPolicy } from './locator-policy.ts';
+import { collectTestabilityDebt, settleByExecution, TESTABILITY_DEBT_FILE } from './testability-debt.ts';
 
 export type PageTextRouteFetcher = (
   workspaceDir: string,
@@ -1823,8 +1826,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   // judge aside for this run: its record, trusted pre-flow copy, evidence and
   // workspace file stay for the next web run (no paid re-ask, no lost answer).
   const testabilitySetAside = testabilityOutOfScope && profile.surfaces.web.enabled !== false;
-  const missingIds = testabilityOutOfScope ? [] : collectMissingTestIds(allCases, appTestIds);
-  const missingTestIdCases = new Set(missingIds.flatMap((m) => m.cases));
+  const locators = locatorPolicy(profile);
+  const missingIds = testabilityOutOfScope ? [] : collectMissingTestIds(allCases, appTestIds, profile);
+  // Under a semantic-first profile a missing test id is debt, not a blocker:
+  // its cases are automated, triaged and repaired like any other case.
+  const testIdsBlock = locators.missingTestId === 'blocking';
+  const blockingMissingIds = testIdsBlock ? missingIds : [];
+  const missingTestIdCases = new Set(blockingMissingIds.flatMap((m) => m.cases));
   const testabilityRole = manifest.roles['testability-judge'];
   const preFlowEvidence = 'work/missing-testids-evidence.json';
   const postFlowEvidence = 'work/missing-testids-post-flow-evidence.json';
@@ -2718,6 +2726,18 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     }
   }
 
+  if (!testIdsBlock && !testabilitySetAside && staleInputs.length === 0) {
+    // A passing semantic-first case proves its feature is there, whatever the
+    // first-render page text showed: no triage call and no bug draft for it.
+    const settled = settleByExecution(testabilityOut, {
+      executionId, caseExecutions, missingIds, caseOutcomes: state.executionSummary?.caseOutcomes ?? {},
+    });
+    if (JSON.stringify(settled) !== JSON.stringify(testabilityOut)) {
+      testabilityOut = settled;
+      writeRegularFile(meta.workspaceDir, 'work/testability.json', JSON.stringify(testabilityOut, null, 2) + '\n');
+    }
+  }
+
   // ------------------------------------------------------------------ Stage 7: Conditional Triage & Drafter
   const missingFeatureBugs = testabilityOut.decisions.filter((d) => d.verdict === 'missing-feature-bug');
   const needsTriage = execRes.failed > 0 || allClarifications.length > 0 || missingFeatureBugs.length > 0;
@@ -2749,7 +2769,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           ...evidencePaths,
           ...declaredContextFiles(meta.workspaceDir, manifest.roles['triage-drafter']).filter((file) => file !== 'work/evidence/'),
         ],
-        buildPrompt: (errs) => buildTriagePrompt(manifest.roles['triage-drafter'], evidencePaths, 'work/triage.json', errs),
+        buildPrompt: (errs) => buildTriagePrompt(manifest.roles['triage-drafter'], evidencePaths, 'work/triage.json', errs, profile),
         gate: (v) => checkTriageGate(v, execRes.failingCases, meta.workspaceDir, {
           currentExecutionId: executionId,
           caseExecutionIds: caseExecutions,
@@ -2876,7 +2896,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           {
             items: caseDef ? collectCaseItems(caseDef) : [],
             ...(caseDef ? { test_ids: caseDef.steps.flatMap((s) => s.ui_testids ?? []) } : {}),
-            text: caseDef ? caseDef.steps.map((s) => [s.action, s.expected, ...(s.items ?? []).map((i) => i.text)].join('\n')).join('\n') : '',
+            text: caseDef ? caseDesignText(caseDef) : '',
             spec_file: findCaseSpec(meta.workspaceDir, caseId),
           },
         ];
@@ -2917,11 +2937,11 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       area,
       outputPath,
       contextFiles: declaredContextFiles(meta.workspaceDir, repairRole, { area }),
-      buildPrompt: (errs) => buildRepairProposalPrompt(repairRole, area, packetPaths, outputPath, errs),
+      buildPrompt: (errs) => buildRepairProposalPrompt(repairRole, area, packetPaths, outputPath, errs, profile),
       // Schema only. The D3 checks run below on each patch, so a patch they
       // stop still reaches the owner's inbox with its reasons.
       gate: (value) => {
-        const schema = validateRepairProposalsOutput(value);
+        const schema = validateRepairProposalsOutput(value, { locatorMethods: locators.repairLocators });
         if (!schema.ok) return { ok: false, errors: schema.errors };
         const out = value as RepairProposalsOutput;
         return out.area === area ? { ok: true, errors: [] } : { ok: false, errors: [`area must be ${area}, got ${out.area}`] };
@@ -2944,7 +2964,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         proposed_earlier: [...packetCases].filter((caseId) => earlierProposalBlocksRepair(caseId, caseExecutions[caseId] ?? executionId)),
         cases: repairGateCases(packetCases),
         app_test_ids: appTestIds,
-        missing_test_ids: missingIds,
+        missing_test_ids: blockingMissingIds,
         watch: repairWatch,
         profile,
       },
@@ -3004,9 +3024,9 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           allowedCases: packetCases,
           caseTestIds: caseDef?.steps.flatMap((s) => s.ui_testids ?? []),
           appTestIds,
-          caseText: caseDef ? caseDef.steps.map((s) => [s.action, s.expected, ...(s.items ?? []).map((i) => i.text)].join('\n')).join('\n') : '',
+          caseText: caseDef ? caseDesignText(caseDef) : '',
           caseItems: caseDef ? collectCaseItems(caseDef) : [],
-          missingTestIds: missingIds,
+          missingTestIds: blockingMissingIds,
           expectedSpecFile: findCaseSpec(meta.workspaceDir, proposal.case_id),
           watch,
         }, {
@@ -3412,6 +3432,24 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   // describes the same work directory the owner receives. A write that would
   // follow a planted link is refused and stops the run, like any gate.
   try {
+    if (!testIdsBlock) {
+      const debt = collectTestabilityDebt({
+        workspaceDir: meta.workspaceDir,
+        executionId,
+        caseExecutions,
+        caseOutcomes: state.executionSummary?.caseOutcomes ?? {},
+        missingIds,
+        failingCases: execRes.failingCases,
+        cases: allCases,
+        testability: testabilityOut,
+        triage: triageOut,
+      });
+      if (debt.items.length > 0) {
+        writeRegularFileAtomic(meta.workspaceDir, TESTABILITY_DEBT_FILE, JSON.stringify(debt, null, 2) + '\n');
+      } else {
+        unlinkRegularFile(meta.workspaceDir, TESTABILITY_DEBT_FILE);
+      }
+    }
     writePrdAnalysis(meta.workspaceDir);
     writeRunReport(meta.workspaceDir);
   } catch (error) {
@@ -3439,7 +3477,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       payload: d,
     });
   }
-  for (const tid of testabilityOut.decisions.filter((x) => x.verdict === 'testid-request')) {
+  // Only a test id that blocks its cases is a question for the owner; the
+  // semantic-first ones are already in the report as testability debt.
+  const testIdRequests = testIdsBlock ? testabilityOut.decisions.filter((x) => x.verdict === 'testid-request') : [];
+  for (const tid of testIdRequests) {
     activeFindingIds.add(`dec-testid-${tid.test_id}`);
     upsertDecision(meta.controlDir, {
       id: `dec-testid-${tid.test_id}`,
@@ -3469,7 +3510,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
 
   const hasPendingFindings =
     triageOut.drafts.length > 0 ||
-    testabilityOut.decisions.some((x) => x.verdict === 'testid-request') ||
+    testIdRequests.length > 0 ||
     repairPending ||
     auditOut.disagreements.length > 0;
 

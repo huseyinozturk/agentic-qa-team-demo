@@ -130,6 +130,22 @@ unchanged:
 - A repair never writes a spec before owner approval; a model-written
   `before_sha256`, `decision` or `verification` is stopped
   (`v2/orchestrator/repair.ts`, `v2/test/day10-repair-fresh-triage.test.ts`).
+- Native model provider adapters run next to the OpenCode adapter: `anthropic`,
+  `openai`, `gemini` and `openai-compatible` (`v2/adapters/native/`), with
+  per-role model assignment in the target profile, keys that stay in the
+  orchestrator process and a jailed tool worker. They are tested against
+  loopback stubs (`v2/test/native-multi-provider.test.ts`,
+  `v2/test/native-provider-hardening.test.ts`).
+- The runner can reach a remote test environment with `--allow-remote-target`:
+  HTTPS only, exact hosts from `target.allow_hosts`, through a proxy created for
+  the run (`v2/orchestrator/target-egress.ts`,
+  `v2/test/clearledger-fake-e2e.test.ts`). The default stays loopback.
+- A `semantic-first` project runs without test ids: one `locatorPolicy`
+  (`v2/orchestrator/locator-policy.ts`) serves the prompts, `spec_lint`, the
+  testability stage, the repair checks, publication and the report, and a
+  missing test id is non-blocking testability debt. The frozen `testid-only`
+  bench profile is unchanged (`v2/test/locator-policy-phase1a.test.ts`,
+  `v2/test/profile-tokenmart-parity.test.ts`).
 - Reports and traceability moved from implicit to generated documents
   (`v2/report.ts`, `v2/prd-analysis.ts`,
   `v2/test/day12-reports-audit-gate.test.ts`).
@@ -174,6 +190,13 @@ unchanged:
   full replaceable execution surface adapter is Phase 2 work and not solved
   today; documented in `docs/adr/tool-agnostic-qa-core-and-surface-adapters.md`
   and `docs/adr/v1-productization-profile-skill-providers.md`.
+- **Live evidence for the newer paths.** No live model run through a native
+  provider adapter, on a project without test ids or against a real remote
+  environment is recorded here; each needs owner approval.
+- **Onboarding roadmap.** Phase 0 and Phase 1a of
+  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 1b to 5
+  (open-world test design, owner answers and source freshness, signed-in
+  capture, visual checks without a design, discovery, performance) are planned.
 - **Linux local parity.** The 8 Linux backend cases in
   `v2/test/jail-contract.test.ts` are skipped on macOS. CI has a separate Linux
   job; a local Linux run is not part of this baseline.

@@ -16,7 +16,9 @@ import { loadWorkspaceMeta } from './orchestrator/workspace.ts';
 import { jobHasRun, loadRunState, summarizeCosts } from './orchestrator/state.ts';
 import { runVerifyGate } from './orchestrator/gates.ts';
 import { loadRolesManifest } from './roles.ts';
-import { buildRunReport, renderRunReportMarkdown } from './report.ts';
+import { locatorPolicy, storedLocatorPolicy, type LocatorPolicy } from './orchestrator/locator-policy.ts';
+import { buildRunReport, renderRunReportMarkdown, testabilityDebtLines } from './report.ts';
+import type { UiTarget } from './ui-targets.ts';
 import { buildPrdAnalysis, renderPrdAnalysisMarkdown } from './prd-analysis.ts';
 import {
   getItemSources,
@@ -69,7 +71,13 @@ function renderWatchMd(w: WatchOutput): string {
   return lines.join('\n') + '\n';
 }
 
-function renderAreaCasesMd(areaOut: AreaCasesOutput): string {
+/** `[ui: button "Save"]`: a control by role and name, as the design states it. */
+const uiTargetTag = (target: UiTarget): string => {
+  const name = target.name ?? target.label;
+  return `[ui: ${name === undefined ? target.role : `${target.role} "${name}"`}]`;
+};
+
+export function renderAreaCasesMd(areaOut: AreaCasesOutput): string {
   const lines: string[] = [`# Cases: ${areaOut.area}`, ''];
   for (const c of areaOut.cases) {
     lines.push(`## ${c.id}: ${c.title}`);
@@ -79,9 +87,13 @@ function renderAreaCasesMd(areaOut: AreaCasesOutput): string {
     if (c.status === 'blocked' && c.blocked_reason) {
       lines.push(`blocked_reason: ${c.blocked_reason}`);
     }
+    if (c.ui_targets?.length) lines.push(`ui: ${c.ui_targets.map(uiTargetTag).join(' ')}`);
     lines.push('');
     c.steps.forEach((s, idx) => {
-      const uiTags = (s.ui_testids ?? []).map((id) => `[ui: ${id}]`).join(' ');
+      const uiTags = [
+        ...(s.ui_testids ?? []).map((id) => `[ui: ${id}]`),
+        ...(s.ui_targets ?? []).map(uiTargetTag),
+      ].join(' ');
       const exp = s.expected ? ` -> Expect: ${s.expected}` : '';
       const unch = s.unchanged_checks?.length ? ` (Unchanged: ${s.unchanged_checks.join('; ')})` : '';
       const prefix = uiTags ? `${uiTags} ` : '';
@@ -111,12 +123,15 @@ function renderClarificationsMd(clars: Clarification[]): string {
   return lines.join('\n');
 }
 
-function renderTestIdsMd(t: TestabilityOutput): string {
+/** The judged test ids. Only under a policy where a missing one blocks does the table say so. */
+export function renderTestIdsMd(t: TestabilityOutput, policy: LocatorPolicy = locatorPolicy()): string {
   const reqs = t.decisions.filter((d) => d.verdict === 'testid-request');
+  const blocking = policy.missingTestId === 'blocking';
   const lines: string[] = [
-    '# Missing test IDs',
+    blocking ? '# Missing test IDs' : '# Suggested test IDs (not blocking)',
     '',
-    '| Element / testID | Screen | Blocks case(s) | Reason |',
+    ...(blocking ? [] : ['The specs of this project locate elements by role, name and text. No case waits for these ids.', '']),
+    `| Element / testID | Screen | ${blocking ? 'Blocks case(s)' : 'Used by case(s)'} | Reason |`,
     '| --- | --- | --- | --- |',
   ];
   for (const r of reqs) {
@@ -255,7 +270,7 @@ export function exportBundle(workspaceDir: string, outDir: string): ExportBundle
   // 4. Testability / missing test IDs
   const testability = readJsonOpt<TestabilityOutput>(path.join(ws, 'work', 'testability.json'));
   if (testability && testability.decisions.length > 0) {
-    fs.writeFileSync(path.join(bundle, 'testid-requests.md'), renderTestIdsMd(testability));
+    fs.writeFileSync(path.join(bundle, 'testid-requests.md'), renderTestIdsMd(testability, storedLocatorPolicy(meta.controlDir)));
   }
 
   // 5. Runs + Triage classifications + Nightly report + Drafts (with evaluation-side catalog mapping)
@@ -398,7 +413,12 @@ export function exportBundle(workspaceDir: string, outDir: string): ExportBundle
   // 10. Reader documents: the run report and the PRD analysis (D6/D8). They
   // are rendered from the same workspace the bundle exports, so they include
   // the bundle's state even for a workspace made before these files existed.
-  fs.writeFileSync(path.join(bundle, 'run-report.md'), renderRunReportMarkdown(buildRunReport(ws)));
+  const report = buildRunReport(ws);
+  fs.writeFileSync(path.join(bundle, 'run-report.md'), renderRunReportMarkdown(report));
+  if (report.testabilityDebt) {
+    const debtMd = ['# Testability debt (not blocking)', '', ...testabilityDebtLines(report.testabilityDebt)];
+    fs.writeFileSync(path.join(bundle, 'testability-debt.md'), debtMd.join('\n'));
+  }
   fs.writeFileSync(path.join(bundle, 'prd-analysis.md'), renderPrdAnalysisMarkdown(buildPrdAnalysis(ws)));
 
   return { bundleDir: bundle, scenario: meta.scenario, trackerTampered, catalogMappings };

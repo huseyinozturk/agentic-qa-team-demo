@@ -44,6 +44,7 @@ import { extractRelativeModuleSpecifiersAst, relativeImportCandidates } from './
 import { lintSpecFile } from './broker/tools.ts';
 import { PROTECTED_WEB_HARNESS_FILES } from './adapters/sandbox.ts';
 import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from './profile.ts';
+import { locatorPolicy, pendingTestIdRequestIsDebt, type LocatorPolicy } from './orchestrator/locator-policy.ts';
 import { parseSpecHeader } from '../runner/src/webflows.ts';
 import { redact } from '../scripts/redact.ts';
 import {
@@ -678,6 +679,7 @@ function pendingBlockersFor(
   entry: CandidateSpec,
   pending: DecisionItem[],
   clarIndex: ClarificationIndex,
+  policy: LocatorPolicy,
 ): PendingBlocker[] {
   const blockers: PendingBlocker[] = [];
   for (const item of pending) {
@@ -719,6 +721,9 @@ function pendingBlockersFor(
       continue;
     }
     if (item.kind === 'testid-request') {
+      // The published spec does not use the test id: a semantic-first request
+      // is testability debt. Every other pending kind still blocks.
+      if (pendingTestIdRequestIsDebt(policy, payload)) continue;
       const blocksCases = parseStringArrayStrict(payload.blocks_cases);
       if (blocksCases === null || blocksCases.length === 0) {
         blockers.push({ decisionId: item.id, reason: 'malformed testid-request blocks_cases (fail-closed)' });
@@ -1635,8 +1640,9 @@ export function planSpecPublication(workspaceDir: string, opts: SpecPublishOptio
   const pending = (decisions?.items ?? []).filter((item) => item.status === 'pending');
   const blockedLines: string[] = [];
   const blockingIds = new Set<string>();
+  const publicationPolicy = locatorPolicy(publicationProfile);
   for (const candidate of selected) {
-    const blockers = pendingBlockersFor(candidate, pending, clarIndex);
+    const blockers = pendingBlockersFor(candidate, pending, clarIndex, publicationPolicy);
     if (blockers.length === 0) continue;
     for (const blocker of blockers) blockingIds.add(blocker.decisionId);
     const details = blockers.map((blocker) => `${blocker.decisionId} (${cleanText(blocker.reason, 200)})`).join(', ');

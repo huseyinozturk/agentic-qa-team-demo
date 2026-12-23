@@ -158,8 +158,10 @@ this has been considered, even though the concrete answer is project-specific.
   open. The owner's view: roles on subscription quotas keep even large projects
   cheap; the peak is onboarding onto a large, ongoing project.
 - AI-model usage follows each project's and company's own policy. No provider is
-  mandatory (OpenCode is one adapter). The team must run securely under whatever
-  policy the company sets.
+  mandatory: OpenCode is one adapter, and the native adapters in
+  `v2/adapters/native/` call Anthropic, OpenAI, Gemini or any OpenAI-compatible
+  endpoint with the company's own key, one model choice per role in the target
+  profile. The team must run securely under whatever policy the company sets.
 
 ## 2. Bench-only mechanisms and their real counterparts
 
@@ -172,7 +174,8 @@ this has been considered, even though the concrete answer is project-specific.
 | The target app never changes, so bench runs pass no build identifier and the Stage 6 checkpoint's `appBuildHash` stays constant (`hashAppBuildInputs` in `v2/orchestrator/engine.ts`) | The app is frozen | CI names the deployed build with `--app-build` or `QA_APP_BUILD` (optionally `inputs/app-build.json`, or the engine's `appBuildProvider` option); a changed build reruns Stage 6 |
 | Requirements are read only from tagged lines such as `§1.2` (`extractStatementInventory`) | We wrote and tagged the sources | `v2/requirements-intake.ts`, `extractStatementInventory` intake modes and `intake-requirements` extract free-text documents, designs and real-world tickets (including untagged acceptance criteria and descriptions), with deterministic statement IDs, provenance, redaction and fail-closed workspace intake |
 | The Decision Inbox is a local JSON file (`v2/inbox.ts`) | One person, one machine | `v2/decision-delivery.ts` renders pending decisions for a pull request check, chat or tracker (the `deliver-decisions` CLI writes them with the file connector; integrations post them with the webhook connector), records receipts in an idempotent ledger, ingests `/qa decide` comments or structured events, and resumes the waiting run with `ingest-decision --resume` or `decide --resume` |
-| The runner reaches only loopback | Everything runs on one machine | A remote test environment with an allowlisted network |
+| The runner reaches only loopback by default | Everything runs on one machine | `--allow-remote-target` lets the runner reach an HTTPS test environment whose host the target profile lists in `target.allow_hosts`, through a proxy created for the run (`v2/orchestrator/target-egress.ts`); plain HTTP and unlisted hosts are refused. Visual checks still need a loopback app |
+| Messy onboarding fixture (`v2/test/fixtures/onboarding-messy/`: no test ids, untagged prose, an outdated design note, thin tickets; documents only, no running app) | Tests the first day at a new customer at `$0` | The customer's own documents and application, following the [onboarding roadmap](adr/startup-onboarding-roadmap.md) |
 | `--auto-accept-strategy` | Unattended bench runs | None; a person approves the strategy |
 | Seeded bugs, kill matrix, answer key | Measuring the team | None; these are measurement tools |
 | Planted visual-defect fixtures (`v2/evals/visual-defects/`, HTML rendered at runtime; only deterministic fake runs so far, live calibration pending owner approval) | Measuring visual catch rate and false-positive rate | Standalone design-driven visual module (`inputs/visual-refs/`, `visual-check` / `--with-visual`, side-by-side design vs live comparison; [visual testing](adr/visual-human-eye-testing.md)) |
@@ -187,7 +190,11 @@ sandbox and broker (their form may change per company).
 
 ## 3. Gaps in the current code
 
-These are what the decisions above need and the code does not do yet.
+These are what the decisions above need. An entry marked **Closed** is
+implemented; the others say what is still missing. The order of the remaining
+work for a new customer (thin documents, outdated designs, no performance
+tests, no test ids) is decided in the
+[onboarding roadmap](adr/startup-onboarding-roadmap.md).
 
 - **Closed — Stage-limited runs:** `v2/orchestrator/stages.ts` defines the
   ordered stages, role aliases (`--only`, `--from`, `--to`), the
@@ -251,7 +258,10 @@ These are what the decisions above need and the code does not do yet.
   reference, or an unreadable strategy, case, automation, triage or inbox file
   blocks. A failing test still exits `1` unless an actionable non-blocking
   pending decision (not an `audit-flag` or `stopped-by-checks` repair) covers
-  it. A broken invocation or thrown infrastructure error exits `3`, never `2`.
+  it. In a `semantic-first` project a well-formed pending `testid-request` is
+  testability debt: it blocks under neither policy and covers no failing test,
+  while a malformed one, or any without a readable target profile, still blocks.
+  A broken invocation or thrown infrastructure error exits `3`, never `2`.
 - **Closed — Run identity:** Stage 6 computes `appBuildHash` with
   `hashAppBuildInputs` over the validated `appBuild` identifier (`--app-build`
   or `QA_APP_BUILD` on `run`/`resume`; control, invisible formatting and
@@ -341,7 +351,9 @@ These are what the decisions above need and the code does not do yet.
   file, a finding, or an unparseable reference), a pending `repair-proposal`
   for the case or spec, and any other pending decision whose
   `failing_cases` or `blocks_cases` names the case block publication instead
-  of silently dropping or publishing a tainted spec. `--require-verified`
+  of silently dropping or publishing a tainted spec. The one exception is a
+  well-formed `testid-request` in a `semantic-first` project, where a missing
+  test id is testability debt. `--require-verified`
   additionally requires a valid, regular `<controlDir>/verify-stamp.json`
   matching the current work artifacts and an execution spec hash
   (`hashSpecInputs`) equal to the current specs. Candidates are filtered with
@@ -574,6 +586,40 @@ These are what the decisions above need and the code does not do yet.
   `inputs/tracker/all-tickets.json` (while bench `runner/src/weblint.ts` stays
   strictly `TM-<n>`). Bench-only remains the old tagged-only extraction path;
   free-text intake is the real counterpart.
+- **Closed — Native model providers (real):** `v2/adapters/native/` holds the
+  `anthropic`, `openai`, `gemini` and `openai-compatible` drivers next to the
+  optional OpenCode adapter. The target profile assigns a provider and model to
+  each role, keys stay in the orchestrator process, and tools run in a jailed
+  worker. Tested against loopback stubs
+  (`v2/test/native-multi-provider.test.ts`); this repository records no live run
+  through a native adapter.
+- **Closed — Remote test environments (real):** `--allow-remote-target` with
+  `target.allow_hosts`, as described in section 2. Tested with deterministic
+  checks and local proxies; no run against a real remote environment is
+  recorded.
+- **Closed — Starting without test ids (real):** `locatorPolicy` in
+  `v2/orchestrator/locator-policy.ts` gives the prompts, the spec lint, the
+  testability stage, the repair checks, publication and the report one answer
+  about locators. In a `semantic-first` project the Analyst names elements by
+  role, name and label (`ui_targets[]`), specs use semantic locators, and a
+  missing test id never blocks a case, a run or a publication. It is reported
+  as testability debt, only with evidence from the current run, in
+  `work/testability-debt.json` and the run report. A `missing-feature-bug`
+  verdict becomes such debt only when every case that uses the test id passed in
+  the same execution. The locator order is role, label, placeholder, text; a
+  test id the profile allows (an allowlist or `testids: all`) comes last, only
+  when no semantic locator singles out the element. A repair may not change an
+  ARIA role or remove a locator without an allowed one in its place.
+  `forbid: [nth]` refuses every pick by position the lint can trace, such as
+  `.first()`, `.last()`, an index into `.all()` and `:nth-child()`.
+  `testid-only` projects, including the frozen bench profile, behave as before.
+  Tested with fake adapters (`v2/test/locator-policy-phase1a.test.ts`); live
+  runs are pending owner approval.
+- **Open — Onboarding a thinly documented product (real):** test design that
+  never invents a refusal rule, citable owner answers, source freshness,
+  signed-in page snapshots, visual checks without a design, discovery and
+  performance work are planned as Phases 1b to 5 of the
+  [onboarding roadmap](adr/startup-onboarding-roadmap.md).
 - **Partly done — Visual ("human-eye") testing:** Recorded in
   [visual testing](adr/visual-human-eye-testing.md). Step 1 is implemented in
   `v2/visual-check.ts` (deterministic CI tests in

@@ -25,7 +25,9 @@ live in `v2/` and are covered by deterministic tests.
   clarification. Testable parts carry atomic `rules`, and rules carry `cases`.
   The schema is versioned in `v2/schemas.ts`. The upstream role schemas there
   (watch, strategy, area cases, testability, automation area, triage, audit and
-  the decision inbox) name no spec path pattern and no locator API.
+  the decision inbox) name no spec path pattern and no locator API; a case's
+  optional `ui_targets[]` names an element by accessible role, name and label,
+  not by a tool's call.
 - **1-to-1 check items.** A case's steps contain `steps[].items[]`; each item
   has an id (`<case id>.<step>.<letter>`), `text`, `source`, and, where the
   source states a value, `expected_kind` (`literal` or `derived`) with
@@ -60,12 +62,15 @@ Three places still carry the Playwright surface inside these files, and they
 belong to the Phase 2 adapter extraction rather than to the core:
 
 - the repair proposal schema, `validateRepairProposalsOutput` in
-  `v2/schemas.ts`: the `spec_file` pattern `e2e/web/<name>.spec.ts` (line 1042)
-  and the `locator_after` pattern `getByTestId|getByRole|getByLabel|getByText`
-  (line 1069);
-- the `spec_lint` input schema in `v2/broker/tools.ts` (line 67), whose files
+  `v2/schemas.ts`: the `spec_file` pattern `e2e/web/<name>.spec.ts` (line 1060)
+  and the `locator_after` check (line 1087). It accepts the Playwright calls in
+  `locatorMethods` when the caller passes them, as `validate_output` does with
+  the target profile's policy (`v2/orchestrator/locator-policy.ts`); without
+  that option, also through `validateBySchema`, it accepts every supported
+  Playwright locator call, and the repair checks apply the policy;
+- the `spec_lint` input schema in `v2/broker/tools.ts` (line 68), whose files
   must match `e2e/web/<name>.spec.ts`;
-- the `aria_snapshot` input schema in `v2/broker/tools.ts` (line 83), which
+- the `aria_snapshot` input schema in `v2/broker/tools.ts` (line 84), which
   takes a hash route of the web app under test.
 
 ## Decision

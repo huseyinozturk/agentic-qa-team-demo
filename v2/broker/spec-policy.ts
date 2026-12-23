@@ -12,13 +12,15 @@
 // `launchOptions` fixture override) that start an executable with the runner
 // environment and echo its output back. They also close locator-policy
 // bypasses that a plain regex misses (aliases, element access, page-level
-// selector APIs, frameLocator and non-literal locator selectors).
+// selector APIs, frameLocator, non-literal locator selectors and every other
+// spelling of a forbidden .nth(), see `positional-locators.ts`).
 //
 // This is defense in depth, not a sandbox: deliberately obfuscated code can
 // still evade a static check, so the runner jail, output scrubbing and the
 // use of dedicated low-privilege test accounts remain the primary controls.
 import { builtinModules } from 'node:module';
 import ts from 'typescript';
+import { positionalPicks } from './positional-locators.ts';
 
 export type SpecPolicyFinding = {
   line: number;
@@ -392,8 +394,9 @@ export function specCredentialAccessFindings(sourceText: string, fileName = 'spe
 
 /**
  * Locator-policy bypasses that the line regexes cannot see: aliased or
- * element-accessed getByTestId/locator/nth, frameLocator selectors,
- * non-literal locator selectors and page-level selector APIs.
+ * element-accessed getByTestId/locator, frameLocator selectors, non-literal
+ * locator selectors and page-level selector APIs. With `nth` forbidden, every
+ * pick by position is refused as well, whatever else the profile allows.
  */
 export function specLocatorPolicyFindings(
   sourceText: string,
@@ -421,9 +424,6 @@ export function specLocatorPolicyFindings(
         const direct = !elementAccess && isDirectCallee(node);
         if (name === 'getByTestId' && opts.testidsRestricted && !direct) {
           add(node, 'testid', 'getByTestId must be called directly with a literal id from the target profile allowlist');
-        }
-        if (name === 'nth' && opts.forbid.has('nth') && !direct) {
-          add(node, 'locator', '.nth() is forbidden by the target profile');
         }
         if ((name === 'locator' || name === 'frameLocator') && selectorPolicy) {
           if (!direct) {
@@ -461,5 +461,6 @@ export function specLocatorPolicyFindings(
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
-  return findings;
+  if (opts.forbid.has('nth')) for (const pick of positionalPicks(sourceFile)) add(pick.node, 'locator', pick.message);
+  return findings.sort((a, b) => a.line - b.line);
 }

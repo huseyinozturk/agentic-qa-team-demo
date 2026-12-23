@@ -14,6 +14,7 @@ import { PAYMENT_MODES, SHIPPING_MODES, SELLERS_MODES, webIdMatches } from '../.
 import { CONNECTOR_TOOL_DEFINITIONS } from './connectors.ts';
 import { loadBuiltinTokenMartProfile, loadEffectiveProfile, profileTicketKeyPattern, type TargetProfile } from '../profile.ts';
 import { resolveActorEnv, scrubSecrets } from '../orchestrator/actor-env.ts';
+import { locatorPolicy, policyAllowsTestId } from '../orchestrator/locator-policy.ts';
 import { startTargetProxy } from '../orchestrator/target-egress.ts';
 import { runProjectSpecs } from '../orchestrator/project-runner.ts';
 import { specCredentialAccessFindings, specLocatorPolicyFindings } from './spec-policy.ts';
@@ -661,7 +662,8 @@ export function lintSpecFile(
     ? undefined
     : (opts as { flowVerifiedTestIds?: ReadonlySet<string> } | undefined)?.flowVerifiedTestIds;
   const tokenMartDefaults = !profile || profile.project === 'tokenmart';
-  const semanticFirst = profile?.locators.strategy === 'semantic-first';
+  const policy = locatorPolicy(profile);
+  const { semanticFirst } = policy;
   const abs = path.resolve(workspaceDir, relative);
   const e2eDir = path.join(workspaceDir, 'e2e', 'web');
   // realFileWithin alone would accept a symlinked e2e/web (or e2e) folder,
@@ -804,12 +806,11 @@ export function lintSpecFile(
       }
     }
     if (semanticFirst) {
-      const forbid = new Set(profile?.locators.forbid ?? []);
-      const configuredTestIds = profile?.locators.testids;
+      const { forbid, testIds } = policy;
       try {
         for (const finding of specLocatorPolicyFindings(
           sourceText,
-          { forbid, testidsRestricted: configuredTestIds !== 'all' },
+          { forbid, testidsRestricted: testIds.mode !== 'all' },
           sourceFile,
         )) {
           add(finding.line, finding.rule, where(finding.message));
@@ -818,10 +819,11 @@ export function lintSpecFile(
         add(1, 'locator', where(`could not parse the source for the locator policy check: ${(error as Error).message}`));
       }
       // Semantic locator policy: getByTestId only for the declared allowlist;
-      // CSS/XPath locator() and nth() only when not forbidden.
+      // CSS/XPath locator() only when not forbidden. Positional picks
+      // (nth/first/last) are AST findings above.
       for (const m of sourceText.matchAll(/\bgetByTestId\s*\(/g)) {
-        if (configuredTestIds === 'all') continue;
-        if (configuredTestIds === 'none' || configuredTestIds === undefined) {
+        if (testIds.mode === 'all') continue;
+        if (testIds.mode === 'none') {
           add(
             lineAt(sourceText, m.index ?? 0),
             'testid',
@@ -839,7 +841,7 @@ export function lintSpecFile(
           );
           continue;
         }
-        if (!configuredTestIds.includes(literal[2])) {
+        if (!policyAllowsTestId(policy, literal[2])) {
           add(
             lineAt(sourceText, m.index ?? 0),
             'testid',
@@ -854,11 +856,6 @@ export function lintSpecFile(
           add(lineAt(sourceText, m.index ?? 0), 'locator', where(`XPath locator("${selector}") is forbidden by the target profile`));
         } else if (!isXpath && forbid.has('css')) {
           add(lineAt(sourceText, m.index ?? 0), 'locator', where(`CSS locator("${selector}") is forbidden by the target profile`));
-        }
-      }
-      if (forbid.has('nth')) {
-        for (const m of sourceText.matchAll(/\.nth\s*\(/g)) {
-          add(lineAt(sourceText, m.index ?? 0), 'locator', where('.nth() is forbidden by the target profile'));
         }
       }
     } else {

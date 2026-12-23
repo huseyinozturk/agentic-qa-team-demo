@@ -1,0 +1,53 @@
+# Bench-only onboarding fixture: a web project that declares no test ids.
+version: 1
+project: supplier-desk
+sources:
+  docs:
+    - path: docs/PRD.md
+      prefix: PRD
+      kind: prd
+    - path: docs/DESIGN.md
+      prefix: DESIGN
+      kind: design
+  tickets:
+    path: docs/tickets.json
+    key_pattern: '^SUP-\d+$'
+  intake_mode: free-text
+  hierarchy:
+    - PRD
+    - DESIGN
+    - ticket acceptance criteria
+surfaces:
+  api:
+    base_url: http://127.0.0.1:3200
+    enabled: false
+  web:
+    base_url: http://127.0.0.1:3200
+    enabled: true
+target:
+  allow_hosts:
+    - 127.0.0.1
+  environment: test
+  routes:
+    - /
+    - /suppliers
+actors:
+  anonymous:
+    role: anonymous
+locators:
+  strategy: semantic-first
+  testids: none
+  forbid:
+    - css
+    - xpath
+    - nth
+harness:
+  prompt_facts:
+    tracker_statuses: 'Every ticket must appear in a strategy group or in excluded with a reason.'
+    analyst_service_note: 'Use only the supplier pages declared in the target profile.'
+    api_helper_line: 'The API surface is not enabled for this project.'
+    web_locator_line: 'These are Web UI cases: act the way a buyer does. After every screen navigation, assert an element unique to the destination screen is visible before the next action.'
+    spec_forbidden_line: 'NEVER hardcode credentials or read credential variables in a spec file.'
+test_design:
+  method: test-case-design@1
+  enforce: true

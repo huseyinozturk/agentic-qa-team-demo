@@ -30,6 +30,7 @@ import { lintSpecFile } from '../broker/tools.ts';
 import { listRegularFiles, readJsonFile, readRegularFile, resolveRegularFile } from './safe-fs.ts';
 import { auditorAreaWebFiles, loadRolesManifest, resolveRoleReads } from '../roles.ts';
 import { checkAreaDesignObligations, checkRefusalUnchanged } from './design-obligations.ts';
+import { locatorPolicy } from './locator-policy.ts';
 import {
   profileApiStatementPattern,
   profileKnownBareRoutePattern,
@@ -556,10 +557,22 @@ export function extractCaseAppRoutes(c: TestCase, profileOption?: ProfileOption)
   return [...routes].sort();
 }
 
+/**
+ * Test ids the ready UI cases name that the app facts lack.
+ *
+ * Under a semantic-first profile only a declared allowlist makes an absent id a
+ * question for the testability judge: with `testids` set to none, omitted or
+ * all there is no id list to compare with, so nothing is missing.
+ */
 export function collectMissingTestIds(
   allCases: TestCase[],
   appTestIds: { static: string[]; dynamic: string[] },
+  profile?: TargetProfile,
 ): MissingTestIdRef[] {
+  const policy = locatorPolicy(profile);
+  if (policy.testIds.mode === 'none' || policy.testIds.mode === 'all') return [];
+  // A testid-only profile keeps the route pattern this diff has always used.
+  const routeProfile = policy.semanticFirst ? profile : undefined;
   const staticSet = new Set(appTestIds.static);
   const dynamicPrefixes = appTestIds.dynamic;
 
@@ -580,7 +593,7 @@ export function collectMissingTestIds(
         if (!isPresent(tid)) {
           const entry = missingMap.get(tid) ?? { cases: new Set<string>(), routes: new Set<string>() };
           entry.cases.add(c.id);
-          for (const route of extractCaseAppRoutes(c)) entry.routes.add(route);
+          for (const route of extractCaseAppRoutes(c, routeProfile)) entry.routes.add(route);
           missingMap.set(tid, entry);
         }
       }

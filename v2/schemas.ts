@@ -2,6 +2,9 @@
 // Agents produce schema-validated JSON; human-readable Markdown and v1 bundles
 // are generated deterministically from these contracts.
 import { validateAreaCasesV3Fields, type RuleKind as RuleKindT, type RuleDesign as RuleDesignT } from './schemas-v3.ts'; export { getItemSources, getPrimaryItemSource, RULE_KINDS } from './schemas-v3.ts'; export type { RuleKind, AllowedSide, BoundaryDesign, EquivalencePartition, EquivalenceDesign, StateTransitionDesign, DecisionTableRow, DecisionTableDesign, RbacDesign, IndependentOracleDesign, RuleDesign } from './schemas-v3.ts';
+import { LOCATOR_METHODS, startsWithLocatorCall, type LocatorMethod } from './orchestrator/locator-policy.ts';
+import { uiTargetProblems, type UiTarget } from './ui-targets.ts';
+export type { UiTarget } from './ui-targets.ts';
 export type ValidationResult = { ok: boolean; errors: string[] };
 
 const ok = (): ValidationResult => ({ ok: true, errors: [] });
@@ -228,6 +231,8 @@ export type CaseStep = {
   is_refusal?: boolean;
   unchanged_checks?: string[];
   ui_testids?: string[];
+  /** Semantic UI elements this step uses (role plus accessible name or label). */
+  ui_targets?: UiTarget[];
   route?: string;
 };
 
@@ -253,6 +258,8 @@ export type TestCase = {
   covers_rules: string[];
   special_setup?: string | null;
   can_fail_rationale: string; design_targets?: Array<{ rule_id: string; point: string }>;
+  /** Semantic UI elements shared by several steps; a step's own `ui_targets` add to them. */
+  ui_targets?: UiTarget[];
   steps: CaseStep[];
 };
 
@@ -365,6 +372,7 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
       if (!isNonEmptyStr(c.can_fail_rationale)) {
         errors.push(`cases[${i}].can_fail_rationale is required`);
       }
+      errors.push(...uiTargetProblems(c.ui_targets, `cases[${i}].ui_targets`));
       if (!Array.isArray(c.steps) || c.steps.length === 0) {
         errors.push(`cases[${i}].steps must be non-empty`);
       } else {
@@ -391,6 +399,7 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
           if (s.ui_testids !== undefined && !isStrArr(s.ui_testids)) {
             errors.push(`cases[${i}].steps[${j}].ui_testids must be string array`);
           }
+          errors.push(...uiTargetProblems(s.ui_targets, `cases[${i}].steps[${j}].ui_targets`));
           if (s.route !== undefined && typeof s.route !== 'string') {
             errors.push(`cases[${i}].steps[${j}].route must be a string`);
           }
@@ -1011,8 +1020,17 @@ function noUnknownKeys(value: Record<string, unknown>, allowed: string[], label:
   for (const key of Object.keys(value)) if (!allowed.includes(key)) errors.push(`${label} has unknown field ${key}`);
 }
 
-export function validateRepairProposalsOutput(v: unknown, opts: { allowOrchestratorFields?: boolean } = {}): ValidationResult {
+/**
+ * `locatorMethods` are the locators the target profile's policy lets a repair
+ * write (`locatorPolicy(profile).repairLocators`); without it the validator only
+ * checks that `locator_after` is some supported Playwright locator call.
+ */
+export function validateRepairProposalsOutput(
+  v: unknown,
+  opts: { allowOrchestratorFields?: boolean; locatorMethods?: readonly LocatorMethod[] } = {},
+): ValidationResult {
   const allowOrchestratorFields = opts.allowOrchestratorFields ?? true;
+  const locatorMethods = opts.locatorMethods ?? LOCATOR_METHODS;
   const errors: string[] = [];
   if (!isObj(v)) return fail(['repair-proposals output must be an object']);
   noUnknownKeys(v, ['schema_version', 'run_id', 'area', 'patches'], 'repair-proposals', errors);
@@ -1066,7 +1084,7 @@ export function validateRepairProposalsOutput(v: unknown, opts: { allowOrchestra
         if (!Number.isInteger(edit.line_end) || Number(edit.line_end) < 1) errors.push(`${el}.line_end must be >= 1`);
         if (!isStr(edit.before) || !isStr(edit.after)) errors.push(`${el}.before and after must be strings`);
         if (edit.before_sha256 !== undefined && (!isStr(edit.before_sha256) || !/^[a-f0-9]{64}$/.test(edit.before_sha256))) errors.push(`${el}.before_sha256 is invalid`);
-        if (edit.locator_after !== undefined && (!isStr(edit.locator_after) || !/^(getByTestId|getByRole|getByLabel|getByText)\(/.test(edit.locator_after))) errors.push(`${el}.locator_after is invalid`);
+        if (edit.locator_after !== undefined && (!isStr(edit.locator_after) || !startsWithLocatorCall(edit.locator_after, locatorMethods))) errors.push(`${el}.locator_after is invalid`);
       }
     }
     for (const key of ['item_ids_before', 'item_ids_after'] as const) {
@@ -1169,7 +1187,13 @@ export type SchemaName =
   | 'audit'
   | 'decisions';
 
-export function validateBySchema(schema: SchemaName, value: unknown): ValidationResult {
+/**
+ * Validate one role output by its schema name. `locatorMethods` reaches only
+ * `repair-proposals`: the locator calls the target profile lets a repair write
+ * (`locatorPolicy(profile).repairLocators`). Without it every supported
+ * Playwright locator call passes, and the repair checks apply the policy later.
+ */
+export function validateBySchema(schema: SchemaName, value: unknown, opts: { locatorMethods?: readonly LocatorMethod[] } = {}): ValidationResult {
   switch (schema) {
     case 'watch':
       return validateWatchOutput(value);
@@ -1184,7 +1208,7 @@ export function validateBySchema(schema: SchemaName, value: unknown): Validation
     case 'triage':
       return validateTriageOutput(value);
     case 'repair-proposals':
-      return validateRepairProposalsOutput(value);
+      return validateRepairProposalsOutput(value, opts);
     case 'audit':
       return validateAuditOutput(value);
     case 'decisions':

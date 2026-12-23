@@ -12,6 +12,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { ROOT } from '../../control/lib.ts';
 import { loadTargetProfile, writeEffectiveProfile, type TargetProfile } from '../profile.ts';
+import { locatorPolicy, type LocatorPolicy } from './locator-policy.ts';
 import { intakeRequirements } from '../requirements-intake.ts';
 import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
 import { assertTargetEgress } from './target-egress.ts';
@@ -167,12 +168,28 @@ function projectFlowsMd(): string {
   ].join('\n');
 }
 
-function readmeProjectNeutral(supportModule: string | null): string {
+/** The locator rule of the generated harness README, one sentence per `locatorPolicy` mode. */
+function readmeLocatorRule(policy: LocatorPolicy): string {
+  const semantic = 'prefer semantic roles, labels and visible text';
+  switch (policy.testIds.mode) {
+    case 'none':
+      return `${semantic}; this project declares no \`data-testid\` values, so use none`;
+    case 'allowlist':
+      return `${semantic}; use an allowlisted \`data-testid\` value only when no semantic locator singles out the element, and no other one`;
+    case 'all':
+      return `${semantic}; a \`data-testid\` value is allowed only when no semantic locator singles out the element`;
+    case 'app-facts':
+      return 'locate elements by `data-testid`, using only the ids in `app-facts/testids.json`';
+  }
+}
+
+function readmeProjectNeutral(profile: TargetProfile): string {
+  const supportModule = profile.harness.support_module ?? null;
   return [
     '# Web end-to-end harness',
     '',
     '- Write one Playwright spec per case under `e2e/web/<case-id>-<slug>.spec.ts` with the four-line `// case`, `// tickets`, `// name`, `// tags` header.',
-    '- Follow the locator policy in `inputs/env-capabilities.json`: prefer semantic roles, labels and visible text; use only the allowlisted region `data-testid` values.',
+    `- Follow the locator policy in \`inputs/env-capabilities.json\`: ${readmeLocatorRule(locatorPolicy(profile))}.`,
     '- Never hardcode credentials and never read actor credential environment variables inside a spec file. Use the runner-provided helpers.',
     supportModule ? `- Shared helpers live in \`e2e/web/support.ts\` (copied from \`${supportModule}\`).` : '- No support module is declared in the target profile.',
     '- Harness files are protected: the verify gate rejects any edit or deletion.',
@@ -223,7 +240,10 @@ function playwrightConfigMjs(): string {
 }
 
 function envCapabilities(profile: TargetProfile): unknown {
-  const list = Array.isArray(profile.locators.testids) ? [...new Set(profile.locators.testids)] : [];
+  const policy = locatorPolicy(profile);
+  const { testids, forbid } = policy.declared;
+  // A declared list is shown as it is; otherwise the mode says where test ids come from.
+  const showList = policy.testIds.mode === 'allowlist' || (policy.testIds.mode === 'app-facts' && testids.length > 0);
   const surfaces: Record<string, unknown> = {};
   for (const name of ['api', 'web'] as const) {
     const surface = profile.surfaces[name];
@@ -237,13 +257,13 @@ function envCapabilities(profile: TargetProfile): unknown {
     enabled_surfaces: enabledSurfaces(profile),
     surfaces,
     actors: Object.keys(profile.actors),
-    locator_strategy: profile.locators.strategy,
+    locator_strategy: policy.strategy,
     locators: {
-      strategy: profile.locators.strategy,
-      testids: profile.locators.testids === undefined ? 'none' : profile.locators.testids,
-      forbid: profile.locators.forbid ?? [],
+      strategy: policy.strategy,
+      testids: showList ? testids : policy.testIds.mode,
+      forbid,
     },
-    open_testids: list,
+    open_testids: testids,
     support_module: profile.harness.support_module ?? null,
     note: 'Runner-only actor credentials are injected into the runner jail; never read credential values in a spec file.',
   };
@@ -282,8 +302,7 @@ function appUrls(profile: TargetProfile): unknown {
 }
 
 function appTestIds(profile: TargetProfile): { static: string[]; dynamic: string[] } {
-  const ids = Array.isArray(profile.locators.testids) ? [...new Set(profile.locators.testids)] : [];
-  return { static: ids, dynamic: [] };
+  return { static: [...locatorPolicy(profile).declared.testids], dynamic: [] };
 }
 
 export type InitProjectOptions = {
@@ -418,7 +437,7 @@ export function initProjectWorkspace(opts: InitProjectOptions): WorkspaceMeta {
       assertNoWorkspaceSymlinkEscape(ws, [target]);
       fs.writeFileSync(target, supportBytes, { mode: 0o644 });
     }
-    writeRegularFile(ws, 'e2e/web/README.md', readmeProjectNeutral(profile.harness.support_module ?? null));
+    writeRegularFile(ws, 'e2e/web/README.md', readmeProjectNeutral(profile));
     writeRegularFile(ws, 'e2e/web/playwright.config.mjs', playwrightConfigMjs());
 
     if (profile.test_design.enforce === true) {

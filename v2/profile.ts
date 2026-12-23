@@ -295,7 +295,7 @@ export const MAX_PROMPT_FACT_CHARS = 1000;
  * operators, the byte-order mark, interlinear annotations and Unicode tag
  * characters (used to smuggle invisible ASCII).
  */
-const UNSAFE_TEXT_RE =
+export const UNSAFE_TEXT_RE =
   /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\uFFF9-\uFFFB\u{E0000}-\u{E007F}]/u;
 
 const ROUTE_RE = /^\/[A-Za-z0-9_./-]*$/;

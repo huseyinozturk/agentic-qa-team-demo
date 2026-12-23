@@ -24,6 +24,9 @@ import { lintSpecFile } from '../broker/tools.ts';
 import { mappingHelperPaths } from '../roles.ts';
 import type { TargetProfile } from '../profile.ts';
 import { readRegularFile, writeRegularFile } from './safe-fs.ts';
+import { locatorPolicy, repairLocatorRank, startsWithLocatorCall, type LocatorPolicy } from './locator-policy.ts';
+import { locatorChanges, semanticLocatorProblems } from './repair-locators.ts';
+import { caseUiTargets, type UiTarget } from '../ui-targets.ts';
 
 const ITEM_ID_RE = /\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/g;
 const SPEC_FILE_RE = /^e2e\/web\/[a-z0-9-]+\.spec\.ts$/;
@@ -70,6 +73,8 @@ export type RepairPacket = {
   spec_item_ids: string[];
   /** The test ids the case design names (its steps' ui_testids): what tells a script error from an app change. */
   design_testids: string[];
+  /** The roles, names and labels the case design names; present only when the design has some. */
+  design_ui_targets?: UiTarget[];
   aria_snapshot: string | null;
   /** Real `data-testid` values, since an aria snapshot carries roles and names, not test ids. */
   app_testids: { static: string[]; dynamic: string[] } | null;
@@ -95,6 +100,16 @@ export type BuildRepairPacketsOptions = {
 };
 
 // ---------------------------------------------------------------- lookups
+
+/**
+ * What the design says about a case: its step texts, check items and semantic
+ * UI targets. A repair may not quietly change an accessible name found here.
+ */
+export function caseDesignText(caseDef: TestCase): string {
+  const steps = caseDef.steps.map((s) => [s.action, s.expected, ...(s.items ?? []).map((i) => i.text)].join('\n'));
+  const targets = caseUiTargets(caseDef).flatMap((t) => [t.name, t.label].filter((text): text is string => Boolean(text)));
+  return [...steps, ...targets].join('\n');
+}
 
 export function findCaseSpec(workspaceDir: string, caseId: string): string | null {
   const dir = path.join(workspaceDir, 'e2e', 'web');
@@ -610,6 +625,31 @@ function trimAppTestIds(packet: RepairPacket, maxBytes: number, tokens: string[]
 }
 
 /**
+ * Keep the design's UI targets a repair most likely needs (a repair token names
+ * them); drop the rest, tail first, only while the packet is over budget.
+ */
+function trimDesignTargets(packet: RepairPacket, maxBytes: number, tokens: string[]): boolean {
+  const all = packet.design_ui_targets ?? [];
+  const lowerTokens = tokens.map((token) => token.toLowerCase());
+  const important = (target: UiTarget): boolean => {
+    const names = [target.name, target.label].flatMap((text) => text?.toLowerCase() ?? []);
+    return names.some((name) => lowerTokens.some((token) => name.includes(token) || token.includes(name)));
+  };
+  // A stable sort keeps the design order inside each group.
+  const sorted = [...all].sort((a, b) => Number(important(b)) - Number(important(a)));
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    packet.design_ui_targets = sorted.slice(0, middle);
+    if (packetBytes(packet) <= maxBytes) low = middle;
+    else high = middle - 1;
+  }
+  packet.design_ui_targets = sorted.slice(0, low);
+  return low < all.length;
+}
+
+/**
  * Window a numbered spec around the failing lines, keeping each original
  * "N: ..." prefix intact: the widest context (around every matching line, or
  * from the top when nothing matches) that fits, plus the first and last two
@@ -659,9 +699,9 @@ function trimNumberedSpec(packet: RepairPacket, maxBytes: number, tokens: string
 
 /**
  * Cap one packet at `maxBytes`. Trimming order is strict: aria snapshot, error
- * excerpt, watch, app test ids, and only then the numbered spec. Required
- * envelope fields are never touched, and a numbered spec keeps its original
- * "N: ..." prefixes so every line number stays exact.
+ * excerpt, watch, app test ids, design UI targets, and only then the numbered
+ * spec. Required envelope fields are never touched, and a numbered spec keeps
+ * its original "N: ..." prefixes so every line number stays exact.
  */
 function capRepairPacket(packet: RepairPacket, maxBytes: number, caseTickets: Set<string>): void {
   // The uncapped size, measured with the cap metadata present.
@@ -728,7 +768,10 @@ function capRepairPacket(packet: RepairPacket, maxBytes: number, caseTickets: Se
   // 4. app test ids, only when they are enormous.
   if (packet.app_testids) stage('app_testids', () => trimAppTestIds(packet, maxBytes, tokens));
 
-  // 5. numbered spec, only as a last resort; line numbers keep their prefixes.
+  // 5. design UI targets, only when a case names very many.
+  if (packet.design_ui_targets) stage('design_ui_targets', () => trimDesignTargets(packet, maxBytes, tokens));
+
+  // 6. numbered spec, only as a last resort; line numbers keep their prefixes.
   stage('numbered_spec', () => trimNumberedSpec(packet, maxBytes, tokens));
 
   if (!fits()) {
@@ -748,6 +791,11 @@ function capRepairPacket(packet: RepairPacket, maxBytes: number, caseTickets: Se
 }
 
 // ---------------------------------------------------------------- packets
+
+/** Steps often repeat a control; the packet names each distinct one once. */
+function distinctTargets(targets: UiTarget[]): UiTarget[] {
+  return [...new Map(targets.map((target) => [JSON.stringify([target.role, target.name, target.label, target.route]), target])).values()];
+}
 
 export function buildRepairPackets(
   workspaceDir: string,
@@ -789,6 +837,7 @@ export function buildRepairPackets(
       numbered_spec: specText.split('\n').map((text, i) => `${i + 1}: ${text}`).join('\n'),
       spec_item_ids: itemIds(specText),
       design_testids: [...new Set((caseDef?.steps ?? []).flatMap((step) => step.ui_testids ?? []))],
+      ...(caseDef && caseUiTargets(caseDef).length > 0 ? { design_ui_targets: distinctTargets(caseUiTargets(caseDef)) } : {}),
       aria_snapshot: finding.repair.surface === 'web' && isRegularFile(ariaPath) ? extractAriaSnapshot(fs.readFileSync(ariaPath, 'utf8')) : null,
       app_testids: appTestIds ? { static: [...appTestIds.static], dynamic: [...appTestIds.dynamic] } : null,
       error_excerpt: failureExcerpt(workspaceDir, finding.case_id),
@@ -894,7 +943,6 @@ function parseErrors(source: string): string[] {
   return diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, ' '));
 }
 
-const LOCATOR_RANK: Record<string, number> = { getByTestId: 4, getByRole: 3, getByLabel: 2, getByText: 1 };
 const LOCATOR_CALL_RE = /\b(getByTestId|getByRole|getByLabel|getByText)\(\s*(['"`])((?:\\.|(?!\2).)*)\2\s*(?:,\s*\{[^}]*?\bname\s*:\s*(['"`])((?:\\.|(?!\4).)*)\4[^}]*\})?/g;
 // CSS or XPath: `.locator(...)`, `frameLocator(...)`, `page.$`/`$$`, the
 // `xpath=`/`css=` engines, and page actions that take a selector string.
@@ -902,6 +950,7 @@ const CSS_XPATH_RE = /\.locator\(|\bframeLocator\(|\bpage\.\$\$?\(|\bxpath=|\bcs
 
 type LocatorCall = { method: string; arg: string; name?: string };
 
+/** The locators of a `testid-only` edit; a semantic-first one is read by `repair-locators.ts`. */
 function locatorCalls(text: string): LocatorCall[] {
   return [...text.matchAll(LOCATOR_CALL_RE)].map((m) => ({ method: m[1], arg: m[3], ...(m[5] !== undefined ? { name: m[5] } : {}) }));
 }
@@ -911,8 +960,8 @@ function cssXpathCount(text: string): number {
 }
 
 /** Locator ranks, strongest first. */
-function sortedRanks(calls: LocatorCall[]): number[] {
-  return calls.map((call) => LOCATOR_RANK[call.method] ?? 0).sort((a, b) => b - a);
+function sortedRanks(calls: LocatorCall[], policy: LocatorPolicy): number[] {
+  return calls.map((call) => repairLocatorRank(policy, call.method)).sort((a, b) => b - a);
 }
 
 /**
@@ -920,9 +969,9 @@ function sortedRanks(calls: LocatorCall[]): number[] {
  * position by position, strongest first, so a strong locator on a neighbouring
  * line cannot hide a downgrade; a locator that disappears counts as weaker.
  */
-function downgrades(was: LocatorCall[], now: LocatorCall[]): boolean {
-  const after = sortedRanks(now);
-  return sortedRanks(was).some((rank, i) => (after[i] ?? 0) < rank);
+function downgrades(was: LocatorCall[], now: LocatorCall[], policy: LocatorPolicy): boolean {
+  const after = sortedRanks(now, policy);
+  return sortedRanks(was, policy).some((rank, i) => (after[i] ?? 0) < rank);
 }
 
 /** The accessible name a locator targets: role name, label or text. */
@@ -1024,7 +1073,7 @@ function analyzeSpecText(
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, text);
     const findings = analyzeSpecFile(target, root, items, caseId).findings;
-    const semanticFirst = opts.profile?.locators.strategy === 'semantic-first';
+    const { semanticFirst } = locatorPolicy(opts.profile);
     const lint = opts.lint
       ? lintSpecFile(root, specFile, [], null, { profile: opts.profile }).problems
         .filter(
@@ -1079,8 +1128,12 @@ export function checkRepairProposal(
     add(`spec_file ${p.spec_file} is not the spec of ${p.case_id} (${ctx.expectedSpecFile ?? 'none found'})`);
   }
 
-  // A missing test id belongs to testability-judge (missing-testids), never to a repair.
-  const blocking = (ctx.missingTestIds ?? []).filter((m) => m.cases.includes(p.case_id));
+  // A missing test id belongs to testability-judge (missing-testids), never to
+  // a repair. Under a semantic-first policy it is debt and stops nothing.
+  const policy = locatorPolicy(profile);
+  const blocking = policy.missingTestId === 'blocking'
+    ? (ctx.missingTestIds ?? []).filter((m) => m.cases.includes(p.case_id))
+    : [];
   for (const m of blocking) add(`case is blocked by missing test id "${m.test_id}"; ${ROUTE_TESTABILITY}`);
 
   // Each edit's `before` is exactly the text of its line range.
@@ -1114,19 +1167,28 @@ export function checkRepairProposal(
   const caseText = (ctx.caseText ?? '').toLowerCase();
   const appChanges: string[] = [];
   const unlistedNewIds: string[] = [];
+  if (policy.semanticFirst) {
+    // Role and name are the contract here: a designed name may move to a
+    // stronger locator, but no role, name or locator may silently disappear.
+    const semantic = semanticLocatorProblems(locatorChanges(before, after, edits), policy, caseText, designIds);
+    for (const problem of semantic.errors) add(problem);
+    appChanges.push(...semantic.appChanges);
+  }
   for (const edit of edits) {
     if (typeof edit.before !== 'string' || typeof edit.after !== 'string') continue;
     const was = locatorCalls(edit.before);
     const now = locatorCalls(edit.after);
     const where = `lines ${edit.line_start}-${edit.line_end}`;
     if (cssXpathCount(edit.after) > cssXpathCount(edit.before)) add(`${where}: introduces a CSS/XPath locator`);
-    if (downgrades(was, now)) {
-      add(`${where}: moves from ${was.map((c) => c.method).join('/')} to ${now.map((c) => c.method).join('/') || 'no locator'}, a weaker locator (getByTestId > getByRole > getByLabel > getByText)`);
+    if (!policy.semanticFirst && downgrades(was, now, policy)) {
+      add(`${where}: moves from ${was.map((c) => c.method).join('/')} to ${now.map((c) => c.method).join('/') || 'no locator'}, a weaker locator (${policy.repairLocators.join(' > ')})`);
     }
     if (edit.locator_after !== undefined) {
-      if (!/^(getByTestId|getByRole|getByLabel|getByText)\(/.test(edit.locator_after)) add(`${where}: locator_after ${edit.locator_after} is not a test id or role locator`);
-      else if (!edit.after.includes(edit.locator_after)) add(`${where}: locator_after does not appear in the edited text`);
+      if (!startsWithLocatorCall(edit.locator_after, policy.repairLocators)) {
+        add(`${where}: locator_after ${edit.locator_after} is not ${policy.semanticFirst ? `one of the profile's locators (${policy.repairLocators.join(', ')})` : 'a test id or role locator'}`);
+      } else if (!edit.after.includes(edit.locator_after)) add(`${where}: locator_after does not appear in the edited text`);
     }
+    if (policy.semanticFirst) continue;
     // Test ids: dropped without replacement, an app rename, or a script typo.
     const idsBefore = was.filter((c) => c.method === 'getByTestId').map((c) => c.arg);
     const idsAfter = now.filter((c) => c.method === 'getByTestId').map((c) => c.arg);

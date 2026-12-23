@@ -20,6 +20,7 @@ import {
   type TriageOutput,
 } from '../schemas.ts';
 import { validateTargetProfile, type TargetProfile } from '../profile.ts';
+import { locatorPolicy } from '../orchestrator/locator-policy.ts';
 import type { StatementEntry } from '../orchestrator/workspace.ts';
 import type { TrackerTicket } from '../orchestrator/gates.ts';
 import type { RepairCtx } from '../orchestrator/repair.ts';
@@ -217,7 +218,15 @@ async function validateRepair(
   workspaceDir: string,
   area: string | undefined,
 ): Promise<ValidateOutputResult> {
-  const schema = validateRepairProposalsOutput(raw);
+  let profile: TargetProfile | undefined;
+  if (gateContext.profile !== undefined) {
+    const validation = validateTargetProfile(gateContext.profile);
+    if ('errors' in validation) {
+      return fail([`validate_output: pinned repair-proposer profile is invalid (${validation.errors.join('; ')})`]);
+    }
+    profile = validation.profile;
+  }
+  const schema = validateRepairProposalsOutput(raw, { locatorMethods: locatorPolicy(profile).repairLocators });
   if (!schema.ok) return fail(schema.errors);
   const output = raw as { area: string; patches: RepairProposal[] };
   if (area !== undefined && output.area !== area) {
@@ -282,14 +291,6 @@ async function validateRepair(
     } catch (error) {
       errors.push(`${patch.patch_id}: edits cannot be applied: ${shortMessage(error)}`);
       continue;
-    }
-    let profile: TargetProfile | undefined;
-    if (gateContext.profile !== undefined) {
-      const validation = validateTargetProfile(gateContext.profile);
-      if ('errors' in validation) {
-        return fail([`validate_output: pinned repair-proposer profile is invalid (${validation.errors.join('; ')})`]);
-      }
-      profile = validation.profile;
     }
     const pinnedTestIds = stringList(pinned.test_ids);
     const repairCtx: RepairCtx = {
