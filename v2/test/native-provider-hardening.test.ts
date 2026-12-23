@@ -698,7 +698,8 @@ test('the engine passes the remaining role USD budget so one native job pauses t
         model: req.model,
       };
     });
-    const result = await runPipeline({ workspaceDir: ws, adapters: { opencode: fake, fake }, profile, autoAcceptStrategy: true });
+    // preflight off: the run pauses in Stage 2 and this test has no live target.
+    const result = await runPipeline({ workspaceDir: ws, adapters: { opencode: fake, fake }, profile, autoAcceptStrategy: true, preflight: false });
     assert.equal(result.status, 'paused_budget', result.message);
     assert.equal(stub.requests.length, 1, 'the job stopped after the first turn spent the role cap');
     const strategist = result.state.jobs['strategist'];

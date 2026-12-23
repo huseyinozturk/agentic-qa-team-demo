@@ -10,11 +10,14 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { ROOT, stateDir } from './lib.ts';
 import { readState } from './lib.ts';
 import { loadScenario } from './scenario.ts';
+import { checkBundleApi, fetchServedBundle, normalizeOrigin, readDistBundle } from './web-bundle.ts';
 
 export type StackJson = {
   startedAt: string;
   ports: { be: number; payment: number; sellers: number; shipping: number; web: number };
   pids: { be: number; payment: number; sellers: number; shipping: number; web: number };
+  /** This stack's own web build. A record without it predates per-stack builds. */
+  web?: { distDir: string; apiUrl: string; bundleHash: string };
 };
 
 export type IntegrationModesBlock =
@@ -30,6 +33,9 @@ const shippingPort = () => Number(process.env.SHIPPING_PORT ?? 4023);
 const webPort = () => Number(process.env.WEB_PORT ?? 5173);
 const stackFile = () => path.join(stateDir(), 'stack.json');
 const logsDir = () => path.join(stateDir(), 'logs');
+// Each stack builds into its own state folder: a shared web/dist would let a
+// second stack repoint the first stack's served bundle at its own backend.
+const webDistPath = () => path.join(stateDir(), 'web-dist');
 
 const up = async (url: string): Promise<boolean> => {
   try {
@@ -118,12 +124,79 @@ function startDetached(cmd: string, args: string[], logFile: string, env: NodeJS
   return child;
 }
 
+const PORT_ENV: Array<[string, keyof StackJson['ports']]> = [
+  ['BE_PORT', 'be'],
+  ['PAYMENT_PORT', 'payment'],
+  ['SELLERS_PORT', 'sellers'],
+  ['SHIPPING_PORT', 'shipping'],
+  ['WEB_PORT', 'web'],
+];
+
+type WebState = {
+  status: 'ok' | 'legacy' | 'unreadable' | 'drifted' | 'wrong_api';
+  apiUrl: string;
+  expectedHash: string | null;
+  servedHash: string | null;
+  found: string[];
+  detail?: string;
+};
+
+// In a split deployment the web app naming its own origin is not an API address.
+const apiCandidates = (origins: string[], webUrl: string): string[] =>
+  origins.filter((origin) => origin !== normalizeOrigin(webUrl));
+
+// What the running stack's web server serves now, against what it was built as.
+async function webBundleState(s: StackJson): Promise<WebState> {
+  const apiUrl = `http://127.0.0.1:${s.ports.be}`;
+  const webUrl = `http://127.0.0.1:${s.ports.web}`;
+  const served = await fetchServedBundle(webUrl);
+  const base = { apiUrl, expectedHash: s.web?.bundleHash ?? null, servedHash: served.bundleHash, found: served.origins };
+  if (!s.web) return { ...base, status: 'legacy', detail: 'stack.json records no web build (started by an older version)' };
+  if (!served.ok) return { ...base, status: 'unreadable', detail: served.error };
+  if (checkBundleApi(apiCandidates(served.origins, webUrl), apiUrl, 'embedded-origin').status !== 'ok') {
+    return { ...base, status: 'wrong_api' };
+  }
+  if (served.bundleHash !== s.web.bundleHash) return { ...base, status: 'drifted' };
+  return { ...base, status: 'ok' };
+}
+
+const bundleDiagnostics = (state: {
+  apiUrl: string;
+  expectedHash: string | null;
+  servedHash: string | null;
+  found: string[];
+  detail?: string;
+}): string =>
+  [
+    ...(state.detail ? [`  ${state.detail}`] : []),
+    `  expected API URL: ${state.apiUrl}`,
+    `  found API URL(s): ${state.found.join(', ') || 'none'}`,
+    `  expected bundle hash: ${state.expectedHash ?? 'none recorded'}`,
+    `  served bundle hash:   ${state.servedHash ?? 'unavailable'}`,
+  ].join('\n');
+
+// A running stack is only "already up" when it is the stack that was asked for
+// and it still serves its own build, pointed at its own backend.
+async function verifyRunningStack(s: StackJson): Promise<number> {
+  const conflicts = PORT_ENV.filter(([name, key]) => process.env[name] && Number(process.env[name]) !== s.ports[key]).map(
+    ([name, key]) => `  ${name}: requested ${process.env[name]}, running stack uses ${s.ports[key]}`,
+  );
+  if (conflicts.length > 0) {
+    console.error(`stack already running on other ports:\n${conflicts.join('\n')}\nRun \`stack stop\` then \`stack start\`.`);
+    return 1;
+  }
+  const state = await webBundleState(s);
+  if (state.status !== 'ok') {
+    console.error(`running stack failed the web bundle check (${state.status}):\n${bundleDiagnostics(state)}\nRun \`stack stop\` then \`stack start\`.`);
+    return 1;
+  }
+  console.log('stack already up');
+  return 0;
+}
+
 export async function stackStart(): Promise<number> {
   const existing = readStack();
-  if (existing && (await stackAlive(existing))) {
-    console.log('stack already up');
-    return 0;
-  }
+  if (existing && (await stackAlive(existing))) return verifyRunningStack(existing);
 
   const be = bePort();
   const payment = paymentPort();
@@ -138,11 +211,14 @@ export async function stackStart(): Promise<number> {
   const shippingLog = path.join(logs, 'shipping.log');
   const webLog = path.join(logs, 'web.log');
 
-  // (1) build the web app pointing at this stack's backend
-  const build = spawnSync('npm', ['run', 'build', '--silent'], {
+  // (1) build the web app pointing at this stack's backend, into this stack's own folder
+  const webDistDir = webDistPath();
+  const apiUrl = `http://127.0.0.1:${be}`;
+  const vite = path.join('node_modules', 'vite', 'bin', 'vite.js');
+  const build = spawnSync(process.execPath, [vite, 'build', '--outDir', webDistDir, '--emptyOutDir', '--logLevel', 'warn'], {
     cwd: webDir,
     encoding: 'utf8',
-    env: { ...process.env, VITE_API_URL: `http://127.0.0.1:${be}` },
+    env: { ...process.env, VITE_API_URL: apiUrl },
     timeout: 120_000,
   });
   if (build.status !== 0) {
@@ -198,7 +274,7 @@ export async function stackStart(): Promise<number> {
 
     const webChild = startDetached(
       process.execPath,
-      [path.join('node_modules', 'vite', 'bin', 'vite.js'), 'preview', '--port', String(web), '--strictPort', '--host', '127.0.0.1'],
+      [vite, 'preview', '--outDir', webDistDir, '--port', String(web), '--strictPort', '--host', '127.0.0.1'],
       webLog,
       { ...process.env },
       webDir,
@@ -221,6 +297,28 @@ export async function stackStart(): Promise<number> {
     }
     if (!ready) throw new Error('one or more services did not answer within 90 s');
 
+    // The web port must serve exactly the build made above, pointed at this backend.
+    const disk = readDistBundle(webDistDir);
+    const webUrl = `http://127.0.0.1:${web}`;
+    const served = await fetchServedBundle(webUrl);
+    if (
+      !disk.ok ||
+      !served.ok ||
+      served.bundleHash !== disk.bundleHash ||
+      checkBundleApi(apiCandidates(served.origins, webUrl), apiUrl, 'embedded-origin').status !== 'ok'
+    ) {
+      const detail = disk.error ?? served.error;
+      throw new Error(
+        `web bundle check failed:\n${bundleDiagnostics({
+          apiUrl,
+          expectedHash: disk.bundleHash,
+          servedHash: served.bundleHash,
+          found: served.origins,
+          ...(detail ? { detail } : {}),
+        })}`,
+      );
+    }
+
     // (4) apply the active scenario's integration modes, then run the catalog sync
     const state = readState();
     const integrations = state.scenario ? loadScenario(state.scenario).sc.integrations : undefined;
@@ -232,6 +330,7 @@ export async function stackStart(): Promise<number> {
       startedAt: new Date().toISOString(),
       ports: { be, payment, sellers, shipping, web },
       pids: { be: beChild.pid!, payment: payChild.pid!, sellers: sellersChild.pid!, shipping: shippingChild.pid!, web: webChild.pid! },
+      web: { distDir: webDistDir, apiUrl, bundleHash: served.bundleHash! },
     };
     fs.mkdirSync(stateDir(), { recursive: true });
     fs.writeFileSync(stackFile(), JSON.stringify(stack, null, 2) + '\n');
@@ -263,8 +362,36 @@ export async function stackStatus(): Promise<number> {
     return 0;
   }
   const running = await stackAlive(s);
-  console.log(JSON.stringify({ running, ports: s.ports, pids: s.pids }));
+  if (!running) {
+    console.log(JSON.stringify({ running, ports: s.ports, pids: s.pids }));
+    return 0;
+  }
+  const state = await webBundleState(s);
+  const web = {
+    status: state.status,
+    apiUrl: state.apiUrl,
+    foundApiUrls: state.found,
+    expectedBundleHash: state.expectedHash,
+    servedBundleHash: state.servedHash,
+  };
+  console.log(JSON.stringify({ running, ports: s.ports, pids: s.pids, web }));
   return 0;
+}
+
+// Delete a stack's web build only when it really lives inside the state folder:
+// the path comes from stack.json, which anything may have edited.
+function removeWebDist(distDir: unknown): void {
+  if (typeof distDir !== 'string' || !fs.existsSync(distDir)) return;
+  if (fs.lstatSync(distDir).isSymbolicLink()) {
+    console.error(`not removing web build that is a symbolic link: ${distDir}`);
+    return;
+  }
+  const relative = path.relative(fs.realpathSync(stateDir()), fs.realpathSync(distDir));
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    console.error(`not removing web build outside the state folder: ${distDir}`);
+    return;
+  }
+  fs.rmSync(distDir, { recursive: true, force: true });
 }
 
 export async function stackStop(): Promise<number> {
@@ -301,6 +428,7 @@ export async function stackStop(): Promise<number> {
       // gone
     }
   }
+  removeWebDist(s.web?.distDir);
   fs.rmSync(stackFile(), { force: true });
   console.log('stack stopped');
   return 0;

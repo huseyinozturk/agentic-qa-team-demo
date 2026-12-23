@@ -6,6 +6,7 @@ import type { AdapterUsage } from '../adapters/types.ts';
 import type { BillingMode, EffectiveBudget, ProviderId } from '../roles.ts';
 import type { SuiteMode } from './suite-selection.ts';
 import type { ResetPolicy } from './test-data.ts';
+import type { PreflightResult } from './preflight.ts';
 
 export type JobStatus =
   | 'pending'
@@ -93,6 +94,8 @@ export type RunState = {
   /** Validated `models.policy.waiver_reason` when the auditor family invariant was waived. */
   auditorWaiver?: string;
   jobs: Record<string, JobRecord>;
+  /** The target pre-flight of the latest run (absent when pre-flight is disabled). */
+  preflight?: PreflightResult;
   executionSummary?: {
     total: number;
     passed: number;
@@ -106,6 +109,12 @@ export type RunState = {
     appBuild?: string;
     /** SHA-256 fingerprint of the application build inputs; required to match for checkpoint reuse. */
     appBuildHash?: string;
+    /** Live flags read for this execution; offline ranges compare against them. */
+    liveFlags?: unknown;
+    /** Pre-flight status of the run that wrote this summary, with the bundle and API it checked. */
+    preflight?: PreflightResult['status'];
+    bundle_hash?: string | null;
+    api_url?: string | null;
     /** Suite selection mode used for this execution. */
     suiteMode?: SuiteMode;
     /** Selected case ids for a subset suite (null means the full regression suite). */

@@ -84,6 +84,7 @@ import {
   buildEvidencePackets,
   executeLiveWebSuite,
   rerunFailingCases,
+  usesBenchRunner,
   type CaseRerunExecutor,
   type EvidencePacket,
   type RerunAttempt,
@@ -107,7 +108,7 @@ import {
 } from './test-data.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
-import { readJsonFile, readOptionalRegularFileBytes, resolveRegularFile, unlinkRegularFile, walkRegularFiles, writeRegularFile, writeRegularFileAtomic } from './safe-fs.ts';
+import { appendRegularFile, readJsonFile, readOptionalRegularFileBytes, resolveRegularFile, unlinkRegularFile, walkRegularFiles, writeRegularFile, writeRegularFileAtomic } from './safe-fs.ts';
 import {
   diffSourceHashes,
   resolveStageRange,
@@ -122,6 +123,15 @@ import { buildWatchPacketViaMcp, writeWatchPacket } from './watch-mcp.ts';
 import { runnerCommand, acquireNodeModules, releaseNodeModules } from '../broker/tools.ts';
 import { collectProjectPageTexts } from '../broker/aria.ts';
 import { controlDirFor } from './workspace.ts';
+import { InfraError, type InfraErrorRecord } from './infra-error.ts';
+import {
+  checkBundleDrift,
+  preflightError,
+  runPreflight,
+  skippedPreflight,
+  type PreflightResult,
+  type PreflightRunner,
+} from './preflight.ts';
 import { writePrdAnalysis } from '../prd-analysis.ts';
 import { writeRunReport } from '../report.ts';
 import {
@@ -187,6 +197,12 @@ export type EngineOptions = {
   allowRemoteTarget?: boolean;
   /** Programmatic application build inputs (deployment/version probes), hashed into the Stage 6 checkpoint. */
   appBuildProvider?: () => unknown | Promise<unknown>;
+  /**
+   * Target pre-flight, run before any model turn when the stage range touches
+   * the target. Default: the live `runPreflight`; off when a suiteExecutor is
+   * injected (that run has no live target).
+   */
+  preflight?: PreflightRunner | false;
   /** Start stage or role alias for a stage-limited run (`--from`). */
   fromStage?: string;
   /** Last stage or role alias for a stage-limited run (`--to`). */
@@ -1390,9 +1406,47 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   }
   const normalizedAppBuild = validateAppBuild(opts.appBuild);
   hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild);
+  // Pre-flight the target before any model turn or state change: a wrong or
+  // dead target would otherwise be paid for and then reported as app bugs.
+  const recordPreflight = (entry: PreflightResult | { status: 'failed'; checked_at: string; error: InfraErrorRecord }): void => {
+    appendRegularFile(meta.controlDir, 'preflight.jsonl', `${JSON.stringify(entry)}\n`);
+  };
+  const preflightRunner = opts.preflight ?? (opts.suiteExecutor ? false : runPreflight);
+  let preflight: PreflightResult | null = null;
+  if (preflightRunner !== false) {
+    // Stages that reach the live target. Triage, repair, audit and verify only
+    // read what an execution left behind, so they run offline.
+    const touchesTarget =
+      inRange('automation') ||
+      inRange('execution') ||
+      (inRange('testability') &&
+        profile.surfaces.web.enabled &&
+        stageRange.automationKind !== 'api' &&
+        !opts.pageTextCollector);
+    if (touchesTarget) {
+      preflight = await preflightRunner({ profile, allowRemoteTarget: opts.allowRemoteTarget });
+      recordPreflight(preflight);
+      if (!preflight.ok) throw preflightError(preflight);
+    } else {
+      preflight = skippedPreflight(`stage range ${stageRange.from}..${stageRange.to} does not touch the target`);
+      recordPreflight(preflight);
+    }
+  }
   const effectiveBudget = resolveEffectiveBudget(manifest, meta.controlDir, opts.budgetOverride);
   const state = loadRunState(meta.controlDir);
   state.effectiveBudget = effectiveBudget;
+  if (preflight) state.preflight = preflight;
+  else delete state.preflight;
+  // The served bundle must stay the one pre-flight checked while the run uses the target.
+  const assertNoBundleDrift = async (stage: string): Promise<void> => {
+    if (!preflight?.bundle_hash || !preflight.web_url) return;
+    const drift = await checkBundleDrift(preflight.bundle_hash, preflight.web_url, { stage });
+    if (!drift) return;
+    recordPreflight({ status: 'failed', checked_at: new Date().toISOString(), error: drift });
+    state.pausedReason = drift.message;
+    saveRunState(meta.controlDir, state);
+    throw new InfraError(drift);
+  };
   if (profile.models !== undefined) {
     state.modelAssignments = Object.fromEntries(
       Object.values(manifest.roles).map((role) => [
@@ -1884,6 +1938,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   };
 
   if (inRange('testability')) {
+    await assertNoBundleDrift('testability');
     if (staleInputs.length > 0) return failStale();
     state.stage = 'testability';
     state.pausedReason = null;
@@ -2171,6 +2226,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   const shardFlowFor = (shard: AutoShard): Record<string, string[]> =>
     Object.fromEntries(shard.cases.filter((c) => flowVerification[c.id]).map((c) => [c.id, flowVerification[c.id]]));
   if (inRange('automation')) {
+    await assertNoBundleDrift('automation');
     if (staleInputs.length > 0) return failStale();
     for (const output of disabledSurfaceOutputs) {
       writeRegularFile(
@@ -2336,6 +2392,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   let executionId: string;
   let specHash = '';
   let flagsHash = '';
+  let executionFlags: unknown;
   let appBuildHash = '';
   const caseById = new Map(allCases.map((c) => [c.id, c]));
   const enabledCaseIds = new Set(
@@ -2379,6 +2436,14 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     resetPolicy: testDataPlan.resetPolicy,
     resetPlan: testDataPlan.decisions,
   };
+  // The Stage 6 application-build fingerprint. The served bundle is part of it
+  // when pre-flight read one; a range that never touches the target keeps the
+  // bundle recorded with the execution it reuses.
+  const stageSixAppBuildHash = async (): Promise<string> => {
+    const provided = opts.appBuildProvider ? await opts.appBuildProvider() : undefined;
+    const bundleHash = preflight?.status === 'skipped' ? state.executionSummary?.bundle_hash : preflight?.bundle_hash;
+    return hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild, bundleHash ? { provided: provided ?? null, bundleHash } : provided);
+  };
   const failEmptySuite = (): EngineOutcome => {
     const message = `suite selection for mode "${suiteSelection.mode}" matched zero runnable ready cases; refusing to run an empty suite`;
     state.pausedReason = message;
@@ -2394,6 +2459,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     state.pausedReason = null;
     saveRunState(meta.controlDir, state);
     if (suiteSelectionEmpty) return failEmptySuite();
+    await assertNoBundleDrift('execution');
     opts.onResetPlan?.(testDataPlan);
 
     // Checkpoint (Day 10): an execution is reused while the specs, the
@@ -2401,10 +2467,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     // test data reset plan are unchanged; otherwise a new execution id runs
     // the selected suite.
     specHash = hashSpecInputs(meta.workspaceDir);
-    const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor || profile.project !== 'tokenmart' ? undefined : defaultLiveFlagsProvider);
-    flagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, flagsProvider ? await flagsProvider() : undefined);
-    const providedBuild = opts.appBuildProvider ? await opts.appBuildProvider() : undefined;
-    appBuildHash = hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild, providedBuild);
+    const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor || !usesBenchRunner(profile) ? undefined : defaultLiveFlagsProvider);
+    executionFlags = flagsProvider ? await flagsProvider() : undefined;
+    flagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, executionFlags);
+    appBuildHash = await stageSixAppBuildHash();
     const prior = state.executionSummary;
     const priorSuiteHash = prior?.suiteSelectionHash;
     const priorSuiteSelectionOk =
@@ -2465,6 +2531,17 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           profile,
           allowRemoteTarget: opts.allowRemoteTarget,
         });
+    // A run that failed around a test is not a result: stop before it becomes
+    // evidence that a model is paid to triage.
+    const stopOnInfraError = (failure: InfraErrorRecord | undefined, caseId: string): void => {
+      if (!failure) return;
+      const record: InfraErrorRecord = { ...failure, stage: 'execution', case_id: caseId };
+      recordPreflight({ status: 'failed', checked_at: new Date().toISOString(), error: record });
+      state.pausedReason = record.message;
+      saveRunState(meta.controlDir, state);
+      throw new InfraError(record);
+    };
+    for (const record of records) stopOnInfraError(record.infraError, record.caseId);
     let rerunsByCase: Record<string, RerunAttempt[]> = {};
     if (records.some((record) => !record.ok) && (!opts.suiteExecutor || opts.caseRerunExecutor)) {
       // A fake suite executor is used heavily by unit tests. Do not silently
@@ -2476,6 +2553,11 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         ...(opts.caseRerunExecutor ? {} : { profile, allowRemoteTarget: opts.allowRemoteTarget }),
       });
     }
+    for (const [caseId, attempts] of Object.entries(rerunsByCase)) {
+      stopOnInfraError(attempts.find((attempt) => attempt.infraError)?.infraError, caseId);
+    }
+    // Results of a suite that ran against a changed bundle are not evidence.
+    await assertNoBundleDrift('execution');
     execRes = buildEvidencePackets(meta.workspaceDir, records, allCases, inventory, rerunsByCase, { executionId: newExecutionId });
     caseExecutions = Object.fromEntries(records.map((record) => [record.caseId, newExecutionId]));
   }
@@ -2494,7 +2576,9 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     executionId,
     specHash,
     flagsHash,
+    ...(executionFlags === undefined ? {} : { liveFlags: executionFlags }),
     appBuildHash,
+    ...(preflight ? { preflight: preflight.status, bundle_hash: preflight.bundle_hash, api_url: preflight.api_url } : {}),
     ...(normalizedAppBuild !== undefined ? { appBuild: normalizedAppBuild } : {}),
     suiteMode: suiteSelection.mode,
     selectedCases: suiteSelection.selectedCaseIds,
@@ -2642,10 +2726,15 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       return failStale();
     }
     // The execution is reused only while a fresh Stage 6 would reuse it.
-    const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor || profile.project !== 'tokenmart' ? undefined : defaultLiveFlagsProvider);
-    const currentFlagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, flagsProvider ? await flagsProvider() : undefined);
-    const providedBuild = opts.appBuildProvider ? await opts.appBuildProvider() : undefined;
-    const currentAppBuildHash = hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild, providedBuild);
+    const flagsProvider = opts.flagsProvider ?? (opts.suiteExecutor || !usesBenchRunner(profile) ? undefined : defaultLiveFlagsProvider);
+    let currentFlags = flagsProvider ? await flagsProvider() : undefined;
+    // A range that never reaches the target may run with no server: unreadable
+    // live flags then keep the ones recorded with the execution. A backend that
+    // answers is still compared.
+    const unreadable = typeof currentFlags === 'object' && currentFlags !== null && 'unavailable' in currentFlags;
+    if (unreadable && preflight?.status === 'skipped' && summary.liveFlags !== undefined) currentFlags = summary.liveFlags;
+    const currentFlagsHash = hashFlagInputs(meta.workspaceDir, meta.scenario, currentFlags);
+    const currentAppBuildHash = await stageSixAppBuildHash();
     const changed: string[] = [];
     if (summary.specHash !== hashSpecInputs(meta.workspaceDir)) changed.push('specs');
     if (summary.flagsHash !== currentFlagsHash) changed.push('flags');

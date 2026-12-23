@@ -144,7 +144,7 @@ const TOP_LEVEL_KEYS = new Set([
 const SOURCES_KEYS = new Set(['docs', 'tickets', 'intake_mode', 'hierarchy']);
 const DOC_KEYS = new Set(['path', 'prefix', 'kind', 'status']);
 const TICKET_KEYS = new Set(['path', 'key_pattern']);
-const SURFACE_KEYS = new Set(['base_url', 'enabled']);
+const SURFACE_KEYS = new Set(['base_url', 'enabled', 'health_path']);
 const TARGET_KEYS = new Set(['allow_hosts', 'environment', 'routes', 'route_pattern']);
 const ACTOR_KEYS = new Set(['user_env', 'secret_env', 'role']);
 const AUTH_KEYS = new Set(['mode', 'login_path', 'signed_in_marker', 'default_actor', 'request', 'token', 'form']);
@@ -237,6 +237,8 @@ export type TargetProfileSources = {
 export type TargetProfileSurface = {
   base_url: string;
   enabled: boolean;
+  /** Path below `base_url` that answers 2xx when the service is up (pre-flight; default `/health`). */
+  health_path?: string;
 };
 
 export type TargetProfileSurfaces = {
@@ -880,6 +882,14 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
       else out.base_url = value.base_url as string;
       if (typeof value.enabled !== 'boolean') add(`${where}.enabled`, 'must be a boolean');
       else out.enabled = value.enabled;
+      if (value.health_path !== undefined) {
+        const healthPath = value.health_path;
+        if (!isNonEmptySingleLine(healthPath) || !healthPath.startsWith('/') || healthPath.startsWith('//') || /[\s\\#]/.test(healthPath)) {
+          add(`${where}.health_path`, 'must be a path that starts with a single "/", without whitespace, "\\" or "#"');
+        } else {
+          out.health_path = healthPath;
+        }
+      }
       return out;
     };
     surfaces = { api: parseSurface('api'), web: parseSurface('web') };

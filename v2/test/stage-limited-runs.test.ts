@@ -4,9 +4,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   RUN_STAGES,
@@ -1260,6 +1261,45 @@ test('CLI run/resume forward --from, --to, --only and --loop, and reject invalid
   }
 });
 
+// A split fake target for the pre-flight of a CLI subprocess. The child must be
+// spawned asynchronously: these servers answer from this process.
+async function startFakeTarget(): Promise<{ env: Record<string, string>; close: () => void }> {
+  const listen = async (handler: http.RequestListener) => {
+    const server = http.createServer(handler);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    return { server, port, url: `http://127.0.0.1:${port}` };
+  };
+  const api = await listen((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+    res.end('{}');
+  });
+  const web = await listen((req, res) => {
+    const script = req.url === '/app.js';
+    res.writeHead(200, { 'content-type': script ? 'text/javascript' : 'text/html' });
+    res.end(script ? `const api="${api.url}";` : '<script src="/app.js"></script>');
+  });
+  return {
+    env: { API_URL: api.url, BE_PORT: String(api.port), WEB_URL: web.url, WEB_PORT: String(web.port) },
+    close: () => {
+      for (const { server } of [api, web]) {
+        server.closeAllConnections();
+        server.close();
+      }
+    },
+  };
+}
+
+async function spawnCli(argv: string[], env: Record<string, string>) {
+  const child = spawn(process.execPath, ['v2/cli.ts', ...argv], { cwd: ROOT, env: { ...process.env, ...env } });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => (stdout += String(chunk)));
+  child.stderr.on('data', (chunk) => (stderr += String(chunk)));
+  const status = await new Promise<number | null>((resolve) => child.on('close', resolve));
+  return { status, stdout, stderr };
+}
+
 test('CLI subprocess: invalid stage flags exit 3, stale inputs exit 3, and a stage-limited completion exits 0', async () => {
   for (const argv of [
     ['run', '--workspace', '/nonexistent', '--only', 'deployer'],
@@ -1289,10 +1329,9 @@ test('CLI subprocess: invalid stage flags exit 3, stale inputs exit 3, and a sta
     assert.equal(h.countRole('analyst'), 1, 'the cached analyst job is reused');
 
     fs.appendFileSync(path.join(h.ws, 'inputs', 'docs', 'prd.md'), '\nChanged after analysis.\n');
-    const stale = spawnSync(process.execPath, ['v2/cli.ts', 'run', '--workspace', h.ws, '--from', 'automation'], {
-      cwd: ROOT,
-      encoding: 'utf8',
-    });
+    // This range touches the target, so its pre-flight needs one.
+    const target = await startFakeTarget();
+    const stale = await spawnCli(['run', '--workspace', h.ws, '--from', 'automation'], target.env).finally(target.close);
     assert.equal(stale.status, EXIT_CODES.INFRA_OR_PAUSED, `${stale.stdout}\n${stale.stderr}`);
     assert.match(stale.stdout, /exit code: 3 \(stale_inputs\)/);
     assert.match(stale.stderr, /stale input: stage=analyst job=analyst:auth/);

@@ -27,6 +27,7 @@ import { readRegularFile, writeRegularFile } from './safe-fs.ts';
 import { locatorPolicy, repairLocatorRank, startsWithLocatorCall, type LocatorPolicy } from './locator-policy.ts';
 import { locatorChanges, semanticLocatorProblems } from './repair-locators.ts';
 import { caseUiTargets, type UiTarget } from '../ui-targets.ts';
+import { InfraError, isInfraError } from './infra-error.ts';
 
 const ITEM_ID_RE = /\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/g;
 const SPEC_FILE_RE = /^e2e\/web\/[a-z0-9-]+\.spec\.ts$/;
@@ -1438,10 +1439,14 @@ export async function evaluateRepairProposal(
               ...(profile === undefined ? {} : { profile }),
               ...(allowRemoteTarget === undefined ? {} : { allowRemoteTarget }),
             });
+        if ('infraError' in result && result.infraError) {
+          throw new InfraError({ ...result.infraError, stage: 'repair', case_id: proposal.case_id });
+        }
         const ok = result.ok === true;
         verification.rerun = { status: ok ? 'passed' : 'failed', run_ref: ('run_ref' in result && result.run_ref) || `trial:${proposal.case_id}` };
         if (!ok) errors.push(`${proposal.patch_id}: the patched copy fails on the current scenario${result.error ? `: ${result.error}` : ''}`);
       } catch (error) {
+        if (isInfraError(error)) throw error;
         verification.rerun = { status: 'failed', run_ref: `trial:${proposal.case_id}` };
         errors.push(`${proposal.patch_id}: trial run failed: ${(error as Error).message}`);
       }
@@ -1461,6 +1466,7 @@ export async function evaluateRepairProposal(
             try {
               killed = await guard(trialWorkspace, clean, bug.bug_id, bug.surface);
             } catch (error) {
+              if (isInfraError(error)) throw error;
               errors.push(`${proposal.patch_id}: kill-guard could not run ${bug.bug_id}: ${(error as Error).message}`);
             }
             if (!killed) { lost = bug.bug_id; break; }

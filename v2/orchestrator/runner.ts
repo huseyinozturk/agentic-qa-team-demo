@@ -19,6 +19,7 @@ import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile }
 import { resolveActorEnv, scrubSecrets, scrubSecretsDeep } from './actor-env.ts';
 import { planTargetEgress, startTargetProxy } from './target-egress.ts';
 import { runProjectSpecs } from './project-runner.ts';
+import { isInfraError, type InfraErrorCode, type InfraErrorRecord } from './infra-error.ts';
 import { readOptionalRegularFileBytes, walkRegularFiles, writeRegularFile } from './safe-fs.ts';
 
 export type RunRecord = {
@@ -39,12 +40,16 @@ export type RunRecord = {
   resetBefore?: boolean;
   dataKind?: string;
   resetReason?: string;
+  /** Set when the run failed around the test (broker, driver, timeout, refusal): not a verdict on the app. */
+  infraError?: InfraErrorRecord;
 };
 
 export type RerunAttempt = {
   ok: boolean;
   failure_class: string | null;
   first_error_line: string | null;
+  /** Set when this rerun failed around the test: not a verdict on the app. */
+  infraError?: InfraErrorRecord;
 };
 
 export type Reproducibility = 'persistent' | 'intermittent';
@@ -180,6 +185,36 @@ function latestRunForCaseSince(resultsDir: string, caseId: string, startIndex: n
 }
 
 /**
+ * The bench runner writes an ordinary failed record when the run broke around
+ * the test (webrun.ts). Name those failures so they are never read as verdicts
+ * on the app. `status` is the broker's spec_run status.
+ */
+function failedRunInfraError(record: RunRecord, status: string | undefined): InfraErrorRecord | null {
+  if (record.ok) return null;
+  if (record.infraError) return record.infraError;
+  const error = record.error ?? '';
+  const driver =
+    record.failureClass === 'driver' || /playwright reported no test results|playwright driver failed/i.test(error);
+  // webrun.ts kills a spec at 180 s. The "timed out" text alone is not enough:
+  // a failed Playwright assertion says it too.
+  const timedOut =
+    status === 'timedOut' ||
+    (record.resetReason !== 'project-mode' && (record.durationMs ?? 0) >= 180_000) ||
+    (driver && /timed out|timeout.*180|ETIMEDOUT/i.test(error));
+  let code: InfraErrorCode;
+  if (timedOut) code = 'run_timeout';
+  else if (driver) code = 'driver';
+  else if (record.failureClass === 'env' || /ECONNREFUSED|ERR_CONNECTION_REFUSED|reset backend/i.test(error)) {
+    code = 'server_crash';
+  } else return null;
+  return {
+    code,
+    message: firstErrorLine(error) ?? `spec run of ${record.caseId} failed around the test`,
+    case_id: record.caseId,
+  };
+}
+
+/**
  * A reusable broker client for isolated web cases. One instance owns one
  * loopback server and an isolated temporary results directory so reruns and
  * mutation evals never contaminate `<workspaceDir>/results/runs.jsonl`.
@@ -222,23 +257,37 @@ export class BrokerCaseRunner {
         ) as { results?: Array<{ case_id?: string; status?: string; error_excerpt?: string }> } | undefined;
         const result = structured?.results?.find((entry) => entry.case_id === caseId) ?? structured?.results?.[0];
         const recorded = latestRunForCaseSince(this.resultsDir, caseId, beforeCount);
-        if (recorded) return { ...recorded };
+        if (recorded) {
+          const infraError = failedRunInfraError(recorded, result?.status);
+          return infraError ? { ...recorded, infraError } : { ...recorded };
+        }
         const ok = result?.status === 'passed';
         return {
           caseId,
           ok,
           error: ok ? null : (result?.error_excerpt || `spec_run returned ${result?.status ?? 'no result'}`),
           failureClass: null,
+          ...(ok
+            ? {}
+            : {
+                infraError: {
+                  code: result?.status === 'timedOut' ? ('run_timeout' as const) : ('driver' as const),
+                  message: `spec_run left no run record for ${caseId}: ${result?.error_excerpt || result?.status || 'no result'}`,
+                  case_id: caseId,
+                },
+              }),
         };
       } finally {
         this.broker.revokeJobToken(token);
       }
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       return {
         caseId,
         ok: false,
-        error: error instanceof Error ? error.message : String(error),
+        error: message,
         failureClass: null,
+        infraError: { code: 'broker', message: `broker run of ${caseId} failed: ${message}`, case_id: caseId },
       };
     }
   }
@@ -302,12 +351,19 @@ export async function rerunFailingCases(
           rerun = await runCase(caseId);
         } catch (error) {
           // Same contract as BrokerCaseRunner.run: an executor error is a failed attempt, never a crashed stage.
-          rerun = { caseId, ok: false, error: error instanceof Error ? error.message : String(error), failureClass: null };
+          rerun = {
+            caseId,
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+            failureClass: null,
+            ...(isInfraError(error) ? { infraError: error.record } : {}),
+          };
         }
         attempts.push({
           ok: rerun.ok,
           failure_class: rerun.ok ? null : (rerun.failureClass ?? null),
           first_error_line: rerun.ok ? null : firstErrorLine(rerun.error),
+          ...(rerun.infraError ? { infraError: rerun.infraError } : {}),
         });
         if (rerun.ok) break;
       }
@@ -375,6 +431,11 @@ export function buildRunnerResetPlan(decisions: ReadonlyArray<SpecResetDecision>
   return { version: 1, policy: 'flow-aware', cases: resetPlanCases(decisions) };
 }
 
+/** The TokenMart bench runs through its own runner CLI; every other project runs its specs directly. */
+export function usesBenchRunner(profile: TargetProfile): boolean {
+  return profile.project === 'tokenmart';
+}
+
 // Default live web suite executor: the workspace's copied runner CLI inside
 // the runner Seatbelt jail (allowlisted env, private temp, no host secrets).
 // Only the records this run appended count, and only a run that exited 0 in
@@ -414,7 +475,7 @@ export async function executeLiveWebSuite(
   // Fail closed: a corrupt or linked effective profile must never fall back
   // to the bench runner (and its lint rules) inside a project workspace.
   const profile = opts.profile ?? loadEffectiveProfile(controlDir) ?? loadBuiltinTokenMartProfile();
-  if (profile.project !== 'tokenmart') {
+  if (!usesBenchRunner(profile)) {
     const allowed = opts.allowedCaseIds === undefined ? undefined : new Set(opts.allowedCaseIds);
     const records = await runProjectSpecs({
       workspaceDir,
@@ -583,7 +644,11 @@ export async function executeLiveWebSuite(
   }
   const records: RunRecord[] = [];
   for (const line of appended) {
-    try { records.push(scrubSecretsDeep(JSON.parse(line) as RunRecord, secrets)); } catch { /* ignore malformed trailing records */ }
+    try {
+      const parsed = scrubSecretsDeep(JSON.parse(line) as RunRecord, secrets);
+      const infraError = parsed.infraError ?? failedRunInfraError(parsed, undefined);
+      records.push(infraError ? { ...parsed, infraError } : parsed);
+    } catch { /* ignore malformed trailing records */ }
   }
   if (records.length === 0) {
     throw new Error(`live runner appended no valid records to results/runs.jsonl (exit ${result.status})`);

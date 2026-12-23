@@ -11,7 +11,8 @@ import { applyApprovedRepairProposal, areaOfCase, recordRepairDecision } from '.
 import { buildEvidencePackets, executeIsolatedWebCase, type RunRecord } from './runner.ts';
 import { writeConsolidatedMapping } from './mapping.ts';
 import { hashSpecInputs } from './engine.ts';
-import { listRegularFiles, readJsonFile as safeReadJsonFile } from './safe-fs.ts';
+import { listRegularFiles, readJsonFile as safeReadJsonFile, readRegularFile, writeRegularFile } from './safe-fs.ts';
+import { InfraError, isInfraError } from './infra-error.ts';
 import {
   validateDecisionInbox,
   type AreaCasesOutput,
@@ -126,17 +127,28 @@ export async function approveRepairProposal(
   const controlDir = controlDirFor(workspaceDir);
   // Fail before mutating specs or the inbox if state.json is corrupt or symlinked.
   const state = loadControlStateFailClosed(controlDir);
+  const previousSpec = readRegularFile(workspaceDir, proposal.spec_file);
   applyApprovedRepairProposal(workspaceDir, proposal);
+  const executionId = newExecutionId();
+  let result: RunRecord;
+  try {
+    result = await runCase(
+      opts.executor ?? defaultCaseExecutor(workspaceDir, { allowRemoteTarget: opts.allowRemoteTarget }),
+      workspaceDir,
+      proposal.case_id,
+    );
+    if (result.infraError) {
+      throw new InfraError({ ...result.infraError, stage: 'repair-approval', case_id: proposal.case_id });
+    }
+  } catch (error) {
+    writeRegularFile(workspaceDir, proposal.spec_file, previousSpec);
+    if (isInfraError(error)) throw error;
+    throw error;
+  }
   const decided = decideItem(controlDir, itemId, 'approved', opts.by ?? 'human:owner', opts.rationale, undefined, {
     orchestratorPayload: { ...proposal, decision: 'approved' },
   });
   recordRepairDecision(workspaceDir, area, proposal.patch_id, 'approved');
-  const executionId = newExecutionId();
-  const result = await runCase(
-    opts.executor ?? defaultCaseExecutor(workspaceDir, { allowRemoteTarget: opts.allowRemoteTarget }),
-    workspaceDir,
-    proposal.case_id,
-  );
   reopenRepairTransition(workspaceDir, state, { caseId: proposal.case_id, area, executionId, result });
   const record = state.repairProposals?.[proposal.case_id];
   if (record) record.decision = 'approved';
@@ -213,7 +225,11 @@ export function reopenRepairTransition(
     // summary from before per-case outcomes existed cannot be reused.
     specHash: prior?.caseOutcomes ? hashSpecInputs(workspaceDir) : '',
     flagsHash: prior?.flagsHash ?? '',
+    ...(prior?.liveFlags !== undefined ? { liveFlags: prior.liveFlags } : {}),
     appBuildHash: prior?.appBuildHash ?? '',
+    ...(prior?.preflight !== undefined ? { preflight: prior.preflight } : {}),
+    ...(prior?.bundle_hash !== undefined ? { bundle_hash: prior.bundle_hash } : {}),
+    ...(prior?.api_url !== undefined ? { api_url: prior.api_url } : {}),
     ...(prior?.appBuild !== undefined ? { appBuild: prior.appBuild } : {}),
     ...(prior?.suiteMode !== undefined ? { suiteMode: prior.suiteMode } : {}),
     ...(prior?.selectedCases !== undefined ? { selectedCases: prior.selectedCases } : {}),

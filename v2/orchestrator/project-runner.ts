@@ -24,6 +24,7 @@ import {
 } from './safe-fs.ts';
 import type { TargetProfile } from '../profile.ts';
 import type { RunRecord } from './runner.ts';
+import type { InfraErrorCode } from './infra-error.ts';
 
 export type ProjectRunnerCommandResult = {
   status: number | null;
@@ -300,6 +301,8 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
         const startedMs = Date.now();
         let result: ProjectRunnerCommandResult;
         let refusal: string[] = [];
+        // Failures around the test are marked; a failed assertion never is.
+        let infraCode: InfraErrorCode | null = null;
         try {
           refusal = opts.specPreflight(spec);
         } catch (error) {
@@ -331,6 +334,7 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
               },
             );
           } catch (error) {
+            infraCode = 'driver';
             result = {
               status: null,
               stdout: '',
@@ -352,14 +356,17 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
           }
         }
         if (refusal.length > 0) {
+          infraCode = 'spec_refused';
           errors = [`spec refused before execution: ${refusal.join('; ')}`];
         } else if (reportError !== null) {
+          infraCode = 'driver';
           errors = [reportError];
         } else if (reportBytes !== null) {
           try {
             const report = JSON.parse(reportBytes.toString('utf8')) as PlaywrightReport;
             const summary = summarizePlaywrightReport(report);
             if (summary.count === 0) {
+              infraCode = 'driver';
               errors = summary.errors.length > 0
                 ? summary.errors
                 : ['playwright reported no test results for this spec'];
@@ -367,17 +374,26 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
             } else {
               ok = summary.ok && result.status === 0 && !result.timedOut;
               errors = summary.errors;
+              // Every test passed but the process did not: not a verdict on the app.
+              if (summary.ok && result.status !== 0) infraCode = 'driver';
             }
           } catch (error) {
+            infraCode = 'driver';
             errors = [`playwright driver wrote an invalid JSON report: ${(error as Error).message}`];
           }
         } else {
+          infraCode = 'driver';
           const tail = stripAnsi(`${result.stderr}\n${result.stdout}`).trim().slice(-1500);
           errors = [
             result.timedOut
               ? `playwright timed out after ${Date.now() - startedMs}ms${tail ? `: ${tail}` : ''}`
               : `playwright driver failed: ${tail || `exited with ${result.status}`}`,
           ];
+        }
+        // A killed process is a timeout even when it left a report behind.
+        if (result.timedOut) {
+          infraCode = 'run_timeout';
+          ok = false;
         }
         removeRegularFileIfPresent(safeRoot, relToRoot(reportFile));
         const scrubbedErrors = errors.map((error) => scrubSecrets(error, secrets));
@@ -438,6 +454,15 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
             env: 'local',
             resetBefore: false,
             resetReason: 'project-mode',
+            ...(infraCode && !ok
+              ? {
+                  infraError: {
+                    code: infraCode,
+                    message: errorMessage ?? `${spec.relative} did not run`,
+                    case_id: caseId,
+                  },
+                }
+              : {}),
           } as RunRecord,
           secrets,
         );

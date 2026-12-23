@@ -42,6 +42,7 @@ import { runValidateOutput } from '../broker/validate-output.ts';
 import { collectProjectPageTexts, runAriaWorker } from '../broker/aria.ts';
 import { buildEvidencePackets, executeLiveWebSuite } from '../orchestrator/runner.ts';
 import { checkRepairProposal, evaluateRepairProposal, recordRepairDecision } from '../orchestrator/repair.ts';
+import { isInfraError } from '../orchestrator/infra-error.ts';
 import { planSpecPublication } from '../spec-publish.ts';
 import { archiveAttempt } from '../orchestrator/archive.ts';
 import {
@@ -2265,14 +2266,13 @@ test('repair checks and spec publication use the project profile lint, reject CS
   remoteRaw.target.allow_hosts = ['staging.example.test'];
   remoteRaw.target.environment = 'staging';
   const remoteProfile = validateProfileOrThrow(remoteRaw);
-  const refusedTrial = await evaluateRepairProposal(ws, okProposal, repairCtx, {
-    profile: remoteProfile,
-    allowRemoteTarget: false,
-  });
-  assert.equal(refusedTrial.decision, 'stopped-by-checks');
-  assert.ok(
-    (refusedTrial.rejection_reasons ?? []).some((reason) => reason.includes('--allow-remote-target')),
-    (refusedTrial.rejection_reasons ?? []).join('\n'),
+  await assert.rejects(
+    () =>
+      evaluateRepairProposal(ws, okProposal, repairCtx, {
+        profile: remoteProfile,
+        allowRemoteTarget: false,
+      }),
+    (error: unknown) => isInfraError(error) && error.message.includes('--allow-remote-target'),
   );
   const allowedTrial = await evaluateRepairProposal(ws, okProposal, repairCtx, {
     profile: remoteProfile,

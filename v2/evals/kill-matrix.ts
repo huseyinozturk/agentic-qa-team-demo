@@ -10,6 +10,16 @@ import {
   withBrokerCaseRunner,
   type RunRecord,
 } from '../orchestrator/runner.ts';
+import { InfraError, isInfraError, type InfraErrorRecord } from '../orchestrator/infra-error.ts';
+import {
+  checkApiAlive,
+  checkBundleDrift,
+  preflightError,
+  runPreflight,
+  type PreflightResult,
+  type PreflightRunner,
+} from '../orchestrator/preflight.ts';
+import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from '../profile.ts';
 
 export const FROZEN_BENCHMARK_BUGS = new Set(['BE-order-visible-to-others']);
 
@@ -68,6 +78,22 @@ export type KillMatrixOptions = {
   caseRunner?: (caseId: string) => Promise<RunRecord>;
   registry?: RegistryEntry[];
   onProgress?: (message: string) => void;
+  /**
+   * Target pre-flight and bundle drift checks. Default: the live
+   * `runPreflight`; off when a caseRunner is injected (no live target).
+   */
+  preflight?: PreflightRunner | false;
+  /** Target profile for pre-flight; default: the control folder's, then the built-in profile. */
+  profile?: TargetProfile;
+};
+
+/** What a run that could not judge the application leaves behind: no kill rate. */
+export type KillMatrixInvalid = {
+  status: 'invalid';
+  generated_at: string;
+  workspace: string;
+  surfaces: string[];
+  infra_error: InfraErrorRecord;
 };
 
 function defaultApiUrl(): string {
@@ -80,6 +106,21 @@ function defaultIntegrationUrls(): Record<'payment' | 'sellers' | 'shipping', st
     sellers: ['http:', '', `127.0.0.1:${process.env.SELLERS_PORT ?? '4022'}`].join('/'),
     shipping: ['http:', '', `127.0.0.1:${process.env.SHIPPING_PORT ?? '4023'}`].join('/'),
   };
+}
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** A stack that cannot be read or switched voids the run: no result is a kill. */
+const stackError = (message: string, cause?: unknown): InfraError =>
+  new InfraError({ code: 'server_crash', message, stage: 'kill-matrix' }, { cause });
+
+async function stackCall<T>(label: string, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    if (isInfraError(error)) throw error;
+    throw stackError(`${label} failed: ${errorText(error)}`, error);
+  }
 }
 
 function defaultModeController(): IntegrationModeController {
@@ -105,22 +146,20 @@ function defaultModeController(): IntegrationModeController {
       for (const name of names) {
         const mode = modes[name];
         if (!mode) continue;
-        let response: Response;
-        try {
-          response = await fetch(`${urls[name]}/admin/mode`, {
+        // Every name asked for here answered getModes, so a network failure
+        // means the service died during the run.
+        const response = await stackCall(`POST /admin/mode (${name})`, () =>
+          fetch(`${urls[name]}/admin/mode`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ mode }),
             signal: AbortSignal.timeout(1500),
-          });
-        } catch {
-          continue; // service not running; skip
-        }
+          }));
         // A running service that rejects the mode must not pass silently:
         // the stack would stay in a mode the run did not intend.
         if (!response.ok) rejected.push(`${name}=${mode} (HTTP ${response.status})`);
       }
-      if (rejected.length > 0) throw new Error(`POST /admin/mode failed: ${rejected.join(', ')}`);
+      if (rejected.length > 0) throw stackError(`POST /admin/mode failed: ${rejected.join(', ')}`);
     },
   };
 }
@@ -128,22 +167,23 @@ function defaultModeController(): IntegrationModeController {
 function defaultFlagController(apiUrl: string): FlagController {
   return {
     async getFlags() {
-      const response = await fetch(`${apiUrl}/flags`);
-      if (!response.ok) throw new Error(`GET /flags failed with HTTP ${response.status}`);
-      const body = await response.json() as { flags?: Record<string, boolean> };
-      if (!body.flags || typeof body.flags !== 'object') throw new Error('GET /flags returned no flags');
-      return body.flags;
+      return stackCall('GET /flags', async () => {
+        const response = await fetch(`${apiUrl}/flags`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const body = await response.json() as { flags?: Record<string, boolean> };
+        if (!body.flags || typeof body.flags !== 'object') throw new Error('the response carries no flags');
+        return body.flags;
+      });
     },
     async setFlags(on, off) {
-      const response = await fetch(`${apiUrl}/admin/flags`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ on, off }),
+      await stackCall('POST /admin/flags', async () => {
+        const response = await fetch(`${apiUrl}/admin/flags`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ on, off }),
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`);
       });
-      if (!response.ok) {
-        const text = await response.text();
-        throw new Error(`POST /admin/flags failed with HTTP ${response.status}: ${text}`);
-      }
     },
   };
 }
@@ -225,11 +265,71 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
     .filter((entry) => entry.kind === 'bug' && surfaces.includes(entry.surface))
     .filter((entry) => opts.includeBenchmarkBug === true || !FROZEN_BENCHMARK_BUGS.has(entry.id))
     .filter((entry) => !requestedBugIds || requestedBugIds.has(entry.id));
-  const apiUrl = opts.apiUrl ?? defaultApiUrl();
+  const outDir = path.resolve(opts.outDir ?? path.join(workspaceDir, 'work', 'eval'));
+  const outputFile = (name: string): string => path.join(outDir, name);
+  const removeOutputs = (...names: string[]): void => {
+    for (const name of names) fs.rmSync(outputFile(name), { force: true });
+  };
+  // A result of an earlier run must never be read as this run's.
+  removeOutputs('kill-matrix.json', 'kill-matrix.md', 'kill-matrix.invalid.json');
+  const invalidate = (record: InfraErrorRecord): void => {
+    removeOutputs('kill-matrix.json', 'kill-matrix.md');
+    const invalid: KillMatrixInvalid = {
+      status: 'invalid',
+      generated_at: new Date().toISOString(),
+      workspace: workspaceDir,
+      surfaces,
+      infra_error: record,
+    };
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(outputFile('kill-matrix.invalid.json'), JSON.stringify(invalid, null, 2) + '\n');
+  };
+  const detectedControl = opts.controlDir ?? (fs.existsSync(controlDirFor(workspaceDir)) ? controlDirFor(workspaceDir) : undefined);
+
+  const preflightRunner = opts.preflight ?? (opts.caseRunner ? false : runPreflight);
+  let preflight: PreflightResult | null = null;
+  let healthPath: string | undefined;
+  if (preflightRunner !== false) {
+    const profile = opts.profile ??
+      (detectedControl ? loadEffectiveProfile(detectedControl) : null) ??
+      loadBuiltinTokenMartProfile();
+    healthPath = profile.surfaces.api.health_path;
+    // Only explicit overrides: pre-flight resolves the rest itself, so a
+    // defaulted URL never hides a port split or the profile's base_url.
+    preflight = await preflightRunner({
+      profile,
+      ...(opts.apiUrl ? { apiUrl: opts.apiUrl } : {}),
+      ...(opts.webUrl ? { webUrl: opts.webUrl } : {}),
+    });
+    if (!preflight.ok) {
+      const failure = preflightError(preflight);
+      invalidate(failure.record);
+      throw failure;
+    }
+  }
+  const apiUrl = preflight?.api_url ?? opts.apiUrl ?? defaultApiUrl();
+  // The live API the results depend on: the pre-flighted one, else the one the
+  // default flag controller switches.
+  const liveApiUrl = preflight?.api_url ?? (opts.flagController || opts.caseRunner ? null : apiUrl);
+  const assertNoBundleDrift = async (stage: string, bugId?: string): Promise<void> => {
+    if (!preflight?.bundle_hash || !preflight.web_url) return;
+    const drift = await checkBundleDrift(preflight.bundle_hash, preflight.web_url, {
+      stage,
+      ...(bugId ? { bug_id: bugId } : {}),
+    });
+    if (drift) throw new InfraError(drift);
+  };
   const flags = opts.flagController ?? defaultFlagController(apiUrl);
   const modeCtrl = opts.modeController ?? (!opts.caseRunner && !opts.flagController ? defaultModeController() : null);
-  const originalFlags = await flags.getFlags();
-  const originalModes = modeCtrl ? await modeCtrl.getModes() : null;
+  const readStack = async (): Promise<{ originalFlags: Record<string, boolean>; originalModes: IntegrationModeMap | null }> => {
+    try {
+      return { originalFlags: await flags.getFlags(), originalModes: modeCtrl ? await modeCtrl.getModes() : null };
+    } catch (error) {
+      if (isInfraError(error)) invalidate(error.record);
+      throw error;
+    }
+  };
+  const { originalFlags, originalModes } = await readStack();
   const knownFlagIds = Object.keys(originalFlags).sort();
   const allFlagIds = knownFlagIds.length > 0 ? knownFlagIds : [...new Set(registry.map((entry) => entry.id))].sort();
   const knownFlagSet = new Set(knownFlagIds);
@@ -242,7 +342,21 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
   const flakyExcluded = new Set<string>();
   const cleanFailures: KillMatrixReport['clean_failures'] = {};
 
-  const runWith = async (caseRunner: (caseId: string) => Promise<RunRecord>): Promise<KillMatrixReport> => {
+  const runWith = async (runCase: (caseId: string) => Promise<RunRecord>): Promise<KillMatrixReport> => {
+    // A run that failed around the test is neither a clean failure nor a kill.
+    const caseRunner = async (caseId: string, bugId?: string): Promise<RunRecord> => {
+      const result = await runCase(caseId);
+      if (result.infraError) {
+        throw new InfraError({
+          ...result.infraError,
+          case_id: result.infraError.case_id ?? caseId,
+          stage: result.infraError.stage ?? 'kill-matrix',
+          ...(bugId ? { bug_id: bugId } : {}),
+        });
+      }
+      return result;
+    };
+    await assertNoBundleDrift('kill-matrix');
     const clean = new Map<string, { pass_count: number; fail_count: number; first_error_line: string | null }>();
     if (modeCtrl && originalModes) {
       const resetModes: IntegrationModeMap = {};
@@ -271,10 +385,11 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
     const rows: KillMatrixRow[] = [];
     for (const [idx, bug] of registry.entries()) {
       opts.onProgress?.(`bug ${idx + 1}/${registry.length}: ${bug.id} (${stableCases.length} stable cases)`);
+      await assertNoBundleDrift('kill-matrix', bug.id);
       await flags.setFlags([bug.id], allFlagIds.filter((id) => id !== bug.id));
       const killedBy = new Set<string>();
       for (const caseId of stableCases) {
-        const result = await caseRunner(caseId);
+        const result = await caseRunner(caseId, bug.id);
         if (!result.ok) killedBy.add(caseId);
       }
       rows.push({
@@ -283,6 +398,16 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
         killed_by: [...killedBy].sort(),
         flaky_excluded: [...flakyExcluded].sort(),
       });
+    }
+    const lastBugId = rows[rows.length - 1]?.bug_id;
+    await assertNoBundleDrift('kill-matrix', lastBugId);
+    // Nothing runs after the last bug to notice a crash during it.
+    if (liveApiUrl) {
+      const down = await checkApiAlive(liveApiUrl, healthPath, {
+        stage: 'kill-matrix',
+        ...(lastBugId ? { bug_id: lastBugId } : {}),
+      });
+      if (down) throw new InfraError(down);
     }
     rows.sort((a, b) => a.bug_id.localeCompare(b.bug_id));
     const totalBugs = rows.length;
@@ -312,14 +437,11 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
       per_surface: perSurface,
       rows,
     };
-    const outDir = path.resolve(opts.outDir ?? path.join(workspaceDir, 'work', 'eval'));
     fs.mkdirSync(outDir, { recursive: true });
-    fs.writeFileSync(path.join(outDir, 'kill-matrix.json'), JSON.stringify(report, null, 2) + '\n');
-    fs.writeFileSync(path.join(outDir, 'kill-matrix.md'), markdown(report));
+    fs.writeFileSync(outputFile('kill-matrix.json'), JSON.stringify(report, null, 2) + '\n');
+    fs.writeFileSync(outputFile('kill-matrix.md'), markdown(report));
     return report;
   };
-
-  const detectedControl = opts.controlDir ?? (fs.existsSync(controlDirFor(workspaceDir)) ? controlDirFor(workspaceDir) : undefined);
 
   let runError: { error: unknown } | null = null;
   try {
@@ -327,10 +449,17 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
     return await withBrokerCaseRunner(
       workspaceDir,
       (runner) => runWith((caseId) => runner.run(caseId)),
-      { apiUrl, webUrl: opts.webUrl, controlDir: detectedControl },
+      {
+        apiUrl,
+        webUrl: preflight?.web_url ?? opts.webUrl,
+        controlDir: detectedControl,
+        ...(opts.profile ? { profile: opts.profile } : {}),
+      },
     );
   } catch (error) {
     runError = { error };
+    // Written before the restore: a dead target can fail that too.
+    if (isInfraError(error)) invalidate(error.record);
     throw error;
   } finally {
     // Restore flags and integration modes independently: a failed flag
@@ -352,10 +481,24 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
       }
     }
     if (restoreErrors.length > 0) {
-      const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-      const parts = [`kill matrix could not restore the stack: ${restoreErrors.map(message).join('; ')}`];
-      if (runError) parts.push(`run failed first: ${message(runError.error)}`);
-      throw new AggregateError(runError ? [runError.error, ...restoreErrors] : restoreErrors, parts.join('; '));
+      const parts = [`kill matrix could not restore the stack: ${restoreErrors.map(errorText).join('; ')}`];
+      if (runError) parts.push(`run failed first: ${errorText(runError.error)}`);
+      const combined = new AggregateError(runError ? [runError.error, ...restoreErrors] : restoreErrors, parts.join('; '));
+      // An infrastructure failure stays one, with the restore failure on it.
+      if (runError && isInfraError(runError.error)) {
+        const { record } = runError.error;
+        const wrapped = new InfraError(
+          {
+            ...record,
+            message: parts.join('; '),
+            details: { ...record.details, restore_errors: restoreErrors.map(errorText) },
+          },
+          { cause: combined },
+        );
+        invalidate(wrapped.record);
+        throw wrapped;
+      }
+      throw combined;
     }
   }
 }

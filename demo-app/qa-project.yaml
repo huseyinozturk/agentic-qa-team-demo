@@ -24,6 +24,7 @@ surfaces:
   api:
     base_url: http://127.0.0.1:3100
     enabled: true
+    health_path: /api/health
   web:
     base_url: http://127.0.0.1:3100
     enabled: true

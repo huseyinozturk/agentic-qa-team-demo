@@ -1303,6 +1303,8 @@ test('authoring loop pipeline output publishes end-to-end into a temp git repo',
     adapters,
     concurrency: 1,
     autoAcceptStrategy: false,
+    // The fake automation roles run nothing, so there is no live target to check.
+    preflight: false,
   });
 
   const paused = await runPipeline({ ...baseOptions(), loop: 'authoring' });

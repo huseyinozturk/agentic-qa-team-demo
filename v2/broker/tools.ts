@@ -1086,7 +1086,8 @@ async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<
         runsFile: path.join(results, 'runs.jsonl'),
       });
       const ok = records.length > 0 && records.every((record) => record.ok);
-      const timedOut = records.some((record) => /timed out/i.test(record.error ?? ''));
+      // Not the error text: a failed assertion also says "Timed out".
+      const timedOut = records.some((record) => record.infraError?.code === 'run_timeout');
       const errors = records.map((record) => record.error).filter((error): error is string => typeof error === 'string' && error.trim() !== '');
       const errorText = scrubSecrets(
         errors.join('\n').trim(),
