@@ -9,6 +9,7 @@
 // consumes precomputed judge labels from a file, which keeps the Day 13 code
 // path at $0 until the owner-approved live phase.
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -20,8 +21,10 @@ import {
   assertModelMatchesFamily,
   normalizeModelFamily,
   runJudgeTask,
+  type AnalystFaithfulnessInput,
   type JudgeCaseContext,
   type JudgeRunOptions,
+  type JudgeSource,
   type JudgeVerdict,
 } from './judge.ts';
 
@@ -43,9 +46,13 @@ export type CalibrationItem = {
   item_id: string;
   area: string;
   expected_label: CalibrationLabel;
-  source_text: string;
+  /** Legacy single source; `sources[]` wins when both are present. */
+  source_text?: string;
   item_text: string;
+  /** When `sources[]` is present, must list the same statement ids in the same order. */
   source_ids?: string[];
+  /** Every cited statement with its own text. */
+  sources?: JudgeSource[];
   case_id?: string;
   /** Optional scenario condition (case title + step action) under which the check item is evaluated. */
   case_context?: JudgeCaseContext;
@@ -119,6 +126,8 @@ export type CalibrationReport = {
   requested_sample_size: number;
   seed: string;
   rubric_version: number;
+  /** `hashCalibrationKey` of the whole key the sample was drawn from. */
+  key_hash?: string;
   categories: string[];
   matrix: KappaMatrix;
   observed_agreement: number;
@@ -149,6 +158,12 @@ export type CalibrationOptions = {
   seed?: string;
   approvedExternalProvider?: boolean;
   generatedAt?: string;
+  /**
+   * The rubric version the judge labels were produced under. Defaults to the
+   * current one (a judge called now); precomputed labels must pass the version
+   * their file records, so an old label file is never stamped as current.
+   */
+  rubricVersion?: number;
   onWarning?: (message: string) => void;
 };
 
@@ -210,13 +225,116 @@ function validateItems(items: readonly CalibrationItem[]): void {
     if (item.expected_label !== 'supported' && item.expected_label !== 'unsupported') {
       throw new Error(`items[${index}].expected_label must be supported or unsupported`);
     }
-    if (typeof item.source_text !== 'string' || !item.source_text.trim()) {
-      throw new Error(`items[${index}].source_text is required`);
-    }
+    validateItemSources(item, index);
     if (typeof item.item_text !== 'string' || !item.item_text.trim()) {
       throw new Error(`items[${index}].item_text is required`);
     }
   }
+}
+
+function isNonBlank(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/** An item carries its evidence as `sources[]`, or as the legacy `source_text`. */
+function validateItemSources(item: CalibrationItem, index: number): void {
+  const label = `items[${index}]`;
+  if (item.source_ids !== undefined && (!Array.isArray(item.source_ids) || !item.source_ids.every(isNonBlank))) {
+    throw new Error(`${label}.source_ids must be an array of non-empty strings`);
+  }
+  if (item.sources === undefined) {
+    if (!isNonBlank(item.source_text)) throw new Error(`${label}.source_text or ${label}.sources[] is required`);
+    return;
+  }
+  if (!Array.isArray(item.sources) || item.sources.length === 0) {
+    throw new Error(`${label}.sources must be a non-empty array`);
+  }
+  const ids: string[] = [];
+  for (const [position, source] of item.sources.entries()) {
+    if (!source || typeof source !== 'object' || !isNonBlank(source.statement_id) || !isNonBlank(source.text)) {
+      throw new Error(`${label}.sources[${position}] needs a statement_id and text`);
+    }
+    if (ids.includes(source.statement_id)) {
+      throw new Error(`${label}.sources contain duplicate statement_id "${source.statement_id}"`);
+    }
+    ids.push(source.statement_id);
+  }
+  if (item.source_ids !== undefined && JSON.stringify(item.source_ids) !== JSON.stringify(ids)) {
+    throw new Error(`${label}.source_ids must match ${label}.sources[].statement_id`);
+  }
+  // A single source has one text; a second, different one would never reach the judge.
+  if (ids.length === 1 && item.source_text !== undefined && item.source_text !== item.sources[0].text) {
+    throw new Error(`${label}.source_text differs from ${label}.sources[0].text`);
+  }
+}
+
+/**
+ * The judge input of one keyed item, shared by the calibration bridge and the
+ * live calibration runner so both send the same sources and case context.
+ */
+export function calibrationItemToJudgeInput(
+  item: CalibrationItem,
+  onWarning?: (message: string) => void,
+): AnalystFaithfulnessInput {
+  let sources: JudgeSource[];
+  if (item.sources !== undefined) {
+    sources = item.sources.map((source) => ({ statement_id: source.statement_id, text: source.text }));
+  } else {
+    const ids = item.source_ids ?? [];
+    // One legacy text cannot stand for several statements, so it is supplied once.
+    if (ids.length > 1) {
+      onWarning?.(
+        `calibration item ${item.item_id} lists ${ids.length} source_ids but one legacy source_text; ` +
+          `only the primary id ${ids[0]} is supplied (add sources[] with each statement's own text)`,
+      );
+    }
+    sources = [{ statement_id: ids[0] ?? item.item_id, text: item.source_text! }];
+  }
+  return {
+    task: 'analyst-faithfulness',
+    case_id: item.case_id ?? item.item_id,
+    item: {
+      id: item.item_id,
+      kind: 'expectation',
+      text: item.item_text,
+      source: sources[0].statement_id,
+      ...(item.sources !== undefined ? { sources: sources.map((source) => source.statement_id) } : {}),
+    },
+    sources,
+    ...(item.case_context ? { case_context: item.case_context } : {}),
+  };
+}
+
+/** The evidence of an item as one string, for disagreement listings. */
+function sourceSummary(item: CalibrationItem): string {
+  if (item.sources === undefined) return item.source_text!;
+  if (item.sources.length === 1) return item.sources[0].text;
+  return item.sources.map((source) => `[${source.statement_id}] ${source.text}`).join('\n');
+}
+
+/**
+ * SHA-256 over everything that decides a calibration result: each item's id,
+ * stratum, key label and judge input. Independent of item order, field order
+ * and `note`.
+ */
+export function hashCalibrationKey(items: readonly CalibrationItem[]): string {
+  validateItems(items);
+  const canonical = [...items]
+    .sort((a, b) => compareStrings(a.item_id, b.item_id))
+    .map((item) => {
+      const input = calibrationItemToJudgeInput(item);
+      const context = item.case_context;
+      return [
+        item.item_id,
+        item.area,
+        item.expected_label,
+        item.item_text,
+        input.case_id,
+        input.sources.map((source) => [source.statement_id, source.text]),
+        [context?.case_title ?? null, context?.step_kind ?? null, context?.step_action ?? null],
+      ];
+    });
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
 /**
@@ -461,6 +579,10 @@ export async function runCalibration(options: CalibrationOptions): Promise<Calib
   if (!options.producerFamily?.trim()) throw new Error('producerFamily is required');
   assertDifferentModelFamily(options.producerFamily, options.judgeFamily);
   assertModelMatchesFamily(options.judgeModel, options.judgeFamily);
+  const rubricVersion = options.rubricVersion ?? JUDGE_RUBRIC_VERSION;
+  if (!Number.isInteger(rubricVersion) || rubricVersion < 1) {
+    throw new Error('rubricVersion must be a positive integer');
+  }
   const sample = sampleStratifiedItems(options.items, {
     sampleSize: options.sampleSize ?? DEFAULT_CALIBRATION_SAMPLE_SIZE,
     seed: options.seed ?? DEFAULT_CALIBRATION_SEED,
@@ -503,7 +625,7 @@ export async function runCalibration(options: CalibrationOptions): Promise<Calib
         expected_label: item.expected_label,
         judge_label: judgeLabels[index],
         item_text: item.item_text,
-        source_text: item.source_text,
+        source_text: sourceSummary(item),
       });
     }
   }
@@ -526,7 +648,8 @@ export async function runCalibration(options: CalibrationOptions): Promise<Calib
     sample_size: sample.sample_size,
     requested_sample_size: sample.requested_size,
     seed: sample.seed,
-    rubric_version: JUDGE_RUBRIC_VERSION,
+    rubric_version: rubricVersion,
+    key_hash: hashCalibrationKey(options.items),
     categories: kappa.categories,
     matrix: kappa.matrix,
     observed_agreement: kappa.observedAgreement,
@@ -676,24 +799,11 @@ export function assertJudgeCalibrated(
 }
 
 /** Bridge the G-Eval judge into the calibration runner. */
-export function createGEvalCalibrationJudge(options: JudgeRunOptions): CalibrationJudge {
+export function createGEvalCalibrationJudge(
+  options: JudgeRunOptions & { onWarning?: (message: string) => void },
+): CalibrationJudge {
   return async (item: CalibrationItem): Promise<CalibrationLabel> => {
-    const sourceIds =
-      item.source_ids && item.source_ids.length > 0 ? item.source_ids : [item.item_id];
-    const verdict: JudgeVerdict = await runJudgeTask(
-      {
-        task: 'analyst-faithfulness',
-        case_id: item.case_id ?? item.item_id,
-        item: {
-          id: item.item_id,
-          kind: 'expectation',
-          text: item.item_text,
-          source: sourceIds[0],
-        },
-        sources: sourceIds.map((id) => ({ statement_id: id, text: item.source_text })),
-      },
-      options,
-    );
+    const verdict: JudgeVerdict = await runJudgeTask(calibrationItemToJudgeInput(item, options.onWarning), options);
     if (verdict.task !== 'analyst-faithfulness') {
       throw new Error('calibration judge returned an auditor verdict');
     }
@@ -858,31 +968,87 @@ export function readCalibrationItems(file: string): CalibrationItem[] {
   return list as CalibrationItem[];
 }
 
-export function readJudgeLabels(file: string): Map<string, CalibrationLabel> {
+export type JudgeLabelFile = {
+  labels: Map<string, CalibrationLabel>;
+  /** 1 for a legacy file that records no version: it predates version 2. */
+  rubric_version: number;
+  /** null only for a legacy file. */
+  judge_model: string | null;
+  key_hash: string | null;
+  /** Optional sample hash written by live-judge; verified against the drawn sample when present. */
+  sample_hash: string | null;
+};
+
+/**
+ * Judge labels with the metadata that says what produced them:
+ * `{ rubric_version, judge_model, key_hash, labels }` (and optional
+ * `sample_hash`). A plain label array or map carries none, so it is read as
+ * rubric version 1 and cannot authorize a newer rubric.
+ */
+export function readJudgeLabelFile(file: string): JudgeLabelFile {
   const parsed = JSON.parse(readInputFile(file)) as unknown;
   const labels = new Map<string, CalibrationLabel>();
   const add = (itemId: unknown, label: unknown) => {
     if (typeof itemId !== 'string' || !itemId.trim()) throw new Error('judge label item id is required');
     labels.set(itemId, normalizeLabel(label, `judge label for ${itemId}`));
   };
-  if (Array.isArray(parsed)) {
-    for (const [index, entry] of parsed.entries()) {
+  const addList = (list: unknown[]) => {
+    for (const [index, entry] of list.entries()) {
       if (!entry || typeof entry !== 'object') throw new Error(`judge label entry ${index} must be an object`);
       const record = entry as Record<string, unknown>;
       add(record.item_id, record.label ?? record.verdict);
     }
-  } else if (parsed && typeof parsed === 'object') {
-    const record = parsed as Record<string, unknown>;
-    const map =
-      record.labels && typeof record.labels === 'object' && !Array.isArray(record.labels)
-        ? (record.labels as Record<string, unknown>)
-        : record;
+  };
+  const addMap = (map: object) => {
     for (const [itemId, label] of Object.entries(map)) add(itemId, label);
+  };
+  let metadata: Pick<JudgeLabelFile, 'rubric_version' | 'judge_model' | 'key_hash' | 'sample_hash'> = {
+    rubric_version: 1,
+    judge_model: null,
+    key_hash: null,
+    sample_hash: null,
+  };
+  if (Array.isArray(parsed)) {
+    addList(parsed);
+  } else if (isPlainObject(parsed)) {
+    const version = parsed.rubric_version;
+    const wrapped = parsed.labels !== null && typeof parsed.labels === 'object';
+    if (wrapped && version !== undefined) {
+      if (!Number.isInteger(version) || (version as number) < 1) {
+        throw new Error(`${file}: rubric_version must be a positive integer`);
+      }
+      if (!isNonBlank(parsed.judge_model) || !isNonBlank(parsed.key_hash)) {
+        throw new Error(`${file}: a label file with a rubric_version also needs judge_model and key_hash`);
+      }
+      if (parsed.sample_hash !== undefined && parsed.sample_hash !== null && !isNonBlank(parsed.sample_hash)) {
+        throw new Error(`${file}: sample_hash must be a non-empty string when provided`);
+      }
+      metadata = {
+        rubric_version: version as number,
+        judge_model: parsed.judge_model,
+        key_hash: parsed.key_hash,
+        sample_hash: isNonBlank(parsed.sample_hash) ? parsed.sample_hash : null,
+      };
+    }
+    if (!wrapped) addMap(parsed);
+    else if (Array.isArray(parsed.labels)) addList(parsed.labels);
+    else addMap(parsed.labels as object);
   } else {
     throw new Error(`${file} must contain a label object or an array of labels`);
   }
   if (labels.size === 0) throw new Error(`${file} contains no judge labels`);
-  return labels;
+  return { labels, ...metadata };
+}
+
+export function readJudgeLabels(file: string): Map<string, CalibrationLabel> {
+  return readJudgeLabelFile(file).labels;
+}
+
+/** A calibration.json written by `writeCalibrationReport`; `assertJudgeCalibrated` judges it. */
+export function readCalibrationReport(file: string): CalibrationReport {
+  const parsed = JSON.parse(readInputFile(file)) as unknown;
+  if (!isPlainObject(parsed)) throw new Error(`${file} must contain a calibration report object`);
+  return parsed as CalibrationReport;
 }
 
 function pathWithin(root: string, target: string): boolean {
@@ -1004,11 +1170,23 @@ async function main(): Promise<void> {
       'no --judge-labels file: this CLI never calls a live provider by itself. Use --plan for a $0 sample plan, or supply labels produced in the approved live phase.',
     );
   }
-  const labels = readJudgeLabels(cli.judgeLabelsFile);
+  const labelFile = readJudgeLabelFile(cli.judgeLabelsFile);
+  if (labelFile.judge_model !== null && labelFile.judge_model !== cli.judgeModel) {
+    throw new Error(`the labels were produced by ${labelFile.judge_model}, not by --judge-model ${cli.judgeModel}`);
+  }
+  if (labelFile.key_hash !== null && labelFile.key_hash !== hashCalibrationKey(items)) {
+    throw new Error('the labels were produced for a different key: key_hash does not match --key');
+  }
+  if (labelFile.sample_hash !== null) {
+    const expectedSample = sampleStratifiedItems(items, { sampleSize: cli.sampleSize, seed: cli.seed });
+    if (labelFile.sample_hash !== hashCalibrationKey(expectedSample.items)) {
+      throw new Error('the labels were produced for a different sample: sample_hash does not match --seed and --sample-size');
+    }
+  }
   const report = await runCalibration({
     items,
     judge: (item) => {
-      const label = labels.get(item.item_id);
+      const label = labelFile.labels.get(item.item_id);
       if (!label) throw new Error(`no judge label for sampled item ${item.item_id}`);
       return label;
     },
@@ -1018,6 +1196,7 @@ async function main(): Promise<void> {
     sampleSize: cli.sampleSize,
     seed: cli.seed,
     approvedExternalProvider: cli.approvedExternalProvider,
+    rubricVersion: labelFile.rubric_version,
     onWarning: (message) => console.error(`[calibrate] ${message}`),
   });
   const written = writeCalibrationReport(cli.outDir, report);

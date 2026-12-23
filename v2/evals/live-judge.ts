@@ -4,7 +4,9 @@
 //   - `sampleHeldOutItems` draws the area-stratified held-out sample of
 //     `steps[].items[]` from a completed run's `work/cases/<area>.json`, with the
 //     calibration sampler's own section 6.2 allocation rule (`allocateQuotas`:
-//     one slot per area, then largest remainder) and a seeded shuffle per area;
+//     one slot per area, then largest remainder) and a seeded shuffle per area,
+//     and accounts for every scanned item (sampled population or a named
+//     exclusion) so the denominator can be checked;
 //   - `createAnthropicJudgeCaller` is the only module that performs a live
 //     Anthropic Messages call. It reads the API key from the option or
 //     `ANTHROPIC_API_KEY`, sends the bare model id (no `anthropic/` routing
@@ -16,28 +18,37 @@
 //
 // The CLI plans a sample with `--dry-run` and makes no call. Without
 // `--approved-external-provider` it refuses every live call (#179), and it
-// refuses to write a run output or spend log inside the repository.
+// refuses to write a run output or spend log inside the repository. A live
+// held-out series also needs `--calibration`, a trusted calibration report for
+// the same judge model and the current rubric version.
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { ROOT } from '../../control/lib.ts';
 import { listRegularFiles, readRegularFile, writeRegularFile } from '../orchestrator/safe-fs.ts';
-import { getPrimaryItemSource, type CaseCheckItem } from '../schemas.ts';
+import { getItemSources, getPrimaryItemSource, type CaseCheckItem } from '../schemas.ts';
 import { isFixtureSetupItem } from '../schemas-v3.ts';
 import {
   DEFAULT_CALIBRATION_SEED,
   allocateQuotas,
+  assertJudgeCalibrated,
+  calibrationItemToJudgeInput,
   ensureRealOutputDir,
+  hashCalibrationKey,
   pathResolvesInside,
   readCalibrationItems,
+  readCalibrationReport,
   sampleStratifiedItems,
   seededShuffle,
   type CalibrationItem,
+  type CalibrationReport,
 } from './calibrate.ts';
 import {
   DEFAULT_JUDGE_SERIES_USD_CAP,
+  JUDGE_RUBRIC_VERSION,
   JUDGE_TEMPERATURE,
   PRIMARY_JUDGE,
   assertModelMatchesFamily,
@@ -113,7 +124,35 @@ export type HeldOutJudgeItem = {
   item: CaseCheckItem;
   sources: JudgeSource[];
   case_context?: JudgeCaseContext;
+  category: HeldOutItemCategory;
+  step_kind: HeldOutStepKind;
 };
+
+/**
+ * The sampled population by item kind. `check` holds expectation items,
+ * `precondition_setup` schema v3 setup items that are not fixtures, and
+ * `setup_unspecified` setup items of an older schema, which has no setup_role.
+ * The step the item sits in is reported separately as `step_kind`.
+ */
+export type HeldOutItemCategory = 'check' | 'precondition_setup' | 'setup_unspecified';
+export type HeldOutStepKind = 'check' | 'setup' | 'unknown';
+
+export type HeldOutExclusion = 'excluded_fixtures' | 'unresolved_sources' | 'malformed' | 'duplicate_ids';
+
+export type HeldOutDenominatorBucket = { count: number; share: number };
+
+/**
+ * Every item of every readable case file lands in exactly one bucket, so the
+ * bucket counts add up to `population_total`. Shares are of that total.
+ */
+export type HeldOutDenominators = Record<HeldOutItemCategory | HeldOutExclusion, HeldOutDenominatorBucket> & {
+  population_total: number;
+  /** check + precondition_setup + setup_unspecified: what the sample is drawn from. */
+  eligible_total: number;
+  eligible_by_step_and_item_kind: Record<`step_${HeldOutStepKind}`, { item_expectation: number; item_setup: number }>;
+};
+
+export type HeldOutUnresolvedItem = { item_id: string; area: string; missing_sources: string[] };
 
 export type HeldOutJudgeStratum = {
   area: string;
@@ -128,6 +167,11 @@ export type HeldOutJudgeSample = {
   sample_size: number;
   items: HeldOutJudgeItem[];
   strata: HeldOutJudgeStratum[];
+  denominators: HeldOutDenominators;
+  /** Items left out because at least one cited statement has no inventory text. */
+  unresolved_items: HeldOutUnresolvedItem[];
+  /** Case files that could not be read or parsed; their items are in no count. */
+  unreadable_case_files: string[];
   warnings: string[];
 };
 
@@ -263,8 +307,10 @@ type AreaItem = {
   area: string;
   case_id: string;
   item: CaseCheckItem;
-  source_id: string;
+  source_ids: string[];
   case_context?: JudgeCaseContext;
+  category: HeldOutItemCategory;
+  step_kind: HeldOutStepKind;
 };
 
 function buildCaseContext(rawCase: Record<string, unknown>, rawStep: Record<string, unknown>): JudgeCaseContext | undefined {
@@ -273,6 +319,69 @@ function buildCaseContext(rawCase: Record<string, unknown>, rawStep: Record<stri
   if (typeof rawStep.kind === 'string' && rawStep.kind.trim()) ctx.step_kind = rawStep.kind.trim();
   if (typeof rawStep.action === 'string' && rawStep.action.trim()) ctx.step_action = rawStep.action.trim();
   return Object.keys(ctx).length > 0 ? ctx : undefined;
+}
+
+function isNonBlank(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function buildDenominators(
+  items: readonly AreaItem[],
+  excluded: Record<HeldOutExclusion, number>,
+  populationTotal: number,
+): HeldOutDenominators {
+  const bucket = (count: number): HeldOutDenominatorBucket => ({
+    count,
+    share: populationTotal === 0 ? 0 : round6(count / populationTotal),
+  });
+  const inCategory = (category: HeldOutItemCategory) => items.filter((entry) => entry.category === category).length;
+  const kinds = {
+    step_check: { item_expectation: 0, item_setup: 0 },
+    step_setup: { item_expectation: 0, item_setup: 0 },
+    step_unknown: { item_expectation: 0, item_setup: 0 },
+  };
+  for (const entry of items) {
+    kinds[`step_${entry.step_kind}`][entry.item.kind === 'setup' ? 'item_setup' : 'item_expectation'] += 1;
+  }
+  const counts = {
+    check: inCategory('check'),
+    precondition_setup: inCategory('precondition_setup'),
+    setup_unspecified: inCategory('setup_unspecified'),
+    ...excluded,
+  };
+  const sum = Object.values(counts).reduce((total, count) => total + count, 0);
+  if (sum !== populationTotal) {
+    throw new Error(`held-out denominators do not reconcile: ${sum} counted of ${populationTotal} scanned items`);
+  }
+  return {
+    population_total: populationTotal,
+    eligible_total: items.length,
+    check: bucket(counts.check),
+    precondition_setup: bucket(counts.precondition_setup),
+    setup_unspecified: bucket(counts.setup_unspecified),
+    excluded_fixtures: bucket(counts.excluded_fixtures),
+    unresolved_sources: bucket(counts.unresolved_sources),
+    malformed: bucket(counts.malformed),
+    duplicate_ids: bucket(counts.duplicate_ids),
+    eligible_by_step_and_item_kind: kinds,
+  };
+}
+
+/** SHA-256 over everything of the drawn sample that the judge is shown. */
+export function hashHeldOutSample(sample: HeldOutJudgeSample): string {
+  const canonical = sample.items.map((entry) => [
+    entry.area,
+    entry.case_id,
+    entry.item.id,
+    entry.item.kind,
+    entry.item.text,
+    entry.item.expected_kind ?? null,
+    entry.item.expected_value ?? null,
+    entry.item.derived_from ?? null,
+    entry.sources.map((source) => [source.statement_id, source.text]),
+    entry.case_context ?? null,
+  ]);
+  return createHash('sha256').update(JSON.stringify([sample.run_id, sample.seed, canonical])).digest('hex');
 }
 
 /**
@@ -311,10 +420,19 @@ export function sampleHeldOutItems(
   const statements = readStatementTexts(workspaceDir);
   const items: AreaItem[] = [];
   const seen = new Set<string>();
-  const unresolved: string[] = [];
+  const unresolved: HeldOutUnresolvedItem[] = [];
+  const unreadable: string[] = [];
+  const excluded: Record<HeldOutExclusion, number> = {
+    excluded_fixtures: 0,
+    unresolved_sources: 0,
+    malformed: 0,
+    duplicate_ids: 0,
+  };
+  let populationTotal = 0;
   for (const file of listRegularFiles(workspaceDir, 'work/cases', '.json')) {
     const text = readRegularFile(workspaceDir, `work/cases/${file.name}`);
     if (text === null) {
+      unreadable.push(file.name);
       warn(`could not read work/cases/${file.name}; it is not a regular workspace file`);
       continue;
     }
@@ -322,6 +440,7 @@ export function sampleHeldOutItems(
     try {
       parsed = JSON.parse(text) as { area?: unknown; cases?: unknown; schema_version?: unknown };
     } catch {
+      unreadable.push(file.name);
       warn(`work/cases/${file.name} is not valid JSON; its check items are not sampled`);
       continue;
     }
@@ -331,32 +450,49 @@ export function sampleHeldOutItems(
     for (const rawCase of Array.isArray(parsed.cases) ? parsed.cases : []) {
       if (!rawCase || typeof rawCase !== 'object') continue;
       const caseDef = rawCase as { id?: unknown; steps?: unknown };
-      if (typeof caseDef.id !== 'string' || !caseDef.id.trim()) continue;
       for (const rawStep of Array.isArray(caseDef.steps) ? caseDef.steps : []) {
         if (!rawStep || typeof rawStep !== 'object') continue;
-        for (const rawItem of Array.isArray((rawStep as { items?: unknown }).items)
-          ? ((rawStep as { items: unknown[] }).items)
-          : []) {
-          if (!rawItem || typeof rawItem !== 'object') continue;
+        const step = rawStep as { kind?: unknown; items?: unknown };
+        const stepKind: HeldOutStepKind = step.kind === 'check' || step.kind === 'setup' ? step.kind : 'unknown';
+        for (const rawItem of Array.isArray(step.items) ? step.items : []) {
+          populationTotal += 1;
+          if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+            excluded.malformed += 1;
+            continue;
+          }
           const item = rawItem as CaseCheckItem;
-          if (isFixtureSetupItem(item, parsed.schema_version)) continue;
-          const sourceId = getPrimaryItemSource(item);
+          const sourceIds = getItemSources(item);
+          const invalidV3SetupRole =
+            parsed.schema_version === 3 &&
+            item.setup_role !== undefined &&
+            (item.kind !== 'setup' || (item.setup_role !== 'fixture' && item.setup_role !== 'precondition'));
           if (
-            typeof item.id !== 'string' ||
-            !item.id.trim() ||
-            typeof item.text !== 'string' ||
-            !item.text.trim() ||
-            !sourceId.trim()
+            !isNonBlank(caseDef.id) ||
+            !isNonBlank(item.id) ||
+            !isNonBlank(item.text) ||
+            (item.kind !== 'setup' && item.kind !== 'expectation') ||
+            sourceIds.length === 0 ||
+            invalidV3SetupRole
           ) {
+            excluded.malformed += 1;
             continue;
           }
           if (seen.has(item.id)) {
+            excluded.duplicate_ids += 1;
             warn(`duplicate check item id ${item.id} in work/cases/${file.name}; kept the first`);
             continue;
           }
           seen.add(item.id);
-          if (!statements.has(sourceId)) {
-            unresolved.push(item.id);
+          if (isFixtureSetupItem(item, parsed.schema_version)) {
+            excluded.excluded_fixtures += 1;
+            continue;
+          }
+          // All or nothing: an item judged on part of its citations would be a
+          // different question, and a silently smaller denominator.
+          const missing = sourceIds.filter((id) => !statements.has(id));
+          if (missing.length > 0) {
+            excluded.unresolved_sources += 1;
+            unresolved.push({ item_id: item.id, area, missing_sources: missing });
             continue;
           }
           const case_context = buildCaseContext(rawCase as Record<string, unknown>, rawStep as Record<string, unknown>);
@@ -364,19 +500,30 @@ export function sampleHeldOutItems(
             area,
             case_id: caseDef.id,
             item,
-            source_id: sourceId,
+            source_ids: sourceIds,
+            category:
+              item.kind !== 'setup'
+                ? 'check'
+                : parsed.schema_version === 3 && item.setup_role === 'precondition'
+                  ? 'precondition_setup'
+                  : 'setup_unspecified',
+            step_kind: stepKind,
             ...(case_context ? { case_context } : {}),
           });
         }
       }
     }
   }
+  unresolved.sort((a, b) => compareStrings(a.area, b.area) || compareStrings(a.item_id, b.item_id));
   if (unresolved.length > 0) {
-    const preview = unresolved.slice(0, 5).join(', ');
+    const preview = unresolved.slice(0, 5).map((entry) => `${entry.item_id} (${entry.missing_sources.join(', ')})`);
     warn(
       `${unresolved.length} check item(s) cite a source with no statement-inventory text and are not sampled` +
-        ` (first: ${preview}${unresolved.length > 5 ? ', ...' : ''})`,
+        ` (first: ${preview.join(', ')}${unresolved.length > 5 ? ', ...' : ''})`,
     );
+  }
+  if (excluded.malformed > 0) {
+    warn(`${excluded.malformed} malformed check item(s) are counted and not sampled (missing id, kind, text or source)`);
   }
 
   items.sort(
@@ -412,8 +559,10 @@ export function sampleHeldOutItems(
         area: entry.area,
         case_id: entry.case_id,
         item: entry.item,
-        sources: [{ statement_id: entry.source_id, text: statements.get(entry.source_id)! }],
+        sources: entry.source_ids.map((id) => ({ statement_id: id, text: statements.get(id)! })),
         ...(entry.case_context ? { case_context: entry.case_context } : {}),
+        category: entry.category,
+        step_kind: entry.step_kind,
       });
     }
   }
@@ -439,6 +588,9 @@ export function sampleHeldOutItems(
     sample_size: selected.length,
     items: selected,
     strata: areas.map((area, index) => ({ area, population: sizes[index], sampled: quotas[index] })),
+    denominators: buildDenominators(items, excluded, populationTotal),
+    unresolved_items: unresolved,
+    unreadable_case_files: unreadable,
     warnings,
   };
 }
@@ -673,6 +825,8 @@ export type LiveJudgeCliOptions = {
   dryRun: boolean;
   allowInRepo: boolean;
   resume: boolean;
+  /** Held-out only: the calibration.json that authorizes this judge; required for a live series. */
+  calibrationFile?: string;
 };
 
 const REPO_ROOT = path.resolve(ROOT);
@@ -705,6 +859,7 @@ export function parseLiveJudgeArgs(args: string[]): LiveJudgeCliOptions {
       'dry-run': { type: 'boolean', default: false },
       'allow-in-repo': { type: 'boolean', default: false },
       resume: { type: 'boolean', default: false },
+      calibration: { type: 'string' },
     },
   });
   const mode = values.mode;
@@ -718,9 +873,16 @@ export function parseLiveJudgeArgs(args: string[]): LiveJudgeCliOptions {
         '[--usd-cap 6] [--approved-external-provider] [--omit-temperature] [--dry-run]',
     );
   }
+  if (mode === 'calibrate' && values.calibration !== undefined) {
+    throw new Error('--calibration applies only to --mode heldout');
+  }
+  if (mode === 'calibrate' && values.resume === true) {
+    throw new Error('--resume applies only to --mode heldout');
+  }
   if (mode === 'heldout' && (!values.workspace || !values['run-id'] || !values['out-dir'])) {
     throw new Error(
       'usage: live-judge.ts --mode heldout --workspace <dir> --run-id <id> --out-dir <dir> --spend-log <spend.jsonl> ' +
+        '--calibration <calibration.json> (required for a live series) [--resume] ' +
         '[--model anthropic/claude-sonnet-5-5] [--family anthropic] [--sample-size 60] [--seed day13-calibration-v1] ' +
         '[--usd-cap 6] [--approved-external-provider] [--omit-temperature] [--dry-run]',
     );
@@ -756,6 +918,7 @@ export function parseLiveJudgeArgs(args: string[]): LiveJudgeCliOptions {
     dryRun: values['dry-run'] === true,
     allowInRepo: values['allow-in-repo'] === true,
     resume: values.resume === true,
+    calibrationFile: values.calibration,
   };
 }
 
@@ -879,6 +1042,16 @@ function liveCaller(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): JudgeCaller 
 async function runCalibrateLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): Promise<Record<string, unknown>> {
   const items = readCalibrationItems(cli.keyFile!);
   const sample = sampleStratifiedItems(items, { sampleSize: cli.sampleSize, seed: cli.seed });
+  const inputWarnings: string[] = [];
+  const entries = sample.items.map((item) => ({
+    item,
+    input: calibrationItemToJudgeInput(item, (message) => inputWarnings.push(message)),
+  }));
+  const hashes = {
+    rubric_version: JUDGE_RUBRIC_VERSION,
+    key_hash: hashCalibrationKey(items),
+    sample_hash: hashCalibrationKey(sample.items),
+  };
   if (cli.dryRun) {
     return {
       mode: 'calibrate',
@@ -890,7 +1063,8 @@ async function runCalibrateLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): 
       sample_size: sample.sample_size,
       strata: sample.strata,
       temperature_sent: temperatureSent(cli),
-      warnings: [...sample.warnings, ...temperaturePlanWarnings(cli)],
+      ...hashes,
+      warnings: [...sample.warnings, ...inputWarnings, ...temperaturePlanWarnings(cli)],
       calls: calibrationLabelPlan(sample.items),
       note: 'no judge call is made; live calls wait for --approved-external-provider (#179)',
     };
@@ -906,19 +1080,14 @@ async function runCalibrateLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): 
   const caller = liveCaller(cli, deps);
   const labels: Array<{ item_id: string; label: string; score: number; rationale: string }> = [];
   const outcome = await judgeEach(
-    sample.items,
-    async (item, validationError) => {
-      const sourceIds = item.source_ids && item.source_ids.length > 0 ? item.source_ids : [item.item_id];
+    entries,
+    async ({ item, input }, validationError) => {
       const activeCaller = validationError ? callerWithValidationFeedback(caller, validationError) : caller;
-      const verdict: AnalystFaithfulnessVerdict = await judgeAnalystFaithfulness(
-        {
-          case_id: item.case_id ?? item.item_id,
-          item: { id: item.item_id, kind: 'expectation', text: item.item_text, source: sourceIds[0] },
-          sources: sourceIds.map((id) => ({ statement_id: id, text: item.source_text })),
-          ...(item.case_context ? { case_context: item.case_context } : {}),
-        },
-        { caller: activeCaller, producerFamily: DEFAULT_PRODUCER_FAMILY, approvedExternalProvider: true },
-      );
+      const verdict: AnalystFaithfulnessVerdict = await judgeAnalystFaithfulness(input, {
+        caller: activeCaller,
+        producerFamily: DEFAULT_PRODUCER_FAMILY,
+        approvedExternalProvider: true,
+      });
       return { item_id: item.item_id, label: verdict.verdict, score: verdict.score, rationale: verdict.rationale };
     },
     labels,
@@ -927,7 +1096,18 @@ async function runCalibrateLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): 
   // item without a label, so a partial series can never be reported as trusted.
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
   const outRoot = ensureRealOutputDir(path.dirname(outFile));
-  writeRegularFile(outRoot, path.basename(outFile), `${JSON.stringify(labels, null, 2)}\n`);
+  const labelFile = {
+    ...hashes,
+    judge_model: cli.model,
+    judge_family: cli.family,
+    seed: sample.seed,
+    sample_size: sample.sample_size,
+    judged: outcome.judged,
+    complete: outcome.complete,
+    temperature_sent: temperatureSent(cli),
+    labels,
+  };
+  writeRegularFile(outRoot, path.basename(outFile), `${JSON.stringify(labelFile, null, 2)}\n`);
   return {
     mode: 'calibrate',
     dry_run: false,
@@ -935,8 +1115,100 @@ async function runCalibrateLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): 
     out: outFile,
     labels: labels.length,
     temperature_sent: temperatureSent(cli),
+    warnings: [...sample.warnings, ...inputWarnings],
     ...outcome,
   };
+}
+
+type HeldOutVerdict = {
+  area: string;
+  case_id: string;
+  item_id: string;
+  verdict: AnalystFaithfulnessVerdict['verdict'];
+  score: number;
+  rationale: string;
+  category: HeldOutItemCategory;
+  step_kind: HeldOutStepKind;
+  item_kind: CaseCheckItem['kind'];
+  source_ids: string[];
+};
+
+type VerdictTally = {
+  sampled: number;
+  judged: number;
+  supported: number;
+  unsupported: number;
+  /** supported / judged; null when nothing was judged. */
+  supported_share: number | null;
+};
+
+/**
+ * Verdicts by item category and by step kind. The sample is stratified by area
+ * only, so these splits describe the sample and are not separate estimates.
+ */
+function verdictBreakdown(sample: HeldOutJudgeSample, verdicts: readonly HeldOutVerdict[]) {
+  const verdictById = new Map(verdicts.map((entry) => [entry.item_id, entry.verdict]));
+  const tally = (entries: readonly HeldOutJudgeItem[]): VerdictTally => {
+    const judged = entries.flatMap((entry) => verdictById.get(entry.item.id) ?? []);
+    const supported = judged.filter((verdict) => verdict === 'supported').length;
+    return {
+      sampled: entries.length,
+      judged: judged.length,
+      supported,
+      unsupported: judged.length - supported,
+      supported_share: judged.length === 0 ? null : round6(supported / judged.length),
+    };
+  };
+  const category = (name: HeldOutItemCategory) => tally(sample.items.filter((entry) => entry.category === name));
+  const stepKind = (name: HeldOutStepKind) => tally(sample.items.filter((entry) => entry.step_kind === name));
+  return {
+    all: tally(sample.items),
+    by_category: {
+      check: category('check'),
+      precondition_setup: category('precondition_setup'),
+      setup_unspecified: category('setup_unspecified'),
+    },
+    by_step_kind: { check: stepKind('check'), setup: stepKind('setup'), unknown: stepKind('unknown') },
+  };
+}
+
+/** The D5 gate for a held-out series: a trusted report for this judge and the current rubric. */
+function calibratedReport(cli: LiveJudgeCliOptions): CalibrationReport {
+  return assertJudgeCalibrated(readCalibrationReport(cli.calibrationFile!), {
+    judgeModel: cli.model,
+    judgeFamily: cli.family,
+    producerFamily: DEFAULT_PRODUCER_FAMILY,
+  });
+}
+
+/**
+ * The verdicts of an earlier partial series, reused only when that series graded
+ * the same sample with the same judge and rubric. Anything else is refused, so
+ * paid verdicts are never mixed or silently overwritten.
+ */
+function resumableVerdicts(
+  outDir: string,
+  expected: Record<'run_id' | 'judge_model' | 'seed' | 'sample_size' | 'rubric_version' | 'sample_hash', unknown>,
+): Map<string, HeldOutVerdict> {
+  const resumed = new Map<string, HeldOutVerdict>();
+  const existingText = fs.existsSync(outDir) ? readRegularFile(outDir, 'heldout-judge.json') : null;
+  if (existingText === null) return resumed;
+  const existing = JSON.parse(existingText) as Record<string, unknown>;
+  const mismatched = Object.entries(expected)
+    .filter(([field, value]) => existing[field] !== value)
+    .map(([field, value]) => `${field} is ${JSON.stringify(existing[field]) ?? 'not recorded'}, this series has ${JSON.stringify(value)}`);
+  if (mismatched.length > 0) {
+    throw new Error(
+      `--resume refuses to reuse ${path.join(outDir, 'heldout-judge.json')}: ${mismatched.join('; ')}. ` +
+        'Keep that file and pass another --out-dir.',
+    );
+  }
+  for (const entry of Array.isArray(existing.verdicts) ? (existing.verdicts as HeldOutVerdict[]) : []) {
+    if (entry && typeof entry.item_id === 'string' && (entry.verdict === 'supported' || entry.verdict === 'unsupported')) {
+      resumed.set(entry.item_id, entry);
+    }
+  }
+  return resumed;
 }
 
 async function runHeldOutLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): Promise<Record<string, unknown>> {
@@ -945,7 +1217,11 @@ async function runHeldOutLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): Pr
     seed: cli.seed,
     runId: cli.runId,
   });
+  const sampleHash = hashHeldOutSample(sample);
   if (cli.dryRun) {
+    const calibrationWarnings: string[] = [];
+    if (cli.calibrationFile) calibratedReport(cli);
+    else calibrationWarnings.push('no --calibration report supplied: a live held-out run refuses to start without one');
     return {
       mode: 'heldout',
       dry_run: true,
@@ -955,15 +1231,24 @@ async function runHeldOutLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): Pr
       seed: sample.seed,
       requested_size: sample.requested_size,
       sample_size: sample.sample_size,
+      rubric_version: JUDGE_RUBRIC_VERSION,
+      sample_hash: sampleHash,
+      calibration_checked: Boolean(cli.calibrationFile),
       strata: sample.strata,
+      denominators: sample.denominators,
+      unresolved_items: sample.unresolved_items,
+      unreadable_case_files: sample.unreadable_case_files,
       temperature_sent: temperatureSent(cli),
       items: sample.items.map((entry) => ({
         area: entry.area,
         case_id: entry.case_id,
         item_id: entry.item.id,
         source: getPrimaryItemSource(entry.item),
+        sources: entry.sources.map((source) => source.statement_id),
+        category: entry.category,
+        step_kind: entry.step_kind,
       })),
-      warnings: [...sample.warnings, ...temperaturePlanWarnings(cli)],
+      warnings: [...sample.warnings, ...calibrationWarnings, ...temperaturePlanWarnings(cli)],
       note: 'no judge call is made; live calls wait for --approved-external-provider (#179)',
     };
   }
@@ -975,46 +1260,36 @@ async function runHeldOutLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): Pr
   if (!cli.approvedExternalProvider) {
     throw new Error('refusing live judge calls without --approved-external-provider (#179)');
   }
-  const caller = liveCaller(cli, deps);
-  const verdicts: Array<{
-    area: string;
-    case_id: string;
-    item_id: string;
-    verdict: AnalystFaithfulnessVerdict['verdict'];
-    score: number;
-    rationale: string;
-  }> = [];
-  const resumedById = new Map<string, (typeof verdicts)[number]>();
-  if (cli.resume) {
-    const existingText = fs.existsSync(outDir) ? readRegularFile(outDir, 'heldout-judge.json') : null;
-    if (existingText !== null) {
-      const existing = JSON.parse(existingText) as {
-        run_id?: unknown;
-        judge_model?: unknown;
-        seed?: unknown;
-        sample_size?: unknown;
-        verdicts?: Array<(typeof verdicts)[number]>;
-      };
-      if (
-        existing.run_id === sample.run_id &&
-        existing.judge_model === cli.model &&
-        existing.seed === sample.seed &&
-        existing.sample_size === sample.sample_size &&
-        Array.isArray(existing.verdicts)
-      ) {
-        for (const v of existing.verdicts) {
-          if (v && typeof v.item_id === 'string' && (v.verdict === 'supported' || v.verdict === 'unsupported')) {
-            resumedById.set(v.item_id, v);
-          }
-        }
-      }
-    }
+  if (!cli.calibrationFile) {
+    throw new Error(
+      `refusing live held-out judge calls without --calibration <calibration.json>: the judge needs a trusted report ` +
+        `for rubric version ${JUDGE_RUBRIC_VERSION}`,
+    );
   }
+  const calibration = calibratedReport(cli);
+  const resumedById = cli.resume
+    ? resumableVerdicts(outDir, {
+        run_id: sample.run_id,
+        judge_model: cli.model,
+        seed: sample.seed,
+        sample_size: sample.sample_size,
+        rubric_version: JUDGE_RUBRIC_VERSION,
+        sample_hash: sampleHash,
+      })
+    : new Map<string, HeldOutVerdict>();
+  const caller = liveCaller(cli, deps);
+  const verdicts: HeldOutVerdict[] = [];
   const outcome = await judgeEach(
     sample.items,
-    async (entry, validationError) => {
+    async (entry, validationError): Promise<HeldOutVerdict> => {
+      const described = {
+        category: entry.category,
+        step_kind: entry.step_kind,
+        item_kind: entry.item.kind,
+        source_ids: entry.sources.map((source) => source.statement_id),
+      };
       const cached = resumedById.get(entry.item.id);
-      if (cached) return cached;
+      if (cached) return { ...cached, ...described };
       const activeCaller = validationError ? callerWithValidationFeedback(caller, validationError) : caller;
       const verdict = await judgeAnalystFaithfulness(
         {
@@ -1032,6 +1307,7 @@ async function runHeldOutLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): Pr
         verdict: verdict.verdict,
         score: verdict.score,
         rationale: verdict.rationale,
+        ...described,
       };
     },
     verdicts,
@@ -1045,13 +1321,27 @@ async function runHeldOutLive(cli: LiveJudgeCliOptions, deps: LiveJudgeDeps): Pr
     generated_at: (deps.now ?? (() => new Date()))().toISOString(),
     judge_model: cli.model,
     judge_family: cli.family,
+    rubric_version: JUDGE_RUBRIC_VERSION,
     seed: sample.seed,
+    sample_hash: sampleHash,
     requested_size: sample.requested_size,
     sample_size: sample.sample_size,
     judged: outcome.judged,
     complete: outcome.complete,
     status: outcome.complete ? 'complete' : `incomplete (${outcome.judged} of ${sample.sample_size} items judged)`,
     stopped_reason: outcome.stopped_reason,
+    calibration: {
+      kappa: calibration.kappa,
+      sample_size: calibration.sample_size,
+      seed: calibration.seed,
+      rubric_version: calibration.rubric_version,
+      key_hash: calibration.key_hash ?? null,
+    },
+    denominators: sample.denominators,
+    excluded_fixtures: sample.denominators.excluded_fixtures,
+    unresolved_items: sample.unresolved_items,
+    unreadable_case_files: sample.unreadable_case_files,
+    breakdown: verdictBreakdown(sample, verdicts),
     warnings: sample.warnings,
     approved_external_provider: true,
     temperature_sent: temperatureSent(cli),

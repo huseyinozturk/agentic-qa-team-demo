@@ -18,6 +18,7 @@ const exists = (relative: string): boolean => fs.existsSync(path.join(ROOT, rela
 const squash = (text: string): string => text.replace(/\s+/g, ' ');
 
 const ADR_FILES = [
+  'docs/adr/faithfulness-schema-v3-multi-source-judge.md',
   'docs/adr/llm-judge-implementation.md',
   'docs/adr/pinned-context-vs-agent-skills.md',
   'docs/adr/repair-proposals-owner-approved.md',
@@ -431,7 +432,7 @@ test('the checkers catch seeded defects and accept the honest wording', () => {
 
 // ----------------------------------------------------------------- the real documents
 
-test('all eight decision records exist with headings and no numbered names', () => {
+test('all nine decision records exist with headings and no numbered names', () => {
   const files = fs.readdirSync(path.join(ROOT, 'docs', 'adr')).filter((name) => name.endsWith('.md')).sort();
   assert.deepEqual(files, ADR_FILES.map((file) => path.basename(file)));
   for (const file of ADR_FILES) {

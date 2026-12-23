@@ -288,7 +288,7 @@ test('judge rubrics are immutable, ordered and carry a structured output contrac
     ['read-target', 'locate-quote', 'check-category', 'check-fix', 'decide-verdict', 'report-score'],
   );
   for (const rubric of [ANALYST_FAITHFULNESS_RUBRIC, AUDITOR_VALIDITY_RUBRIC]) {
-    assert.equal(rubric.version, 1);
+    assert.equal(rubric.version, 2);
     assert.ok(rubric.output_contract.includes('rubric_steps'));
     assert.ok(rubric.output_contract.includes('score'));
     assert.ok(rubric.steps.every((step) => step.instruction.length > 0));
@@ -305,12 +305,16 @@ test('a change to the rubric text must bump the rubric version', () => {
   // Calibration is measured on one exact rubric. Editing a step, a band or
   // the output contract without bumping JUDGE_RUBRIC_VERSION would let an old
   // calibration report authorize a judge it never measured.
+  // The system prompt carries grading rules too (the case_context instruction),
+  // so it is part of what a calibration measured.
+  const judge = { model: 'judge-x', family: 'anthropic' };
+  const systemPrompts = [analystInput(), auditorInput()].map((input) => buildJudgeRequest(input, judge).system);
   const fingerprint = createHash('sha256')
-    .update(JSON.stringify([ANALYST_FAITHFULNESS_RUBRIC, AUDITOR_VALIDITY_RUBRIC]))
+    .update(JSON.stringify([ANALYST_FAITHFULNESS_RUBRIC, AUDITOR_VALIDITY_RUBRIC, ...systemPrompts]))
     .digest('hex');
   assert.equal(
     `${JUDGE_RUBRIC_VERSION}:${fingerprint}`,
-    '1:ee18f10cd3863f6f172c43862f0c716a0b0f0ca0b3e123a7500d32f08b9dc9ec',
+    '2:9749d03400046104c359a0e95f57b31d4939f994bafb4a3e88ffa591efbd7a82',
     'rubric text changed: bump JUDGE_RUBRIC_VERSION (older calibration reports then stop authorizing the judge) and update this fingerprint',
   );
 });
@@ -319,10 +323,10 @@ test('buildJudgeRequest always sends temperature 0 and the full rubric', () => {
   const request = buildJudgeRequest(analystInput(), { model: 'judge-x', family: 'anthropic' });
   assert.equal(request.temperature, 0);
   assert.equal(request.response_format, 'json');
-  assert.equal(request.rubric_version, 1);
+  assert.equal(request.rubric_version, 2);
   assert.equal(request.task, 'analyst-faithfulness');
   assert.deepEqual(request.rubric_step_ids, ANALYST_FAITHFULNESS_RUBRIC.steps.map((step) => step.id));
-  assert.ok(request.prompt.includes('RUBRIC (analyst-faithfulness, version 1)'));
+  assert.ok(request.prompt.includes('RUBRIC (analyst-faithfulness, version 2)'));
   for (const step of ANALYST_FAITHFULNESS_RUBRIC.steps) {
     assert.ok(request.prompt.includes(`[${step.id}]`));
   }

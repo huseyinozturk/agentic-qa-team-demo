@@ -430,12 +430,43 @@ conditions are enforced by `runJudgeTask` in `v2/evals/judge.ts` on every call.
 | Sample seed | pinned | CLI default (`DEFAULT_CALIBRATION_SEED = 'day13-calibration-v1'`) + protocol §7.2 (`--seed day13-calibration-v1`); `calibrationTrustBlockers` does not check the seed |
 | Reported κ | equals the κ recomputed from the agreement matrix | `calibrationTrustBlockers` |
 | Agreement matrix | only the labels `supported` and `unsupported`, both present in the key, pair count equal to the sample size | `calibrationTrustBlockers` |
-| Rubric version | the report's version equals the current rubric | `JUDGE_RUBRIC_VERSION = 1` |
+| Rubric version | the report's version equals the current rubric | `JUDGE_RUBRIC_VERSION = 2` (amendment below) |
 | Model family | judge family differs from the producer's, and the judge model id belongs to the declared family | `assertDifferentModelFamily`, `assertModelMatchesFamily` |
 | Family separation | producer, auditor and judge families are pairwise different: `deepseek` producers, `openai` auditor, `anthropic` judge | `PRIMARY_JUDGE` against `v2/roles.yaml`, checked with `normalizeModelFamily` by `v2/test/day14-eval-protocol.test.ts`; `runJudgeTask` checks only judge against producer on each call |
 | Judge in use | the same judge model and family the report calibrated | `assertJudgeCalibrated` |
 | Judge temperature | 0 on every request | `JUDGE_TEMPERATURE = 0` (`v2/evals/judge.ts`) |
 | External-provider approval | recorded before content leaves the machine | owner approval #179, checked by `runJudgeTask` |
+
+#### Amendment: rubric version 2, multi-source faithfulness (2026-12-23)
+
+Recorded before any schema v3 judge run; no version 2 measurement exists yet.
+The results of the December 2026 series were measured under rubric version 1
+and are not restated.
+
+- **What changed.** Analyst faithfulness asks whether the cited source
+  statements, taken together, entail the check item, with no gap filled from
+  outside them. Version 1 asked this of a single statement. Every cited
+  statement is supplied with its own text.
+- **Calibration is invalidated.** A calibration measured under version 1,
+  including the December κ, does not authorize the version 2 judge. The key is
+  rebuilt and the judge recalibrated before any held-out item is graded.
+- **Label files** carry `{ rubric_version, judge_model, key_hash, labels }`
+  (plus `sample_hash`). `calibrate.ts` stamps the report with the version the
+  file records; a file that records none is read as version 1. It refuses a
+  file whose judge model or key hash does not match the run.
+- **Held-out gate.** A live held-out run needs `--calibration <calibration.json>`
+  and passes `assertJudgeCalibrated` before the first call.
+- **Resume.** `--resume` reuses verdicts only when the rubric version, sample
+  hash, run id, judge model, seed and sample size all match; otherwise it
+  refuses.
+- **Unresolved citations.** An item with any cited statement missing from the
+  inventory is not judged or keyed. It is counted and listed with the missing
+  ids.
+- **Denominators.** The held-out report accounts for every scanned item:
+  `check`, `precondition_setup`, `setup_unspecified`, `excluded_fixtures`,
+  `unresolved_sources`, `malformed` and `duplicate_ids` add up to
+  `population_total`. Verdicts are also split by item category and step kind;
+  these splits describe the sample and are not separate estimates.
 
 The calibration sample is stratified across area and keyed label with the
 pinned seed. A κ below 0.6, a missing label, a model-family mismatch, a rubric
@@ -534,6 +565,9 @@ node v2/evals/build-calibration-key.ts --workspace "$BASELINE_WS" --out "$RUN_RO
 node v2/evals/live-judge.ts --mode calibrate --key "$RUN_ROOT/judge/keyed-items.json" --out "$RUN_ROOT/judge/labels.json" --spend-log "$RUN_ROOT/judge/spend.jsonl" --dry-run
 node v2/evals/live-judge.ts --mode heldout --workspace "$WS" --run-id "$RUN_ID" --out-dir "$OUT/judge" --spend-log "$RUN_ROOT/judge/spend.jsonl" --dry-run
 ```
+
+A live held-out run adds `--calibration "$RUN_ROOT/calibration/calibration.json"`
+to the last command, together with the approval and temperature flags.
 
 ### 6.3 Auditor evaluation
 

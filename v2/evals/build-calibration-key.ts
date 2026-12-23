@@ -3,10 +3,11 @@
 // It reads only a completed `baseline-clean` workspace's `work/cases/*.json`
 // and `inputs/statement-inventory.json`; it never reads an answer key or a
 // scenario's expected file. Three sources are combined:
-//   - real check items with their cited statement text, labelled `supported`
+//   - real check items with the text of every statement they cite (an item
+//     with one unresolved citation is left out and listed), labelled `supported`
 //     for owner review (the owner signs off, the tool does not decide truth);
-//   - synthetic `unsupported` perturbations of those items: a source statement
-//     from another source file (seeded pick), an inverted modality, or an
+//   - synthetic `unsupported` perturbations of those items: every cited source
+//     replaced by another statement (seeded pick), an inverted modality, or an
 //     altered numeric boundary, each tagged in `note` with the exact rule.
 //     A perturbation is unsupported by construction only as far as its rule
 //     goes; the owner reviews every label before the key is used.
@@ -19,7 +20,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { ROOT } from '../../control/lib.ts';
 import { listRegularFiles, readRegularFile, writeRegularFile } from '../orchestrator/safe-fs.ts';
-import { getPrimaryItemSource, type CaseCheckItem } from '../schemas.ts';
+import { getItemSources, type CaseCheckItem } from '../schemas.ts';
 import { isFixtureSetupItem } from '../schemas-v3.ts';
 import {
   DEFAULT_CALIBRATION_SEED,
@@ -28,7 +29,7 @@ import {
   seededShuffle,
   type CalibrationItem,
 } from './calibrate.ts';
-import type { JudgeCaseContext } from './judge.ts';
+import type { JudgeCaseContext, JudgeSource } from './judge.ts';
 
 export const DEFAULT_CALIBRATION_CANDIDATE_COUNT = 80;
 
@@ -43,15 +44,23 @@ export type CalibrationCandidateSet = {
   requested_count: number;
   count: number;
   items: CalibrationItem[];
+  /** Items left out because at least one cited statement has no inventory text. */
+  unresolved_items: UnresolvedCalibrationItem[];
+  stats: {
+    usable_items: number;
+    multi_source_items: number;
+    unresolved_items: number;
+  };
   warnings: string[];
 };
+
+export type UnresolvedCalibrationItem = { item_id: string; missing_sources: string[] };
 
 type RealCandidate = {
   area: string;
   case_id: string;
   item: CaseCheckItem;
-  source_id: string;
-  source_text: string;
+  sources: Array<JudgeSource & { file: string }>;
   case_context?: JudgeCaseContext;
 };
 
@@ -90,10 +99,10 @@ function collectRealCandidates(
   workspaceDir: string,
   statements: Map<string, StatementRecord>,
   warn: (message: string) => void,
-): RealCandidate[] {
+): { candidates: RealCandidate[]; unresolved: UnresolvedCalibrationItem[] } {
   const candidates: RealCandidate[] = [];
   const seen = new Set<string>();
-  const unresolved: string[] = [];
+  const unresolved: UnresolvedCalibrationItem[] = [];
   for (const file of listRegularFiles(workspaceDir, 'work/cases', '.json')) {
     const text = readRegularFile(workspaceDir, `work/cases/${file.name}`);
     if (text === null) {
@@ -121,16 +130,21 @@ function collectRealCandidates(
           ? ((rawStep as { items: unknown[] }).items)
           : [];
         for (const rawItem of rawItems) {
-          if (!rawItem || typeof rawItem !== 'object') continue;
+          if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
           const item = rawItem as CaseCheckItem;
-          if (isFixtureSetupItem(item, parsed.schema_version)) continue;
-          const sourceId = getPrimaryItemSource(item);
+          const sourceIds = getItemSources(item);
+          const invalidV3SetupRole =
+            parsed.schema_version === 3 &&
+            item.setup_role !== undefined &&
+            (item.kind !== 'setup' || (item.setup_role !== 'fixture' && item.setup_role !== 'precondition'));
           if (
             typeof item.id !== 'string' ||
             !item.id.trim() ||
             typeof item.text !== 'string' ||
             !item.text.trim() ||
-            !sourceId.trim()
+            (item.kind !== 'setup' && item.kind !== 'expectation') ||
+            sourceIds.length === 0 ||
+            invalidV3SetupRole
           ) {
             continue;
           }
@@ -139,9 +153,12 @@ function collectRealCandidates(
             continue;
           }
           seen.add(item.id);
-          const sourceText = statements.get(sourceId)?.text;
-          if (!sourceText) {
-            unresolved.push(item.id);
+          if (isFixtureSetupItem(item, parsed.schema_version)) continue;
+          // All or nothing: grading an item on part of its citations would
+          // change the question the judge is asked.
+          const missing = sourceIds.filter((id) => !statements.has(id));
+          if (missing.length > 0) {
+            unresolved.push({ item_id: item.id, missing_sources: missing });
             continue;
           }
           const case_context = buildCaseContext(rawCase as Record<string, unknown>, rawStep as Record<string, unknown>);
@@ -149,8 +166,10 @@ function collectRealCandidates(
             area,
             case_id: caseDef.id,
             item,
-            source_id: sourceId,
-            source_text: sourceText,
+            sources: sourceIds.map((id) => {
+              const statement = statements.get(id)!;
+              return { statement_id: id, text: statement.text, file: statement.file };
+            }),
             ...(case_context ? { case_context } : {}),
           });
         }
@@ -158,40 +177,57 @@ function collectRealCandidates(
     }
   }
   if (unresolved.length > 0) {
-    const preview = unresolved.slice(0, 5).join(', ');
+    const preview = unresolved.slice(0, 5).map((entry) => entry.item_id).join(', ');
     warn(
       `${unresolved.length} check item(s) cite a source with no statement-inventory text and are not used` +
         ` (first: ${preview}${unresolved.length > 5 ? ', ...' : ''})`,
     );
   }
-  return candidates.sort(
+  candidates.sort(
     (a, b) =>
       compareStrings(a.area, b.area) ||
       compareStrings(a.case_id, b.case_id) ||
       compareStrings(a.item.id, b.item.id),
   );
+  unresolved.sort((a, b) => compareStrings(a.item_id, b.item_id));
+  return { candidates, unresolved };
+}
+
+/** The fields of a key item that carry its evidence. */
+function evidenceFields(sources: readonly JudgeSource[]): Pick<CalibrationItem, 'sources' | 'source_ids' | 'source_text'> {
+  return {
+    sources: sources.map((source) => ({ statement_id: source.statement_id, text: source.text })),
+    source_ids: sources.map((source) => source.statement_id),
+    ...(sources.length === 1 ? { source_text: sources[0].text } : {}),
+  };
 }
 
 /**
- * A seeded pick of another statement, preferring one from a different source
- * file: the next id in sorted order is usually the same document's next
- * paragraph, which can still support the item. A statement with the same text
- * is never picked.
+ * A seeded pick of one other statement for every cited source, preferring
+ * statements from files the item does not cite: the next id in sorted order is
+ * usually the same document's next paragraph, which can still support the item.
+ * A cited statement, or one with the same text as a cited one, is never picked.
  */
-function mismatchSource(
+function mismatchSources(
   candidate: RealCandidate,
   statements: readonly StatementRecord[],
   seed: string,
-): { statement: StatementRecord; otherFile: boolean } | null {
-  const ownFile = statements.find((statement) => statement.id === candidate.source_id)?.file ?? '';
+): { picked: StatementRecord[]; otherFile: boolean; anyOtherFile: boolean } | null {
+  const ownIds = new Set(candidate.sources.map((source) => source.statement_id));
+  const ownTexts = new Set(candidate.sources.map((source) => source.text.trim()));
+  const ownFiles = new Set(candidate.sources.map((source) => source.file));
   const differentText = statements.filter(
-    (statement) => statement.id !== candidate.source_id && statement.text.trim() !== candidate.source_text.trim(),
+    (statement) => !ownIds.has(statement.id) && !ownTexts.has(statement.text.trim()),
   );
-  const otherFile = differentText.filter((statement) => statement.file !== ownFile);
-  const pool = otherFile.length > 0 ? otherFile : differentText;
-  if (pool.length === 0) return null;
-  const [statement] = seededShuffle(pool, `${seed}:mismatched-source:${candidate.item.id}`);
-  return { statement, otherFile: otherFile.length > 0 };
+  if (differentText.length === 0) return null;
+  const otherFiles = differentText.filter((statement) => !ownFiles.has(statement.file));
+  const sameFiles = differentText.filter((statement) => ownFiles.has(statement.file));
+  const salt = `${seed}:mismatched-source:${candidate.item.id}`;
+  const picked = [...seededShuffle(otherFiles, salt), ...seededShuffle(sameFiles, salt)].slice(
+    0,
+    candidate.sources.length,
+  );
+  return { picked, otherFile: picked.every((statement) => !ownFiles.has(statement.file)), anyOtherFile: otherFiles.length > 0 };
 }
 
 function invertModality(text: string): string {
@@ -236,25 +272,31 @@ function syntheticUnsupported(
     item_id: `${candidate.item.id}~unsupported-${rule}`,
     area: candidate.area,
     expected_label: 'unsupported',
-    source_text: candidate.source_text,
+    ...evidenceFields(candidate.sources),
     item_text: candidate.item.text,
-    source_ids: [candidate.source_id],
     case_id: candidate.case_id,
     ...(candidate.case_context ? { case_context: candidate.case_context } : {}),
   };
   if (rule === 'mismatched-source') {
-    const other = mismatchSource(candidate, statements, seed);
+    const other = mismatchSources(candidate, statements, seed);
     if (!other) return null;
+    const files = [...new Set(other.picked.map((statement) => statement.file || 'unknown file'))].join(', ');
     const where = other.otherFile
-      ? `from another source file (${other.statement.file || 'unknown file'})`
-      : 'from the same source file (no other file has a statement)';
+      ? `from another source file (${files})`
+      : other.anyOtherFile
+        ? `partly from a cited source file (${files}; other files have too few statements)`
+        : 'from the same source file (no other file has a statement)';
+    const originals = candidate.sources.map((source) => source.statement_id);
+    const replacements = other.picked.map((statement) => statement.id);
+    const confirm = `${replacements.join(', ')} ${replacements.length === 1 ? 'does' : 'do'} not support the item`;
     return {
       ...base,
-      source_text: other.statement.text,
-      source_ids: [other.statement.id],
+      // The item keeps no original citation, so no leftover source can support it.
+      source_text: undefined,
+      ...evidenceFields(other.picked.map((statement) => ({ statement_id: statement.id, text: statement.text }))),
       note:
-        `synthetic unsupported: source statement ${candidate.source_id} replaced with ${other.statement.id} ` +
-        `${where}, seeded pick; item text unchanged; owner confirms ${other.statement.id} does not support the item`,
+        `synthetic unsupported: source statement${originals.length === 1 ? '' : 's'} ${originals.join(', ')} ` +
+        `replaced with ${replacements.join(', ')} ${where}, seeded pick; item text unchanged; owner confirms ${confirm}`,
     };
   }
   if (rule === 'inverted-modality') {
@@ -302,7 +344,11 @@ export function buildCalibrationCandidates(
   };
 
   const statements = readStatementTexts(workspaceDir);
-  const real = collectRealCandidates(workspaceDir, statements, warn);
+  const { candidates: real, unresolved } = collectRealCandidates(workspaceDir, statements, warn);
+  const multiSourceCount = real.filter((candidate) => candidate.sources.length > 1).length;
+  if (multiSourceCount === 0) {
+    warn('the workspace has no multi-source check item; multi-source judge calibration coverage is not exercised');
+  }
   const statementList = [...statements.values()].sort((left, right) => compareStrings(left.id, right.id));
   const realCount = real.length;
   const supportedQuota = Math.min(realCount, Math.max(1, Math.floor(requested / 2)));
@@ -314,9 +360,8 @@ export function buildCalibrationCandidates(
       item_id: candidate.item.id,
       area: candidate.area,
       expected_label: 'supported',
-      source_text: candidate.source_text,
+      ...evidenceFields(candidate.sources),
       item_text: candidate.item.text,
-      source_ids: [candidate.source_id],
       case_id: candidate.case_id,
       ...(candidate.case_context ? { case_context: candidate.case_context } : {}),
       note: `extracted from work/cases/${candidate.area}.json; owner must review the label before calibration`,
@@ -354,7 +399,15 @@ export function buildCalibrationCandidates(
   if (items.length < requested) {
     warn(`requested ${requested} items but only ${items.length} could be built from this workspace`);
   }
-  return { seed, requested_count: requested, count: items.length, items, warnings };
+  return {
+    seed,
+    requested_count: requested,
+    count: items.length,
+    items,
+    unresolved_items: unresolved,
+    stats: { usable_items: realCount, multi_source_items: multiSourceCount, unresolved_items: unresolved.length },
+    warnings,
+  };
 }
 
 // ------------------------------------------------------------------ CLI

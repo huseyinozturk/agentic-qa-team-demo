@@ -37,7 +37,7 @@ import {
   stripJsonFence,
 } from '../evals/live-judge.ts';
 import type { JudgeRequest } from '../evals/judge.ts';
-import { judgeAnalystFaithfulness } from '../evals/judge.ts';
+import { JUDGE_RUBRIC_VERSION, judgeAnalystFaithfulness } from '../evals/judge.ts';
 import {
   buildCalibrationCandidates,
   parseBuildCalibrationArgs,
@@ -93,6 +93,23 @@ function runNode(script: string, args: string[], env: NodeJS.ProcessEnv = {}): {
     env: { ...process.env, ANTHROPIC_API_KEY: '', ...env },
   });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+/** A trusted calibration report for the pinned judge: a live held-out series refuses to start without one. */
+function calibrationFile(root: string): string {
+  const file = path.join(root, 'calibration.json');
+  writeJson(file, {
+    judge_model: 'anthropic/claude-sonnet-5-5',
+    judge_family: 'anthropic',
+    producer_family: 'deepseek',
+    sample_size: 60,
+    seed: DEFAULT_CALIBRATION_SEED,
+    rubric_version: JUDGE_RUBRIC_VERSION,
+    matrix: { supported: { supported: 30, unsupported: 0 }, unsupported: { supported: 0, unsupported: 30 } },
+    kappa: 1,
+    trusted: true,
+  });
+  return file;
 }
 
 // ------------------------------------------------------------------ manifests and prompts
@@ -931,7 +948,7 @@ function judgeRequest(overrides: Partial<JudgeRequest> = {}): JudgeRequest {
     response_format: 'json',
     system: 'system',
     prompt: 'grade this',
-    rubric_version: 1,
+    rubric_version: JUDGE_RUBRIC_VERSION,
     rubric_step_ids: ['read-source'],
     item_id: 'checkout-001.1.a',
     ...overrides,
@@ -1319,7 +1336,7 @@ test('a live held-out series keeps paid verdicts when the cap stops it and repor
     const spendLog = path.join(root, 'spend.jsonl');
     const args = (cap: string, log: string, out: string) => parseLiveJudgeArgs([
       '--mode', 'heldout', '--workspace', workspace, '--run-id', 'r1', '--out-dir', out, '--spend-log', log,
-      '--usd-cap', cap, '--approved-external-provider', '--omit-temperature',
+      '--usd-cap', cap, '--approved-external-provider', '--omit-temperature', '--calibration', calibrationFile(root),
     ]);
     // USD 0.004 per call against a 0.02 minimum estimate: the fourth call
     // would pass USD 0.03, so three of six items are judged.
@@ -1780,6 +1797,7 @@ test('case_context flows from workspace cases through calibration key and held-o
         '--mode', 'heldout',
         '--workspace', ws,
         '--run-id', 'ctx-r1',
+        '--calibration', calibrationFile(root),
         '--out-dir', heldOut,
         '--spend-log', heldSpend,
         '--sample-size', '2',
@@ -1836,6 +1854,7 @@ test('runLiveJudge retries a single verdict consistency error once while logging
         '--mode', 'heldout',
         '--workspace', ws,
         '--run-id', 'retry-r1',
+        '--calibration', calibrationFile(root),
         '--out-dir', outDir,
         '--spend-log', spendPath,
         '--sample-size', '1',
@@ -1858,6 +1877,7 @@ test('runLiveJudge retries a single verdict consistency error once while logging
         '--mode', 'heldout',
         '--workspace', ws,
         '--run-id', 'retry-r1',
+        '--calibration', calibrationFile(root),
         '--out-dir', outDir,
         '--spend-log', spendPath,
         '--sample-size', '1',
@@ -1880,6 +1900,7 @@ test('runLiveJudge retries a single verdict consistency error once while logging
         '--mode', 'heldout',
         '--workspace', ws,
         '--run-id', 'retry-r2',
+        '--calibration', calibrationFile(root),
         '--out-dir', path.join(root, 'out-bad'),
         '--spend-log', badSpend,
         '--sample-size', '1',
@@ -1902,6 +1923,7 @@ test('runLiveJudge retries a single verdict consistency error once while logging
         '--mode', 'heldout',
         '--workspace', ws,
         '--run-id', 'retry-r3',
+        '--calibration', calibrationFile(root),
         '--out-dir', path.join(root, 'out-http'),
         '--spend-log', path.join(root, 'http-spend.jsonl'),
         '--sample-size', '1',
