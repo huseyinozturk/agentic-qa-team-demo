@@ -4,8 +4,16 @@ import os from 'node:os';
 import { ROOT } from '../../control/lib.ts';
 import { runSandboxedCommand, selectSandboxBackend } from '../adapters/sandbox-backend.ts';
 import { buildRunnerEnv, runnerJailSpec, type BrokerJob } from './tools.ts';
-import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from '../profile.ts';
+import { isActorName, loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from '../profile.ts';
 import { resolveActorEnv, scrubSecrets, scrubSecretsDeep } from '../orchestrator/actor-env.ts';
+import {
+  captureActorName,
+  CAPTURE_WORKER_FILES,
+  CaptureSessionError,
+  resolveCaptureActor,
+  runSignedInWorker,
+  type CaptureActor,
+} from '../orchestrator/capture-session.ts';
 import { assertTargetEgress, startTargetProxy } from '../orchestrator/target-egress.ts';
 
 export type AriaWorkerOptions = {
@@ -13,6 +21,34 @@ export type AriaWorkerOptions = {
   webUrl?: string;
   apiUrl?: string;
 };
+
+const MAX_SNAPSHOT_CHARS = 60_000;
+const PROJECT_REQUEST_KEYS = new Set(['as', 'route', 'new_order', 'collect_text', 'actor']);
+
+/**
+ * Who a project snapshot signs in as; null for a guest snapshot. A request that
+ * asks for a signed-in page in any way either names or resolves to an actor
+ * that can sign in, or throws: it never becomes a guest snapshot.
+ */
+function projectSnapshotActor(profile: TargetProfile, request: Record<string, unknown>): CaptureActor | null {
+  const refuse = (reason: string): never => {
+    throw new CaptureSessionError(`aria_snapshot for project "${profile.project}" ${reason}`);
+  };
+  const unknown = Object.keys(request).filter((key) => !PROJECT_REQUEST_KEYS.has(key));
+  if (unknown.length > 0) refuse(`does not know the argument ${JSON.stringify(unknown[0].slice(0, 40))}`);
+  const { as, actor } = request;
+  // The worker's own signed-in modes are the bench app's (an OTP mailbox, its
+  // session storage keys and a bench order). A project signs in through the
+  // auth section of its target profile.
+  if (request.new_order === true) refuse('has no new_order mode; it belongs to the bench app');
+  if (as !== undefined && as !== 'guest' && as !== 'customer') refuse('takes as: "guest", or an actor for a signed-in page');
+  if (as === 'guest' && actor === undefined) return null;
+  if (as === 'guest') refuse('takes either as: "guest" or an actor, not both');
+  if (as === undefined && actor === undefined) refuse('needs as: "guest", or an actor for a signed-in page');
+  if (actor !== undefined && !isActorName(actor)) refuse('needs an actor name from the target profile');
+  if (request.collect_text === true) refuse('collects page text only as a guest');
+  return resolveCaptureActor(profile, captureActorName(profile, actor as string | undefined));
+}
 
 export async function runAriaWorker(
   job: BrokerJob,
@@ -41,24 +77,22 @@ export async function runAriaWorker(
     if (profile.project !== 'tokenmart' && profile.surfaces.web.enabled === false) {
       return { __toolError: `aria_snapshot is unavailable: web surface is disabled in target profile "${profile.project}"` };
     }
+    let request: Record<string, unknown>;
+    try {
+      request = JSON.parse(input) as typeof request;
+      if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('not an object');
+    } catch {
+      return { __toolError: 'aria_snapshot input is not valid JSON' };
+    }
+    let signInAs: CaptureActor | null = null;
     if (profile.project !== 'tokenmart') {
-      // The worker's signed-in modes are the bench app's own sign-in (an OTP
-      // mailbox, its session storage keys and a bench order). A project
-      // target signs in only through its support module inside a spec, so
-      // only guest snapshots of a route are allowed here.
-      let request: { as?: unknown; new_order?: unknown } = {};
       try {
-        request = JSON.parse(input) as typeof request;
-      } catch {
-        return { __toolError: 'aria_snapshot input is not valid JSON' };
+        signInAs = projectSnapshotActor(profile, request);
+      } catch (error) {
+        return { __toolError: error instanceof Error ? error.message : String(error) };
       }
-      if (request.as !== 'guest' || request.new_order === true) {
-        return {
-          __toolError:
-            `aria_snapshot for project "${profile.project}" supports only as: "guest" with a route; ` +
-            'signed-in screens are reached through the support module helpers inside a spec',
-        };
-      }
+    } else if (request.actor !== undefined) {
+      return { __toolError: 'aria_snapshot takes an actor only for a project target; the bench app signs in with as: "customer"' };
     }
     const webUrl = profile.surfaces.web.enabled
       ? (opts.webUrl ?? job.webUrl ?? process.env.WEB_URL ?? profile.surfaces.web.base_url)
@@ -76,7 +110,6 @@ export async function runAriaWorker(
     } catch (error) {
       return { __toolError: error instanceof Error ? error.message : String(error) };
     }
-    const actor = resolveActorEnv(profile);
     try {
       targetProxy = plan.remote
         ? await startTargetProxy(profile, {
@@ -90,22 +123,44 @@ export async function runAriaWorker(
     } catch (error) {
       return { __toolError: error instanceof Error ? error.message : String(error) };
     }
+    if (signInAs) {
+      try {
+        const value = (await runSignedInWorker({
+          profile,
+          actor: signInAs,
+          worker,
+          workerEnv: { ARIA_INPUT: input, ARIA_ROUTE_STYLE: 'path' },
+          workspaceDir: job.workspaceDir,
+          ...(job.controlDir ? { controlDir: job.controlDir } : {}),
+          webUrl: webUrl!,
+          ...(apiUrl !== undefined ? { apiUrl } : {}),
+          proxy: targetProxy,
+          ...(opts.jobTmpRoot ? { tmpRoot: opts.jobTmpRoot } : {}),
+        })) as { snapshot: string };
+        // The worker cut it after its own scrubbing. Any cut must come after one: half a credential would escape it.
+        return { ...value, snapshot: String(value.snapshot).slice(0, MAX_SNAPSHOT_CHARS), actor: signInAs.name };
+      } catch (error) {
+        return { __toolError: error instanceof Error ? error.message : String(error) };
+      }
+    }
+    const actor = resolveActorEnv(profile);
     const secrets = [...actor.secrets, ...(targetProxy?.authToken ? [targetProxy.authToken] : [])];
     const workerEnv = buildRunnerEnv(job.workspaceDir, root, {
       ...(webUrl !== undefined ? { WEB_URL: webUrl } : {}),
       ...(apiUrl !== undefined ? { API_URL: apiUrl } : {}),
       ARIA_INPUT: input,
       ARIA_ROUTE_STYLE: profile.project === 'tokenmart' ? 'hash' : 'path',
-      ...actor.env,
+      // A project's guest snapshot signs nobody in, so its worker gets no credentials.
+      ...(profile.project === 'tokenmart' ? actor.env : {}),
       ...(targetProxy?.env ?? {}),
     });
     if (webUrl === undefined) delete workerEnv.WEB_URL;
     if (apiUrl === undefined) delete workerEnv.API_URL;
     // The worker imports the runner's page helpers and Playwright from the
-    // repository, so it gets the same jail as a spec run plus its own file.
+    // repository, so it gets the same jail as a spec run plus its own files.
     const jail = runnerJailSpec(job.workspaceDir, root, workerEnv, {
       controlDir: job.controlDir,
-      extraRead: [worker, path.join(ROOT, 'package.json')].filter((file) => fs.existsSync(file)),
+      extraRead: [worker, ...CAPTURE_WORKER_FILES].filter((file) => fs.existsSync(file)),
       profile,
     });
     const res = await runSandboxedCommand(backend, jail, process.execPath, [worker], workerEnv, { timeoutMs: 120_000 });

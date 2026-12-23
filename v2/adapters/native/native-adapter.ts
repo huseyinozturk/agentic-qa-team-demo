@@ -381,7 +381,7 @@ export async function runNativeJob(req: JobRequest, opts: NativeAdapterOptions =
     const jobTurnCap = req.jobTurnCap ?? opts.maxTurns ?? DEFAULT_MAX_TURNS;
     const roleTokenCap = req.roleTokenCap ?? DEFAULT_ROLE_TOKEN_CAP;
     const usdBudget = billing === 'api-capped' ? req.usdBudgetRemaining : undefined;
-    const toolDefs = buildNativeToolDefinitions(req.role);
+    const toolDefs = buildNativeToolDefinitions(req.role, req);
     const toolNames = new Set(toolDefs.map((tool) => tool.name));
     const messages: NativeTurnMessage[] = [{ role: 'user', content: req.prompt }];
     const system =

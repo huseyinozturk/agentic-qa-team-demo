@@ -16,6 +16,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
+import { redact } from '../scripts/redact.ts';
 import { readOptionalRegularFileBytes } from './orchestrator/safe-fs.ts';
 import { nonRoutableProviderHostReason } from './broker/egress-proxy.ts';
 import { isLanguagePackId, LANGUAGE_PACK_IDS, type LanguagePackId } from './orchestrator/cue-packs.ts';
@@ -133,6 +134,7 @@ const TOP_LEVEL_KEYS = new Set([
   'surfaces',
   'target',
   'actors',
+  'auth',
   'domain',
   'locators',
   'harness',
@@ -145,6 +147,10 @@ const TICKET_KEYS = new Set(['path', 'key_pattern']);
 const SURFACE_KEYS = new Set(['base_url', 'enabled']);
 const TARGET_KEYS = new Set(['allow_hosts', 'environment', 'routes', 'route_pattern']);
 const ACTOR_KEYS = new Set(['user_env', 'secret_env', 'role']);
+const AUTH_KEYS = new Set(['mode', 'login_path', 'signed_in_marker', 'default_actor', 'request', 'token', 'form']);
+const AUTH_REQUEST_KEYS = new Set(['surface', 'path', 'user_field', 'secret_field']);
+const AUTH_TOKEN_KEYS = new Set(['response_field', 'store', 'key']);
+const AUTH_FORM_KEYS = new Set(['user', 'secret', 'submit']);
 const DOMAIN_KEYS = new Set(['money_minor_units', 'timezone', 'state_sets']);
 const LOCATORS_KEYS = new Set(['strategy', 'testids', 'forbid']);
 const HARNESS_KEYS = new Set(['support_module', 'prompt_facts']);
@@ -251,6 +257,71 @@ export type TargetProfileActor = {
   role?: string;
 };
 
+/**
+ * How a capture signs in (`auth.mode`). `api-cookie`: POST the credentials as
+ * JSON and keep the session cookie of the answer. `api-json`: the same, but the
+ * answer carries a token that the web app reads from browser storage or a
+ * cookie. `form`: fill in and submit the sign-in screen.
+ */
+export const AUTH_MODES = ['api-cookie', 'api-json', 'form'] as const;
+export type AuthMode = (typeof AUTH_MODES)[number];
+
+export const AUTH_TOKEN_STORES = ['local-storage', 'session-storage', 'cookie'] as const;
+export type AuthTokenStore = (typeof AUTH_TOKEN_STORES)[number];
+
+/** One element of the app, named by exactly one of these; the text is compared exactly. */
+export type TargetProfileAuthLocator =
+  | { label: string }
+  | { placeholder: string }
+  | { role: string; name?: string }
+  | { text: string }
+  | { testid: string }
+  /** The `name` attribute of an input. */
+  | { field: string };
+
+export type TargetProfileAuthRequest = {
+  /** The surface whose `base_url` the path belongs to. */
+  surface: 'api' | 'web';
+  path: string;
+  user_field: string;
+  secret_field: string;
+};
+
+export type TargetProfileAuthToken = {
+  /** Dot path of the token in the JSON answer, for example `data.token`. */
+  response_field: string;
+  store: AuthTokenStore;
+  /** The storage key or cookie name the web app reads. */
+  key: string;
+};
+
+export type TargetProfileAuthForm = {
+  user: TargetProfileAuthLocator;
+  secret: TargetProfileAuthLocator;
+  submit: TargetProfileAuthLocator;
+};
+
+/**
+ * How page snapshots and visual captures sign in as an actor. It never holds a
+ * credential: user and secret come only from the actor's `user_env` and
+ * `secret_env` (v2/orchestrator/capture-session.ts).
+ */
+export type TargetProfileAuth = {
+  mode: AuthMode;
+  /** The web route of the sign-in screen; a capture that ends there failed. */
+  login_path: string;
+  /** Visible on every signed-in screen and never on the sign-in screen. */
+  signed_in_marker: TargetProfileAuthLocator;
+  /** Signs in when a capture asks for a signed-in page without naming an actor. */
+  default_actor?: string;
+  /** Present for `api-cookie` and `api-json`. */
+  request?: TargetProfileAuthRequest;
+  /** Present for `api-json`. */
+  token?: TargetProfileAuthToken;
+  /** Present for `form`. */
+  form?: TargetProfileAuthForm;
+};
+
 export type TargetProfileDomain = {
   money_minor_units?: number;
   timezone?: string;
@@ -293,6 +364,7 @@ export type TargetProfile = {
   surfaces: TargetProfileSurfaces;
   target: TargetProfileTarget;
   actors: Record<string, TargetProfileActor>;
+  auth?: TargetProfileAuth;
   domain?: TargetProfileDomain;
   locators: TargetProfileLocators;
   harness: TargetProfileHarness;
@@ -322,6 +394,17 @@ export const UNSAFE_TEXT_RE =
   /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\uFFF9-\uFFFB\u{E0000}-\u{E007F}]/u;
 
 const ROUTE_RE = /^\/[A-Za-z0-9_./-]*$/;
+/** A sign-in route: a path, or the hash route of a hash-routed app (`/#/login`). */
+const LOGIN_PATH_RE = /^\/[A-Za-z0-9_./-]*(?:#\/[A-Za-z0-9_./-]*)?$/;
+const MAX_AUTH_TEXT_CHARS = 200;
+const ARIA_ROLE_RE = /^[a-z]{2,32}$/;
+const JSON_FIELD_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+/** An input's `name` attribute, such as `email` or `user[email]`. */
+const INPUT_FIELD_RE = /^[A-Za-z_][A-Za-z0-9_.:[\]-]{0,63}$/;
+const STORAGE_KEY_RE = /^[A-Za-z0-9_@][A-Za-z0-9_.:@/-]{0,127}$/;
+const COOKIE_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
+/** A run of letters and digits this long is a key or a hash, not a label. */
+const OPAQUE_LITERAL_RE = /(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{24,}/;
 const HOST_LABEL_RE = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -347,6 +430,35 @@ function deepFreeze<T>(value: T): T {
     for (const key of Object.keys(value as Record<string, unknown>)) deepFreeze((value as Record<string, unknown>)[key]);
   }
   return value;
+}
+
+/** True for a name that may be a profile actor (it need not be declared). */
+export function isActorName(value: unknown): value is string {
+  return typeof value === 'string' && ACTOR_RE.test(value) && !PROTOTYPE_KEYS.has(value);
+}
+
+function hasSignInCredentials(actor: TargetProfileActor): boolean {
+  return actor.user_env !== undefined && actor.secret_env !== undefined;
+}
+
+/** The actors a signed-in capture can use: none without an `auth` section. */
+export function signInActors(profile: TargetProfile): string[] {
+  if (!profile.auth) return [];
+  return Object.keys(profile.actors).filter((name) => hasSignInCredentials(profile.actors[name]));
+}
+
+function looksLikeSecretLiteral(value: string): boolean {
+  return Object.keys(redact(value).hits).length > 0 || /\b(?:Bearer|Basic)\s+\S/i.test(value) || OPAQUE_LITERAL_RE.test(value);
+}
+
+/** A path on the app itself: no scheme, host, query, backslash or parent segment. */
+function appPathProblem(value: unknown, pattern: RegExp): string | null {
+  if (typeof value !== 'string' || value.length > 200 || !pattern.test(value) || /\/\//.test(value)) {
+    return 'must be a path on the app that starts with a single "/" (no scheme, host, query or other characters than A-Z a-z 0-9 _ . / -)';
+  }
+  if (value.split(/[/#]/).includes('..')) return 'must not contain a ".." segment';
+  if (looksLikeSecretLiteral(value)) return 'must not carry a literal secret or token';
+  return null;
 }
 
 function escapeRegExp(value: string): string {
@@ -883,6 +995,158 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
       actors[name] = actor;
     }
   }
+
+  // ------------------------------------------------------------------- auth
+  // Error messages here name fields and never repeat a value: a value in the
+  // wrong place may be a credential.
+  const parseAuthLocator = (value: unknown, where: string, kinds: string[]): TargetProfileAuthLocator | null => {
+    if (!isPlainObject(value)) {
+      add(where, `must be an object that names one element by ${kinds.join(', ')}`);
+      return null;
+    }
+    const named = kinds.filter((kind) => Object.hasOwn(value, kind));
+    if (named.length !== 1) {
+      add(where, `must name the element by exactly one of ${kinds.join(', ')}`);
+      return null;
+    }
+    const [kind] = named;
+    let ok = true;
+    for (const key of Object.keys(value)) {
+      if (key !== kind && !(kind === 'role' && key === 'name')) {
+        add(where, `unknown field "${key}"`);
+        ok = false;
+      }
+    }
+    for (const key of kind === 'role' && Object.hasOwn(value, 'name') ? ['role', 'name'] : [kind]) {
+      const text = value[key];
+      let problem: string | null = null;
+      if (!isNonEmptySingleLine(text) || text.length > MAX_AUTH_TEXT_CHARS) {
+        problem = `must be a non-empty single-line string of at most ${MAX_AUTH_TEXT_CHARS} characters without control, bidi or zero-width characters`;
+      } else if (looksLikeSecretLiteral(text)) {
+        problem = 'must not carry a literal secret or token';
+      } else if (key === 'role' && !ARIA_ROLE_RE.test(text)) {
+        problem = 'must be an ARIA role in lowercase letters';
+      } else if (key === 'field' && !INPUT_FIELD_RE.test(text)) {
+        problem = `must match ${INPUT_FIELD_RE}`;
+      }
+      if (problem) {
+        add(`${where}.${key}`, problem);
+        ok = false;
+      }
+    }
+    return ok ? (Object.fromEntries(Object.entries(value)) as TargetProfileAuthLocator) : null;
+  };
+  const parseAuthName = (value: unknown, where: string, pattern: RegExp): string => {
+    if (typeof value !== 'string' || !pattern.test(value) || PROTOTYPE_KEYS.has(value)) {
+      add(where, `must match ${pattern} and not be a prototype key`);
+      return '';
+    }
+    if (looksLikeSecretLiteral(value)) {
+      add(where, 'must not carry a literal secret or token');
+      return '';
+    }
+    return value;
+  };
+  const parseAuth = (rawAuth: unknown): TargetProfileAuth | undefined => {
+    if (!isPlainObject(rawAuth)) {
+      add('auth', 'must be an object');
+      return undefined;
+    }
+    for (const key of Object.keys(rawAuth)) {
+      if (!AUTH_KEYS.has(key)) {
+        add('auth', `unknown field "${key}" (credentials come only from the actors' user_env and secret_env)`);
+      }
+    }
+    if (!surfaces.web.enabled) add('auth', 'needs the web surface: a capture signs in to a page');
+    const canSignIn = (name: string): boolean => Object.hasOwn(actors, name) && hasSignInCredentials(actors[name]);
+    if (!Object.keys(actors).some(canSignIn)) add('auth', 'needs at least one actor with user_env and secret_env');
+
+    const elementKinds = ['label', 'placeholder', 'role', 'text', 'testid', 'field'];
+    const inputKinds = ['label', 'placeholder', 'role', 'testid', 'field'];
+    const loginProblem = appPathProblem(rawAuth.login_path, LOGIN_PATH_RE);
+    if (loginProblem) add('auth.login_path', loginProblem);
+    const marker = parseAuthLocator(rawAuth.signed_in_marker, 'auth.signed_in_marker', elementKinds);
+    let defaultActor: string | undefined;
+    if (rawAuth.default_actor !== undefined) {
+      if (typeof rawAuth.default_actor !== 'string' || !canSignIn(rawAuth.default_actor)) {
+        add('auth.default_actor', 'must name an actor of this profile that has user_env and secret_env');
+      } else {
+        defaultActor = rawAuth.default_actor;
+      }
+    }
+
+    const mode = rawAuth.mode;
+    if (mode !== 'api-cookie' && mode !== 'api-json' && mode !== 'form') {
+      add('auth.mode', `must be one of ${AUTH_MODES.join(', ')}`);
+      return undefined;
+    }
+    const wanted = mode === 'form' ? ['form'] : mode === 'api-json' ? ['request', 'token'] : ['request'];
+    for (const section of ['request', 'token', 'form']) {
+      const present = rawAuth[section] !== undefined;
+      if (present && !wanted.includes(section)) add(`auth.${section}`, `is not used by mode ${mode}`);
+      else if (!present && wanted.includes(section)) add(`auth.${section}`, `is required for mode ${mode}`);
+    }
+    const parseSection = (name: 'request' | 'token' | 'form', keys: Set<string>): Record<string, unknown> | null => {
+      if (!wanted.includes(name) || rawAuth[name] === undefined) return null;
+      const value = rawAuth[name];
+      if (!isPlainObject(value)) {
+        add(`auth.${name}`, 'must be an object');
+        return null;
+      }
+      for (const key of Object.keys(value)) {
+        if (!keys.has(key)) add(`auth.${name}`, `unknown field "${key}"`);
+      }
+      return value;
+    };
+
+    let request: TargetProfileAuthRequest | undefined;
+    const rawRequest = parseSection('request', AUTH_REQUEST_KEYS);
+    if (rawRequest) {
+      const surface = rawRequest.surface;
+      if (surface !== 'api' && surface !== 'web') add('auth.request.surface', 'must be one of api, web');
+      else if (!surfaces[surface].enabled) add('auth.request.surface', `surface ${surface} is not enabled`);
+      const pathProblem = appPathProblem(rawRequest.path, ROUTE_RE);
+      if (pathProblem) add('auth.request.path', pathProblem);
+      const userField = parseAuthName(rawRequest.user_field, 'auth.request.user_field', JSON_FIELD_RE);
+      const secretField = parseAuthName(rawRequest.secret_field, 'auth.request.secret_field', JSON_FIELD_RE);
+      if (userField !== '' && userField === secretField) add('auth.request.secret_field', 'must differ from user_field');
+      request = { surface: surface as 'api' | 'web', path: rawRequest.path as string, user_field: userField, secret_field: secretField };
+    }
+    let token: TargetProfileAuthToken | undefined;
+    const rawToken = parseSection('token', AUTH_TOKEN_KEYS);
+    if (rawToken) {
+      const store = rawToken.store as AuthTokenStore;
+      if (!AUTH_TOKEN_STORES.includes(store)) add('auth.token.store', `must be one of ${AUTH_TOKEN_STORES.join(', ')}`);
+      const segments = typeof rawToken.response_field === 'string' ? rawToken.response_field.split('.') : [];
+      if (segments.length < 1 || segments.length > 5 || !segments.every((segment) => JSON_FIELD_RE.test(segment) && !PROTOTYPE_KEYS.has(segment))) {
+        add('auth.token.response_field', 'must be a dot path of one to five JSON field names');
+      } else if (looksLikeSecretLiteral(rawToken.response_field as string)) {
+        add('auth.token.response_field', 'must not carry a literal secret or token');
+      }
+      const key = parseAuthName(rawToken.key, 'auth.token.key', store === 'cookie' ? COOKIE_NAME_RE : STORAGE_KEY_RE);
+      token = { response_field: rawToken.response_field as string, store, key };
+    }
+    let form: TargetProfileAuthForm | undefined;
+    const rawForm = parseSection('form', AUTH_FORM_KEYS);
+    if (rawForm) {
+      const user = parseAuthLocator(rawForm.user, 'auth.form.user', inputKinds);
+      const secret = parseAuthLocator(rawForm.secret, 'auth.form.secret', inputKinds);
+      const submit = parseAuthLocator(rawForm.submit, 'auth.form.submit', elementKinds);
+      if (user && secret && JSON.stringify(user) === JSON.stringify(secret)) add('auth.form.secret', 'must name another element than user');
+      if (user && secret && submit) form = { user, secret, submit };
+    }
+    if (!marker) return undefined;
+    return {
+      mode,
+      login_path: rawAuth.login_path as string,
+      signed_in_marker: marker,
+      ...(defaultActor === undefined ? {} : { default_actor: defaultActor }),
+      ...(request === undefined ? {} : { request }),
+      ...(token === undefined ? {} : { token }),
+      ...(form === undefined ? {} : { form }),
+    };
+  };
+  const auth = raw.auth === undefined ? undefined : parseAuth(raw.auth);
 
   // ----------------------------------------------------------------- domain
   let domain: TargetProfileDomain | undefined;
@@ -1466,6 +1730,7 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
       surfaces,
       target,
       actors,
+      ...(auth === undefined ? {} : { auth }),
       ...(domain === undefined ? {} : { domain }),
       locators,
       harness,

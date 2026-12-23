@@ -28,6 +28,7 @@ Build **visual ("human-eye") testing** as a **standalone, opt-in module** (**rea
 
 1. **Capture (`$0`, deterministic):**
    - For each declared screen in `inputs/visual-refs/`, launch Playwright inside the runner jail, open the route at the declared viewport, disable animations/caret, apply optional `mask_selectors`, and save the live screenshot to the external workspace (`work/visual-evidence/` — never committed to git, honoring `scripts/privacy-check.sh`).
+   - A screen that names an `actor` of the target profile is captured signed in (`v2/orchestrator/capture-session.ts`); when the sign-in cannot be proven, the check fails instead of capturing the sign-in page. Elements that show a credential or a session value are masked. In a project every screen, guest screens included, uses the web address and the egress rules of the target profile; only a bench workspace without a stored profile falls back to the default loopback address. `--allow-remote-target` reaches a host that the target profile allowlists.
    - Run three simple zero-token sanity checks on the rendered page: broken images (`naturalWidth === 0` on visible images), horizontal page overflow (`scrollWidth > clientWidth`), and blank/unmounted page.
 2. **Compare (Multimodal Vision Model — opt-in, budget-capped):**
    - Send two images side by side to a vision model (chosen from a different model family than spec producers, under existing budget caps): **(a) Reference Design PNG** and **(b) Live Screenshot PNG**.

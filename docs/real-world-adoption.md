@@ -178,7 +178,8 @@ this has been considered, even though the concrete answer is project-specific.
 | The target app never changes, so bench runs pass no build identifier and the Stage 6 checkpoint's `appBuildHash` stays constant (`hashAppBuildInputs` in `v2/orchestrator/engine.ts`) | The app is frozen | CI names the deployed build with `--app-build` or `QA_APP_BUILD` (optionally `inputs/app-build.json`, or the engine's `appBuildProvider` option); a changed build reruns Stage 6 |
 | Requirements are read only from tagged lines such as `§1.2` (`extractStatementInventory`) | We wrote and tagged the sources | `v2/requirements-intake.ts`, `extractStatementInventory` intake modes and `intake-requirements` extract free-text documents, designs and real-world tickets (including untagged acceptance criteria and descriptions), with deterministic statement IDs, provenance, redaction and fail-closed workspace intake |
 | The Decision Inbox is a local JSON file (`v2/inbox.ts`) | One person, one machine | `v2/decision-delivery.ts` renders pending decisions for a pull request check, chat or tracker (the `deliver-decisions` CLI writes them with the file connector; integrations post them with the webhook connector), records receipts in an idempotent ledger, ingests `/qa decide` comments or structured events, and resumes the waiting run with `ingest-decision --resume` or `decide --resume` |
-| The runner reaches only loopback by default | Everything runs on one machine | `--allow-remote-target` lets the runner reach an HTTPS test environment whose host the target profile lists in `target.allow_hosts`, through a proxy created for the run (`v2/orchestrator/target-egress.ts`); plain HTTP and unlisted hosts are refused. Visual checks still need a loopback app |
+| The runner reaches only loopback by default | Everything runs on one machine | `--allow-remote-target` lets the runner reach an HTTPS test environment whose host the target profile lists in `target.allow_hosts`, through a proxy created for the run (`v2/orchestrator/target-egress.ts`); plain HTTP and unlisted hosts are refused. `visual-check` takes the same flag |
+| A signed-in page snapshot is the bench app's own sign-in: a new customer with a one-time code from a local mailbox (`v2/broker/aria-worker.ts`) | The bench app creates its own accounts | The target profile's `auth` section and test accounts from environment variables: `aria_snapshot` and `screens.json` take an `actor` (`v2/orchestrator/capture-session.ts`) |
 | Messy onboarding fixture (`v2/test/fixtures/onboarding-messy/`: no test ids, untagged prose, an outdated design note, thin tickets; documents only, no running app) | Tests the first day at a new customer at `$0` | The customer's own documents and application, following the [onboarding roadmap](adr/startup-onboarding-roadmap.md) |
 | `--auto-accept-strategy` | Unattended bench runs | None; a person approves the strategy |
 | Seeded bugs, kill matrix, answer key | Measuring the team | None; these are measurement tools |
@@ -655,10 +656,25 @@ tests, no test ids) is decided in the
   until `intake-requirements` has run. Bench workspaces keep no queue
   and their inventories are unchanged. Tested with fake adapters
   (`v2/test/onboarding-phase1c.test.ts`); live runs are pending owner approval.
-- **Open — The rest of onboarding (real):** signed-in page snapshots, visual
-  checks without a design, discovery and performance work are planned as Phases
-  1d to 5 of the [onboarding roadmap](adr/startup-onboarding-roadmap.md). Test
-  design that never invents a refusal rule (Phase 1b) is implemented.
+- **Done — Signed-in capture (real):** Phase 1d of the
+  [onboarding roadmap](adr/startup-onboarding-roadmap.md). The optional `auth`
+  section of the target profile says how to sign in (`api-cookie`, `api-json` or
+  `form`) and names an element that only signed-in users see. The credentials
+  come only from the environment variables of the actor. `aria_snapshot` takes
+  an `actor`, and so does a screen in `inputs/visual-refs/screens.json`; the
+  capture shows the page that account sees, or it is an error, never the sign-in
+  page. Cookies, tokens and credentials are replaced in snapshots, errors and
+  reports and masked in screenshots, and the session's private folder is removed
+  after every capture (`v2/orchestrator/capture-session.ts`,
+  `v2/broker/capture-auth.ts`). Use a test account with invented data: other
+  personal data on a screen is masked only by `mask_selectors`. Single sign-on
+  at another site and one-time codes are not supported. Tested at `$0` against
+  local applications (`v2/test/signed-in-capture-phase1d.test.ts`), not against
+  a real remote environment.
+- **Open — The rest of onboarding (real):** visual checks without a design,
+  discovery and performance work are planned as Phases 2 to 5 of the
+  [onboarding roadmap](adr/startup-onboarding-roadmap.md). Test design that
+  never invents a refusal rule (Phase 1b) is implemented.
 - **Partly done — Visual ("human-eye") testing:** Recorded in
   [visual testing](adr/visual-human-eye-testing.md). Step 1 is implemented in
   `v2/visual-check.ts` (deterministic CI tests in

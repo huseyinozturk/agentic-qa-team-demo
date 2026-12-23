@@ -8,7 +8,13 @@
 // pure sanity-check evaluator. The page is untrusted: only the app's own
 // origin is allowed, before navigation (redirect probe), after it, and after
 // the capture. The last stdout line is the JSON result.
-import { chromium } from 'playwright';
+//
+// A screen that names an actor is captured by the signed-in session of
+// v2/broker/capture-auth.ts, which adds masks over every element that shows a
+// credential or a session value.
+import fs from 'node:fs';
+import { chromium, type Locator, type Page } from 'playwright';
+import { inPage, runSignedInCapture, SignInError, takeBrowserProxy, waitAtMost } from './broker/capture-auth.ts';
 
 type CaptureInput = {
   web_url: string;
@@ -21,6 +27,7 @@ type CaptureInput = {
 const NAVIGATION_TIMEOUT_MS = 30_000;
 const FONTS_TIMEOUT_MS = 10_000;
 const SETTLE_MS = 500;
+const MAX_SIGNED_IN_SHOTS = 3;
 const TELEMETRY_LIMITS = { maxElements: 500, maxSrc: 2048 };
 
 const emit = (value: unknown): void => {
@@ -76,6 +83,65 @@ function collectTelemetry(limits) {
   };
 }
 
+const waitForFonts = (page: Page): Promise<void> =>
+  waitAtMost(inPage('waiting for the web fonts', page.evaluate(() => document.fonts.ready.then(() => true))), FONTS_TIMEOUT_MS);
+
+/** Telemetry and the screenshot, with the declared masks and `extraMasks` applied. */
+async function shoot(page: Page, input: CaptureInput, extraMasks: Locator[] = []) {
+  // Masks are plain CSS (the host refuses ">>" chains); an invalid selector throws.
+  const locators = input.mask_selectors.map((selector) => page.locator(`css=${selector}`));
+  const masksApplied: Array<{ selector: string; matched: number }> = [];
+  for (const [index, locator] of locators.entries()) {
+    const selector = input.mask_selectors[index];
+    try {
+      masksApplied.push({ selector, matched: await locator.count() });
+    } catch {
+      throw new SignInError(`the mask selector ${JSON.stringify(selector)} cannot be applied; check that it is valid CSS`);
+    }
+  }
+  const telemetry = await inPage('reading the page telemetry', page.evaluate(collectTelemetry, TELEMETRY_LIMITS));
+  await page.screenshot({
+    path: input.screenshot_path,
+    type: 'png',
+    fullPage: false,
+    animations: 'disabled',
+    caret: 'hide',
+    scale: 'css',
+    mask: [...locators, ...extraMasks],
+    timeout: NAVIGATION_TIMEOUT_MS,
+  });
+  return { final_url: page.url(), telemetry, masks_applied: masksApplied };
+}
+
+async function captureSignedIn(input: CaptureInput): Promise<void> {
+  await runSignedInCapture({
+    targetUrl: input.target_url,
+    contextOptions: { viewport: input.viewport, deviceScaleFactor: 1, reducedMotion: 'reduce' },
+    capture: async (session) => {
+      await waitForFonts(session.page);
+      for (let attempt = 0; attempt < MAX_SIGNED_IN_SHOTS; attempt += 1) {
+        const known = session.knownValues();
+        const frames = session.page.frames();
+        let result: Awaited<ReturnType<typeof shoot>>;
+        try {
+          result = await shoot(session.page, input, await session.secretElements());
+        } catch (error) {
+          // A mask in a frame that the page removed meanwhile fails the screenshot; the next one has other frames.
+          if (!(error instanceof SignInError) && frames.some((frame) => frame.isDetached())) continue;
+          throw error;
+        }
+        await session.confirm();
+        // A value issued during the screenshot may be on it without a mask.
+        if (session.knownValues() === known) return result;
+      }
+      throw new SignInError(
+        `the app issued new session values or removed a frame during each of ${MAX_SIGNED_IN_SHOTS} screenshots, so none can be proven masked`,
+      );
+    },
+    discard: () => fs.rmSync(input.screenshot_path, { force: true }),
+  });
+}
+
 async function capture(input: CaptureInput): Promise<void> {
   const origin = new URL(input.web_url).origin;
   const target = new URL(input.target_url);
@@ -99,7 +165,8 @@ async function capture(input: CaptureInput): Promise<void> {
   } catch {
     // Chromium below reports the detailed error for an unreachable app.
   }
-  const browser = await chromium.launch({ headless: true });
+  const proxy = takeBrowserProxy();
+  const browser = await chromium.launch({ headless: true, ...(proxy ? { proxy } : {}) });
   try {
     const context = await browser.newContext({
       viewport: input.viewport,
@@ -147,42 +214,24 @@ async function capture(input: CaptureInput): Promise<void> {
     if (offOriginNav) return emit({ ok: false, error: offOriginNav });
     const afterLoad = checkOriginSafe(page.url());
     if (afterLoad) return emit({ ok: false, error: afterLoad });
-    await Promise.race([
-      page.evaluate(() => document.fonts.ready.then(() => true)),
-      new Promise((resolve) => setTimeout(resolve, FONTS_TIMEOUT_MS)),
-    ]);
+    await waitForFonts(page);
     await page.waitForTimeout(SETTLE_MS);
     if (offOriginNav) return emit({ ok: false, error: offOriginNav });
     const settled = checkOriginSafe(page.url());
     if (settled) return emit({ ok: false, error: settled });
-    // Masks are plain CSS (the host refuses ">>" chains); an invalid selector throws.
-    const locators = input.mask_selectors.map((selector) => page.locator(`css=${selector}`));
-    const masksApplied: Array<{ selector: string; matched: number }> = [];
-    for (const [index, locator] of locators.entries()) {
-      masksApplied.push({ selector: input.mask_selectors[index], matched: await locator.count() });
-    }
-    const telemetry = await page.evaluate(collectTelemetry, TELEMETRY_LIMITS);
-    await page.screenshot({
-      path: input.screenshot_path,
-      type: 'png',
-      fullPage: false,
-      animations: 'disabled',
-      caret: 'hide',
-      scale: 'css',
-      mask: locators,
-      timeout: NAVIGATION_TIMEOUT_MS,
-    });
+    const value = await shoot(page, input);
     if (offOriginNav) return emit({ ok: false, error: offOriginNav });
     const final = checkOriginSafe(page.url());
     if (final) return emit({ ok: false, error: final });
-    emit({ ok: true, value: { final_url: page.url(), telemetry, masks_applied: masksApplied } });
+    emit({ ok: true, value: { ...value, final_url: page.url() } });
   } finally {
     await browser.close();
   }
 }
 
 try {
-  await capture(JSON.parse(process.env.VISUAL_CAPTURE_INPUT ?? '{}') as CaptureInput);
+  const input = JSON.parse(process.env.VISUAL_CAPTURE_INPUT ?? '{}') as CaptureInput;
+  await (process.env.CAPTURE_SESSION_INPUT === undefined ? capture(input) : captureSignedIn(input));
 } catch (error) {
   emit({ ok: false, error: error instanceof Error ? error.message : String(error) });
 }

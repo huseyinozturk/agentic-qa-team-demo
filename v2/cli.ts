@@ -25,7 +25,7 @@
 //   node v2/cli.ts report --workspace <dir> [--out <file.md>] [--json]
 //   node v2/cli.ts prd-analysis --workspace <dir> [--out <file.md>] [--json]
 //   node v2/cli.ts compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]
-//   node v2/cli.ts visual-check --workspace <dir> [--web-url <url>] [--screen <id> ...] [--out <file.md>] [--compare] [--compare-max-usd <N>] [--compare-max-screens <N>] [--allow-external-visual-compare] [--json]
+//   node v2/cli.ts visual-check --workspace <dir> [--web-url <url>] [--screen <id> ...] [--allow-remote-target] [--out <file.md>] [--compare] [--compare-max-usd <N>] [--compare-max-screens <N>] [--allow-external-visual-compare] [--json]
 //
 // Exit codes for run/resume/decide --resume/ingest-decision --resume: 0 green,
 // 1 real failure, 2 waiting for a human decision, 3 infrastructure problem or
@@ -372,6 +372,7 @@ function parseFlags(args: string[], command: string) {
       'compare-max-usd',
       'compare-max-screens',
       'allow-external-visual-compare',
+      'allow-remote-target',
       'json',
       'help',
     ],
@@ -461,7 +462,7 @@ function usage(): void {
       '  report  --workspace <dir> [--out <file.md>] [--json]',
       '  prd-analysis --workspace <dir> [--out <file.md>] [--json]',
       '  compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]',
-      '  visual-check --workspace <dir> [--web-url <url>] [--screen <id> ...] [--out <file.md>] [--compare] [--compare-max-usd <N>] [--compare-max-screens <N>] [--allow-external-visual-compare] [--json]',
+      '  visual-check --workspace <dir> [--web-url <url>] [--screen <id> ...] [--allow-remote-target] [--out <file.md>] [--compare] [--compare-max-usd <N>] [--compare-max-screens <N>] [--allow-external-visual-compare] [--json]',
     ].join('\n'),
   );
 }
@@ -651,6 +652,7 @@ async function runVisualPostStep(
   outcome: EngineOutcome | undefined,
   functional: FinalExit,
   deps: CliDeps,
+  allowRemoteTarget: boolean,
 ): Promise<FinalExit> {
   const decision = visualPostStepDecision(outcome, functional.code);
   if (decision.run === false) {
@@ -658,7 +660,10 @@ async function runVisualPostStep(
     return functional;
   }
   try {
-    const result = await (deps.runVisualCheck ?? runVisualCheck)({ workspaceDir: ws });
+    const result = await (deps.runVisualCheck ?? runVisualCheck)({
+      workspaceDir: ws,
+      ...(allowRemoteTarget ? { allowRemoteTarget } : {}),
+    });
     if (!result || !VISUAL_RESULT_STATUSES.includes(result.status)) throw new Error('visual check returned an unknown status');
     printVisualSummary(result, 'visual check (advisory)');
     return functional;
@@ -880,7 +885,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     }
     printOnboarding(exit);
     let final: FinalExit = { code: exit.code, reason: exit.reason };
-    if (f.has('with-visual')) final = await runVisualPostStep(ws, out, final, deps);
+    if (f.has('with-visual')) final = await runVisualPostStep(ws, out, final, deps, f.has('allow-remote-target'));
     console.log(`exit code: ${final.code} (${final.reason})`);
     return final.code;
   }
@@ -930,6 +935,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
         workspaceDir: ws,
         ...(webUrl !== undefined ? { webUrl } : {}),
         screens: f.getAll('screen'),
+        ...(f.has('allow-remote-target') ? { allowRemoteTarget: true } : {}),
         ...(compare !== undefined ? { compare } : {}),
       });
       if (!result || !VISUAL_RESULT_STATUSES.includes(result.status)) throw new Error('visual check returned an unknown status');
@@ -1478,7 +1484,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       printDecisionResult(result, { exitLine: !withVisual });
       if (!resume) return 0;
       if (!withVisual) return decisionExit(result).code;
-      const final = await runVisualPostStep(ws, result.resumed ? result.outcome : undefined, decisionExit(result), deps);
+      const final = await runVisualPostStep(ws, result.resumed ? result.outcome : undefined, decisionExit(result), deps, f.has('allow-remote-target'));
       console.log(`exit code: ${final.code} (${final.reason})`);
       return final.code;
     } catch (error) {
@@ -1522,7 +1528,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
         const withVisual = f.has('with-visual');
         printDecisionResult(result, { exitLine: !withVisual });
         if (!withVisual) return decisionExit(result).code;
-        const final = await runVisualPostStep(ws, result.resumed ? result.outcome : undefined, decisionExit(result), deps);
+        const final = await runVisualPostStep(ws, result.resumed ? result.outcome : undefined, decisionExit(result), deps, f.has('allow-remote-target'));
         console.log(`exit code: ${final.code} (${final.reason})`);
         return final.code;
       } catch (error) {

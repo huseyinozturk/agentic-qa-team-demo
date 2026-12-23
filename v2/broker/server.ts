@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { runSpecList, runSpecLint, runSpecRun, validateToolInput, TOOL_DEFINITIONS, isKnownTool, withWorkspaceBrokerMutex, type BrokerJob } from './tools.ts';
+import { runSpecList, runSpecLint, runSpecRun, validateToolInput, jobTargetsProject, jobToolDefinitions, isKnownTool, withWorkspaceBrokerMutex, type BrokerJob } from './tools.ts';
 import { isConnectorTool, runConnectorTool } from './connectors.ts';
 import { roleCanValidateOutput, runValidateOutput } from './validate-output.ts';
 import { ROOT } from '../../control/lib.ts';
@@ -98,7 +98,7 @@ export class ExecutionBroker {
       return;
     }
     if (body?.method === 'tools/list') {
-      const tools = TOOL_DEFINITIONS.filter((t) => job.allowedTools.includes(t.name) && toolAllowedForRole(job.role, t.name));
+      const tools = jobToolDefinitions(job).filter((t) => job.allowedTools.includes(t.name) && toolAllowedForRole(job.role, t.name));
       json(res, 200, { jsonrpc: '2.0', id, result: { tools } });
       return;
     }
@@ -118,7 +118,7 @@ export class ExecutionBroker {
       json(res, 403, rpcError(id, -32003, 'tool is not permitted for this job role'));
       return;
     }
-    const errors = validateToolInput(name, args);
+    const errors = validateToolInput(name, args, { project: name === 'aria_snapshot' && jobTargetsProject(job) });
     if (errors.length) {
       await this.audit({ job: job.jobId, tool: name, args_sha256: sha(args), result_sha256: sha(errors), ms: Date.now() - started, untrusted });
       json(res, 200, rpcError(id, -32602, errors.join('; ')));
@@ -132,7 +132,7 @@ export class ExecutionBroker {
       else if (name === 'validate_output') value = await runValidateOutput(job);
       else {
         const worker = path.join(ROOT, 'v2', 'broker', 'aria-worker.ts');
-        const input = JSON.stringify({ as: args.as, route: args.route, new_order: args.new_order ?? false });
+        const input = JSON.stringify({ as: args.as, route: args.route, new_order: args.new_order ?? false, actor: args.actor });
         const { runAriaWorker } = await import('./aria.ts');
         value = await withWorkspaceBrokerMutex(job.workspaceDir, () => runAriaWorker(job, worker, input, {
           jobTmpRoot: this.opts.jobTmpRoot,

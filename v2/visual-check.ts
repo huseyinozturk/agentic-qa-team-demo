@@ -19,6 +19,9 @@
 // - Advisory only: findings never change a functional run's result, never
 //   create inbox decisions and never fail an exit code. Exit 3 is reserved
 //   for invalid input, a security refusal or a capture infrastructure error.
+// - A screen may name an `actor` of the target profile: it is then captured
+//   signed in (v2/orchestrator/capture-session.ts), or the check fails. No
+//   session data and no credential reaches the evidence folder.
 // - Step 2 (v2/visual-compare.ts) is opt-in through `compare`: without it
 //   nothing here loads the comparison module and the check stays `$0`.
 import crypto from 'node:crypto';
@@ -30,9 +33,13 @@ import { ROOT } from '../control/lib.ts';
 import { redact } from '../scripts/redact.ts';
 import { runSandboxedCommand, selectSandboxBackend } from './adapters/sandbox-backend.ts';
 import { buildRunnerEnv, runnerJailSpec } from './broker/tools.ts';
+import { scrubSecrets } from './orchestrator/actor-env.ts';
+import { CAPTURE_WORKER_FILES, resolveCaptureActor, runSignedInWorker, type CaptureActor } from './orchestrator/capture-session.ts';
 import type { EngineOutcome } from './orchestrator/engine.ts';
 import { readOptionalRegularFileBytes, writeRegularFile } from './orchestrator/safe-fs.ts';
 import { stageIndex } from './orchestrator/stages.ts';
+import { assertTargetEgress, startTargetProxy, type ActiveTargetProxy } from './orchestrator/target-egress.ts';
+import { isActorName, loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from './profile.ts';
 // Types only: the comparison module imports this one, so it is loaded lazily
 // (and only when `compare` is set) to keep the import graph acyclic.
 import type {
@@ -80,7 +87,7 @@ const DESIGN_REF_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const TELEMETRY_TAG_RE = /^[a-z][a-z0-9-]*$/;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const TOP_LEVEL_KEYS = new Set(['schema_version', 'screens']);
-const SCREEN_KEYS = new Set(['screen_id', 'route', 'design_ref', 'viewport', 'mask_selectors', 'title']);
+const SCREEN_KEYS = new Set(['screen_id', 'route', 'design_ref', 'viewport', 'mask_selectors', 'title', 'actor']);
 const VIEWPORT_KEYS = new Set(['width', 'height']);
 
 export const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -107,6 +114,8 @@ export type VisualScreenSpec = {
   viewport: Viewport;
   mask_selectors: string[];
   title: string | null;
+  /** Signs in as this actor of the target profile first; absent for a guest screen. */
+  actor?: string;
 };
 
 export type PngInfo = { width: number; height: number; bytes: number; sha256: string };
@@ -176,6 +185,10 @@ export type CaptureRequest = {
   outDir: string;
   /** Where the capture must write the live PNG; the host reads exactly this file. */
   screenshotPath: string;
+  /** Present for a screen with an actor: the capture signs in or fails. */
+  signIn?: { profile: TargetProfile; actor: CaptureActor; apiUrl?: string };
+  /** The run's egress proxy; present only for an approved remote target. */
+  proxy?: ActiveTargetProxy;
 };
 
 export type CaptureScreenFn = (request: CaptureRequest) => Promise<unknown>;
@@ -186,6 +199,8 @@ export type VisualScreenReport = {
   screen_id: string;
   title: string | null;
   route: string;
+  /** The profile actor the screen was captured as; absent for a guest screen. */
+  actor?: string;
   viewport: Viewport;
   design_ref: string;
   design_sha256: string;
@@ -234,6 +249,8 @@ export type RunVisualCheckOptions = {
   webUrl?: string;
   /** Screen ids to check; every one must be declared. Empty or omitted: all. */
   screens?: string[];
+  /** Allow an https target that the target profile allowlists; without it only loopback is reachable. */
+  allowRemoteTarget?: boolean;
   /** Injected capture (tests); defaults to the jailed Playwright worker. */
   captureScreen?: CaptureScreenFn;
   overflowTolerancePx?: number;
@@ -434,6 +451,7 @@ export function validateScreensConfig(raw: unknown, label = 'screens.json'): Vis
     if (seen.has(screenId)) fail(`${at}.screen_id ${quote(screenId)} is declared twice`);
     seen.add(screenId);
     const title = entry.title === undefined ? null : validateSingleLine(entry.title, `${at}.title`, MAX_TITLE_LENGTH).trim();
+    if (entry.actor !== undefined && !isActorName(entry.actor)) fail(`${at}.actor must be the name of an actor in the target profile`);
     return {
       screen_id: screenId,
       route: validateRoute(entry.route, `${at}.route`),
@@ -441,6 +459,7 @@ export function validateScreensConfig(raw: unknown, label = 'screens.json'): Vis
       viewport: validateViewport(entry.viewport, `${at}.viewport`),
       mask_selectors: validateMaskSelectors(entry.mask_selectors, `${at}.mask_selectors`),
       title,
+      ...(entry.actor === undefined ? {} : { actor: entry.actor as string }),
     };
   });
 }
@@ -510,11 +529,18 @@ export function loadVisualRefs(workspaceDir: string): VisualRefsLoad {
   return { status: 'loaded', screens };
 }
 
-/** Resolve and validate the app's base URL. The runner jail reaches loopback hosts only. */
-export function resolveVisualWebUrl(raw: string | undefined, env: NodeJS.ProcessEnv = process.env): string {
+/**
+ * Resolve and validate the app's base URL. The runner jail reaches loopback
+ * hosts only; `allowRemote` leaves that decision to `assertTargetEgress`.
+ */
+export function resolveVisualWebUrl(
+  raw: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  opts: { allowRemote?: boolean; fallback?: string } = {},
+): string {
   const envUrl = env.WEB_URL !== undefined && env.WEB_URL.trim() !== '' ? env.WEB_URL : undefined;
   const envPort = env.WEB_PORT !== undefined && env.WEB_PORT.trim() !== '' ? env.WEB_PORT : undefined;
-  const value = raw ?? envUrl ?? `http://127.0.0.1:${envPort ?? '5173'}`;
+  const value = raw ?? envUrl ?? (envPort === undefined ? opts.fallback : undefined) ?? `http://127.0.0.1:${envPort ?? '5173'}`;
   const label = raw !== undefined ? '--web-url' : 'WEB_URL';
   validateSingleLine(value, label, MAX_ROUTE_LENGTH);
   let url: URL;
@@ -526,7 +552,7 @@ export function resolveVisualWebUrl(raw: string | undefined, env: NodeJS.Process
   if (url.protocol !== 'http:' && url.protocol !== 'https:') fail(`${label} must use http or https`);
   if (url.username || url.password) fail(`${label} must not carry credentials`);
   if (url.search || url.hash) fail(`${label} must not carry a query or fragment`);
-  if (!LOOPBACK_HOSTS.has(url.hostname)) {
+  if (!opts.allowRemote && !LOOPBACK_HOSTS.has(url.hostname)) {
     fail(`${label} must be a loopback host (127.0.0.1, localhost or [::1]): capture runs in the runner jail, which reaches loopback only`);
   }
   return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
@@ -754,17 +780,38 @@ function validateCaptureOutput(raw: unknown, screen: VisualScreenSpec, webUrl: s
 }
 
 /**
+ * A signed-in capture. The session's private folder is apart from `outDir`,
+ * so the screenshot is the only file the host can pick up.
+ */
+async function captureSignedInScreen(request: CaptureRequest, workerEnv: Record<string, string>): Promise<unknown> {
+  const { profile, actor, apiUrl } = request.signIn!;
+  const value = await runSignedInWorker({
+    profile,
+    actor,
+    worker: VISUAL_CAPTURE_WORKER,
+    workerEnv,
+    workspaceDir: request.workspaceDir,
+    webUrl: request.webUrl,
+    ...(apiUrl === undefined ? {} : { apiUrl }),
+    proxy: request.proxy ?? null,
+    extraWrite: [request.outDir],
+    timeoutMs: VISUAL_CAPTURE_TIMEOUT_MS,
+  });
+  // The selectors come from screens.json. Restore them where the scrubbing
+  // took a part of one for a session value; only the counts are the worker's.
+  if (isPlainObject(value) && Array.isArray(value.masks_applied)) {
+    value.masks_applied = value.masks_applied.map((mask, index) => ({ ...mask, selector: request.screen.mask_selectors[index] }));
+  }
+  return value;
+}
+
+/**
  * Default capture: run v2/visual-capture-worker.ts in the runner jail (the
  * workspace read-only, loopback network only, writes only to the job's own
- * temporary folder), like the broker's aria snapshot worker.
+ * temporary folder), like the broker's aria snapshot worker. A screen with an
+ * actor is captured signed in, or fails.
  */
 export async function captureScreenInJail(request: CaptureRequest): Promise<unknown> {
-  let backend;
-  try {
-    backend = selectSandboxBackend();
-  } catch (error) {
-    fail(`visual capture needs the runner jail: ${errorMessage(error)}`);
-  }
   const input = {
     web_url: request.webUrl,
     target_url: request.targetUrl,
@@ -772,23 +819,35 @@ export async function captureScreenInJail(request: CaptureRequest): Promise<unkn
     mask_selectors: request.screen.mask_selectors,
     screenshot_path: request.screenshotPath,
   };
+  const workerEnv = { VISUAL_CAPTURE_INPUT: JSON.stringify(input) };
+  if (request.signIn) return captureSignedInScreen(request, workerEnv);
+  if (request.screen.actor !== undefined) fail(`capture of ${request.screen.screen_id} needs a sign-in as "${request.screen.actor}" (refused)`);
+  let backend;
+  try {
+    backend = selectSandboxBackend();
+  } catch (error) {
+    fail(`visual capture needs the runner jail: ${errorMessage(error)}`);
+  }
   const env = buildRunnerEnv(request.workspaceDir, request.outDir, {
     WEB_URL: request.webUrl,
-    VISUAL_CAPTURE_INPUT: JSON.stringify(input),
+    ...workerEnv,
+    ...(request.proxy?.env ?? {}),
   });
   const jail = runnerJailSpec(request.workspaceDir, request.outDir, env, {
     controlDir: `${path.resolve(request.workspaceDir)}.control`,
-    extraRead: [VISUAL_CAPTURE_WORKER, path.join(ROOT, 'package.json')].filter((file) => fs.existsSync(file)),
+    extraRead: [VISUAL_CAPTURE_WORKER, ...CAPTURE_WORKER_FILES].filter((file) => fs.existsSync(file)),
   });
   const res = await runSandboxedCommand(backend, jail, process.execPath, [VISUAL_CAPTURE_WORKER], env, {
     timeoutMs: VISUAL_CAPTURE_TIMEOUT_MS,
   });
   if (res.timedOut) fail(`capture of ${request.screen.screen_id} timed out after ${VISUAL_CAPTURE_TIMEOUT_MS} ms`);
+  // The run's proxy token, before anything is parsed or cut: half a token would no longer be recognized.
+  const [stdout, stderr] = [res.stdout, res.stderr].map((text) => scrubSecrets(text, request.proxy ? [request.proxy.authToken] : []));
   let parsed: unknown;
   try {
-    parsed = JSON.parse(res.stdout.trim().split('\n').at(-1) ?? '');
+    parsed = JSON.parse(stdout.trim().split('\n').at(-1) ?? '');
   } catch {
-    fail(`capture worker for ${request.screen.screen_id} failed: ${(res.stderr || res.stdout || 'no output').slice(-800)}`);
+    fail(`capture worker for ${request.screen.screen_id} failed: ${(stderr || stdout || 'no output').slice(-800)}`);
   }
   if (!isPlainObject(parsed) || parsed.ok !== true) {
     const reason = isPlainObject(parsed) ? String(parsed.error ?? 'unknown error') : 'malformed worker output';
@@ -1016,6 +1075,7 @@ export function renderVisualReportMarkdown(report: VisualCheckReport): string {
     lines.push('| Design | Live |', '| --- | --- |');
     lines.push(`| ![design ${screen.screen_id}](${designLink}) | ![live ${screen.screen_id}](${liveLink}) |`, '');
     lines.push(`- Route: ${code(screen.route)} at ${screen.viewport.width}x${screen.viewport.height}`);
+    if (screen.actor !== undefined) lines.push(`- Signed in as: ${code(screen.actor)}`);
     lines.push(
       `- Design: ${code(screen.design_ref)} (${screen.design_size.width}x${screen.design_size.height}, SHA-256 ${code(shortSha(screen.design_sha256))})`,
     );
@@ -1090,6 +1150,54 @@ function validateScreenFilter(requested: string[] | undefined): string[] {
 
 // ---------------------------------------------------------------- entry point
 
+type CaptureTarget = {
+  webUrl: string;
+  /** One entry per selected screen; undefined for a guest screen. */
+  signIns: Array<CaptureRequest['signIn']>;
+  startProxy: () => Promise<ActiveTargetProxy | null>;
+};
+
+/**
+ * Decide where the captures go and who they sign in as, before anything is
+ * written. A project's own profile decides it for guest screens too: its web
+ * surface, its base URL and its egress rules. Only a workspace without a stored
+ * profile (the bench) keeps the loopback default for guests. An unreadable
+ * profile, an actor that cannot sign in or a refused host fails here.
+ */
+function resolveCaptureTarget(
+  ws: string,
+  screens: VisualScreenSpec[],
+  opts: { webUrl?: string; allowRemoteTarget?: boolean },
+  env: NodeJS.ProcessEnv,
+): CaptureTarget {
+  const allowRemoteTarget = opts.allowRemoteTarget === true;
+  try {
+    const controlDir = `${ws}.control`;
+    const stored = loadEffectiveProfile(controlDir);
+    if (!stored && !allowRemoteTarget && screens.every((screen) => screen.actor === undefined)) {
+      return { webUrl: resolveVisualWebUrl(opts.webUrl, env), signIns: screens.map(() => undefined), startProxy: async () => null };
+    }
+    const profile = stored ?? loadBuiltinTokenMartProfile();
+    if (!profile.surfaces.web.enabled) fail(`the web surface is disabled in target profile "${profile.project}"`);
+    const webUrl = resolveVisualWebUrl(opts.webUrl, env, { allowRemote: allowRemoteTarget, fallback: profile.surfaces.web.base_url });
+    const apiUrl = profile.surfaces.api.enabled ? env.API_URL?.trim() || profile.surfaces.api.base_url : undefined;
+    const target = { allowRemoteTarget, webUrl, ...(apiUrl === undefined ? {} : { apiUrl }) };
+    assertTargetEgress(profile, target);
+    return {
+      webUrl,
+      signIns: screens.map((screen) =>
+        screen.actor === undefined
+          ? undefined
+          : { profile, actor: resolveCaptureActor(profile, screen.actor, env), ...(apiUrl === undefined ? {} : { apiUrl }) },
+      ),
+      startProxy: () => startTargetProxy(profile, { ...target, job: 'visual-check', auditLog: path.join(controlDir, 'egress.jsonl') }),
+    };
+  } catch (error) {
+    if (error instanceof VisualCheckError) throw error;
+    fail(errorMessage(error));
+  }
+}
+
 /**
  * Run the visual check on one workspace. Returns `ok`, `advisory_findings`
  * or `skipped`; throws `VisualCheckError` (CLI exit 3) on invalid input, a
@@ -1116,7 +1224,8 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
   const tolerance = opts.overflowTolerancePx ?? DEFAULT_OVERFLOW_TOLERANCE_PX;
   const filter = validateScreenFilter(opts.screens);
   // An explicit URL is input and must be valid even when nothing is declared.
-  const explicitWebUrl = opts.webUrl !== undefined ? resolveVisualWebUrl(opts.webUrl, env) : undefined;
+  const explicitWebUrl =
+    opts.webUrl !== undefined ? resolveVisualWebUrl(opts.webUrl, env, { allowRemote: opts.allowRemoteTarget === true }) : undefined;
   const compareModule = opts.compare !== undefined ? await import('./visual-compare.ts') : null;
   if (compareModule) compareModule.prepareVisualComparison(opts.compare);
   // Refuse a linked or non-directory `work/` or evidence folder before any read.
@@ -1147,7 +1256,12 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
   const unknown = filter.filter((id) => !declaredIds.has(id));
   if (unknown.length > 0) fail(`unknown screen id(s): ${unknown.join(', ')} (declared: ${[...declaredIds].join(', ')})`);
   const selected = filter.length > 0 ? refs.screens.filter((screen) => filter.includes(screen.screen_id)) : refs.screens;
-  const webUrl = explicitWebUrl ?? resolveVisualWebUrl(undefined, env);
+  const { webUrl, signIns, startProxy } = resolveCaptureTarget(
+    ws,
+    selected,
+    { webUrl: explicitWebUrl, allowRemoteTarget: opts.allowRemoteTarget },
+    env,
+  );
   const targets = selected.map((screen) => resolveScreenUrl(webUrl, screen.route));
   const capture = opts.captureScreen ?? captureScreenInJail;
 
@@ -1155,14 +1269,25 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-visual-capture-'));
   const entries: VisualScreenReport[] = [];
   const compareInputs: VisualCompareScreenInput[] = [];
+  let proxy: ActiveTargetProxy | null = null;
   try {
+    proxy = await startProxy();
     for (const [index, screen] of selected.entries()) {
       const { design, ...spec } = screen;
       const outDir = fs.mkdtempSync(path.join(tmpRoot, `${screen.screen_id}-`));
       const screenshotPath = path.join(outDir, `${screen.screen_id}.png`);
       let raw: unknown;
       try {
-        raw = await capture({ workspaceDir: ws, webUrl, targetUrl: targets[index], screen: spec, outDir, screenshotPath });
+        raw = await capture({
+          workspaceDir: ws,
+          webUrl,
+          targetUrl: targets[index],
+          screen: spec,
+          outDir,
+          screenshotPath,
+          ...(signIns[index] ? { signIn: signIns[index] } : {}),
+          ...(proxy ? { proxy } : {}),
+        });
       } catch (error) {
         if (error instanceof VisualCheckError) throw error;
         fail(`capture of ${screen.screen_id} failed: ${errorMessage(error)}`);
@@ -1199,6 +1324,7 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
         screen_id: spec.screen_id,
         title: spec.title,
         route: spec.route,
+        ...(spec.actor === undefined ? {} : { actor: spec.actor }),
         viewport: spec.viewport,
         design_ref: `${VISUAL_REFS_DIR}/${spec.design_ref}`,
         design_sha256: design.sha256,
@@ -1226,6 +1352,7 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
     }
     throw error;
   } finally {
+    await proxy?.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 }

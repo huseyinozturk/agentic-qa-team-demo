@@ -1,7 +1,7 @@
 # Startup onboarding roadmap
 
-*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a, 1b and
-1c are implemented. Every later phase is a decision about order and boundaries,
+*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a, 1b, 1c
+and 1d are implemented. Every later phase is a decision about order and boundaries,
 not a claim that the code exists.*
 
 ## Context
@@ -69,7 +69,7 @@ unverified input into gates that already ask for rules nobody stated.
 | 1a | One locator policy; start without test ids | real | 0 | implemented |
 | 1b | Open-world test design | real | 0 | implemented |
 | 1c | Owner answers, source freshness, three-count report | real | 0 | implemented |
-| 1d | Signed-in capture | real | 0 | planned |
+| 1d | Signed-in capture | real | 0 | implemented |
 | 2 | Visual checks without a design; approved live baselines | real | 1c, 1d | planned |
 | 3 | Discovery before the pipeline | real | 1b, 1c, 1d | planned |
 | 4a | API call profile per screen and step | real | 1d | planned |
@@ -277,10 +277,76 @@ These rules apply when the target profile sets `test_design.enforce: true`.
 
 ### Phase 1d: signed-in capture
 
-- **Signed-in sessions (real).** Page snapshots, visual captures and network
-  traces can sign in as an actor of the target profile, so screens behind a
-  sign-in stop looking like the sign-in page. Session data stays in the job's
-  private folder and never reaches a prompt, an artifact or a report.
+- **Signed-in sessions (real).** Page snapshots and visual captures sign in as
+  an actor of the target profile, so screens behind a sign-in stop looking like
+  the sign-in page. Discovery (Phase 3) and network traces (Phase 4a) will use
+  the same entry point, `runSignedInWorker` in
+  `v2/orchestrator/capture-session.ts`; its jail side is
+  `v2/broker/capture-auth.ts`.
+- **`auth` in the target profile (real).** The section is optional and says how
+  to sign in, never with what: credentials come only from the actor's
+  `user_env` and `secret_env`. `api-cookie` posts them as JSON and keeps the
+  session cookie. `api-json` does the same and puts the returned token where the
+  application reads it (`local-storage`, `session-storage` or `cookie`). `form`
+  fills in the sign-in screen. Paths are relative to the surface's `base_url`.
+  Unknown and prototype keys, addresses of other sites, hidden characters and
+  text that looks like a secret are refused, and no error repeats a value.
+
+  ```yaml
+  auth:
+    mode: api-cookie
+    login_path: /login
+    signed_in_marker: { testid: app-shell }
+    default_actor: viewer
+    request: { surface: api, path: /api/session, user_field: email, secret_field: password }
+  ```
+
+- **A proven sign-in or an error (real).** `signed_in_marker` names an element
+  that only signed-in users see. The capture first opens `login_path` as a guest
+  and stops when the marker is already there. After the sign-in the requested
+  page must show the marker and must not be the sign-in route, both before and
+  after the capture. An unknown actor, a missing variable, a refused or
+  unreachable sign-in and an ended session are errors; none falls back to a
+  guest page.
+- **Nothing of the session is kept (real).** Each capture signs in anew, in the
+  runner jail, with a private folder outside the workspace and the control
+  folder that is removed whatever happens. The session lives in the browser's
+  memory. Credentials, cookies, storage tokens and authorization headers are
+  collected during the capture and replaced in the snapshot, the telemetry and
+  every error, first in the jail and again on the host. A screenshot masks every
+  element that shows one of them, also URL-encoded or escaped for JSON or HTML.
+- **The page is not trusted (real).** Its storage is read through the browser and
+  never through the page's own scripts, and an error never repeats what the page
+  throws. A page that answers HTTP 400 or higher is not signed in, even when it
+  shows the marker; the same holds when the application refuses a `POST` during
+  a form sign-in. No page or frame may leave the application's origin, and
+  during the sign-in no script may send data to an origin other than the
+  application and the API surface of the profile.
+- **Where to ask for it (real).** `aria_snapshot` takes `actor` in a project
+  whose profile has an `auth` section, and its tool description lists the
+  actors. `as: "customer"` works only with a `default_actor`. A screen in
+  `screens.json` takes `actor`, and the report says who it was captured as.
+  `visual-check --allow-remote-target` reaches a host that the target profile
+  allowlists, through the run's proxy. The guest screens of a project use the
+  profile's web address and its egress rules too. The bench tool contract is
+  unchanged.
+- **Known limits (real).** Single sign-on at another site, sign-ins in two steps,
+  one-time codes and tokens that an application keeps only in memory are not
+  supported. Frames from other sites stay empty in a signed-in capture. A form
+  sign-in fails when any other `POST` of the application is refused meanwhile,
+  and so does the capture of a page that the server delivers with HTTP 404, as
+  some static hosts do for client-side routes. A script that puts the
+  credentials into the address of a `GET` to another origin is stopped only by
+  the network rules of the jail. An application that wraps its token in JSON inside the browser
+  storage needs the `form` mode. A session value is recognized by its name or
+  its shape: a short value under a neutral name is not, and neither is a value
+  drawn into an image or a canvas or split over several elements. The account
+  name is a credential, so it appears as a placeholder in snapshots and as a
+  masked box in screenshots. Other personal data on a signed-in screen is not
+  masked: use test accounts, and `mask_selectors` before a screenshot goes to an
+  external comparison. The testability stage still reads pages as a guest. The
+  capture was tested against applications on `127.0.0.1`; a real remote
+  environment is `[unverified]`.
 
 ### Phase 2: visual checks without a design
 
@@ -288,7 +354,7 @@ These rules apply when the target profile sets `test_design.enforce: true`.
   `design_status` is `current | stale | none`.
 - **`$0` hygiene without a design (real).** The broken-image, overflow and
   blank-page checks run on every declared screen and add console errors and 5xx
-  responses. Allowlisted remote targets are supported.
+  responses. Allowlisted remote targets work since Phase 1d.
 - **Approved live baselines (real).** `visual-baseline approve` stores a live
   screen under `<controlDir>/visual-baselines/` with its hash and approver. It
   never writes into `inputs/visual-refs/`, and nothing updates a baseline

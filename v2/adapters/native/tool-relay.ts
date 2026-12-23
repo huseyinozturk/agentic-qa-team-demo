@@ -17,7 +17,7 @@ import {
 } from '../sandbox-backend.ts';
 import { cleanSubscriptionEnv, type JobRequest } from '../types.ts';
 import { resolveShardReadScope, resolveShardWriteScope } from '../../roles.ts';
-import { TOOL_DEFINITIONS } from '../../broker/tools.ts';
+import { jobToolDefinitions, TOOL_DEFINITIONS } from '../../broker/tools.ts';
 import type { NativeToolDefinition } from './driver.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -85,7 +85,11 @@ export function buildToolWorkerConfig(
   };
 }
 
-export function buildNativeToolDefinitions(role: JobRequest['role']): NativeToolDefinition[] {
+/** With a job, its broker tools are described for that job's target profile, as the broker's own tools/list does. */
+export function buildNativeToolDefinitions(
+  role: JobRequest['role'],
+  job?: Pick<JobRequest, 'workspaceDir' | 'controlDir'>,
+): NativeToolDefinition[] {
   const tools: NativeToolDefinition[] = [
     {
       name: 'read_file',
@@ -133,8 +137,9 @@ export function buildNativeToolDefinitions(role: JobRequest['role']): NativeTool
       },
     });
   }
+  const brokerTools = job ? jobToolDefinitions(job) : TOOL_DEFINITIONS;
   for (const name of role.mcp_tools) {
-    const definition = TOOL_DEFINITIONS.find((entry) => entry.name === name);
+    const definition = brokerTools.find((entry) => entry.name === name);
     tools.push({
       name,
       description: definition?.description ?? `Call the qa-bench broker MCP tool ${name}.`,

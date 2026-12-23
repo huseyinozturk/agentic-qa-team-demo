@@ -166,6 +166,18 @@ unchanged:
   observed, not verified (`v2/orchestrator/source-freshness.ts`). Bench workspaces have no queue and an
   unchanged inventory (`v2/test/onboarding-phase1c.test.ts`,
   `v2/test/profile-tokenmart-parity.test.ts`).
+- A project target can be captured signed in. The profile's optional `auth`
+  section says how, the actor's environment variables hold the credentials, and
+  one entry point (`v2/orchestrator/capture-session.ts`, jail side
+  `v2/broker/capture-auth.ts`) serves `aria_snapshot` and the visual check. A
+  sign-in that cannot be proven is an error, never a guest page; session values
+  are replaced in snapshots, errors and reports and masked in screenshots, and
+  the private folder is always removed. An error answer is never a signed-in
+  page, the page's storage is read outside its own scripts, and nothing the page
+  throws is quoted. `visual-check` also takes `--allow-remote-target`, and the
+  guest screens of a project follow its profile. The bench app's sign-in, its tool contract and the
+  prompts are unchanged (`v2/test/signed-in-capture-phase1d.test.ts`,
+  `v2/test/profile-tokenmart-parity.test.ts`).
 - Reports and traceability moved from implicit to generated documents
   (`v2/report.ts`, `v2/prd-analysis.ts`,
   `v2/test/day12-reports-audit-gate.test.ts`).
@@ -213,10 +225,10 @@ unchanged:
 - **Live evidence for the newer paths.** No live model run through a native
   provider adapter, on a project without test ids or against a real remote
   environment is recorded here; each needs owner approval.
-- **Onboarding roadmap.** Phases 0, 1a, 1b and 1c of
-  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 1d to 5
-  (signed-in capture, visual checks without a design, discovery, performance)
-  are planned or deferred.
+- **Onboarding roadmap.** Phases 0, 1a, 1b, 1c and 1d of
+  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 2 to 5
+  (visual checks without a design, discovery, performance) are planned or
+  deferred. Signed-in capture has run only against applications on `127.0.0.1`.
 - **Linux local parity.** The 8 Linux backend cases in
   `v2/test/jail-contract.test.ts` are skipped on macOS. CI has a separate Linux
   job; a local Linux run is not part of this baseline.

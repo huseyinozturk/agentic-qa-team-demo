@@ -102,9 +102,10 @@ local benchmark stack is **bench-only**; allowlisted remote staging support is
 Implemented: `v2/orchestrator/target-egress.ts` allows a non-loopback target
 only with `--allow-remote-target`, only over HTTPS and only for a host that
 `target.allow_hosts` names exactly. The runner stays in its loopback-only jail
-and reaches that host through a proxy created for the run. Visual checks do not
-support remote targets yet, and page snapshots of a project target are
-guest-only.
+and reaches that host through a proxy created for the run. Visual checks follow
+the same rule. Page snapshots and visual checks of a project target can sign in
+as an actor of the profile (`auth` section, Phase 1d of the
+[onboarding roadmap](startup-onboarding-roadmap.md)).
 
 ### 5. Persistent non-reset environments (delta-based baselines) — real
 

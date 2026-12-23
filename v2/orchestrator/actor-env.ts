@@ -10,6 +10,14 @@
 // archives.
 import type { TargetProfile } from '../profile.ts';
 
+/**
+ * The stdout line of a signed-in capture worker that a session may exist from
+ * here on. It lives here because this file is the one both sides load: the
+ * jailed worker (v2/broker/capture-auth.ts) and the host
+ * (v2/orchestrator/capture-session.ts).
+ */
+export const CAPTURE_SESSION_STARTED = '{"capture_session":"started"}';
+
 export type ResolvedActorEnv = {
   env: Record<string, string>;
   secrets: string[];
@@ -66,7 +74,7 @@ const REDACTED = '[REDACTED:actor-credential]';
  * escaped again (JSON stored inside a JSON string), and its URL and HTML
  * encodings (request logs, query strings and page snapshots).
  */
-function secretForms(secret: string): string[] {
+export function secretForms(secret: string): string[] {
   const forms = new Set<string>([secret]);
   const jsonOnce = JSON.stringify(secret).slice(1, -1);
   forms.add(jsonOnce);
