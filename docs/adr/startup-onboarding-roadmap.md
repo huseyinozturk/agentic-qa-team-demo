@@ -1,7 +1,7 @@
 # Startup onboarding roadmap
 
-*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a, 1b, 1c
-and 1d are implemented. Every later phase is a decision about order and boundaries,
+*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a, 1b, 1c, 1d
+and 2 are implemented. Every later phase is a decision about order and boundaries,
 not a claim that the code exists.*
 
 ## Context
@@ -70,7 +70,7 @@ unverified input into gates that already ask for rules nobody stated.
 | 1b | Open-world test design | real | 0 | implemented |
 | 1c | Owner answers, source freshness, three-count report | real | 0 | implemented |
 | 1d | Signed-in capture | real | 0 | implemented |
-| 2 | Visual checks without a design; approved live baselines | real | 1c, 1d | planned |
+| 2 | Visual checks without a design; approved live baselines | real | 1c, 1d | implemented |
 | 3 | Discovery before the pipeline | real | 1b, 1c, 1d | planned |
 | 4a | API call profile per screen and step | real | 1d | planned |
 | 4b | Deterministic trace-to-k6 compiler | real | 4a and an approved loopback spike | planned |
@@ -350,21 +350,67 @@ These rules apply when the target profile sets `test_design.enforce: true`.
 
 ### Phase 2: visual checks without a design
 
-- **`screens.json` version 2 (real).** `design_ref` becomes optional and
-  `design_status` is `current | stale | none`.
-- **`$0` hygiene without a design (real).** The broken-image, overflow and
-  blank-page checks run on every declared screen and add console errors and 5xx
-  responses. Allowlisted remote targets work since Phase 1d.
-- **Approved live baselines (real).** `visual-baseline approve` stores a live
-  screen under `<controlDir>/visual-baselines/` with its hash and approver. It
-  never writes into `inputs/visual-refs/`, and nothing updates a baseline
-  without a person.
-- **Live-baseline rubric (real).** A separate rubric for the vision model asks
-  only whether the screen still looks like its baseline. The report says that a
-  wrong price or text is outside this check.
+- **`screens.json` version 2 (real).** Every screen says in `design_status` what
+  its design is worth: `current`, `stale` or `none`. A `current` screen needs a
+  `design_ref`, a `stale` one may keep it, and with `none` it is refused.
+  Version 1 files work as before: every design in them is current, they get the
+  three checks they had, and `design_status` is refused there.
+- **`$0` hygiene without a design (real).** Every screen of a version 2 file gets
+  the broken-image, overflow and blank-page checks, also without a current
+  design. Two checks are new: console errors, uncaught exceptions included, and
+  responses with HTTP 5xx, given as method, path and status. All of them are
+  advisory findings in `report.json` and `report.md` and change no exit code.
+  Allowlisted remote targets work since Phase 1d.
+- **The page writes those messages (real).** The capture replaces every session
+  value that the browser holds, for a guest too. The host then removes query
+  strings and whatever looks like a secret, makes one line of the text and cuts
+  it (`v2/visual-page-text.ts`). Bodies and headers are never recorded. A
+  comparison adapter gets the number of console errors and 5xx responses, not
+  their text.
+- **Approved live baselines (real).** `visual-baseline approve` takes the
+  screenshot of the latest `visual-check` and stores it under
+  `<controlDir>/visual-baselines/` with its hash, its approver
+  (`human:<name>`), the time, an optional app build and the route, viewport,
+  masks and actor it was captured with (`v2/visual-baselines.ts`). The
+  screenshot must be the one the report names, and `screens.json` must still
+  declare the screen the same way. The command never writes into
+  `inputs/visual-refs/`, and no visual check creates or updates a baseline.
+  `visual-baseline list` shows every baseline and whether a comparison would
+  accept it.
+- **What a screen is compared with (real).** A `current` design is compared as
+  before. A `stale` design is never handed to a comparison. A `stale` or `none`
+  screen is compared with its approved live baseline; without one Step 2 skips
+  it at `$0` (`skipped_no_current_reference`) and the hygiene findings stay.
+- **Fail closed (real).** A picture that nobody approved, changed bytes, a
+  symlink, an invalid manifest, or a baseline approved for another route,
+  viewport, masks or actor ends the comparison with exit `3` before anything is
+  captured. This holds for every approval in the store, also of a screen that is
+  not compared or no longer declared. Approving the screen again repairs a changed or outdated baseline; a
+  manifest that cannot be read has to be deleted first.
+- **Live-baseline rubric (real).** A separate rubric for the vision model
+  (`LIVE_BASELINE_RUBRIC` in `v2/visual-compare.ts`) asks only whether the
+  screen regressed visually. Every report that used a baseline says that wrong
+  business data, for example a wrong price or text, and defects that were
+  already on the baseline are outside this check. The design rubric is
+  unchanged. The `$0` skip of identical pictures, the budget, the cross-family
+  rule and the owner approval for external adapters hold for baselines too.
+- **A baseline proves no requirement (real).** Visual findings and baselines
+  never raise the verified count of the onboarding report.
 - **No new npm dependency (real).** `pixelmatch` and `pngjs` are not added. A
   structural comparison (accessibility tree and element boxes) with the
-  installed Playwright is a feasibility item: `[unverified]`.
+  installed Playwright is not part of this phase; it stays a feasibility item:
+  `[unverified]`.
+- **Known limits (real).** The live-baseline comparison ran only with the
+  in-memory fake; whether a vision model finds regressions with this rubric is
+  `[not measured: pending owner approval]`. An approver name is what the caller
+  passes, not a verified identity, and an approval covers the picture in the
+  report, whether or not the person opened it. A secret that is short, unknown
+  to the browser and written without a name can stay in a console message, and a
+  long harmless id is removed. Other personal data in console messages is not
+  removed: use test accounts. The browser itself logs a failed request as a
+  console error, so one 5xx response usually gives two findings. Errors that
+  appear after the screenshot are not seen. There is no command that removes a
+  baseline: delete the picture and its manifest entry by hand.
 
 ### Phase 3: discovery before the pipeline
 
@@ -439,7 +485,7 @@ adapters and local fixtures.
 | 1b | "Admins can …" without a closure yields a question, not a refusal case; an actor or state absent from every source is rejected; a vague Turkish sentence triggers the same questions as its English version |
 | 1c | An expectation that cites only stale sources is rejected; a changed answer marks its cases stale; an observed item is never counted as verified; an open onboarding question cannot pass the release gate |
 | 1d | No session value appears in a prompt, artifact, report or archive; a failed sign-in is an error, never a guest snapshot |
-| 2 | A baseline without an approval is refused; a stale design is never compared as current; on-screen instructions change no result |
+| 2 | A baseline without an approval, with changed bytes or for another declaration is refused; a stale design is never compared as current; on-screen instructions change no result; a clean comparison clears no hygiene finding; no baseline raises the verified count |
 | 3 | A case that takes `expected_value` from discovery is rejected; sign-out, delete and form submission are never triggered; route, host and time caps hold; page text cannot change a decision |
 | 4a | No secret reaches the disk; a standalone trace is never attributed to a check item |
 | 4b | A dynamic value without an extraction rule stops the compiler; a script that differs from its trace fails the 1-user check |

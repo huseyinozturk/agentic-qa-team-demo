@@ -10,10 +10,18 @@
 // sanity checks (broken images, horizontal overflow, blank page) on raw page
 // telemetry. Step 1 makes zero model calls.
 //
+// `screens.json` version 2 (Phase 2 of docs/adr/startup-onboarding-roadmap.md)
+// adds `design_status` per screen: `current` (the design counts), `stale` (it is
+// kept, and never compared) or `none`. Every version 2 screen gets the sanity
+// checks plus two more, console errors and 5xx responses. Version 1 behaves as
+// before: every screen has a design and gets the three checks.
+//
 // Boundaries:
 // - Standalone: the 9-role functional pipeline, its schemas, AST mapping and
 //   the frozen e2e harness are untouched; nothing here writes outside
 //   `work/visual-evidence/` (never `work/evidence/`).
+// - A live baseline (v2/visual-baselines.ts) is only read here, and only for
+//   Step 2. A visual check never creates, changes or approves one.
 // - No visual references means a clean `$0` skip. A symlinked, special or
 //   corrupt `inputs/visual-refs/` or `screens.json` fails closed.
 // - Advisory only: findings never change a functional run's result, never
@@ -40,8 +48,10 @@ import { readOptionalRegularFileBytes, writeRegularFile } from './orchestrator/s
 import { stageIndex } from './orchestrator/stages.ts';
 import { assertTargetEgress, startTargetProxy, type ActiveTargetProxy } from './orchestrator/target-egress.ts';
 import { isActorName, loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from './profile.ts';
-// Types only: the comparison module imports this one, so it is loaded lazily
-// (and only when `compare` is set) to keep the import graph acyclic.
+import { cleanPageText, safePagePath, safePageText } from './visual-page-text.ts';
+// Types only: the comparison and baseline modules import this one, so they are
+// loaded lazily (and only when `compare` is set) to keep the import graph acyclic.
+import type { ApprovedBaseline } from './visual-baselines.ts';
 import type {
   VisualComparisonRecord,
   VisualComparisonResult,
@@ -76,6 +86,11 @@ export const DEFAULT_OVERFLOW_TOLERANCE_PX = 2;
 export const MAX_TELEMETRY_ELEMENTS = 500;
 export const MAX_TELEMETRY_SRC_LENGTH = 2048;
 export const MAX_FINDING_EVIDENCE = 10;
+/** Different console errors or failed requests a capture may hand over per screen; the counts can be higher. */
+export const MAX_PAGE_SIGNALS = 20;
+const MAX_PAGE_SIGNAL_COUNT = 10_000;
+/** Before it is cleaned and cut; a placeholder can be longer than the value it replaced. */
+const MAX_RAW_SIGNAL_LENGTH = 40_000;
 export const VISUAL_CAPTURE_TIMEOUT_MS = 120_000;
 
 const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -88,6 +103,7 @@ const TELEMETRY_TAG_RE = /^[a-z][a-z0-9-]*$/;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const TOP_LEVEL_KEYS = new Set(['schema_version', 'screens']);
 const SCREEN_KEYS = new Set(['screen_id', 'route', 'design_ref', 'viewport', 'mask_selectors', 'title', 'actor']);
+const SCREEN_KEYS_V2 = new Set([...SCREEN_KEYS, 'design_status']);
 const VIEWPORT_KEYS = new Set(['width', 'height']);
 
 export const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -105,12 +121,18 @@ const PNG_BIT_DEPTHS = new Map<number, number[]>([
 
 export type Viewport = { width: number; height: number };
 
+export const DESIGN_STATUSES = ['current', 'stale', 'none'] as const;
+/** Whether a screen's design still says how the screen should look. Only a `current` one is ever compared. */
+export type DesignStatus = (typeof DESIGN_STATUSES)[number];
+
 /** One validated `screens.json` entry. */
 export type VisualScreenSpec = {
   screen_id: string;
   route: string;
-  /** Relative to `inputs/visual-refs/`, as declared. */
-  design_ref: string;
+  /** Set for every screen of a version 2 file, absent in version 1, where every design is current. */
+  design_status?: DesignStatus;
+  /** Relative to `inputs/visual-refs/`, as declared. Version 2: absent for `none`, optional for `stale`. */
+  design_ref?: string;
   viewport: Viewport;
   mask_selectors: string[];
   title: string | null;
@@ -120,14 +142,29 @@ export type VisualScreenSpec = {
 
 export type PngInfo = { width: number; height: number; bytes: number; sha256: string };
 
-export type LoadedVisualScreen = VisualScreenSpec & { design: PngInfo };
+export type LoadedVisualScreen = VisualScreenSpec & { design?: PngInfo };
+
+export type ScreensVersion = 1 | 2;
 
 export type VisualRefsLoad =
   | { status: 'skipped'; reason: 'no_visual_refs' }
-  | { status: 'loaded'; screens: LoadedVisualScreen[] };
+  | { status: 'loaded'; schema_version: ScreensVersion; screens: LoadedVisualScreen[] };
 
 export type SanityCheckName = 'broken_images' | 'horizontal_overflow' | 'blank_page';
 export const SANITY_CHECKS: readonly SanityCheckName[] = ['broken_images', 'horizontal_overflow', 'blank_page'];
+
+/** The Step 1 checks that only version 2 screens get. */
+export type PageSignalCheckName = 'console_errors' | 'server_errors';
+export const PAGE_SIGNAL_CHECKS: readonly PageSignalCheckName[] = ['console_errors', 'server_errors'];
+export type VisualCheckName = SanityCheckName | PageSignalCheckName;
+
+/** What a page logged and which of its requests failed. The counts include what the bounded lists leave out. */
+export type PageSignals = {
+  /** `console.error` messages and uncaught exceptions. */
+  console_errors: { count: number; messages: string[] };
+  /** Responses with status 500 or higher: never a query, a header or a body. */
+  server_errors: { count: number; responses: Array<{ method: string; path: string; status: number }> };
+};
 
 export type SanityTelemetry = {
   images: Array<{
@@ -164,8 +201,13 @@ export type SanityChecks = {
   };
 };
 
+export type PageSignalChecks = {
+  console_errors: { status: SanityCheckStatus; error_count: number };
+  server_errors: { status: SanityCheckStatus; response_count: number };
+};
+
 export type VisualFinding = {
-  check: SanityCheckName;
+  check: VisualCheckName;
   severity: 'advisory';
   message: string;
   evidence: string[];
@@ -174,7 +216,13 @@ export type VisualFinding = {
 export type MaskApplied = { selector: string; matched: number };
 
 /** What a capture hands back; the PNG itself is read by the host from `screenshotPath`. */
-export type CaptureOutput = { final_url: string; telemetry: unknown; masks_applied: MaskApplied[] };
+export type CaptureOutput = {
+  final_url: string;
+  telemetry: unknown;
+  masks_applied: MaskApplied[];
+  /** Required for a version 2 screen and refused for a version 1 one. */
+  page_signals?: PageSignals;
+};
 
 export type CaptureRequest = {
   workspaceDir: string;
@@ -193,6 +241,9 @@ export type CaptureRequest = {
 
 export type CaptureScreenFn = (request: CaptureRequest) => Promise<unknown>;
 
+/** Who approved which live screenshot as a baseline (v2/visual-baselines.ts). */
+export type LiveBaselineApproval = { sha256: string; approved_by: string; approved_at: string; app_build?: string };
+
 export type VisualReportStatus = 'ok' | 'advisory_findings' | 'skipped';
 
 export type VisualScreenReport = {
@@ -202,19 +253,25 @@ export type VisualScreenReport = {
   /** The profile actor the screen was captured as; absent for a guest screen. */
   actor?: string;
   viewport: Viewport;
-  design_ref: string;
-  design_sha256: string;
-  design_size: { width: number; height: number };
+  /** Present in a version 2 report. */
+  design_status?: DesignStatus;
+  /** The declared design, if any; compared only when it is current (always in version 1). */
+  design_ref?: string;
+  design_sha256?: string;
+  design_size?: { width: number; height: number };
+  /** The approved live baseline that was the reference of Step 2. */
+  live_baseline?: LiveBaselineApproval;
   live_screenshot_ref: string;
   live_sha256: string;
   live_size: { width: number; height: number };
   masks_applied: MaskApplied[];
-  checks: SanityChecks;
+  checks: SanityChecks & Partial<PageSignalChecks>;
   findings: VisualFinding[];
 };
 
 export type VisualCheckReport = {
-  schema_version: 1;
+  /** The version of the `screens.json` it reports on. */
+  schema_version: ScreensVersion;
   status: VisualReportStatus;
   reason?: 'no_visual_refs';
   advisory_only: true;
@@ -225,7 +282,8 @@ export type VisualCheckReport = {
     screens_checked: number;
     screens_with_findings: number;
     findings_total: number;
-    findings_by_check: Record<SanityCheckName, number>;
+    /** The page signal checks are listed in version 2 only. */
+    findings_by_check: Record<SanityCheckName, number> & Partial<Record<PageSignalCheckName, number>>;
   };
   screens: VisualScreenReport[];
   /** Step 2 automated comparison (advisory); present only when it was requested and screens were checked. */
@@ -257,8 +315,9 @@ export type RunVisualCheckOptions = {
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
   /**
-   * Step 2: compare each design PNG with its live PNG through a pluggable
-   * adapter (v2/visual-compare.ts). Omitted: Step 1 only, `$0`.
+   * Step 2: compare each live PNG with its current design or its approved live
+   * baseline through a pluggable adapter (v2/visual-compare.ts). Omitted: Step 1
+   * only, `$0`.
    */
   compare?: VisualCompareRunOptions;
 };
@@ -324,8 +383,9 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function emptyFindingCounts(): Record<SanityCheckName, number> {
-  return { broken_images: 0, horizontal_overflow: 0, blank_page: 0 };
+/** The Step 1 checks a report of this version lists. */
+function checksOf(version: ScreensVersion): readonly VisualCheckName[] {
+  return version === 1 ? SANITY_CHECKS : [...SANITY_CHECKS, ...PAGE_SIGNAL_CHECKS];
 }
 
 // ---------------------------------------------------------------- PNG
@@ -406,7 +466,7 @@ export function validateDesignRef(value: unknown, label = 'design_ref'): string 
   return value;
 }
 
-function validateViewport(value: unknown, label: string): Viewport {
+export function validateViewport(value: unknown, label: string): Viewport {
   if (value === undefined) return { ...DEFAULT_VIEWPORT };
   if (!isPlainObject(value)) fail(`${label} must be an object { width, height }`);
   assertOnlyKeys(value, VIEWPORT_KEYS, label);
@@ -420,7 +480,7 @@ function validateViewport(value: unknown, label: string): Viewport {
   return { width: side('width'), height: side('height') };
 }
 
-function validateMaskSelectors(value: unknown, label: string): string[] {
+export function validateMaskSelectors(value: unknown, label: string): string[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) fail(`${label} must be an array of CSS selector strings`);
   if (value.length > MAX_MASK_SELECTORS) fail(`${label} must list at most ${MAX_MASK_SELECTORS} selectors`);
@@ -432,13 +492,33 @@ function validateMaskSelectors(value: unknown, label: string): string[] {
   });
 }
 
-/** Validate a parsed `screens.json` document (pure; no file access). */
+/**
+ * `design_status` and `design_ref` of a version 2 screen. A current design must
+ * be there and a missing one must not be named, so nothing is left to guess; a
+ * stale one may stay in the folder.
+ */
+function validateDesignFields(entry: Record<string, unknown>, at: string): Pick<VisualScreenSpec, 'design_status' | 'design_ref'> {
+  const status = entry.design_status as DesignStatus;
+  if (status === undefined) {
+    fail(`${at}.design_status is required in version 2: ${DESIGN_STATUSES.join(', ')} (schema_version must be 1 for a file without it)`);
+  }
+  if (!DESIGN_STATUSES.includes(status)) fail(`${at}.design_status must be one of ${DESIGN_STATUSES.join(', ')} (got ${quote(status)})`);
+  if (entry.design_ref === undefined) {
+    if (status === 'current') fail(`${at}.design_ref is required when design_status is "current"`);
+    return { design_status: status };
+  }
+  if (status === 'none') fail(`${at}.design_ref must not be set when design_status is "none"; use "stale" to keep an outdated design`);
+  return { design_status: status, design_ref: validateDesignRef(entry.design_ref, `${at}.design_ref`) };
+}
+
+/** Validate a parsed `screens.json` document of version 1 or 2 (pure; no file access). */
 export function validateScreensConfig(raw: unknown, label = 'screens.json'): VisualScreenSpec[] {
   const protoKey = findPrototypeKey(raw, label);
   if (protoKey) fail(`${label} contains forbidden prototype key ${protoKey}`);
   if (!isPlainObject(raw)) fail(`${label} must be a JSON object`);
   assertOnlyKeys(raw, TOP_LEVEL_KEYS, label);
-  if (raw.schema_version !== 1) fail(`${label} schema_version must be 1`);
+  const version = raw.schema_version;
+  if (version !== 1 && version !== 2) fail(`${label} schema_version must be 1 or 2`);
   const screens = raw.screens;
   if (!Array.isArray(screens) || screens.length === 0) fail(`${label} screens must be a non-empty array`);
   if (screens.length > MAX_SCREENS) fail(`${label} declares ${screens.length} screens (at most ${MAX_SCREENS})`);
@@ -446,7 +526,7 @@ export function validateScreensConfig(raw: unknown, label = 'screens.json'): Vis
   return screens.map((entry, index) => {
     const at = `${label} screens[${index}]`;
     if (!isPlainObject(entry)) fail(`${at} must be an object`);
-    assertOnlyKeys(entry, SCREEN_KEYS, at);
+    assertOnlyKeys(entry, version === 1 ? SCREEN_KEYS : SCREEN_KEYS_V2, at);
     const screenId = validateScreenId(entry.screen_id, `${at}.screen_id`);
     if (seen.has(screenId)) fail(`${at}.screen_id ${quote(screenId)} is declared twice`);
     seen.add(screenId);
@@ -455,7 +535,7 @@ export function validateScreensConfig(raw: unknown, label = 'screens.json'): Vis
     return {
       screen_id: screenId,
       route: validateRoute(entry.route, `${at}.route`),
-      design_ref: validateDesignRef(entry.design_ref, `${at}.design_ref`),
+      ...(version === 1 ? { design_ref: validateDesignRef(entry.design_ref, `${at}.design_ref`) } : validateDesignFields(entry, at)),
       viewport: validateViewport(entry.viewport, `${at}.viewport`),
       mask_selectors: validateMaskSelectors(entry.mask_selectors, `${at}.mask_selectors`),
       title,
@@ -498,7 +578,7 @@ function readWorkspaceBytes(ws: string, relative: string, maxBytes: number): Buf
 
 /**
  * Load and validate `inputs/visual-refs/screens.json` and every design PNG it
- * names. A missing `inputs/`, `inputs/visual-refs/` or `screens.json` is a
+ * names, a stale one too. A missing `inputs/`, `inputs/visual-refs/` or `screens.json` is a
  * clean skip; a symlink or non-regular entry in that path, corrupt JSON,
  * invalid UTF-8, an oversize file or an invalid design PNG throws.
  */
@@ -520,13 +600,14 @@ export function loadVisualRefs(workspaceDir: string): VisualRefsLoad {
     fail(`${VISUAL_SCREENS_FILE} is not valid JSON (corrupt, fail-closed)`);
   }
   const specs = validateScreensConfig(parsed, VISUAL_SCREENS_FILE);
-  const screens = specs.map((spec) => {
+  const screens = specs.map((spec): LoadedVisualScreen => {
+    if (spec.design_ref === undefined) return spec;
     const relative = `${VISUAL_REFS_DIR}/${spec.design_ref}`;
     const designBytes = readWorkspaceBytes(ws, relative, MAX_PNG_BYTES);
     if (designBytes === null) fail(`${relative} (design_ref of ${spec.screen_id}) does not exist`);
     return { ...spec, design: inspectPng(designBytes, relative) };
   });
-  return { status: 'loaded', screens };
+  return { status: 'loaded', schema_version: specs[0].design_status === undefined ? 1 : 2, screens };
 }
 
 /**
@@ -745,14 +826,86 @@ export function evaluateSanityChecks(
   };
 }
 
+function signalEntries<T>(value: unknown, listKey: string, label: string, parse: (item: unknown, at: string) => T): { count: number; items: T[] } {
+  if (!isPlainObject(value)) fail(`${label} must be an object`);
+  assertOnlyKeys(value, new Set(['count', listKey]), label);
+  const { count, [listKey]: list } = value;
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 0 || count > MAX_PAGE_SIGNAL_COUNT) {
+    fail(`${label}.count must be an integer in 0..${MAX_PAGE_SIGNAL_COUNT}`);
+  }
+  if (!Array.isArray(list) || list.length > MAX_PAGE_SIGNALS) fail(`${label}.${listKey} must be an array of at most ${MAX_PAGE_SIGNALS} entries`);
+  if (list.length > count || (count > 0 && list.length === 0)) fail(`${label}.count does not fit its ${listKey}`);
+  return { count, items: list.map((item, index) => parse(item, `${label}.${listKey}[${index}]`)) };
+}
+
+function signalText(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.length > MAX_RAW_SIGNAL_LENGTH) fail(`${label} must be a string of at most ${MAX_RAW_SIGNAL_LENGTH} characters`);
+  return value;
+}
+
+/**
+ * Strictly validate the page signals of a capture and clean every text in them
+ * (v2/visual-page-text.ts). They are required, so a capture that did not look
+ * can never read as a page without errors.
+ */
+export function parsePageSignals(raw: unknown, label = 'page signals'): PageSignals {
+  if (!isPlainObject(raw)) fail(`${label} must be an object`);
+  assertOnlyKeys(raw, new Set(PAGE_SIGNAL_CHECKS), label);
+  const errors = signalEntries(raw.console_errors, 'messages', `${label}.console_errors`, (item, at) => safePageText(signalText(item, at)));
+  const failed = signalEntries(raw.server_errors, 'responses', `${label}.server_errors`, (item, at) => {
+    if (!isPlainObject(item)) fail(`${at} must be an object`);
+    assertOnlyKeys(item, new Set(['method', 'path', 'status']), at);
+    const { method, status } = item;
+    if (typeof method !== 'string' || !/^[A-Z]{1,16}$/.test(method)) fail(`${at}.method must be an HTTP method`);
+    if (typeof status !== 'number' || !Number.isInteger(status) || status < 500 || status > 999) fail(`${at}.status must be a server error status`);
+    const pathname = signalText(item.path, `${at}.path`);
+    // The leading "/" may be part of a session value that the capture replaced.
+    if (/[?#]/.test(pathname)) fail(`${at}.path must be a path without a query or fragment`);
+    return { method, path: safePagePath(pathname), status };
+  });
+  return {
+    console_errors: { count: errors.count, messages: errors.items },
+    server_errors: { count: failed.count, responses: failed.items },
+  };
+}
+
+/** The two checks on validated page signals: any console error and any 5xx response is an advisory finding. */
+export function evaluatePageSignals(signals: PageSignals): { checks: PageSignalChecks; findings: VisualFinding[] } {
+  const { console_errors: errors, server_errors: failed } = signals;
+  const findings: VisualFinding[] = [];
+  const add = (check: PageSignalCheckName, message: string, evidence: string[]): void => {
+    findings.push({ check, severity: 'advisory', message, evidence: [...new Set(evidence)].slice(0, MAX_FINDING_EVIDENCE) });
+  };
+  if (errors.count > 0) add('console_errors', `the page reported ${errors.count} console error(s) or uncaught exception(s)`, errors.messages);
+  if (failed.count > 0) {
+    add(
+      'server_errors',
+      `${failed.count} request(s) of the page got a server error (HTTP 5xx)`,
+      failed.responses.map(({ method, path: pathname, status }) => `${method} ${pathname}: HTTP ${status}`),
+    );
+  }
+  const statusOf = (count: number): SanityCheckStatus => (count > 0 ? 'advisory' : 'pass');
+  return {
+    checks: {
+      console_errors: { status: statusOf(errors.count), error_count: errors.count },
+      server_errors: { status: statusOf(failed.count), response_count: failed.count },
+    },
+    findings,
+  };
+}
+
 // ---------------------------------------------------------------- capture
+
+/** Version 2 screens also get the page signal checks. */
+const wantsPageSignals = (screen: VisualScreenSpec): boolean => screen.design_status !== undefined;
 
 function validateCaptureOutput(raw: unknown, screen: VisualScreenSpec, webUrl: string): CaptureOutput {
   const label = `capture of ${screen.screen_id}`;
   const protoKey = findPrototypeKey(raw, label);
   if (protoKey) fail(`${label} returned forbidden prototype key ${protoKey}`);
   if (!isPlainObject(raw)) fail(`${label} returned no result object`);
-  assertOnlyKeys(raw, new Set(['final_url', 'telemetry', 'masks_applied']), label);
+  const signals = wantsPageSignals(screen);
+  assertOnlyKeys(raw, new Set(['final_url', 'telemetry', 'masks_applied', ...(signals ? ['page_signals'] : [])]), label);
   if (typeof raw.final_url !== 'string' || raw.final_url.length > MAX_ROUTE_LENGTH * 2) fail(`${label} returned no final URL`);
   let finalOrigin: string;
   try {
@@ -776,7 +929,12 @@ function validateCaptureOutput(raw: unknown, screen: VisualScreenSpec, webUrl: s
     }
     return { selector: screen.mask_selectors[index], matched: item.matched };
   });
-  return { final_url: raw.final_url, telemetry: raw.telemetry, masks_applied: masksApplied };
+  return {
+    final_url: raw.final_url,
+    telemetry: raw.telemetry,
+    masks_applied: masksApplied,
+    ...(signals ? { page_signals: parsePageSignals(raw.page_signals, `${label} page_signals`) } : {}),
+  };
 }
 
 /**
@@ -818,6 +976,7 @@ export async function captureScreenInJail(request: CaptureRequest): Promise<unkn
     viewport: request.screen.viewport,
     mask_selectors: request.screen.mask_selectors,
     screenshot_path: request.screenshotPath,
+    ...(wantsPageSignals(request.screen) ? { page_signals: true } : {}),
   };
   const workerEnv = { VISUAL_CAPTURE_INPUT: JSON.stringify(input) };
   if (request.signIn) return captureSignedInScreen(request, workerEnv);
@@ -847,11 +1006,14 @@ export async function captureScreenInJail(request: CaptureRequest): Promise<unkn
   try {
     parsed = JSON.parse(stdout.trim().split('\n').at(-1) ?? '');
   } catch {
-    fail(`capture worker for ${request.screen.screen_id} failed: ${(stderr || stdout || 'no output').slice(-800)}`);
+    // An unreadable result may hold console texts that nothing has cleaned yet.
+    const output = stderr || (wantsPageSignals(request.screen) ? '' : stdout) || 'no output';
+    fail(`capture worker for ${request.screen.screen_id} failed: ${cleanPageText(output).slice(-800)}`);
   }
   if (!isPlainObject(parsed) || parsed.ok !== true) {
+    // A browser error quotes the address it could not open, with its query.
     const reason = isPlainObject(parsed) ? String(parsed.error ?? 'unknown error') : 'malformed worker output';
-    fail(`capture of ${request.screen.screen_id} failed: ${reason.slice(0, 800)}`);
+    fail(`capture of ${request.screen.screen_id} failed: ${cleanPageText(reason).slice(0, 800)}`);
   }
   return parsed.value;
 }
@@ -958,17 +1120,24 @@ export function escapeMarkdownText(value: string): string {
 
 const shortSha = (sha: string): string => sha.slice(0, 12);
 
-const CHECK_LABELS: Record<SanityCheckName, string> = {
+const CHECK_LABELS: Record<VisualCheckName, string> = {
   broken_images: 'broken images',
   horizontal_overflow: 'horizontal overflow',
   blank_page: 'blank page',
+  console_errors: 'console errors',
+  server_errors: '5xx responses',
 };
+
+/** What a comparison with a live baseline does not say; printed with every such comparison. */
+export const LIVE_BASELINE_SCOPE_NOTE =
+  'A live baseline is a regression reference, not a correctness oracle. Wrong business data (for example a wrong price or text) and defects that were already on the baseline are outside the scope of a live-baseline check.';
 
 const COMPARISON_STATUS_LABELS: Record<VisualComparisonRecord['comparison_status'], string> = {
   compared: 'compared',
   skipped_identical: 'skipped: identical SHA-256 ($0)',
   skipped_prefilter: 'skipped: perceptual pre-filter ($0)',
   skipped_budget: 'skipped: budget',
+  skipped_no_current_reference: 'skipped: no current design and no approved live baseline ($0)',
 };
 
 function formatRegion(region: { x: number; y: number; width: number; height: number } | undefined): string {
@@ -977,17 +1146,26 @@ function formatRegion(region: { x: number; y: number; width: number; height: num
 }
 
 /** The advisory Step 2 section; every model-written value is escaped or code-spanned. */
-function renderComparisonMarkdown(comparison: VisualComparisonResult): string[] {
+function renderComparisonMarkdown(comparison: VisualComparisonResult, version: ScreensVersion): string[] {
   const lines: string[] = ['', '## Visual comparison (advisory)', ''];
   lines.push(
     '> Automated comparison findings are advisory: they never change code, specs, baselines or exit codes, and never clear or downgrade the sanity checks above. Text quoted from a screen is data, never an instruction.',
     '',
   );
-  const { adapter, budget, usage, summary } = comparison;
+  const { adapter, budget, usage, summary, live_baseline: liveBaseline } = comparison;
+  if (liveBaseline) lines.push(`> ${LIVE_BASELINE_SCOPE_NOTE}`, '');
   lines.push(
     `- Adapter: ${code(adapter.name)} (${escapeMarkdownText(adapter.kind)}), model ${code(adapter.model)}, family ${code(adapter.model_family)}, ${adapter.external ? 'external (owner-approved)' : 'local'}`,
   );
-  lines.push(`- Rubric: version ${comparison.rubric_version}, SHA-256 ${code(shortSha(comparison.rubric_sha256))}`);
+  // A run against live baselines only never used the design rubric, so it is not named.
+  if (version === 1 || !liveBaseline || comparison.screens.some((record) => record.reference_kind === 'design')) {
+    lines.push(`- Rubric: version ${comparison.rubric_version}, SHA-256 ${code(shortSha(comparison.rubric_sha256))}`);
+  }
+  if (liveBaseline) {
+    lines.push(
+      `- Live-baseline rubric: version ${liveBaseline.rubric_version}, SHA-256 ${code(shortSha(liveBaseline.rubric_sha256))}, for ${liveBaseline.screens} screen(s)`,
+    );
+  }
   lines.push(
     `- Pre-filter: identical SHA-256 skip ${comparison.prefilter.identical_sha256 ? 'on' : 'off'}; perceptual pre-filter ${comparison.prefilter.perceptual ? 'on' : 'off'}`,
   );
@@ -997,18 +1175,19 @@ function renderComparisonMarkdown(comparison: VisualComparisonResult): string[] 
   lines.push(`- Budget stopped: ${comparison.budget_stopped ? `yes (${escapeMarkdownText(String(comparison.budget_stop_reason))})` : 'no'}`);
   const bySeverity = summary.findings_by_severity;
   lines.push(
-    `- Screens: ${summary.screens_compared} compared, ${summary.screens_skipped_identical} skipped as identical, ${summary.screens_skipped_prefilter} skipped by the pre-filter, ${summary.screens_skipped_budget} skipped by the budget; ${summary.findings_total} finding(s) (blocker ${bySeverity.blocker}, major ${bySeverity.major}, minor ${bySeverity.minor})`,
+    `- Screens: ${summary.screens_compared} compared, ${summary.screens_skipped_identical} skipped as identical, ${summary.screens_skipped_prefilter} skipped by the pre-filter, ${summary.screens_skipped_budget} skipped by the budget${version === 1 ? '' : `, ${summary.screens_skipped_no_reference} without a current reference`}; ${summary.findings_total} finding(s) (blocker ${bySeverity.blocker}, major ${bySeverity.major}, minor ${bySeverity.minor})`,
     '',
   );
-  lines.push('| Screen | Comparison | Findings | Quoted instructions | Tokens | USD |');
-  lines.push('| --- | --- | --- | --- | --- | --- |');
+  const reference = (record: VisualComparisonRecord): string => (version === 1 ? '' : ` ${record.reference_kind ?? 'none'} |`);
+  lines.push(`| Screen |${version === 1 ? '' : ' Reference |'} Comparison | Findings | Quoted instructions | Tokens | USD |`);
+  lines.push(`| --- |${version === 1 ? '' : ' --- |'} --- | --- | --- | --- | --- |`);
   for (const record of comparison.screens) {
     const status =
       record.comparison_status === 'skipped_budget' && record.skip_reason
         ? `${COMPARISON_STATUS_LABELS.skipped_budget} (${escapeMarkdownText(record.skip_reason)})`
         : COMPARISON_STATUS_LABELS[record.comparison_status];
     lines.push(
-      `| ${cellCode(record.screen_id)} | ${status} | ${record.findings.length} | ${record.quoted_on_screen_instructions.length} | ${record.usage.tokens} | ${record.usage.usd} |`,
+      `| ${cellCode(record.screen_id)} |${reference(record)} ${status} | ${record.findings.length} | ${record.quoted_on_screen_instructions.length} | ${record.usage.tokens} | ${record.usage.usd} |`,
     );
   }
   for (const record of comparison.screens) {
@@ -1033,6 +1212,13 @@ function renderComparisonMarkdown(comparison: VisualComparisonResult): string[] 
   return lines;
 }
 
+/** What the screen's design is worth, for the overview table of a version 2 report. */
+function designCell(screen: VisualScreenReport): string {
+  if (screen.design_status === 'none') return 'none';
+  if (screen.design_status === 'stale') return 'stale, not compared';
+  return cellCode(shortSha(screen.design_sha256));
+}
+
 export function renderVisualReportMarkdown(report: VisualCheckReport): string {
   const lines: string[] = ['# Visual check report', ''];
   lines.push('> Advisory only: these checks never change a functional run\'s result or exit code, and never create inbox decisions.', '');
@@ -1042,7 +1228,8 @@ export function renderVisualReportMarkdown(report: VisualCheckReport): string {
     return lines.join('\n');
   }
   const summary = report.summary;
-  const byCheck = SANITY_CHECKS.map((check) => `${CHECK_LABELS[check]} ${summary.findings_by_check[check]}`).join(', ');
+  const checks = checksOf(report.schema_version);
+  const byCheck = checks.map((check) => `${CHECK_LABELS[check]} ${summary.findings_by_check[check]}`).join(', ');
   lines.push(`- Status: ${report.status === 'ok' ? 'ok' : 'advisory findings'}`);
   lines.push(`- Web URL: ${code(report.web_url ?? '')}`);
   lines.push(`- Generated: ${escapeMarkdownText(report.generated_at)}`);
@@ -1055,11 +1242,12 @@ export function renderVisualReportMarkdown(report: VisualCheckReport): string {
     );
   }
   lines.push('- Image links are relative to `work/visual-evidence/`.', '');
-  lines.push('| Screen | Route | Viewport | Design SHA-256 | Live SHA-256 | Broken images | Horizontal overflow | Blank page |');
-  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+  const signalColumns = report.schema_version === 1 ? '' : ' Console errors | 5xx responses |';
+  lines.push(`| Screen | Route | Viewport | Design SHA-256 | Live SHA-256 | Broken images | Horizontal overflow | Blank page |${signalColumns}`);
+  lines.push(`| --- | --- | --- | --- | --- | ${checks.map(() => '---').join(' | ')} |`);
   for (const screen of report.screens) {
     lines.push(
-      `| ${cellCode(screen.screen_id)} | ${cellCode(screen.route)} | ${screen.viewport.width}x${screen.viewport.height} | ${cellCode(shortSha(screen.design_sha256))} | ${cellCode(shortSha(screen.live_sha256))} | ${screen.checks.broken_images.status} | ${screen.checks.horizontal_overflow.status} | ${screen.checks.blank_page.status} |`,
+      `| ${cellCode(screen.screen_id)} | ${cellCode(screen.route)} | ${screen.viewport.width}x${screen.viewport.height} | ${designCell(screen)} | ${cellCode(shortSha(screen.live_sha256))} | ${checks.map((check) => screen.checks[check].status).join(' | ')} |`,
     );
   }
   const comparisonByScreen = new Map(
@@ -1071,14 +1259,26 @@ export function renderVisualReportMarkdown(report: VisualCheckReport): string {
     // so these link targets cannot break out of the Markdown link syntax.
     const designLink = `../../${screen.design_ref}`;
     const liveLink = path.posix.basename(screen.live_screenshot_ref);
+    // A stale design is named below but not shown beside the live screen, where it would look like the reference.
+    const compared = screen.design_status === undefined || screen.design_status === 'current';
     lines.push('', `## ${heading}`, '');
-    lines.push('| Design | Live |', '| --- | --- |');
-    lines.push(`| ![design ${screen.screen_id}](${designLink}) | ![live ${screen.screen_id}](${liveLink}) |`, '');
+    lines.push(...(compared ? ['| Design | Live |', '| --- | --- |'] : ['| Live |', '| --- |']));
+    lines.push(`|${compared ? ` ![design ${screen.screen_id}](${designLink}) |` : ''} ![live ${screen.screen_id}](${liveLink}) |`, '');
     lines.push(`- Route: ${code(screen.route)} at ${screen.viewport.width}x${screen.viewport.height}`);
     if (screen.actor !== undefined) lines.push(`- Signed in as: ${code(screen.actor)}`);
-    lines.push(
-      `- Design: ${code(screen.design_ref)} (${screen.design_size.width}x${screen.design_size.height}, SHA-256 ${code(shortSha(screen.design_sha256))})`,
-    );
+    if (screen.design_ref === undefined) {
+      lines.push(`- Design: none (declared ${code(screen.design_status ?? 'none')})`);
+    } else {
+      lines.push(
+        `- Design: ${code(screen.design_ref)} (${screen.design_size.width}x${screen.design_size.height}, SHA-256 ${code(shortSha(screen.design_sha256))})${compared ? '' : '; declared `stale`, never compared'}`,
+      );
+    }
+    if (screen.live_baseline) {
+      const { sha256, approved_by: by, approved_at: at, app_build: build } = screen.live_baseline;
+      lines.push(
+        `- Live baseline: SHA-256 ${code(shortSha(sha256))}, approved by ${code(by)} at ${escapeMarkdownText(at)}${build === undefined ? '' : `, app build ${code(build)}`}`,
+      );
+    }
     lines.push(
       `- Live: ${code(screen.live_screenshot_ref)} (${screen.live_size.width}x${screen.live_size.height}, SHA-256 ${code(shortSha(screen.live_sha256))})`,
     );
@@ -1103,21 +1303,21 @@ export function renderVisualReportMarkdown(report: VisualCheckReport): string {
       for (const evidence of finding.evidence) lines.push(`    - ${code(evidence)}`);
     }
   }
-  if (report.comparison) lines.push(...renderComparisonMarkdown(report.comparison));
+  if (report.comparison) lines.push(...renderComparisonMarkdown(report.comparison, report.schema_version));
   lines.push('');
   return lines.join('\n');
 }
 
 function buildReport(
-  fields: Pick<VisualCheckReport, 'status' | 'web_url' | 'generated_at'> & { reason?: 'no_visual_refs' },
+  fields: Pick<VisualCheckReport, 'schema_version' | 'status' | 'web_url' | 'generated_at'> & { reason?: 'no_visual_refs' },
   declared: number,
   screens: VisualScreenReport[],
   comparison?: VisualComparisonResult,
 ): VisualCheckReport {
-  const findingsByCheck = emptyFindingCounts();
+  const findingsByCheck = Object.fromEntries(checksOf(fields.schema_version).map((check) => [check, 0])) as VisualCheckReport['summary']['findings_by_check'];
   for (const screen of screens) for (const finding of screen.findings) findingsByCheck[finding.check] += 1;
   return {
-    schema_version: 1,
+    schema_version: fields.schema_version,
     status: fields.status,
     ...(fields.reason ? { reason: fields.reason } : {}),
     advisory_only: true,
@@ -1199,6 +1399,29 @@ function resolveCaptureTarget(
 }
 
 /**
+ * What Step 2 compares a screen with. Only a current design is ever read here:
+ * for a stale one this function returns the approved live baseline or nothing,
+ * so an outdated picture cannot reach the comparison.
+ */
+function comparisonReference(
+  ws: string,
+  spec: VisualScreenSpec,
+  design: PngInfo | undefined,
+  baseline: ApprovedBaseline | undefined,
+): Pick<VisualCompareScreenInput, 'reference_kind' | 'design_png' | 'baseline_png'> {
+  if (spec.design_status === 'stale' || spec.design_status === 'none') {
+    return baseline ? { reference_kind: 'live-baseline', baseline_png: baseline.png } : { reference_kind: null };
+  }
+  // Hold the exact design bytes that were validated: refuse a design PNG changed since it was loaded.
+  const designRelative = `${VISUAL_REFS_DIR}/${spec.design_ref}`;
+  const designBytes = readWorkspaceBytes(ws, designRelative, MAX_PNG_BYTES);
+  if (designBytes === null || sha256Hex(designBytes) !== design?.sha256) {
+    fail(`${designRelative} changed during the visual check (refused)`);
+  }
+  return { reference_kind: 'design', design_png: designBytes };
+}
+
+/**
  * Run the visual check on one workspace. Returns `ok`, `advisory_findings`
  * or `skipped`; throws `VisualCheckError` (CLI exit 3) on invalid input, a
  * security refusal or a capture infrastructure error.
@@ -1210,12 +1433,15 @@ function resolveCaptureTarget(
  *
  * With `compare` (Step 2), the comparison options are validated before any
  * read or capture (a refused adapter, family, approval or budget touches
- * nothing); after every screen is captured and sanity-checked, the design and
- * live PNGs held in memory go through `runVisualComparison`. A comparison
- * error is handled like a capture error. Comparison findings only add to the
- * report: the sanity checks, their findings and the functional result are
- * never changed, and the status is `advisory_findings` when either step
- * found something.
+ * nothing); after every screen is captured and sanity-checked, the reference
+ * and live PNGs held in memory go through `runVisualComparison`. The reference
+ * is the current design; for a screen whose design is stale or missing it is the
+ * approved live baseline (v2/visual-baselines.ts), and without one Step 2 skips
+ * the screen. A baseline that is not what a person approved for this screen
+ * counts as invalid input. A comparison error is handled like a capture error.
+ * Comparison findings only add to the report: the Step 1 checks, their findings
+ * and the functional result are never changed, and the status is
+ * `advisory_findings` when either step found something.
  */
 export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<VisualCheckResult> {
   const ws = assertVisualWorkspace(opts.workspaceDir);
@@ -1244,7 +1470,7 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
     if (filter.length > 0) fail(`unknown screen id(s): ${filter.join(', ')} (no visual references are declared)`);
     resetEvidenceDirectory(ws);
     const report = buildReport(
-      { status: 'skipped', reason: 'no_visual_refs', web_url: explicitWebUrl ?? null, generated_at: now().toISOString() },
+      { schema_version: 1, status: 'skipped', reason: 'no_visual_refs', web_url: explicitWebUrl ?? null, generated_at: now().toISOString() },
       0,
       [],
     );
@@ -1263,6 +1489,8 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
     env,
   );
   const targets = selected.map((screen) => resolveScreenUrl(webUrl, screen.route));
+  const baselines: ReadonlyMap<string, ApprovedBaseline> =
+    compareModule && refs.schema_version === 2 ? (await import('./visual-baselines.ts')).approvedBaselinesFor(ws, selected) : new Map();
   const capture = opts.captureScreen ?? captureScreenInJail;
 
   resetEvidenceDirectory(ws);
@@ -1299,22 +1527,20 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
           `live screenshot of ${screen.screen_id} is ${live.info.width}x${live.info.height}, expected the declared viewport ${spec.viewport.width}x${spec.viewport.height}`,
         );
       }
-      const evaluation = evaluateSanityChecks(output.telemetry, { overflowTolerancePx: tolerance });
+      const sanity = evaluateSanityChecks(output.telemetry, { overflowTolerancePx: tolerance });
+      const signals = output.page_signals ? evaluatePageSignals(output.page_signals) : null;
+      const checks = { ...sanity.checks, ...signals?.checks };
+      const findings = [...sanity.findings, ...(signals?.findings ?? [])];
+      const baseline = baselines.get(spec.screen_id);
       if (compareModule) {
-        // Hold the exact design bytes that were validated: refuse a design PNG changed since it was loaded.
-        const designRelative = `${VISUAL_REFS_DIR}/${spec.design_ref}`;
-        const designBytes = readWorkspaceBytes(ws, designRelative, MAX_PNG_BYTES);
-        if (designBytes === null || sha256Hex(designBytes) !== design.sha256) {
-          fail(`${designRelative} changed during the visual check (refused)`);
-        }
         compareInputs.push({
           screen_id: spec.screen_id,
           route: spec.route,
           viewport: spec.viewport,
           title: spec.title,
-          design_png: designBytes,
+          ...comparisonReference(ws, spec, design, baseline),
           live_png: live.bytes,
-          sanity_findings: evaluation.findings,
+          sanity_findings: findings,
         });
       }
       const liveRef = `${VISUAL_EVIDENCE_DIR}/${screen.screen_id}.png`;
@@ -1326,22 +1552,33 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
         route: spec.route,
         ...(spec.actor === undefined ? {} : { actor: spec.actor }),
         viewport: spec.viewport,
-        design_ref: `${VISUAL_REFS_DIR}/${spec.design_ref}`,
-        design_sha256: design.sha256,
-        design_size: { width: design.width, height: design.height },
+        ...(spec.design_status === undefined ? {} : { design_status: spec.design_status }),
+        ...(design === undefined
+          ? {}
+          : {
+              design_ref: `${VISUAL_REFS_DIR}/${spec.design_ref}`,
+              design_sha256: design.sha256,
+              design_size: { width: design.width, height: design.height },
+            }),
+        ...(baseline === undefined ? {} : { live_baseline: baseline.approval }),
         live_screenshot_ref: liveRef,
         live_sha256: live.info.sha256,
         live_size: { width: live.info.width, height: live.info.height },
         masks_applied: output.masks_applied,
-        checks: evaluation.checks,
-        findings: evaluation.findings,
+        checks,
+        findings,
       });
     }
     const comparison = compareModule ? await compareModule.runVisualComparison(compareInputs, opts.compare) : undefined;
     const findingsTotal = entries.reduce((total, entry) => total + entry.findings.length, 0);
     const comparisonFindings = comparison?.summary.findings_total ?? 0;
     const status: VisualReportStatus = findingsTotal > 0 || comparisonFindings > 0 ? 'advisory_findings' : 'ok';
-    const report = buildReport({ status, web_url: webUrl, generated_at: now().toISOString() }, refs.screens.length, entries, comparison);
+    const report = buildReport(
+      { schema_version: refs.schema_version, status, web_url: webUrl, generated_at: now().toISOString() },
+      refs.screens.length,
+      entries,
+      comparison,
+    );
     const markdown = writeReports(ws, report);
     return { status, report, markdown, reportJsonPath: VISUAL_REPORT_JSON, reportMarkdownPath: VISUAL_REPORT_MD };
   } catch (error) {

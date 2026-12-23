@@ -21,6 +21,7 @@ import {
   type Browser,
   type BrowserContext,
   type BrowserContextOptions,
+  type CDPSession,
   type Frame,
   type Locator,
   type Page,
@@ -397,7 +398,7 @@ async function signIn(
 
   context.on('request', (request) => {
     values.addHeaders(request.headers());
-    if (request.isNavigationRequest()) values.addUrl(request.url());
+    values.addUrl(request.url());
   });
   const readAnswer = async (response: Response): Promise<void> => {
     try {
@@ -460,24 +461,10 @@ async function signIn(
     await page.waitForLoadState('networkidle', { timeout: IDLE_TIMEOUT_MS }).catch(() => {});
     await page.waitForTimeout(SETTLE_MS);
   };
-  // Both reads go through the browser. In the page's own world the application
-  // could replace what they call, to leave a token out or to throw it.
-  const readStorage = async (): Promise<void> => {
-    const { cookies, origins } = await context.storageState();
-    for (const cookie of cookies) values.addCookie(cookie);
-    for (const { localStorage: items } of origins) for (const { name, value } of items) values.addNamed(name, value);
-    const session = await devtools.send('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: origin, isLocalStorage: false } });
-    for (const [name, value] of session.entries) values.addNamed(name, value);
-  };
   const collect = async (): Promise<void> => {
     values.addUrl(page.url());
     await waitAtMost(Promise.all(reading), ANSWER_TIMEOUT_MS);
-    try {
-      // A navigation can take the page away from the first attempt; a second failure ends the capture.
-      await readStorage().catch(() => sleep(SETTLE_MS).then(readStorage));
-    } catch {
-      throw new SignInError('the cookies and the storage of the page could not be read');
-    }
+    await readBrowserStorage(context, devtools, origin, values);
   };
   values.refresh = collect;
   /** Wait until the signed-in marker shows on a page that is no error answer and not the sign-in route. */
@@ -596,6 +583,27 @@ async function signIn(
   };
 }
 
+/**
+ * Record what the browser holds for the app: cookies, local and session
+ * storage. Both reads go through the browser. In the page's own world the
+ * application could replace what they call, to leave a token out or to throw it.
+ */
+export async function readBrowserStorage(context: BrowserContext, devtools: CDPSession, origin: string, values: SessionValues): Promise<void> {
+  const read = async (): Promise<void> => {
+    const { cookies, origins } = await context.storageState();
+    for (const cookie of cookies) values.addCookie(cookie);
+    for (const { localStorage: items } of origins) for (const { name, value } of items) values.addNamed(name, value);
+    const session = await devtools.send('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: origin, isLocalStorage: false } });
+    for (const [name, value] of session.entries) values.addNamed(name, value);
+  };
+  try {
+    // A navigation can take the page away from the first attempt; a second failure ends the capture.
+    await read().catch(() => sleep(SETTLE_MS).then(read));
+  } catch {
+    throw new SignInError('the cookies and the storage of the page could not be read');
+  }
+}
+
 /** `api-cookie` and `api-json`: post the credentials and keep what the answer gives. */
 async function signInByRequest(
   context: BrowserContext,
@@ -676,6 +684,8 @@ async function signInByRequest(
 export async function runSignedInCapture<T>(opts: {
   targetUrl: string;
   contextOptions?: BrowserContextOptions;
+  /** Called once after the sign-in, before `targetUrl` opens: a listener added here does not hear the sign-in screen. */
+  beforeOpen?: (page: Page) => void;
   capture: (session: SignedInSession) => Promise<T>;
   /** Cuts the scrubbed value to size before it is printed; a value cut earlier could hold half a secret. */
   bound?: (scrubbed: T) => T;
@@ -705,6 +715,7 @@ export async function runSignedInCapture<T>(opts: {
       throw new SignInError(`the browser did not start: ${firstLine(error)}`);
     }
     const session = await signIn(browser, input, credentials, values, opts.contextOptions ?? {});
+    opts.beforeOpen?.(session.page);
     await session.open(opts.targetUrl);
     const value = await opts.capture(session);
     await session.confirm();

@@ -1,6 +1,6 @@
 # Visual ("human-eye") testing: a standalone, design-driven module
 
-*Owner-approved 17 Dec 2026. Step 1 (capture and basic sanity) is implemented in `v2/visual-check.ts` and `v2/visual-capture-worker.ts`. Step 2 (pluggable automated comparison, deterministic output gate, budget caps and the bench-only calibration harness) is implemented in `v2/visual-compare.ts` and `v2/evals/visual-defects/` and verified only with deterministic fake comparers in CI (`v2/test/visual-compare.test.ts`). A bench-only end-to-end visual bench (`v2/evals/visual-bench/`, section 7) drives the whole module against a local TokenMart Golden Design server with planted defects. No live multimodal comparison or calibration has run, no production comparison adapter is bundled, and none runs without owner approval.*
+*Owner-approved 17 Dec 2026. Step 1 (capture and basic sanity) is implemented in `v2/visual-check.ts` and `v2/visual-capture-worker.ts`. Step 2 (pluggable automated comparison, deterministic output gate, budget caps and the bench-only calibration harness) is implemented in `v2/visual-compare.ts` and `v2/evals/visual-defects/` and verified only with deterministic fake comparers in CI (`v2/test/visual-compare.test.ts`). A bench-only end-to-end visual bench (`v2/evals/visual-bench/`, section 7) drives the whole module against a local TokenMart Golden Design server with planted defects. Screens without a current design and approved live baselines (section 8) were added on 23 Dec 2026 as Phase 2 of the [onboarding roadmap](startup-onboarding-roadmap.md). No live multimodal comparison or calibration has run, no production comparison adapter is bundled, and none runs without owner approval.*
 
 ## Context
 
@@ -12,10 +12,10 @@ Trying to weave visual inspection deep into every stage of the 9-role functional
 
 Build **visual ("human-eye") testing** as a **standalone, opt-in module** (**real**) that leaves the existing 9-role functional pipeline (`v2/roles.yaml`), `TestCase.type`, AST mapping, and frozen `e2e/` harness untouched.
 
-### 1. Design is the prerequisite (**real**)
+### 1. Declared screens are the prerequisite (**real**)
 
-- Visual testing requires design references. Each screen to inspect is declared under `inputs/visual-refs/` with:
-  - the reference design image (PNG exported from the team's design tool);
+- Visual testing runs only on declared screens, and a design is the preferred reference. Section 8 covers screens whose design is outdated or missing. Each screen to inspect is declared under `inputs/visual-refs/` with:
+  - the reference design image (PNG exported from the team's design tool; required in `screens.json` version 1);
   - a small screen entry (`screen_id`, `route`, `viewport`, optional `mask_selectors` for dynamic or sensitive regions).
 - If a workspace has no `inputs/visual-refs/`, visual testing simply does not run (`$0` cost, zero overhead).
 
@@ -78,11 +78,42 @@ Rather than two separate product phases, the module is built in two sequential s
 - **No answer leakage:** no flag id, scenario id or defect category appears in a route, title, screen id, page or asset path (`findVisualBenchLeaks`, checked by the server at start and by the tests). The server's read-only `/__bench/state` names the scenario: it is host-side bench control that the runner reads before and after every capture to prove the scenario did not change; it is never declared in `screens.json` and no agent is pointed at the server.
 - **Flags, scenarios, scorer:** `v2/evals/visual-bench/registry.ts` defines ten toggleable planted defects (four that each trip exactly one Step 1 check on one screen; six Step 2 drifts that trip none and stay inside the viewport) and six scenarios (clean design, clean live data, sanity regressions, design drift, on-screen prompt injection, narrow-viewport overflow). Each scenario writes out its exact Step 1 counts per screen and check and its planted Step 2 defects (reusing `ExpectedVisualDefect` and `VISUAL_INJECTION_TEXT`), cross-checked against the flags. A screen whose Step 1 fires is not scored for Step 2. `scoreVisualBenchRun` grades Step 1 exactly, checks the `$0` identical skip on the clean design and scores the rest with `scoreVisualCalibration`; Step 2 is measured, never gated.
 - **Runs (`$0`):** `node v2/evals/visual-bench/cli.ts setup --workspace <dir>` captures the four Golden Design PNGs into `inputs/visual-refs/` of an external workspace; `node v2/evals/visual-bench/cli.ts run --workspace <dir> --all` starts one ephemeral server per scenario and grades it with the deterministic fake comparer; `serve --scenario <id>` serves one scenario for a person. CI (`v2/test/visual-bench.test.ts`) covers the renderer, registry, server and scorer without a browser, and on macOS proves in the jail that the clean scenario equals the Golden Design byte-for-byte with zero sanity findings and zero comparer calls.
+- **Version 1 on purpose:** the bench declares its screens in `screens.json` version 1, so its Step 1 counts stay the three sanity checks.
 - **Measured so far:** one local macOS run on 20 Dec 2026 of the six-scenario matrix in jailed Chromium met every expected Step 1 count and the clean-design identical skip (deterministic, `$0`; Step 2 ran on the fake comparer, so its numbers test the harness). Live Step 2 detection on this bench: `[not measured: pending owner approval]`.
+
+### 8. Screens without a current design (**real**)
+
+- **`screens.json` version 2:** each screen declares `design_status`. `current` needs a `design_ref`; `stale` may keep an outdated one; `none` has none. Version 1 is unchanged.
+
+  ```json
+  {
+    "schema_version": 2,
+    "screens": [
+      { "screen_id": "suppliers", "route": "/suppliers", "design_status": "current", "design_ref": "suppliers.png" },
+      { "screen_id": "invoices", "route": "/invoices", "design_status": "stale", "design_ref": "invoices-2025.png" },
+      { "screen_id": "settings", "route": "/settings", "design_status": "none", "actor": "viewer" }
+    ]
+  }
+  ```
+
+- **Step 1 for every screen:** version 2 screens get the three sanity checks plus console errors (uncaught exceptions included) and 5xx responses. The texts come from the page, so they are untrusted: session values are replaced in the jail, `v2/visual-page-text.ts` removes what looks like a secret and then cuts, and at most 20 different entries per screen leave the jail, of which the report shows 10. A capture that does not deliver these signals is an error, never a page without errors.
+- **Reference for Step 2:**
+
+  | `design_status` | Compared with | Rubric |
+  |---|---|---|
+  | `current` (and every version 1 screen) | the design PNG | design |
+  | `stale` or `none`, baseline approved | the approved live baseline | live-baseline |
+  | `stale` or `none`, no baseline | nothing: `skipped_no_current_reference`, `$0` | none |
+
+- **Approved live baselines (`v2/visual-baselines.ts`):** a person looks at the latest screenshot and accepts it with `node v2/cli.ts visual-baseline approve --workspace <dir> --screen <id> --by human:<name>`. The picture and a manifest entry go to `<controlDir>/visual-baselines/`, outside every agent and runner jail and apart from the designs. The manifest labels each entry `regression reference, not correctness oracle`. `node v2/cli.ts visual-baseline list --workspace <dir>` writes nothing and exits `3` when a baseline would be refused. No visual check writes there.
+- **Fail closed:** the comparison stops with exit `3` before any capture when the store holds an unapproved picture, changed bytes, a symlink or an invalid manifest, or when a baseline was approved for another route, viewport, masks or actor. The bytes of every approval in the store are checked, also of a screen that `--screen` leaves out or that `screens.json` no longer declares; to retire such a screen, remove its picture and its manifest entry together. Both files of an approval are written or, after an error, neither. After a crash between the two the baseline is refused until a person approves again.
+- **What the live-baseline rubric does not say:** it asks only whether the live screen regressed visually. Wrong business data (a wrong price or text) and defects that were already on the baseline are out of scope, and every report that used a baseline says so. A comparison records `reference_kind` (`design` or `live-baseline`) and binds the hash of its reference.
+- **Adapters:** a request carries `design_png` or `baseline_png`, never both. An adapter that only knows designs fails on a baseline instead of taking it for a design.
+- **Verified so far:** deterministic fakes and a local application in the jailed browser (`v2/test/visual-v2-phase2.test.ts`). Detection rate of a vision model with the live-baseline rubric: `[not measured: pending owner approval]`. A structural comparison of accessibility trees and element boxes is not built: `[unverified]`.
 
 ## Consequences
 
 - **Zero disruption to existing v2:** all 9 functional roles, `TestCase.type`, AST mapping, bench scores, and `$0` green functional runs stay completely unchanged.
 - **Clear mental model:** anyone on the team can explain the entire visual testing architecture in three steps (Design + Route → Capture + 3 basic checks → Side-by-side Vision compare → Human report).
 - **Easy to adopt or disable:** no design files means zero work and `$0` cost; teams with Figma/design exports can turn it on standalone or on nightly/release suites.
-- **Honest limitation:** visual testing depends on having up-to-date design references and catches perceptual/layout issues only — it complements, never replaces, functional and API tests.
+- **Honest limitation:** visual testing catches perceptual/layout issues only — it complements, never replaces, functional and API tests. Without an up-to-date design it can say that a screen changed, not that it is right.

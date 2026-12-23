@@ -26,6 +26,8 @@
 //   node v2/cli.ts prd-analysis --workspace <dir> [--out <file.md>] [--json]
 //   node v2/cli.ts compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]
 //   node v2/cli.ts visual-check --workspace <dir> [--web-url <url>] [--screen <id> ...] [--allow-remote-target] [--out <file.md>] [--compare] [--compare-max-usd <N>] [--compare-max-screens <N>] [--allow-external-visual-compare] [--json]
+//   node v2/cli.ts visual-baseline approve --workspace <dir> --screen <id> [--by human:<name>] [--app-build <id>] [--json]
+//   node v2/cli.ts visual-baseline list --workspace <dir> [--json]
 //
 // Exit codes for run/resume/decide --resume/ingest-decision --resume: 0 green,
 // 1 real failure, 2 waiting for a human decision, 3 infrastructure problem or
@@ -44,6 +46,11 @@
 // through `CliDeps.visualComparer`; without one it exits 3, an external
 // adapter also needs `--allow-external-visual-compare`, and the budget flags
 // are refused without `--compare`.
+//
+// `visual-baseline approve` (v2/visual-baselines.ts) is the only way to a live
+// baseline: a person accepts the screenshot of the latest `visual-check`. It
+// exits 0, or 3 when nothing was approved. `visual-baseline list` writes nothing
+// and exits 3 when a listed baseline would be refused in a comparison.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -128,6 +135,7 @@ import {
   type RunVisualCheckOptions,
   type VisualCheckResult,
 } from './visual-check.ts';
+import { approveVisualBaseline, listVisualBaselines, renderVisualBaselinesMarkdown } from './visual-baselines.ts';
 import type { VisualCompareAdapter, VisualCompareRunOptions } from './visual-compare.ts';
 
 function parseFlags(args: string[], command: string) {
@@ -376,6 +384,7 @@ function parseFlags(args: string[], command: string) {
       'json',
       'help',
     ],
+    'visual-baseline': ['workspace', 'screen', 'by', 'app-build', 'json', 'help'],
   };
   const allowed = allowedByCommand[command] ?? ['help'];
   const multipleFlags = new Set(['role-usd-cap', 'flow', 'ticket', 'channel', 'case', 'area', 'screen']);
@@ -388,8 +397,13 @@ function parseFlags(args: string[], command: string) {
     multipleFlags.add('doc');
     multipleFlags.add('design');
   }
-  const singleOnlyFlags =
-    command === 'intake-requirements' ? new Set(['workspace', 'tickets', 'mode', 'status']) : new Set<string>();
+  const singleOnlyFlags = new Set<string>(
+    command === 'intake-requirements'
+      ? ['workspace', 'tickets', 'mode', 'status']
+      : command === 'visual-baseline'
+        ? ['workspace', 'screen', 'by', 'app-build']
+        : [],
+  );
   const options = Object.fromEntries(
     allowed.map((name) => [
       name,
@@ -463,6 +477,8 @@ function usage(): void {
       '  prd-analysis --workspace <dir> [--out <file.md>] [--json]',
       '  compare --v1 <dir-or-scorecard> --v2 <dir-or-scorecard> [--out <file.md>]',
       '  visual-check --workspace <dir> [--web-url <url>] [--screen <id> ...] [--allow-remote-target] [--out <file.md>] [--compare] [--compare-max-usd <N>] [--compare-max-screens <N>] [--allow-external-visual-compare] [--json]',
+      '  visual-baseline approve --workspace <dir> --screen <id> [--by human:<name>] [--app-build <id>] [--json]',
+      '  visual-baseline list --workspace <dir> [--json]',
     ].join('\n'),
   );
 }
@@ -582,8 +598,9 @@ function printVisualSummary(result: VisualCheckResult, label: string): void {
   if (comparison) {
     const counts = comparison.summary;
     console.log(
-      `visual comparison (advisory): ${comparison.adapter.name} (${comparison.adapter.model}, family ${comparison.adapter.model_family}): ${counts.screens_compared} compared, ${counts.screens_skipped_identical} identical, ${counts.screens_skipped_prefilter} pre-filtered, ${counts.screens_skipped_budget} budget-skipped; ${counts.findings_total} finding(s); ${comparison.usage.adapter_calls} call(s), ${comparison.usage.tokens} tokens, USD ${comparison.usage.usd}${comparison.budget_stopped ? `; budget stopped (${comparison.budget_stop_reason})` : ''}`,
+      `visual comparison (advisory): ${comparison.adapter.name} (${comparison.adapter.model}, family ${comparison.adapter.model_family}): ${counts.screens_compared} compared, ${counts.screens_skipped_identical} identical, ${counts.screens_skipped_prefilter} pre-filtered, ${counts.screens_skipped_budget} budget-skipped${counts.screens_skipped_no_reference > 0 ? `, ${counts.screens_skipped_no_reference} without a current reference` : ''}; ${counts.findings_total} finding(s); ${comparison.usage.adapter_calls} call(s), ${comparison.usage.tokens} tokens, USD ${comparison.usage.usd}${comparison.budget_stopped ? `; budget stopped (${comparison.budget_stop_reason})` : ''}`,
     );
+    if (comparison.live_baseline) console.log(`  ${comparison.live_baseline.screens} screen(s) against a live baseline. ${comparison.live_baseline.scope_note}`);
     for (const record of comparison.screens) {
       for (const finding of record.findings) {
         console.log(`  advisory: ${record.screen_id}: comparison ${finding.severity} ${finding.category}: ${finding.summary}`);
@@ -674,6 +691,47 @@ async function runVisualPostStep(
   }
 }
 
+/** `visual-baseline approve` and `visual-baseline list`; every refusal is exit 3. */
+function visualBaselineCommand([action, ...args]: string[]): number {
+  try {
+    if (action === '--help') {
+      usage();
+      return EXIT_CODES.GREEN;
+    }
+    if (action !== 'approve' && action !== 'list') throw new Error('visual-baseline needs an action: approve or list');
+    const f = parseFlags(args, 'visual-baseline');
+    if (f.has('help')) {
+      usage();
+      return EXIT_CODES.GREEN;
+    }
+    const ws = f.get('workspace');
+    if (!ws) throw new Error('--workspace is required');
+    if (action === 'list') {
+      const extra = ['screen', 'by', 'app-build'].filter((name) => f.has(name));
+      if (extra.length > 0) throw new Error(`${extra.map((name) => `--${name}`).join(', ')} only applies to visual-baseline approve`);
+      const list = listVisualBaselines(ws);
+      console.log(f.has('json') ? JSON.stringify({ version: 1, ...list }, null, 2) : renderVisualBaselinesMarkdown(list));
+      const refused = list.unapproved_files.length > 0 || list.baselines.some((entry) => entry.status === 'refused');
+      return refused ? EXIT_CODES.INFRA_OR_PAUSED : EXIT_CODES.GREEN;
+    }
+    const screen = f.get('screen');
+    if (screen === undefined) throw new Error('--screen is required: a person approves one screen at a time');
+    const result = approveVisualBaseline(ws, screen, { approvedBy: f.get('by'), appBuild: f.get('app-build') });
+    if (f.has('json')) {
+      console.log(JSON.stringify(result, null, 2));
+      return EXIT_CODES.GREEN;
+    }
+    const { baseline } = result;
+    console.log(`${result.replaced ? 'replaced' : 'approved'} the live baseline of ${baseline.screen_id} by ${baseline.approved_by} (SHA-256 ${baseline.sha256})`);
+    console.log(`stored in the control folder: ${result.png_file}; ${baseline.label}`);
+    for (const warning of result.warnings) console.log(`warning: ${warning}`);
+    return EXIT_CODES.GREEN;
+  } catch (error) {
+    console.error(`v2 error: ${(error as Error).message}`);
+    return EXIT_CODES.INFRA_OR_PAUSED;
+  }
+}
+
 const MAX_LISTED_QUESTIONS = 10;
 
 /** Open onboarding questions of a finished run; only a release waits for them. */
@@ -732,6 +790,8 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     usage();
     return 0;
   }
+
+  if (cmd === 'visual-baseline') return visualBaselineCommand(rest);
 
   if (cmd === 'run' || cmd === 'resume') {
     let f: ReturnType<typeof parseFlags>;
@@ -1774,6 +1834,7 @@ if (isMain) {
         argv[0] === 'answer-question' ||
         argv[0] === 'owner-answers' ||
         argv[0] === 'visual-check' ||
+        argv[0] === 'visual-baseline' ||
         (argv[0] === 'decide' && argv.includes('--resume'));
       flushAndExit(usesExitContract ? EXIT_CODES.INFRA_OR_PAUSED : 1);
     });

@@ -178,6 +178,16 @@ unchanged:
   guest screens of a project follow its profile. The bench app's sign-in, its tool contract and the
   prompts are unchanged (`v2/test/signed-in-capture-phase1d.test.ts`,
   `v2/test/profile-tokenmart-parity.test.ts`).
+- Screens without a current design are checked too. `screens.json` version 2
+  declares `design_status` per screen, and each of its screens also reports
+  console errors and 5xx responses, cleaned of session values and of whatever
+  looks like a secret (`v2/visual-page-text.ts`). A stale design is never
+  compared. A person can approve a live screenshot as a baseline
+  (`visual-baseline approve`, `v2/visual-baselines.ts`); it is stored in the
+  control folder and compared under its own rubric, which asks about regression
+  only. An unapproved, changed or drifted baseline ends the comparison with exit
+  `3`. Version 1 files and the visual bench keep their three checks
+  (`v2/test/visual-v2-phase2.test.ts`, `v2/test/visual-bench.test.ts`).
 - Reports and traceability moved from implicit to generated documents
   (`v2/report.ts`, `v2/prd-analysis.ts`,
   `v2/test/day12-reports-audit-gate.test.ts`).
@@ -225,10 +235,11 @@ unchanged:
 - **Live evidence for the newer paths.** No live model run through a native
   provider adapter, on a project without test ids or against a real remote
   environment is recorded here; each needs owner approval.
-- **Onboarding roadmap.** Phases 0, 1a, 1b, 1c and 1d of
-  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 2 to 5
-  (visual checks without a design, discovery, performance) are planned or
-  deferred. Signed-in capture has run only against applications on `127.0.0.1`.
+- **Onboarding roadmap.** Phases 0, 1a, 1b, 1c, 1d and 2 of
+  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 3 to 5
+  (discovery, performance, more surfaces) are planned or deferred. Signed-in
+  capture has run only against applications on `127.0.0.1`, and the
+  live-baseline comparison only with a fake comparer.
 - **Linux local parity.** The 8 Linux backend cases in
   `v2/test/jail-contract.test.ts` are skipped on macOS. CI has a separate Linux
   job; a local Linux run is not part of this baseline.

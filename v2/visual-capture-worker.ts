@@ -12,9 +12,24 @@
 // A screen that names an actor is captured by the signed-in session of
 // v2/broker/capture-auth.ts, which adds masks over every element that shows a
 // credential or a session value.
+//
+// With `page_signals` (a screen of `screens.json` version 2) the result also
+// carries the page's console errors, uncaught exceptions and 5xx responses.
+// The page writes those texts, so every credential and session value the
+// browser holds is replaced in them here, for a guest too; the host removes
+// what only looks like a secret and cuts them (v2/visual-page-text.ts).
 import fs from 'node:fs';
-import { chromium, type Locator, type Page } from 'playwright';
-import { inPage, runSignedInCapture, SignInError, takeBrowserProxy, waitAtMost } from './broker/capture-auth.ts';
+import { chromium, type BrowserContext, type Locator, type Page } from 'playwright';
+import {
+  inPage,
+  readBrowserStorage,
+  runSignedInCapture,
+  SessionValues,
+  SignInError,
+  takeBrowserProxy,
+  waitAtMost,
+} from './broker/capture-auth.ts';
+import type { PageSignals } from './visual-check.ts';
 
 type CaptureInput = {
   web_url: string;
@@ -22,6 +37,8 @@ type CaptureInput = {
   viewport: { width: number; height: number };
   mask_selectors: string[];
   screenshot_path: string;
+  /** Also collect console errors and 5xx responses. */
+  page_signals?: boolean;
 };
 
 const NAVIGATION_TIMEOUT_MS = 30_000;
@@ -29,6 +46,10 @@ const FONTS_TIMEOUT_MS = 10_000;
 const SETTLE_MS = 500;
 const MAX_SIGNED_IN_SHOTS = 3;
 const TELEMETRY_LIMITS = { maxElements: 500, maxSrc: 2048 };
+const HEADERS_TIMEOUT_MS = 5_000;
+const REFRESH_TIMEOUT_MS = 10_000;
+/** Different texts and paths kept per page; the host refuses more. */
+const SIGNAL_LIMITS = { entries: 20, count: 10_000, text: 4_000, path: 2_048 };
 
 const emit = (value: unknown): void => {
   console.log(JSON.stringify(value));
@@ -86,6 +107,86 @@ function collectTelemetry(limits) {
 const waitForFonts = (page: Page): Promise<void> =>
   waitAtMost(inPage('waiting for the web fonts', page.evaluate(() => document.fonts.ready.then(() => true))), FONTS_TIMEOUT_MS);
 
+/** The path of a URL. An error in a page listener would end the worker without a result. */
+function pathOf(url: string): string {
+  try {
+    return new URL(url).pathname;
+  } catch {
+    return '/(unparsable path)';
+  }
+}
+
+/**
+ * Collect the console errors, uncaught exceptions and 5xx responses of a page
+ * from now on. A text that is too long is left out whole: cut in half, a secret
+ * in it would no longer be recognized. A response gives its method, path and
+ * status only, never its query, headers or body.
+ */
+function watchPageSignals(page: Page): () => PageSignals {
+  const errors = { count: 0, messages: new Set<string>() };
+  const failed = { count: 0, responses: new Map<string, PageSignals['server_errors']['responses'][number]>() };
+  const addError = (text: string): void => {
+    errors.count = Math.min(errors.count + 1, SIGNAL_LIMITS.count);
+    if (errors.messages.size < SIGNAL_LIMITS.entries) {
+      errors.messages.add(text.length > SIGNAL_LIMITS.text ? `(a message of more than ${SIGNAL_LIMITS.text} characters)` : text);
+    }
+  };
+  page.on('console', (message) => {
+    if (message.type() === 'error') addError(message.text());
+  });
+  // A page can throw any value, not only an Error. The stack is left out: it holds full addresses.
+  page.on('pageerror', (error: unknown) => addError(`uncaught: ${error instanceof Error ? error.message : String(error)}`));
+  page.on('response', (response) => {
+    const status = response.status();
+    if (status < 500) return;
+    failed.count = Math.min(failed.count + 1, SIGNAL_LIMITS.count);
+    if (failed.responses.size >= SIGNAL_LIMITS.entries) return;
+    const pathname = pathOf(response.url());
+    const path = pathname.length > SIGNAL_LIMITS.path ? `/(a path of more than ${SIGNAL_LIMITS.path} characters)` : pathname;
+    const method = response.request().method();
+    const entry = { method: /^[A-Z]{1,16}$/.test(method) ? method : 'OTHER', path, status };
+    failed.responses.set(JSON.stringify(entry), entry);
+  });
+  return () => ({
+    console_errors: { count: errors.count, messages: [...errors.messages] },
+    server_errors: { count: failed.count, responses: [...failed.responses.values()] },
+  });
+}
+
+/**
+ * The page signals of a guest page, without the values of its session: an app
+ * hands out cookies and tokens before anybody signs in, and a script can write
+ * them to the console. `values` collects them; `values.refresh` adds what the
+ * browser holds by now.
+ */
+async function watchGuestSignals(context: BrowserContext, page: Page, origin: string, values: SessionValues): Promise<() => Promise<PageSignals>> {
+  const devtools = await context.newCDPSession(page);
+  const headers = new Set<Promise<void>>();
+  context.on('request', (request) => {
+    values.addHeaders(request.headers());
+    values.addUrl(request.url());
+  });
+  page.on('response', (response) => {
+    const job = response
+      .headerValues('set-cookie')
+      .then((cookies) => cookies.forEach((cookie) => values.addSetCookie(cookie)))
+      .catch(() => {}) // The page is gone; the cookie jar still has what it accepted.
+      .finally(() => headers.delete(job));
+    headers.add(job);
+  });
+  values.refresh = async () => {
+    values.addUrl(page.url());
+    await waitAtMost(Promise.all(headers), HEADERS_TIMEOUT_MS);
+    await readBrowserStorage(context, devtools, origin, values);
+  };
+  const read = watchPageSignals(page);
+  return async () => {
+    const signals = read();
+    await values.refresh();
+    return values.scrubDeep(signals);
+  };
+}
+
 /** Telemetry and the screenshot, with the declared masks and `extraMasks` applied. */
 async function shoot(page: Page, input: CaptureInput, extraMasks: Locator[] = []) {
   // Masks are plain CSS (the host refuses ">>" chains); an invalid selector throws.
@@ -114,9 +215,13 @@ async function shoot(page: Page, input: CaptureInput, extraMasks: Locator[] = []
 }
 
 async function captureSignedIn(input: CaptureInput): Promise<void> {
+  let signals: (() => PageSignals) | null = null;
   await runSignedInCapture({
     targetUrl: input.target_url,
     contextOptions: { viewport: input.viewport, deviceScaleFactor: 1, reducedMotion: 'reduce' },
+    beforeOpen: (page) => {
+      if (input.page_signals) signals = watchPageSignals(page);
+    },
     capture: async (session) => {
       await waitForFonts(session.page);
       for (let attempt = 0; attempt < MAX_SIGNED_IN_SHOTS; attempt += 1) {
@@ -132,7 +237,8 @@ async function captureSignedIn(input: CaptureInput): Promise<void> {
         }
         await session.confirm();
         // A value issued during the screenshot may be on it without a mask.
-        if (session.knownValues() === known) return result;
+        // The session replaces its values in the whole result, the page signals included.
+        if (session.knownValues() === known) return { ...result, ...(signals ? { page_signals: signals() } : {}) };
       }
       throw new SignInError(
         `the app issued new session values or removed a frame during each of ${MAX_SIGNED_IN_SHOTS} screenshots, so none can be proven masked`,
@@ -142,7 +248,24 @@ async function captureSignedIn(input: CaptureInput): Promise<void> {
   });
 }
 
+/**
+ * Capture as a guest. Without a result there is no screenshot either, and the
+ * reason goes out without the session values of the page: a browser error
+ * quotes the address that failed, with its query.
+ */
 async function capture(input: CaptureInput): Promise<void> {
+  const values = new SessionValues();
+  let line: { ok: true; value: unknown } | { ok: false; error: string };
+  try {
+    line = { ok: true, value: await captureGuestPage(input, values) };
+  } catch (error) {
+    fs.rmSync(input.screenshot_path, { force: true });
+    line = { ok: false, error: values.scrub(error instanceof Error ? error.message : String(error)) };
+  }
+  emit(line);
+}
+
+async function captureGuestPage(input: CaptureInput, values: SessionValues): Promise<unknown> {
   const origin = new URL(input.web_url).origin;
   const target = new URL(input.target_url);
   const offOrigin = (url: string): string | null => {
@@ -150,21 +273,20 @@ async function capture(input: CaptureInput): Promise<void> {
     return actual === origin ? null : `origin mismatch: expected ${origin}, got ${actual}`;
   };
   const early = offOrigin(target.href);
-  if (early) return emit({ ok: false, error: early });
+  if (early) throw new Error(early);
   // Check a server redirect before Chromium follows it; the origin checks
   // after navigation also catch client-side redirects.
+  let redirected: string | null = null;
   try {
     const probe = await fetch(target.href, { redirect: 'manual', signal: AbortSignal.timeout(5_000) });
     if (probe.status >= 300 && probe.status < 400) {
       const location = probe.headers.get('location');
-      if (location) {
-        const redirected = offOrigin(new URL(location, target.href).href);
-        if (redirected) return emit({ ok: false, error: redirected });
-      }
+      if (location) redirected = offOrigin(new URL(location, target.href).href);
     }
   } catch {
     // Chromium below reports the detailed error for an unreachable app.
   }
+  if (redirected) throw new Error(redirected);
   const proxy = takeBrowserProxy();
   const browser = await chromium.launch({ headless: true, ...(proxy ? { proxy } : {}) });
   try {
@@ -204,26 +326,32 @@ async function capture(input: CaptureInput): Promise<void> {
         if (violation) offOriginNav ??= violation;
       }
     });
+    const signals = input.page_signals ? await watchGuestSignals(context, page, origin, values) : null;
     // DOM + subresources loaded; no networkidle wait (it hangs on polling apps).
     try {
       await page.goto(target.href, { waitUntil: 'load', timeout: NAVIGATION_TIMEOUT_MS });
     } catch (error) {
-      if (offOriginNav) return emit({ ok: false, error: offOriginNav });
+      if (offOriginNav) throw new Error(offOriginNav);
       throw error;
     }
-    if (offOriginNav) return emit({ ok: false, error: offOriginNav });
+    if (offOriginNav) throw new Error(offOriginNav);
     const afterLoad = checkOriginSafe(page.url());
-    if (afterLoad) return emit({ ok: false, error: afterLoad });
+    if (afterLoad) throw new Error(afterLoad);
     await waitForFonts(page);
     await page.waitForTimeout(SETTLE_MS);
-    if (offOriginNav) return emit({ ok: false, error: offOriginNav });
+    if (offOriginNav) throw new Error(offOriginNav);
     const settled = checkOriginSafe(page.url());
-    if (settled) return emit({ ok: false, error: settled });
+    if (settled) throw new Error(settled);
     const value = await shoot(page, input);
-    if (offOriginNav) return emit({ ok: false, error: offOriginNav });
+    const pageSignals = signals ? { page_signals: await signals() } : {};
+    if (offOriginNav) throw new Error(offOriginNav);
     const final = checkOriginSafe(page.url());
-    if (final) return emit({ ok: false, error: final });
-    emit({ ok: true, value: { ...value, final_url: page.url() } });
+    if (final) throw new Error(final);
+    return { ...value, final_url: page.url(), ...pageSignals };
+  } catch (error) {
+    // The reason can hold a value that only the browser knows so far.
+    await waitAtMost(values.refresh().catch(() => {}), REFRESH_TIMEOUT_MS);
+    throw error;
   } finally {
     await browser.close();
   }

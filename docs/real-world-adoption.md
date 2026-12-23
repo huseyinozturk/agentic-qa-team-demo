@@ -83,7 +83,9 @@ basis of suite selection.
 Decided with the owner on 2026-12-17 ([visual testing](adr/visual-human-eye-testing.md)):
 - Visual testing is a **standalone, opt-in module** driven by design references
   under `inputs/visual-refs/` (reference PNG + route/viewport/optional masks).
-  If a project has no design references, visual testing does not run (`$0`).
+  If a project declares no screens, visual testing does not run (`$0`). A screen
+  whose design is outdated or missing says so in `screens.json` version 2
+  (`design_status`); it still gets the `$0` checks.
 - It keeps the 9-role functional pipeline, `TestCase.type`, AST mapping, and
   `$0` green functional runs completely untouched.
 - It can run in two ways: **standalone** (`visual-check`) or as an **optional
@@ -91,12 +93,15 @@ Decided with the owner on 2026-12-17 ([visual testing](adr/visual-human-eye-test
 - It follows three simple steps:
   1. **Capture (`$0`):** open each declared route in Playwright, apply
      optional masks, save live PNGs to `work/visual-evidence/`, and run three
-     basic checks (broken images, horizontal overflow, blank page).
+     basic checks (broken images, horizontal overflow, blank page). Version 2
+     screens also report console errors and 5xx responses.
   2. **Compare (Vision LLM):** compare reference design PNG vs live PNG side by
      side with a budget-capped, cross-family multimodal model behind a
      deterministic output gate (`visual-check --compare`; opt-in, with `$0`
      identical-image and pluggable perceptual pre-filters; an external
-     provider needs `--allow-external-visual-compare`).
+     provider needs `--allow-external-visual-compare`). An outdated design is
+     never compared: such a screen uses a live baseline that a person approved,
+     or the comparison skips it.
   3. **Report (Human decision):** produce a side-by-side advisory report for
      human review; never edits code, tests, or baselines, and never overrides a
      functional failure.
@@ -671,8 +676,19 @@ tests, no test ids) is decided in the
   at another site and one-time codes are not supported. Tested at `$0` against
   local applications (`v2/test/signed-in-capture-phase1d.test.ts`), not against
   a real remote environment.
-- **Open — The rest of onboarding (real):** visual checks without a design,
-  discovery and performance work are planned as Phases 2 to 5 of the
+- **Implemented — Visual checks without a design (real):** Phase 2 of the
+  onboarding roadmap. A team with outdated or missing designs declares its
+  screens in `screens.json` version 2 and gets the `$0` checks at once: broken
+  images, overflow, blank page, console errors and 5xx responses. When a person
+  accepts the current look with `visual-baseline approve`, later comparisons ask
+  whether the screen regressed. The baseline is kept in the control folder with
+  its approver and hash, and a changed or unapproved one is refused with exit
+  `3`. It is a regression reference, not proof that the screen is correct: a
+  wrong price that was already there stays unnoticed. Tested at `$0` with fake
+  comparers (`v2/test/visual-v2-phase2.test.ts`); how well a vision model finds
+  regressions is `[not measured: pending owner approval]`.
+- **Open — The rest of onboarding (real):** discovery and performance work are
+  planned as Phases 3 to 5 of the
   [onboarding roadmap](adr/startup-onboarding-roadmap.md). Test design that
   never invents a refusal rule (Phase 1b) is implemented.
 - **Partly done — Visual ("human-eye") testing:** Recorded in
