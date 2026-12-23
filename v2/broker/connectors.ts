@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { loadYaml, ROOT } from '../../control/lib.ts';
@@ -7,10 +6,19 @@ import { loadTracker, mergeOverlay, viewAt, type Ticket, type Tracker } from '..
 import { loadChatChannels, mergeChatOverlay, flattenChannel, type ChatChannel } from '../../control/chat.ts';
 import { loadFlows } from '../../runner/src/lib.ts';
 import { looksLikeInstruction, redact } from '../../scripts/redact.ts';
+import { readOptionalRegularFileBytes } from '../orchestrator/safe-fs.ts';
+import type { StatementEntry } from '../orchestrator/workspace.ts';
+import { OWNER_ANSWER_ORIGINS, assertOwnerAnswerInventory, parseStrictJson } from '../owner-answers.ts';
+import { SOURCE_FRESHNESS, isSourceFreshness } from '../profile.ts';
 import type { BrokerJob } from './tools.ts';
 
 type ToolError = { __toolError: string };
-type InventoryStatement = { id: string; file: string; text: string };
+type InventoryStatement = { id: string; file: string; text: string; status?: unknown; origin?: unknown };
+/** Only on a statement whose document declares a status, and on owner answers. */
+const SOURCE_STATUS_PROPERTIES = {
+  status: { enum: [...SOURCE_FRESHNESS] },
+  origin: { enum: [...OWNER_ANSWER_ORIGINS] },
+} as const;
 
 const connectorNames = new Set(['source_get', 'source_search', 'tracker_search', 'tracker_get_issue', 'chat_history']);
 export const isConnectorTool = (name: string): boolean => connectorNames.has(name);
@@ -35,6 +43,7 @@ export const CONNECTOR_TOOL_DEFINITIONS = [
         file: { type: 'string' },
         text: { type: 'string' },
         sha256: { type: 'string' },
+        ...SOURCE_STATUS_PROPERTIES,
         untrusted: { const: true },
       },
     },
@@ -70,6 +79,7 @@ export const CONNECTOR_TOOL_DEFINITIONS = [
               file: { type: 'string' },
               text: { type: 'string' },
               sha256: { type: 'string' },
+              ...SOURCE_STATUS_PROPERTIES,
             },
           },
         },
@@ -202,29 +212,39 @@ function shaText(text: string): string {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
-function inside(root: string, target: string): boolean {
-  return target === root || target.startsWith(`${root}${path.sep}`);
-}
+const INVENTORY_FILE = 'inputs/statement-inventory.json';
+const MAX_INVENTORY_BYTES = 64 * 1024 * 1024;
 
+/**
+ * The statements the source tools serve. A symlink in any segment is refused,
+ * and so is an inventory that the owner-answers file does not back: an answer
+ * revoked, changed or deleted by hand must never reach a role as a requirement.
+ */
 function readInventory(workspaceDir: string): InventoryStatement[] {
-  const root = fs.realpathSync(workspaceDir);
-  const lexical = path.resolve(root, 'inputs', 'statement-inventory.json');
-  if (!inside(root, lexical)) throw new Error('source inventory is outside workspace');
-  const real = fs.realpathSync(lexical);
-  if (!inside(root, real) || !fs.statSync(real).isFile()) throw new Error('source inventory is outside workspace');
-  const parsed = JSON.parse(fs.readFileSync(real, 'utf8')) as { statements?: unknown };
-  if (!Array.isArray(parsed.statements)) throw new Error('source inventory is malformed');
-  return parsed.statements.filter((s): s is InventoryStatement =>
+  const bytes = readOptionalRegularFileBytes(workspaceDir, INVENTORY_FILE, { maxBytes: MAX_INVENTORY_BYTES });
+  if (bytes === null) throw new Error('source inventory is missing');
+  const parsed = parseStrictJson(bytes, INVENTORY_FILE) as { statements?: unknown } | null;
+  if (!Array.isArray(parsed?.statements)) throw new Error('source inventory is malformed');
+  const statements = parsed.statements.filter((s): s is InventoryStatement =>
     Boolean(s) &&
     typeof s === 'object' &&
     typeof (s as InventoryStatement).id === 'string' &&
     typeof (s as InventoryStatement).file === 'string' &&
     typeof (s as InventoryStatement).text === 'string',
   );
+  assertOwnerAnswerInventory(workspaceDir, statements as StatementEntry[]);
+  return statements;
 }
 
 function statementResult(s: InventoryStatement): Record<string, unknown> {
-  return { id: s.id, file: s.file, text: s.text, sha256: shaText(s.text) };
+  return {
+    id: s.id,
+    file: s.file,
+    text: s.text,
+    sha256: shaText(s.text),
+    ...(isSourceFreshness(s.status) ? { status: s.status } : {}),
+    ...((OWNER_ANSWER_ORIGINS as readonly unknown[]).includes(s.origin) ? { origin: s.origin } : {}),
+  };
 }
 
 function sourceGet(job: BrokerJob, args: Record<string, unknown>): Record<string, unknown> | ToolError {

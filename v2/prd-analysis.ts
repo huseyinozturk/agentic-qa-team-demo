@@ -17,7 +17,7 @@ import { isDeferredPart } from './schemas-v3.ts';
 import { controlDirFor, type StatementEntry } from './orchestrator/workspace.ts';
 import { readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
 import type { RunState } from './orchestrator/state.ts';
-import { latestCaseOutcomes } from './report.ts';
+import { latestCaseOutcomes, onboardingCountRows, onboardingSummary, type RunReportOnboarding } from './report.ts';
 import { loadEffectiveProfile, type TargetProfile } from './profile.ts';
 import { checkAreaDesignObligations } from './orchestrator/design-obligations.ts';
 import { skillVersionHash } from './skills/test-case-design/render.ts';
@@ -92,6 +92,10 @@ export type PrdAnalysisCase = {
 export type PrdStatementAnalysis = {
   id: string;
   source: string;
+  /** Freshness of the source document; absent when it declares none, which counts as current. */
+  status?: StatementEntry['status'];
+  /** Set on an owner answer: what it answers. */
+  origin?: StatementEntry['origin'];
   text: string;
   parts: PrdAnalysisPart[];
   rules: PrdAnalysisRule[];
@@ -132,6 +136,8 @@ export type PrdDesignSummary = {
 export type PrdAnalysis = {
   statements: PrdStatementAnalysis[];
   summary: PrdAnalysisSummary;
+  /** Verified against a requirement, observed only, awaiting an owner answer: the same counts as the run report. */
+  onboarding: RunReportOnboarding;
   testability: {
     decisions: number;
     /** Requests that wait for the application team; always 0 under a semantic-first profile. */
@@ -386,6 +392,8 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
     return {
       id: statement.id,
       source: statement.file,
+      ...(statement.status === undefined ? {} : { status: statement.status }),
+      ...(statement.origin === undefined ? {} : { origin: statement.origin }),
       text: statement.text,
       parts,
       rules: statementRules,
@@ -445,6 +453,7 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
   return {
     statements,
     summary,
+    onboarding: onboardingSummary(workspaceDir),
     testability: {
       decisions: decisions.length,
       testid_requests: testIdsBlock ? decisions.filter((decision) => decision.verdict === 'testid-request').length : 0,
@@ -511,12 +520,14 @@ export function renderPrdAnalysisMarkdown(analysis: PrdAnalysis): string {
     `| Testability decisions / test id requests / missing features | ${analysis.testability.decisions} / ${analysis.testability.testid_requests} / ${analysis.testability.missing_feature_bugs} |`,
   );
   if (analysis.testability.testability_debt !== undefined) lines.push(`| Testability debt (not blocking) | ${analysis.testability.testability_debt} |`);
+  for (const row of onboardingCountRows(analysis.onboarding)) lines.push(`| ${row.label} | ${row.count} |`);
   lines.push('');
 
   for (const statement of analysis.statements) {
     lines.push(`## ${cell(statement.id)}`);
     lines.push('');
-    lines.push(`Source: \`${cell(statement.source)}\``);
+    const freshness = [statement.status, statement.origin && `owner answer to a ${statement.origin}`].filter(Boolean).join(', ');
+    lines.push(`Source: \`${cell(statement.source)}\`${freshness ? ` (${cell(freshness)})` : ''}`);
     lines.push('');
     lines.push(`> ${cell(statement.text)}`);
     lines.push('');

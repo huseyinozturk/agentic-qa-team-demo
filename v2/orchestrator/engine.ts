@@ -139,6 +139,14 @@ import {
 import { renderDesignCoverageMarkdown } from './design-obligations.ts';
 import { locatorPolicy } from './locator-policy.ts';
 import { collectTestabilityDebt, settleByExecution, TESTABILITY_DEBT_FILE } from './testability-debt.ts';
+import { analystSourceNotes, strategistSourceNotes } from './source-freshness.ts';
+import { activeAnswerHashes, assertOwnerAnswerInventory, changedOwnerAnswers, ownerAnswerHashes } from '../owner-answers.ts';
+import {
+  draftRepeatsQueuedQuestion,
+  loadOnboardingQuestionsFailClosed,
+  syncOnboardingQuestions,
+  tracksOnboardingQuestions,
+} from '../onboarding-questions.ts';
 
 export type PageTextRouteFetcher = (
   workspaceDir: string,
@@ -1444,6 +1452,11 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     path.join(meta.workspaceDir, 'inputs', 'tracker', 'all-tickets.json'),
   );
   const allTicketKeys = new Set(trackerDoc.tickets.map((t) => t.key));
+  // Owner answers and the onboarding question queue are checked before the
+  // first model call: a file that cannot be trusted stops the run for free.
+  const activeAnswers = activeAnswerHashes(assertOwnerAnswerInventory(meta.workspaceDir, inventory));
+  const queuesQuestions = tracksOnboardingQuestions(meta.workspaceDir);
+  if (queuesQuestions) loadOnboardingQuestionsFailClosed(meta.workspaceDir);
 
   // ------------------------------------------------------------------ Stage 1: Watch
   if (inRange('watcher')) {
@@ -1570,7 +1583,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       role: manifest.roles['strategist'],
       outputPath: 'work/strategy.json',
       contextFiles: declaredContextFiles(meta.workspaceDir, manifest.roles['strategist']),
-      buildPrompt: (errs) => buildStrategistPrompt(manifest.roles['strategist'], 'work/strategy.json', errs, profile),
+      buildPrompt: (errs) => buildStrategistPrompt(manifest.roles['strategist'], 'work/strategy.json', errs, profile, strategistSourceNotes(inventory, activeAnswers.size > 0)),
       gate: (v) => checkStrategyGate(v, inventory, trackerDoc.tickets, trackerDoc.active_sprints ?? [], profile),
       meta,
       state,
@@ -1680,6 +1693,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     );
   };
 
+  const analystNotes = analystSourceNotes(inventory, activeAnswers.size > 0);
+
   let allAreaCases: AreaCasesOutput[] = [];
   if (inRange('analyst')) {
     if (staleInputs.length > 0) return failStale();
@@ -1702,7 +1717,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         area,
         outputPath,
         contextFiles: declaredContextFiles(meta.workspaceDir, analystRole, { area }),
-        buildPrompt: (errs) => buildAnalystPrompt(analystRole, area, areaGroups, outputPath, errs, profile),
+        buildPrompt: (errs) => buildAnalystPrompt(analystRole, area, areaGroups, outputPath, errs, profile, analystNotes),
         gate: (v) =>
           checkAreaCasesGate(v, areaGroups, inventory, allTicketKeys, {
             requireV2,
@@ -1731,6 +1746,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           ...(enforceDesign ? { min_schema_version: 3 } : {}),
         },
       });
+      if (r.kind === 'done') {
+        // The text of each cited owner answer, so a later edit or revocation is noticed per case.
+        const hashes = ownerAnswerHashes(r.value, inventory);
+        if (hashes === undefined) delete state.jobs[jobId].ownerAnswerHashes;
+        else state.jobs[jobId].ownerAnswerHashes = hashes;
+        saveRunState(meta.controlDir, state);
+      }
       return { area, jobId, outcome: r };
     });
 
@@ -1770,6 +1792,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
 
     allAreaCases = analysisOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AreaCasesOutput }).value);
     writeDesignCoverageIfNeeded(allAreaCases);
+    syncOnboardingQuestions(meta.workspaceDir, allAreaCases);
     if (stageRange.to === 'analyst') {
       writeStageReport();
       return {
@@ -1793,11 +1816,11 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         inputHash: () => inputHash(
           meta.workspaceDir,
           declaredContextFiles(meta.workspaceDir, analystRole, { area }),
-          buildAnalystPrompt(analystRole, area, groupsByArea.get(area)!, relative, [], profile),
+          buildAnalystPrompt(analystRole, area, groupsByArea.get(area)!, relative, [], profile, analystNotes),
           designSkillHash,
           { provider: analystRole.provider, model: analystRole.model },
         ),
-        promptInputs: 'approved-strategy',
+        promptInputs: queuesQuestions ? 'approved-strategy-or-source-status' : 'approved-strategy',
       }));
       const loaded = readRequiredArtifact<AreaCasesOutput>(
         meta.workspaceDir,
@@ -1809,9 +1832,21 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       if (loaded.value.area !== area) {
         return missingPrerequisite('analyst', jobId, relative, `saved area cases ${relative} name area ${loaded.value.area}, expected ${area}`);
       }
+      const changedAnswers = changedOwnerAnswers(loaded.value, state.jobs[jobId]?.ownerAnswerHashes, activeAnswers);
+      if (changedAnswers.length > 0) {
+        pushStale({
+          stage: 'analyst',
+          jobId,
+          outputPath: relative,
+          reason: `its cases rest on owner answers that were changed or revoked since: ${changedAnswers.join(', ')}`,
+          changedSources: changedAnswers,
+        });
+      }
       allAreaCases.push(loaded.value);
     }
     writeDesignCoverageIfNeeded(allAreaCases);
+    // Stale cases ask yesterday's questions; the run stops on them before the next stage.
+    if (staleInputs.length === 0) syncOnboardingQuestions(meta.workspaceDir, allAreaCases);
   }
   const allCases: TestCase[] = allAreaCases.flatMap((a) => a.cases);
   const allClarifications = allAreaCases.flatMap((a) => a.clarifications);
@@ -2740,7 +2775,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
 
   // ------------------------------------------------------------------ Stage 7: Conditional Triage & Drafter
   const missingFeatureBugs = testabilityOut.decisions.filter((d) => d.verdict === 'missing-feature-bug');
-  const needsTriage = execRes.failed > 0 || allClarifications.length > 0 || missingFeatureBugs.length > 0;
+  // A gap of a project workspace waits in the onboarding question queue; only a
+  // conflict between sources still needs a triage draft.
+  const triageClarifications = queuesQuestions ? allClarifications.filter((entry) => entry.kind !== 'gap') : allClarifications;
+  const needsTriage = execRes.failed > 0 || triageClarifications.length > 0 || missingFeatureBugs.length > 0;
   let triageOut: TriageOutput = { findings: [], drafts: [] };
 
   if (inRange('triage')) {
@@ -3466,8 +3504,12 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   }
   state.verifyStampPath = path.join(meta.controlDir, 'verify-stamp.json');
 
-  // Populate Decision Inbox with all actionable items for owner (or future policy approver)
-  for (const d of triageOut.drafts) {
+  // Populate Decision Inbox with all actionable items for owner (or future policy approver).
+  // A draft that repeats a queued onboarding question is not a second item to decide.
+  const inboxDrafts = queuesQuestions
+    ? triageOut.drafts.filter((d) => !draftRepeatsQueuedQuestion(d, allAreaCases))
+    : triageOut.drafts;
+  for (const d of inboxDrafts) {
     activeFindingIds.add(`dec-draft-${d.id}`);
     upsertDecision(meta.controlDir, {
       id: `dec-draft-${d.id}`,
@@ -3509,7 +3551,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   void (autoOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AutomationAreaOutput }).value));
 
   const hasPendingFindings =
-    triageOut.drafts.length > 0 ||
+    inboxDrafts.length > 0 ||
     testIdRequests.length > 0 ||
     repairPending ||
     auditOut.disagreements.length > 0;

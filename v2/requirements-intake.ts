@@ -14,6 +14,17 @@ import crypto from 'node:crypto';
 import { ROOT } from '../control/lib.ts';
 import type { StatementEntry } from './orchestrator/workspace.ts';
 import { readOptionalRegularFileBytes, writeRegularFile } from './orchestrator/safe-fs.ts';
+import {
+  OWNER_ANSWERS_FILE,
+  OWNER_ANSWERS_SOURCE,
+  OWNER_ANSWER_PREFIX,
+  assertOwnerAnswerInventory,
+  isOwnerAnswerStatementId,
+  loadOwnerAnswersFailClosed,
+  ownerAnswerStatements,
+  type OwnerAnswers,
+} from './owner-answers.ts';
+import { SOURCE_FRESHNESS, isSourceFreshness, type SourceFreshness } from './profile.ts';
 import { PATTERNS as REDACT_PATTERNS, redact } from '../scripts/redact.ts';
 
 export const INTAKE_MODES = ['auto', 'free-text', 'tagged-only'] as const;
@@ -26,7 +37,8 @@ const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 const MAX_TICKET_KEY_LENGTH = 64;
 const MAX_STATEMENT_ID_LENGTH = 240;
 // Ticket keys that would share a statement ID prefix with a document.
-const RESERVED_TICKET_KEYS = new Set(['PRD', 'API', 'DESIGN-NOTES', 'DESIGN', 'DOC']);
+const RESERVED_TICKET_KEYS = new Set(['PRD', 'API', 'DESIGN-NOTES', 'DESIGN', 'DOC', OWNER_ANSWER_PREFIX]);
+const INVENTORY_FILE = 'inputs/statement-inventory.json';
 
 const FORBIDDEN_TEXT_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|[^\S ]/u;
 const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -66,6 +78,10 @@ export type IntakeRequirementsOptions = {
   replace?: boolean;
   /** Optional statement-prefix overrides keyed by workspace-relative doc path (docs/... or designs/...). */
   prefixes?: Record<string, string>;
+  /** Freshness of every document and design ingested by this call (CLI `--status`). */
+  status?: SourceFreshness | string;
+  /** Freshness per workspace-relative doc path (docs/... or designs/...); it wins over `status`. */
+  statuses?: Record<string, SourceFreshness>;
 };
 
 export type IntakeRequirementsResult = {
@@ -174,7 +190,7 @@ function redactIntakeText(text: string): string {
   return out;
 }
 
-function redactedSingleLine(value: string): string {
+export function redactedSingleLine(value: string): string {
   return redactIntakeText(value).replace(/\s+/g, ' ').trim();
 }
 
@@ -1189,23 +1205,30 @@ function extractTaggedDocumentsAndFreeText(
  */
 const INTAKE_PREFIX_RE = /^[A-Z][A-Z0-9_-]{0,31}$/;
 
+function assertDocumentKey(relative: string, label: string): void {
+  if (
+    !relative ||
+    relative.includes('\0') ||
+    relative.includes('\\') ||
+    relative.split('/').some((segment) => segment === '' || segment === '.' || segment === '..') ||
+    !(relative.startsWith('docs/') || relative.startsWith('designs/'))
+  ) {
+    throw new Error(`${label} key "${relative}" must be a workspace-relative docs/ or designs/ path`);
+  }
+}
+
 /** Validate declared document statement prefixes keyed by workspace-relative path. */
 function normalizePrefixOverrides(raw: unknown): Record<string, string> | undefined {
   if (raw === undefined) return undefined;
   if (!isPlainObject(raw)) throw new Error('prefixes must be an object mapping doc paths to statement prefixes');
   const out: Record<string, string> = {};
   for (const [relative, prefix] of Object.entries(raw)) {
-    if (
-      !relative ||
-      relative.includes('\0') ||
-      relative.includes('\\') ||
-      relative.split('/').some((segment) => segment === '' || segment === '.' || segment === '..') ||
-      !(relative.startsWith('docs/') || relative.startsWith('designs/'))
-    ) {
-      throw new Error(`prefixes key "${relative}" must be a workspace-relative docs/ or designs/ path`);
-    }
+    assertDocumentKey(relative, 'prefixes');
     if (typeof prefix !== 'string' || !INTAKE_PREFIX_RE.test(prefix)) {
       throw new Error(`prefix for ${relative} must match /^[A-Z][A-Z0-9_-]{0,31}$/`);
+    }
+    if (prefix === OWNER_ANSWER_PREFIX) {
+      throw new Error(`prefix for ${relative}: "${OWNER_ANSWER_PREFIX}" is reserved for the owner's approved answers`);
     }
     out[relative] = prefix;
   }
@@ -1803,6 +1826,235 @@ function assertNoCaseVariantDestination(
   }
 }
 
+// ---------------------------------------------------------------- source freshness and owner answers
+
+export function validateSourceStatus(raw: unknown): SourceFreshness {
+  if (!isSourceFreshness(raw)) {
+    throw new Error(`invalid source status "${String(raw)}" (allowed: ${SOURCE_FRESHNESS.join(', ')})`);
+  }
+  return raw;
+}
+
+type Inventory = { document: Record<string, unknown>; statements: StatementEntry[] };
+
+/** The current statement inventory, or null when none was written yet. A corrupt one is refused, never replaced. */
+function loadInventoryFailClosed(wsAbs: string): Inventory | null {
+  let bytes: Buffer | null;
+  try {
+    bytes = readOptionalRegularFileBytes(wsAbs, INVENTORY_FILE, { maxBytes: MAX_SNAPSHOT_BYTES });
+  } catch (error) {
+    throw new Error(`${INVENTORY_FILE} is unreadable or unsafe (fail-closed): ${(error as Error).message}`);
+  }
+  if (bytes === null) return null;
+  const document = parseJsonStrict(decodeStrictUtf8(bytes, INVENTORY_FILE, { json: true }), INVENTORY_FILE);
+  assertNoPrototypeKeys(document, INVENTORY_FILE);
+  if (!isPlainObject(document) || !Array.isArray(document.statements)) {
+    throw new Error(`${INVENTORY_FILE} is corrupt or invalid (statements array required)`);
+  }
+  for (const [index, entry] of document.statements.entries()) {
+    if (!isPlainObject(entry) || typeof entry.id !== 'string' || typeof entry.file !== 'string' || typeof entry.text !== 'string') {
+      throw new Error(`${INVENTORY_FILE} is corrupt or invalid (statements[${index}] needs id, file and text)`);
+    }
+    if (entry.status !== undefined && !isSourceFreshness(entry.status)) {
+      throw new Error(`${INVENTORY_FILE} is corrupt or invalid (statements[${index}].status must be one of ${SOURCE_FRESHNESS.join(', ')})`);
+    }
+  }
+  return { document, statements: document.statements as StatementEntry[] };
+}
+
+/**
+ * The status of every document after this intake. A status given for a file of
+ * this call wins. Otherwise the file keeps the one it had: rebuilding the
+ * inventory must never turn a stale design into a current source by accident.
+ */
+function resolveSourceStatuses(
+  opts: IntakeRequirementsOptions,
+  ingested: string[],
+  prior: Inventory | null,
+  warnings: string[],
+): Map<string, SourceFreshness> {
+  const out = new Map<string, SourceFreshness>();
+  for (const statement of prior?.statements ?? []) {
+    if (statement.status !== undefined && !isOwnerAnswerStatementId(statement.id)) out.set(statement.file, statement.status);
+  }
+  const given = new Map<string, SourceFreshness>();
+  if (opts.status !== undefined) {
+    const status = validateSourceStatus(opts.status);
+    if (ingested.length === 0) throw new Error('a source status applies to the documents of the same call: pass --doc or --design');
+    for (const file of ingested) given.set(file, status);
+  }
+  if (opts.statuses !== undefined) {
+    if (!isPlainObject(opts.statuses)) throw new Error('statuses must be an object mapping doc paths to a source status');
+    for (const [file, status] of Object.entries(opts.statuses)) {
+      assertDocumentKey(file, 'statuses');
+      if (!ingested.includes(file)) throw new Error(`statuses key "${file}" is not a document of this intake`);
+      given.set(file, validateSourceStatus(status));
+    }
+  }
+  for (const file of ingested) {
+    const status = given.get(file);
+    const kept = out.get(file);
+    if (status !== undefined) out.set(file, status);
+    else if (kept !== undefined && kept !== 'current') {
+      warnings.push(`${file} keeps its source status "${kept}" from an earlier intake; pass --status current if the new text applies today`);
+    }
+  }
+  return out;
+}
+
+/** Document statements with their source status, followed by the active owner answers. */
+function composeInventory(
+  documents: StatementEntry[],
+  statuses: ReadonlyMap<string, SourceFreshness>,
+  answers: OwnerAnswers | null,
+): StatementEntry[] {
+  const statements = documents.map((statement) => {
+    // A document or a ticket cannot speak for the owner.
+    if (isOwnerAnswerStatementId(statement.id)) {
+      throw new Error(`statement ID "${statement.id}" (${statement.file}) uses the prefix reserved for ${OWNER_ANSWERS_SOURCE} (fail-closed)`);
+    }
+    const status = statuses.get(statement.file);
+    return status === undefined ? statement : { ...statement, status };
+  });
+  return [...statements, ...ownerAnswerStatements(answers)];
+}
+
+function inventoryText(document: Record<string, unknown>): string {
+  return JSON.stringify(document, null, 2) + '\n';
+}
+
+/** An intake is the only place where an answer can leave the inventory without `owner-answers --revoke`, so it says so. */
+function warnAboutLostAnswers(prior: Inventory | null, answers: OwnerAnswers | null, warnings: string[]): void {
+  const active = new Set(ownerAnswerStatements(answers).map((statement) => statement.id));
+  const lost = (prior?.statements ?? []).map((statement) => statement.id).filter((id) => isOwnerAnswerStatementId(id) && !active.has(id));
+  if (lost.length > 0) {
+    warnings.push(
+      `${lost.join(', ')} left the inventory because ${OWNER_ANSWERS_FILE} has no such active answer; if the owner did not revoke it, restore that file and run intake-requirements again`,
+    );
+  }
+}
+
+function requireInventory(workspaceDir: string): Inventory {
+  const inventory = loadInventoryFailClosed(path.resolve(workspaceDir));
+  if (inventory === null) {
+    throw new Error(`${INVENTORY_FILE} is missing (fail-closed): run intake-requirements before recording owner answers`);
+  }
+  return inventory;
+}
+
+/**
+ * The owner answers a change starts from. The file and the inventory must agree
+ * first: an answers file that was deleted or replaced would otherwise hand out
+ * the id of an existing answer again and wipe the answers the inventory holds.
+ */
+export function loadOwnerAnswersForChange(workspaceDir: string): OwnerAnswers {
+  return assertOwnerAnswerInventory(workspaceDir, requireInventory(workspaceDir).statements) ?? { version: 1, entries: [] };
+}
+
+/**
+ * The inventory text after a change of the owner answers. The document
+ * statements stay exactly as the last intake wrote them: the mode and the
+ * prefixes it used are not repeated here, so nothing is extracted again.
+ */
+export function inventoryWithOwnerAnswers(workspaceDir: string, answers: OwnerAnswers): string {
+  const inventory = requireInventory(workspaceDir);
+  const documents = inventory.statements.filter((statement) => !isOwnerAnswerStatementId(statement.id));
+  return inventoryText({ ...inventory.document, statements: [...documents, ...ownerAnswerStatements(answers)] });
+}
+
+// ---------------------------------------------------------------- one transaction for every change of the inputs
+
+export type InputsTarget = {
+  wsAbs: string;
+  ctrlDir: string;
+  controlExists: boolean;
+  meta: Record<string, unknown> | null;
+  controlState: Record<string, unknown> | null;
+};
+
+export type InputsTransaction = {
+  createDirectory(segments: string[]): void;
+  writeWorkspaceFile(relative: string, content: string): void;
+  writeControlFile(relative: string, content: string): void;
+  /** Pin the hash of a tracker file this transaction wrote in `meta.json`. */
+  recordTrackerHash(relative: string, sha256: string): void;
+};
+
+/** Resolve a workspace and its control files fail-closed. Nothing is created or written. */
+export function openInputsTarget(workspaceDir: string): InputsTarget {
+  const wsAbs = assertExistingRealDirectory(workspaceDir, 'workspace');
+  const control = inspectControlDirectory(wsAbs);
+  return {
+    wsAbs,
+    ctrlDir: control.dir,
+    controlExists: control.exists,
+    meta: control.exists ? loadMetaFailClosed(control.dir) : null,
+    controlState: control.exists ? loadStateFailClosed(control.dir) : null,
+  };
+}
+
+/**
+ * Change files under `inputs/` (and control files that belong to the change)
+ * as one transaction. Any failure restores the prior bytes of every written
+ * file and the verify stamp, and removes the directories it created. The
+ * verify stamp goes first, so even an interrupted change never leaves a stamp
+ * that vouches for other inputs; `meta.json` gets the new fingerprint last.
+ */
+export function commitInputsChange<T>(target: InputsTarget, change: (tx: InputsTransaction) => T): T {
+  const { wsAbs, ctrlDir, controlExists, meta, controlState } = target;
+  const clearStateVerifyStamp = controlState !== null && Object.hasOwn(controlState, 'verifyStampPath') && controlState.verifyStampPath !== undefined;
+  const stampSnapshot = controlExists ? snapshotFile(ctrlDir, 'verify-stamp.json') : null;
+  if (clearStateVerifyStamp) assertSafeWriteTarget(ctrlDir, 'state.json');
+  if (meta !== null) assertSafeWriteTarget(ctrlDir, 'meta.json');
+
+  const undo: Array<() => void> = [];
+  const trackerHashes: Record<string, string> = {};
+  try {
+    if (stampSnapshot !== null && stampSnapshot.bytes !== null) {
+      removeRegularFileIfPresent(ctrlDir, 'verify-stamp.json');
+      undo.push(() => restoreSnapshot(stampSnapshot));
+    }
+    if (clearStateVerifyStamp && controlState !== null) {
+      const updatedState: Record<string, unknown> = { ...controlState };
+      delete updatedState.verifyStampPath;
+      transactionalWrite(ctrlDir, 'state.json', JSON.stringify(updatedState, null, 2) + '\n', undo);
+    }
+    const result = change({
+      createDirectory: (segments) => createWorkspaceDirectory(wsAbs, segments, undo),
+      writeWorkspaceFile: (relative, content) => transactionalWrite(wsAbs, relative, content, undo),
+      writeControlFile: (relative, content) => {
+        if (!controlExists) throw new Error(`control directory does not exist: ${ctrlDir}`);
+        transactionalWrite(ctrlDir, relative, content, undo);
+      },
+      recordTrackerHash: (relative, sha256) => { trackerHashes[relative] = sha256; },
+    });
+    if (meta !== null) {
+      const updatedMeta: Record<string, unknown> = { ...meta };
+      if (Object.keys(trackerHashes).length > 0) {
+        updatedMeta.trackerHashes = { ...(isPlainObject(meta.trackerHashes) ? meta.trackerHashes : {}), ...trackerHashes };
+      }
+      updatedMeta.inputsFingerprint = computeInputsFingerprint(path.join(wsAbs, 'inputs'));
+      transactionalWrite(ctrlDir, 'meta.json', JSON.stringify(updatedMeta, null, 2) + '\n', undo);
+    }
+    return result;
+  } catch (error) {
+    const rollbackErrors: string[] = [];
+    for (const step of undo.reverse()) {
+      try {
+        step();
+      } catch (rollbackError) {
+        rollbackErrors.push((rollbackError as Error).message);
+      }
+    }
+    if (rollbackErrors.length > 0) {
+      throw new Error(
+        `${(error as Error).message}; rollback failed (workspace needs manual repair): ${rollbackErrors.join('; ')}`,
+      );
+    }
+    throw error;
+  }
+}
+
 export function intakeRequirements(
   workspaceDir: string,
   opts: IntakeRequirementsOptions = {},
@@ -1821,6 +2073,7 @@ export function intakeRequirements(
   const docsPaths = validatePathList(opts.docs, 'docs');
   const designPaths = validatePathList(opts.designs, 'designs');
   const prefixOverrides = normalizePrefixOverrides(opts.prefixes);
+  if (opts.status !== undefined) validateSourceStatus(opts.status);
   if (opts.ticketsFile !== undefined && (typeof opts.ticketsFile !== 'string' || opts.ticketsFile.trim() === '' || opts.ticketsFile.includes('\0'))) {
     throw new Error('--tickets must be a non-empty path');
   }
@@ -1855,9 +2108,8 @@ export function intakeRequirements(
   const incomingTicketBundle = opts.ticketsFile !== undefined ? parseExternalTickets(opts.ticketsFile, excludedRoots) : null;
   const incomingTickets = incomingTicketBundle?.tickets ?? [];
 
-  const meta = control.exists ? loadMetaFailClosed(ctrlDir) : null;
-  const controlState = control.exists ? loadStateFailClosed(ctrlDir) : null;
-  const clearStateVerifyStamp = controlState !== null && Object.hasOwn(controlState, 'verifyStampPath') && controlState.verifyStampPath !== undefined;
+  const target = openInputsTarget(wsAbs);
+  const meta = target.meta;
 
   const inputsDir = path.join(wsAbs, 'inputs');
   let inputsStat: fs.Stats | null = null;
@@ -1932,6 +2184,15 @@ export function intakeRequirements(
     effectiveTickets = parseExistingTracker(trackerText, trackerRelative).tickets;
   }
 
+  // What this intake does not bring is kept: the freshness of the documents
+  // already here and the owner's answers. Both are read before any write.
+  const warnings: string[] = [];
+  const ingestedFiles = [...preparedDocs, ...preparedDesigns].map((document) => document.relative);
+  const priorInventory = inputsStat ? loadInventoryFailClosed(wsAbs) : null;
+  const statuses = resolveSourceStatuses(opts, ingestedFiles, priorInventory, warnings);
+  const ownerAnswers = inputsStat ? loadOwnerAnswersFailClosed(wsAbs) : null;
+  warnAboutLostAnswers(priorInventory, ownerAnswers, warnings);
+
   // Every destination directory and target is checked before the first
   // write, so a planted link or special file cannot cause a partial update.
   const directories: string[][] = [['inputs'], ['inputs', 'docs'], ['inputs', 'designs']];
@@ -1940,73 +2201,24 @@ export function intakeRequirements(
   for (const doc of preparedDocs) assertSafeWriteTarget(wsAbs, doc.target);
   for (const design of preparedDesigns) assertSafeWriteTarget(wsAbs, design.target);
   if (trackerText !== null) assertSafeWriteTarget(wsAbs, trackerRelative);
-  assertSafeWriteTarget(wsAbs, 'inputs/statement-inventory.json');
-  const stampSnapshot = control.exists ? snapshotFile(ctrlDir, 'verify-stamp.json') : null;
-  if (clearStateVerifyStamp) assertSafeWriteTarget(ctrlDir, 'state.json');
-  if (meta !== null) assertSafeWriteTarget(ctrlDir, 'meta.json');
+  assertSafeWriteTarget(wsAbs, INVENTORY_FILE);
 
-  // Writes begin here, as one transaction: any failure restores the prior
-  // bytes of every written file (and the verify stamp) and removes the
-  // directories this call created. The verify stamp goes first, so even an
-  // interrupted intake never leaves a stamp that vouches for changed inputs.
-  const undo: Array<() => void> = [];
-  const ingestedDocs: string[] = [];
-  const ingestedDesigns: string[] = [];
-  const warnings: string[] = [];
-  let statements: StatementEntry[];
-  try {
-    if (stampSnapshot !== null && stampSnapshot.bytes !== null) {
-      removeRegularFileIfPresent(ctrlDir, 'verify-stamp.json');
-      undo.push(() => restoreSnapshot(stampSnapshot));
+  // Writes begin here, as one transaction (commitInputsChange).
+  const { documents, statements } = commitInputsChange(target, (tx) => {
+    for (const segments of directories) tx.createDirectory(segments);
+    for (const doc of [...preparedDocs, ...preparedDesigns]) tx.writeWorkspaceFile(doc.target, doc.text);
+    if (trackerText !== null) {
+      tx.writeWorkspaceFile(trackerRelative, trackerText);
+      tx.recordTrackerHash(trackerRelative, sha256Hex(trackerText));
     }
-    if (clearStateVerifyStamp && controlState !== null) {
-      const updatedState: Record<string, unknown> = { ...controlState };
-      delete updatedState.verifyStampPath;
-      transactionalWrite(ctrlDir, 'state.json', JSON.stringify(updatedState, null, 2) + '\n', undo);
-    }
-    for (const segments of directories) createWorkspaceDirectory(wsAbs, segments, undo);
-    for (const doc of preparedDocs) {
-      transactionalWrite(wsAbs, doc.target, doc.text, undo);
-      ingestedDocs.push(doc.relative);
-    }
-    for (const design of preparedDesigns) {
-      transactionalWrite(wsAbs, design.target, design.text, undo);
-      ingestedDesigns.push(design.relative);
-    }
-    if (trackerText !== null) transactionalWrite(wsAbs, trackerRelative, trackerText, undo);
-
-    statements =
+    const extracted =
       mode === 'tagged-only'
         ? extractTaggedOnly(inputsDir, effectiveTickets)
         : extractTaggedDocumentsAndFreeText(inputsDir, effectiveTickets, mode, warnings, prefixOverrides);
-    transactionalWrite(wsAbs, 'inputs/statement-inventory.json', JSON.stringify({ statements }, null, 2) + '\n', undo);
-
-    if (meta !== null) {
-      const updatedMeta: Record<string, unknown> = { ...meta };
-      if (trackerText !== null) {
-        const trackerHashes = isPlainObject(meta.trackerHashes) ? { ...meta.trackerHashes } : {};
-        trackerHashes[trackerRelative] = sha256Hex(trackerText);
-        updatedMeta.trackerHashes = trackerHashes;
-      }
-      updatedMeta.inputsFingerprint = computeInputsFingerprint(inputsDir);
-      transactionalWrite(ctrlDir, 'meta.json', JSON.stringify(updatedMeta, null, 2) + '\n', undo);
-    }
-  } catch (error) {
-    const rollbackErrors: string[] = [];
-    for (const step of undo.reverse()) {
-      try {
-        step();
-      } catch (rollbackError) {
-        rollbackErrors.push((rollbackError as Error).message);
-      }
-    }
-    if (rollbackErrors.length > 0) {
-      throw new Error(
-        `${(error as Error).message}; rollback failed (workspace needs manual repair): ${rollbackErrors.join('; ')}`,
-      );
-    }
-    throw error;
-  }
+    const inventory = composeInventory(extracted, statuses, ownerAnswers);
+    tx.writeWorkspaceFile(INVENTORY_FILE, inventoryText({ statements: inventory }));
+    return { documents: extracted, statements: inventory };
+  });
 
   const inventoryPath = path.join(inputsDir, 'statement-inventory.json');
   const filesIndexed =
@@ -2014,11 +2226,11 @@ export function intakeRequirements(
       ? countTaggedOnlyIndexedFiles(inputsDir)
       : listIntakeDocumentFiles(inputsDir).length;
   const taggedCount = mode === 'tagged-only'
-    ? statements.length
-    : statements.filter((statement) => statement.kind === 'tagged').length;
+    ? documents.length
+    : documents.filter((statement) => statement.kind === 'tagged').length;
   const freeTextCount = mode === 'tagged-only'
     ? 0
-    : statements.filter((statement) => statement.kind === 'free-text').length;
+    : documents.filter((statement) => statement.kind === 'free-text').length;
 
   return {
     workspaceDir: wsAbs,
@@ -2028,8 +2240,8 @@ export function intakeRequirements(
     taggedCount,
     freeTextCount,
     filesIndexed,
-    ingestedDocs,
-    ingestedDesigns,
+    ingestedDocs: preparedDocs.map((document) => document.relative),
+    ingestedDesigns: preparedDesigns.map((document) => document.relative),
     ingestedTicketCount: incomingTickets.length,
     warnings,
     statements,

@@ -31,9 +31,18 @@
 // even when the caller passed `smoke-only`: the gate holds when the caller
 // requested it (`opts.hardGate`, the CLI's `--suite release`) or when the
 // execution summary records it (`executionSummary.hardGate === true`).
+//
+// Open onboarding questions (v2/onboarding-questions.ts) are not inbox
+// decisions. Without the hard gate they never change the code, so thin
+// documents do not stop a green run; the resolution only lists them. Under the
+// hard gate one open question exits 2: it takes the place of a blocking
+// decision in the precedence above and does not depend on `smoke-only`. A queue
+// that cannot be read exits 3 there: no owner answer can settle it, so it is an
+// infrastructure problem and, as above, wins over a waiting decision.
 import fs from 'node:fs';
 import path from 'node:path';
 import type { EngineOutcome } from './orchestrator/engine.ts';
+import { inspectOnboardingQuestions } from './onboarding-questions.ts';
 import { controlDirFor } from './orchestrator/workspace.ts';
 import { pendingTestIdRequestIsDebt, storedLocatorPolicy } from './orchestrator/locator-policy.ts';
 import { listRegularFiles, readJsonFile } from './orchestrator/safe-fs.ts';
@@ -78,6 +87,8 @@ export type ExitCodeResolution = {
   policy: DecisionBlockingPolicy;
   blockingDecisions: string[];
   nonBlockingDecisions: string[];
+  /** Present when owner answers are missing: ids of the open onboarding questions, or why they cannot be read. */
+  onboarding?: { open: string[]; problem?: string };
 };
 
 export type PendingDecisionInspection = {
@@ -721,14 +732,38 @@ export function inspectPendingDecisions(
  * when it is tied to a smoke case/area/source or cannot be resolved; strategy
  * approval always blocks because it precedes smoke execution. A failing test
  * that a non-blocking actionable pending decision still covers does not fail
- * the run; any other failing test does.
+ * the run; any other failing test does. A hard gate also waits for every open
+ * onboarding question (2) and refuses a queue that cannot be read (3).
  */
 export function resolvePipelineExitCode(
   outcome: EngineOutcome,
   opts: { workspaceDir?: string; policy?: DecisionBlockingPolicy; hardGate?: boolean } = {},
 ): ExitCodeResolution {
-  const requestedPolicy = opts.policy ?? 'all';
   const hardGate = opts.hardGate === true || outcome.state?.executionSummary?.hardGate === true;
+  const resolved = resolveOutcome(outcome, opts, hardGate);
+  // Without a workspace nothing proves that no question is open, so a hard gate holds.
+  if (!opts.workspaceDir && !hardGate) return resolved;
+  const { open, problem } = opts.workspaceDir
+    ? inspectOnboardingQuestions(opts.workspaceDir)
+    : { open: [], problem: 'the onboarding question queue cannot be read without a workspace' };
+  if (open.length === 0 && problem === undefined) return resolved;
+  const onboarding = { open: open.map((question) => question.id), ...(problem === undefined ? {} : { problem }) };
+  // A run that failed, paused or contradicts itself has no release to hold back yet.
+  const finished = outcome.status !== 'failed' && resolved.code !== EXIT_CODES.INFRA_OR_PAUSED;
+  if (!hardGate || !finished) return { ...resolved, onboarding };
+  if (problem !== undefined) {
+    return { ...resolved, code: EXIT_CODES.INFRA_OR_PAUSED, reason: 'onboarding_questions_unreadable', onboarding };
+  }
+  if (resolved.code === EXIT_CODES.AWAITING_DECISION) return { ...resolved, onboarding };
+  return { ...resolved, code: EXIT_CODES.AWAITING_DECISION, reason: 'onboarding_questions_open', onboarding };
+}
+
+function resolveOutcome(
+  outcome: EngineOutcome,
+  opts: { workspaceDir?: string; policy?: DecisionBlockingPolicy },
+  hardGate: boolean,
+): ExitCodeResolution {
+  const requestedPolicy = opts.policy ?? 'all';
   const policy: DecisionBlockingPolicy = hardGate ? 'all' : requestedPolicy;
   const workspaceDir = opts.workspaceDir;
 

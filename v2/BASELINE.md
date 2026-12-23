@@ -155,6 +155,17 @@ unchanged:
   (`v2/case-suggestions-v3.ts`). The bench profile does not enforce test design
   and is unchanged (`v2/test/open-world-design-phase1b.test.ts`,
   `v2/test/profile-tokenmart-parity.test.ts`).
+- A project workspace separates what is verified, observed and unanswered. Owner
+  answers are citable, hashed requirements (`v2/owner-answers.ts`,
+  `v2/owner-answer-changes.ts`); changing one makes the cases that cite it stale
+  for a skipped Analyst, for publication and for pending case suggestions. Gaps in
+  the documents wait in their own queue (`v2/onboarding-questions.ts`), which
+  leaves normal runs green and holds a release at exit `2`, or at exit `3` when
+  it cannot be read. Expectations that rest only on sources marked `stale` are
+  refused, and a passing case without a source confirmed as current counts as
+  observed, not verified (`v2/orchestrator/source-freshness.ts`). Bench workspaces have no queue and an
+  unchanged inventory (`v2/test/onboarding-phase1c.test.ts`,
+  `v2/test/profile-tokenmart-parity.test.ts`).
 - Reports and traceability moved from implicit to generated documents
   (`v2/report.ts`, `v2/prd-analysis.ts`,
   `v2/test/day12-reports-audit-gate.test.ts`).
@@ -202,10 +213,10 @@ unchanged:
 - **Live evidence for the newer paths.** No live model run through a native
   provider adapter, on a project without test ids or against a real remote
   environment is recorded here; each needs owner approval.
-- **Onboarding roadmap.** Phases 0, 1a and 1b of
-  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 1c to 5
-  (owner answers and source freshness, signed-in capture, visual checks without
-  a design, discovery, performance) are planned or deferred.
+- **Onboarding roadmap.** Phases 0, 1a, 1b and 1c of
+  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 1d to 5
+  (signed-in capture, visual checks without a design, discovery, performance)
+  are planned or deferred.
 - **Linux local parity.** The 8 Linux backend cases in
   `v2/test/jail-contract.test.ts` are skipped on macOS. CI has a separate Linux
   job; a local Linux run is not part of this baseline.

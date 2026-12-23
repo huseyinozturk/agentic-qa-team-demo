@@ -5,9 +5,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadRolesManifest, mergeProfileModels, type RolesManifest } from './roles.ts';
-import { controlDirFor } from './orchestrator/workspace.ts';
+import { controlDirFor, type StatementEntry } from './orchestrator/workspace.ts';
 import { jobHasRun, type JobRecord, type RunState } from './orchestrator/state.ts';
-import type { AreaCasesOutput, RepairProposalsOutput, TriageOutput } from './schemas.ts';
+import type { AreaCasesOutput, RepairProposalsOutput, TestCase, TriageOutput } from './schemas.ts';
 import { isDeferredPart } from './schemas-v3.ts';
 import { readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
 import { isKnownTool } from './broker/tools.ts';
@@ -16,6 +16,9 @@ import { checkAreaDesignObligations } from './orchestrator/design-obligations.ts
 import { skillVersionHash } from './skills/test-case-design/render.ts';
 import { storedLocatorPolicy } from './orchestrator/locator-policy.ts';
 import { readTestabilityDebt, type TestabilityDebtItem } from './orchestrator/testability-debt.ts';
+import { caseHasCurrentRequirement, sourceFreshnessLookup, type FreshnessLookup } from './orchestrator/source-freshness.ts';
+import { activeAnswerHashes, casesWithChangedAnswers, loadOwnerAnswersFailClosed, type ActiveAnswerHashes } from './owner-answers.ts';
+import { inspectOnboardingQuestions } from './onboarding-questions.ts';
 import {
   listDirectories,
   listRegularFiles,
@@ -93,6 +96,29 @@ export type RunReportDesign = {
   covered_points: number;
   uncovered_points: number;
   design_exempt: number;
+  /** Areas left out of these numbers because their case file is malformed; absent when there are none. */
+  unreadable_areas?: number;
+};
+
+/**
+ * Three numbers that are never added up. Only the first one is coverage: an
+ * item that was merely observed, or that waits for the owner, is not verified.
+ */
+export type RunReportOnboarding = {
+  /** Ready cases that passed, with a clean mapped assertion for every check item, on a requirement that still applies. */
+  verified_against_requirement: number;
+  /** What the run or the documents only showed; the sum of `observed`. */
+  observed_only: number;
+  /** Open onboarding questions, 0 in a workspace that keeps no queue; null when they cannot be read, which is never the same as none. */
+  awaiting_owner_answer: number | null;
+  observed: {
+    /** Cases that passed without counting as verified, for example because their sources are stale or were never confirmed. */
+    passing_cases: number;
+    testability_debt: number;
+    informational_parts: number;
+  };
+  /** Why the open questions cannot be read. */
+  problem?: string;
 };
 
 /** Semantic-first runs only: what the app could name better. It never blocks a run. */
@@ -112,6 +138,8 @@ export type RunReport = {
   };
   /** Present when `models.policy.auditor_family: waived` recorded a valid reason. */
   auditorWaiver: { reason: string } | null;
+  /** Verified against a requirement, observed only, awaiting an owner answer. */
+  onboarding: RunReportOnboarding;
   /** Present only when the pinned test design skill is enforced in this workspace. */
   design?: RunReportDesign;
   /** Present only when the run recorded non-blocking testability debt. */
@@ -252,15 +280,76 @@ function isCleanMapping(rows: SpecMappingRow[] | undefined): boolean {
   );
 }
 
-function verifiedCaseCount(state: RunState, workspaceDir: string, rows: SpecMappingRow[]): number {
-  const outcomes = latestCaseOutcomes(workspaceDir, state);
+/** Passing cases of the latest execution with a clean mapped assertion for every check item. */
+function verifiedCaseIds(state: RunState, workspaceDir: string, rows: SpecMappingRow[]): Set<string> {
   const rowsByCase = mappingRowsByCase(rows);
-  let count = 0;
-  for (const [caseId, outcome] of outcomes) {
-    if (outcome !== 'passed') continue;
-    if (isCleanMapping(rowsByCase.get(caseId))) count += 1;
+  const passed = [...latestCaseOutcomes(workspaceDir, state)].filter(([, outcome]) => outcome === 'passed');
+  return new Set(passed.map(([caseId]) => caseId).filter((caseId) => isCleanMapping(rowsByCase.get(caseId))));
+}
+
+/** A malformed case or rule proves nothing: the case stays observed, and the report is still written. */
+function restsOnCurrentRequirement(testCase: TestCase, area: AreaCasesOutput, freshness: FreshnessLookup): boolean {
+  try {
+    return caseHasCurrentRequirement(testCase, area, freshness);
+  } catch {
+    return false;
   }
-  return count;
+}
+
+/** The verified cases that are ready and rest on requirements that still apply, owner answers included. */
+function casesAgainstCurrentRequirements(workspaceDir: string, state: RunState, verified: ReadonlySet<string>): Set<string> {
+  const inventory = readJsonFile<{ statements?: StatementEntry[] }>(workspaceDir, 'inputs/statement-inventory.json')?.statements;
+  const tickets = readJsonFile<{ tickets?: Array<{ key?: unknown }> }>(workspaceDir, 'inputs/tracker/all-tickets.json')?.tickets;
+  const freshness = sourceFreshnessLookup(
+    (Array.isArray(inventory) ? inventory : []).filter((statement) => typeof statement?.id === 'string'),
+    new Set((Array.isArray(tickets) ? tickets : []).flatMap((ticket) => (typeof ticket?.key === 'string' ? [ticket.key] : []))),
+  );
+  let activeAnswers: ActiveAnswerHashes;
+  try {
+    activeAnswers = activeAnswerHashes(loadOwnerAnswersFailClosed(workspaceDir));
+  } catch {
+    // Unreadable answers prove nothing: every case that cites one counts as changed.
+    activeAnswers = new Map();
+  }
+  const out = new Set<string>();
+  for (const file of listRegularFiles(workspaceDir, 'work/cases', '.json')) {
+    const area = readJsonFile<AreaCasesOutput>(workspaceDir, `work/cases/${file.name}`);
+    if (!area || !Array.isArray(area.cases) || !Array.isArray(area.rules)) continue;
+    // A case that covers a dropped rule names one the area does not hold, so it is not verified.
+    const readable = { ...area, rules: area.rules.filter((rule) => typeof rule?.rule_id === 'string') };
+    const changed = casesWithChangedAnswers(area, state.jobs?.[`analyst:${area.area}`]?.ownerAnswerHashes, activeAnswers);
+    for (const testCase of area.cases) {
+      if (testCase?.status !== 'ready' || !verified.has(testCase.id) || changed.has(testCase.id)) continue;
+      if (restsOnCurrentRequirement(testCase, readable, freshness)) out.add(testCase.id);
+    }
+  }
+  return out;
+}
+
+/**
+ * The three onboarding counts. Verified and observed cases are a partition of
+ * the cases that passed: a case enters the observed count exactly when it is
+ * not verified. Debt items and informational parts are no cases at all, so
+ * neither can ever raise the verified count.
+ */
+export function onboardingSummary(workspaceDir: string): RunReportOnboarding {
+  const state = loadState(workspaceDir);
+  const verified = casesAgainstCurrentRequirements(workspaceDir, state, verifiedCaseIds(state, workspaceDir, readMappingRows(workspaceDir)));
+  const passed = [...latestCaseOutcomes(workspaceDir, state)].filter(([, outcome]) => outcome === 'passed').map(([caseId]) => caseId);
+  const observed = {
+    passing_cases: passed.filter((caseId) => !verified.has(caseId)).length,
+    testability_debt: testabilityDebt(workspaceDir, state)?.count ?? 0,
+    informational_parts: partsWithoutRule(workspaceDir).informational,
+  };
+  // The same reading the release exit code uses, so the two never disagree.
+  const { open, problem } = inspectOnboardingQuestions(workspaceDir);
+  return {
+    verified_against_requirement: verified.size,
+    observed_only: observed.passing_cases + observed.testability_debt + observed.informational_parts,
+    awaiting_owner_answer: problem === undefined ? open.length : null,
+    observed,
+    ...(problem === undefined ? {} : { problem }),
+  };
 }
 
 function bugDraftCount(workspaceDir: string): number {
@@ -468,7 +557,7 @@ function partsWithoutRule(workspaceDir: string): RunReport['security']['partsWit
   for (const file of listRegularFiles(workspaceDir, 'work/cases', '.json')) {
     const area = readJsonFile<AreaCasesOutput>(workspaceDir, `work/cases/${file.name}`);
     if (!area || !Array.isArray(area.statement_parts)) continue;
-    const ruleIds = new Set((Array.isArray(area.rules) ? area.rules : []).map((rule) => rule.rule_id));
+    const ruleIds = new Set((Array.isArray(area.rules) ? area.rules : []).map((rule) => rule?.rule_id));
     for (const decomposition of area.statement_parts) {
       if (!decomposition || !Array.isArray(decomposition.parts)) continue;
       for (const part of decomposition.parts) {
@@ -527,7 +616,14 @@ function designSummary(workspaceDir: string): RunReportDesign | undefined {
     design_exempt: 0,
   };
   for (const area of v3Areas) {
-    const result = checkAreaDesignObligations(area, profile, statements);
+    let result: ReturnType<typeof checkAreaDesignObligations>;
+    try {
+      result = checkAreaDesignObligations(area, profile, statements);
+    } catch {
+      // Case files are checked before a run writes its report; one damaged later must not stop the report.
+      summary.unreadable_areas = (summary.unreadable_areas ?? 0) + 1;
+      continue;
+    }
     summary.rules += result.summary.rules;
     summary.points += result.summary.points;
     summary.covered_points += result.summary.covered_points;
@@ -751,7 +847,7 @@ export function buildRunReport(
   // input + output + cache-write tokens. Cache reads are reported separately.
   const capBasisTokens = totals.totalInputTokens + totals.totalOutputTokens + totals.totalCacheCreationTokens;
 
-  const verifiedCases = verifiedCaseCount(state, workspaceDir, mappingRows);
+  const verifiedCases = verifiedCaseIds(state, workspaceDir, mappingRows).size;
   const confirmedBugs = confirmedBugCount(workspaceDir);
   const bugDrafts = bugDraftCount(workspaceDir);
   const approvedRepairs = approvedRepairCount(state, workspaceDir);
@@ -775,6 +871,7 @@ export function buildRunReport(
     audit,
     providers: { multiProvider, byRole },
     auditorWaiver: waiverReason === undefined ? null : { reason: waiverReason },
+    onboarding: onboardingSummary(workspaceDir),
     ...(design === undefined ? {} : { design }),
     ...(debt === undefined ? {} : { testabilityDebt: debt }),
     totals,
@@ -851,9 +948,41 @@ function countBreakdown(values: Record<string, number>): string {
   return entries.length === 0 ? '(none)' : entries.map(([key, count]) => `${key}: ${count}`).join('; ');
 }
 
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** The rows of the three counts, shared with the PRD analysis. */
+export function onboardingCountRows(onboarding: RunReportOnboarding): Array<{ label: string; count: string; meaning: string }> {
+  const { observed } = onboarding;
+  return [
+    {
+      label: 'Verified against a requirement',
+      count: String(onboarding.verified_against_requirement),
+      meaning: 'ready cases that passed on a current requirement, with an assertion for every check item; the only count that is coverage',
+    },
+    {
+      label: 'Observed only',
+      count: String(onboarding.observed_only),
+      meaning: `${plural(observed.passing_cases, 'passing case', 'passing cases')} without a confirmed current, fully checked requirement, ${plural(observed.testability_debt, 'testability debt item', 'testability debt items')}, ${plural(observed.informational_parts, 'informational document part', 'informational document parts')}; not coverage`,
+    },
+    {
+      label: 'Awaiting owner answer',
+      count: onboarding.awaiting_owner_answer === null ? 'unknown' : String(onboarding.awaiting_owner_answer),
+      meaning:
+        onboarding.problem === undefined
+          ? 'open questions about missing requirements; not coverage'
+          : `the open questions cannot be read: ${onboarding.problem}`,
+    },
+  ];
+}
+
 export function renderRunReportMarkdown(report: RunReport): string {
   const lines: string[] = ['# Run report', ''];
   lines.push(report.audit.markdown);
+  lines.push('');
+  lines.push('## Onboarding coverage summary', '', '| Count | Value | What it means |', '| --- | --- | --- |');
+  for (const row of onboardingCountRows(report.onboarding)) lines.push(`| ${row.label} | ${row.count} | ${cell(row.meaning)} |`);
   lines.push('');
   lines.push('## Totals');
   lines.push('');
@@ -986,7 +1115,7 @@ export function renderRunReportMarkdown(report: RunReport): string {
   if (report.design) {
     lines.push(`| Design skill_version | ${cell(report.design.skill_version)} |`);
     lines.push(
-      `| Design coverage | rules ${report.design.rules}; obligation points ${report.design.covered_points}/${report.design.points} covered (${report.design.uncovered_points} uncovered); design_exempt ${report.design.design_exempt} |`,
+      `| Design coverage | rules ${report.design.rules}; obligation points ${report.design.covered_points}/${report.design.points} covered (${report.design.uncovered_points} uncovered); design_exempt ${report.design.design_exempt}${report.design.unreadable_areas ? `; ${report.design.unreadable_areas} area(s) with a malformed case file not counted` : ''} |`,
     );
   }
   if (report.auditorWaiver) {

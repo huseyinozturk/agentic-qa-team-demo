@@ -25,6 +25,8 @@ import {
   type IntakeMode,
   type IntakeTicket,
 } from '../requirements-intake.ts';
+import type { OwnerAnswerOrigin } from '../owner-answers.ts';
+import type { SourceFreshness } from '../profile.ts';
 
 export type StatementEntry = {
   id: string;
@@ -34,6 +36,10 @@ export type StatementEntry = {
   section?: string;
   line?: number;
   sha256?: string;
+  /** Freshness of the source document; absent means `current`. */
+  status?: SourceFreshness;
+  /** Set only on an owner answer (`OWNER-ANS A<n>`): where the question came from. */
+  origin?: OwnerAnswerOrigin;
 };
 
 export type WorkspaceMeta = {

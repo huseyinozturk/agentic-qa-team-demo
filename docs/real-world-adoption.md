@@ -110,6 +110,10 @@ Decided with the owner on 2026-12-17 ([visual testing](adr/visual-human-eye-test
   defaulting to `all`). A pipeline or gate failure exits `1` directly; when
   several run outcomes apply, a paused or infrastructure problem wins (`3`),
   then a blocking decision (`2`), then a failing test (`1`).
+- An open onboarding question (a gap in the documents that only the owner can
+  close) does not stop a pull request, nightly or regression run. A release
+  waits for every one of them with exit `2`. Questions that cannot be read are
+  an infrastructure problem and stop a release with exit `3`.
 - How hard a pending decision blocks depends on how much of a blocker the case
   is. A pending decision tied to smoke stops the pipeline. Beyond that, blocking
   is a per-project policy, not a fixed rule.
@@ -537,9 +541,9 @@ tests, no test ids) is decided in the
   `<KEY> AC<n>`; untagged acceptance criteria become `<KEY> AC-F<n>`,
   free-text descriptions/bodies become `<KEY> P<n>` and a ticket with no
   criteria or description falls back to its title or summary as `<KEY> P1`.
-  Ticket keys `PRD`, `API`, `DESIGN-NOTES`, `DESIGN`, `DOC`, `none`, keys over
-  64 characters, keys containing `,`, `[` or `]`, and keys that look like
-  secrets are refused; generated statement IDs are capped at 240 characters
+  Ticket keys `PRD`, `API`, `DESIGN-NOTES`, `DESIGN`, `DOC`, `OWNER-ANS`,
+  `none`, keys over 64 characters, keys containing `,`, `[` or `]`, and keys
+  that look like secrets are refused; generated statement IDs are capped at 240 characters
   (matching `source_get`). The Markdown/plain-text parser tracks heading paths
   (`Heading > Subheading`, ATX and single-line Setext headings, except tagged
   lines or a sentence ending in `.`, `!` or `?` above `---`, which stay
@@ -563,8 +567,8 @@ tests, no test ids) is decided in the
   non-bench document that matches both tagged lines and untagged prose emits a
   warning so silent skips are visible. `intakeRequirements` and the CLI
   `intake-requirements --workspace <dir> [--doc <file> ...] [--design <file> ...]
-  [--tickets <file.json>] [--mode auto|free-text|tagged-only] [--replace]
-  [--json]` ingest external documents, designs and ticket JSON arrays or
+  [--tickets <file.json>] [--mode auto|free-text|tagged-only]
+  [--status current|stale|unknown] [--replace] [--json]` ingest external documents, designs and ticket JSON arrays or
   `{ tickets: [...], active_sprints?: [...] }` files into `inputs/docs/`,
   `inputs/designs/` and `inputs/tracker/all-tickets.json` (merge by `key`, or
   replace with `--replace`, which is refused without `--tickets` and clears
@@ -631,11 +635,30 @@ tests, no test ids) is decided in the
   `testid-only` projects, including the frozen bench profile, behave as before.
   Tested with fake adapters (`v2/test/locator-policy-phase1a.test.ts`); live
   runs are pending owner approval.
-- **Open — Onboarding a thinly documented product (real):** test design that
-  never invents a refusal rule, citable owner answers, source freshness,
-  signed-in page snapshots, visual checks without a design, discovery and
-  performance work are planned as Phases 1b to 5 of the
-  [onboarding roadmap](adr/startup-onboarding-roadmap.md).
+- **Closed — Owner answers, outdated documents and open questions (real):** a
+  project workspace collects every gap its cases ask about in
+  `<controlDir>/onboarding-questions.json` (`v2/onboarding-questions.ts`).
+  `onboarding-questions` lists them and `answer-question` records the owner's
+  words as a citable requirement `OWNER-ANS A<n>` in
+  `inputs/docs/owner-answers.json`; `owner-answers` lists, edits and revokes
+  them. An edit or a revocation clears the verify stamp and makes the cases that
+  cite the answer stale: a run that skips the Analyst and a publication are both
+  refused. A document or design can carry `status: current | stale | unknown` in
+  the target profile or through `intake-requirements --status`, and an
+  expectation that only stale sources support is refused
+  (`v2/orchestrator/source-freshness.ts`). The run report counts what is
+  verified against a requirement, what was only observed and what waits for the
+  owner, and never adds the second to the first; a case that rests only on
+  `unknown` or `stale` sources is never verified. Open questions leave normal runs
+  green and hold `--suite release` at exit `2`; an unreadable queue is exit `3`
+  there. An answers file changed or deleted by hand blocks every further change
+  until `intake-requirements` has run. Bench workspaces keep no queue
+  and their inventories are unchanged. Tested with fake adapters
+  (`v2/test/onboarding-phase1c.test.ts`); live runs are pending owner approval.
+- **Open — The rest of onboarding (real):** signed-in page snapshots, visual
+  checks without a design, discovery and performance work are planned as Phases
+  1d to 5 of the [onboarding roadmap](adr/startup-onboarding-roadmap.md). Test
+  design that never invents a refusal rule (Phase 1b) is implemented.
 - **Partly done — Visual ("human-eye") testing:** Recorded in
   [visual testing](adr/visual-human-eye-testing.md). Step 1 is implemented in
   `v2/visual-check.ts` (deterministic CI tests in

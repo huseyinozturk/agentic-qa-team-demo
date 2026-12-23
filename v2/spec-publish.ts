@@ -44,6 +44,7 @@ import { extractRelativeModuleSpecifiersAst, relativeImportCandidates } from './
 import { lintSpecFile } from './broker/tools.ts';
 import { PROTECTED_WEB_HARNESS_FILES } from './adapters/sandbox.ts';
 import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from './profile.ts';
+import { activeAnswerHashes, casesWithChangedAnswers, loadOwnerAnswersFailClosed } from './owner-answers.ts';
 import { locatorPolicy, pendingTestIdRequestIsDebt, type LocatorPolicy } from './orchestrator/locator-policy.ts';
 import { parseSpecHeader } from '../runner/src/webflows.ts';
 import { redact } from '../scripts/redact.ts';
@@ -1474,6 +1475,9 @@ export function planSpecPublication(workspaceDir: string, opts: SpecPublishOptio
   const caseMeta = new Map<string, CaseMeta>();
   const allCases: TestCase[] = [];
   const clarIndex: ClarificationIndex = { byId: new Map() };
+  // Cases whose cited owner answers were changed or revoked after the Analyst read them.
+  const changedAnswers = new Map<string, string[]>();
+  const activeAnswers = activeAnswerHashes(loadOwnerAnswersFailClosed(wsAbs));
   for (const file of casesFiles) {
     const areaOutput = file.value;
     const expectedCasesFile = `${areaOutput.area}.json`;
@@ -1490,6 +1494,9 @@ export function planSpecPublication(workspaceDir: string, opts: SpecPublishOptio
       if (typeof analystJob.outputHash === 'string' && analystJob.outputHash.toLowerCase() !== sha256Hex(file.bytes)) {
         throw new Error(`cases file ${file.relative} changed after job analyst:${areaOutput.area} completed (output hash mismatch, fail-closed)`);
       }
+    }
+    for (const [caseId, ids] of casesWithChangedAnswers(areaOutput, analystJob?.ownerAnswerHashes, activeAnswers)) {
+      changedAnswers.set(caseId, ids);
     }
     for (const clar of areaOutput.clarifications ?? []) {
       const sources: string[] = [];
@@ -1636,6 +1643,16 @@ export function planSpecPublication(workspaceDir: string, opts: SpecPublishOptio
     selected = selected.filter((candidate) => candidate.areas.some((area) => wanted.has(area)));
   }
   if (selected.length === 0) throw new Error('no eligible specs to publish');
+  for (const candidate of selected) {
+    for (const caseId of candidate.caseIds) {
+      const ids = changedAnswers.get(caseId);
+      if (ids) {
+        throw new Error(
+          `case ${caseId} is stale: owner answer(s) ${ids.join(', ')} changed or were revoked after its area was analysed; run the area again from the analyst before publishing`,
+        );
+      }
+    }
+  }
 
   const pending = (decisions?.items ?? []).filter((item) => item.status === 'pending');
   const blockedLines: string[] = [];

@@ -17,9 +17,14 @@ broker JSONL audit log with argument and result hashes and elapsed time.
 
 Tracker and chat reads require a job bench clock. The broker applies scenario
 overlays, hides every record after that clock, and clamps a requested upper
-bound to the clock. Workspace document reads resolve the inventory path and
-refuse a symlink whose real path leaves the workspace. Connector inputs reject
-unknown fields and enforce their documented bounds.
+bound to the clock. Workspace document reads refuse a missing, oversized or
+malformed inventory and a symlink in any segment below the workspace. They also
+refuse to serve anything while the inventory and the owner-answers file
+disagree, so an answer revoked or deleted by hand never reaches a role. Connector inputs reject
+unknown fields and enforce their documented bounds. `source_get` and
+`source_search` also return the source `status` (`current`, `stale` or
+`unknown`) when the inventory records one, and the `origin` of an owner answer;
+bench inventories record neither.
 
 The orchestrator uses the tracker and chat connectors to build the watch packet.
 It fetches all visible ticket keys, fetches changed ticket details, fetches the

@@ -50,6 +50,8 @@ export type JobRecord = {
   sourceContextFiles?: string[];
   /** SHA-256 of `outputPath` when the job last completed, for skipped-stage tamper checks. */
   outputHash?: string;
+  /** Analyst jobs: SHA-256 of every owner answer the area's rules and cases cite, as the Analyst read it. */
+  ownerAnswerHashes?: Record<string, string>;
 };
 
 export type PipelineStage =

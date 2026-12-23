@@ -1,8 +1,8 @@
 # Startup onboarding roadmap
 
-*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a and 1b are
-implemented. Every later phase is a decision about order and boundaries, not a
-claim that the code exists.*
+*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a, 1b and
+1c are implemented. Every later phase is a decision about order and boundaries,
+not a claim that the code exists.*
 
 ## Context
 
@@ -68,7 +68,7 @@ unverified input into gates that already ask for rules nobody stated.
 | 0 | Document alignment; messy onboarding fixture | documents real, fixture bench-only | none | implemented |
 | 1a | One locator policy; start without test ids | real | 0 | implemented |
 | 1b | Open-world test design | real | 0 | implemented |
-| 1c | Owner answers, source freshness, three-count report | real | 0 | planned |
+| 1c | Owner answers, source freshness, three-count report | real | 0 | implemented |
 | 1d | Signed-in capture | real | 0 | planned |
 | 2 | Visual checks without a design; approved live baselines | real | 1c, 1d | planned |
 | 3 | Discovery before the pipeline | real | 1b, 1c, 1d | planned |
@@ -198,17 +198,82 @@ These rules apply when the target profile sets `test_design.enforce: true`.
 ### Phase 1c: owner answers, source freshness and an honest report
 
 - **`owner-answers` source (real).** Approved discoveries and answered
-  clarifications share one citable source. Each entry records its origin
-  (`discovery` or `clarification`), approver, date and SHA-256 hash. A changed
-  answer marks every case that cites it as stale.
+  clarifications share one citable source, `inputs/docs/owner-answers.json`
+  (`v2/owner-answers.ts`). Each entry has the statement id `OWNER-ANS A<n>`,
+  its origin (`discovery` or `clarification`), the question it came from, the
+  person who approved it, the date, and a SHA-256 hash of the answer. Text is
+  refused when it holds control, bidi or invisible characters, and secrets are
+  removed before anything is hashed or written. The prefix is reserved: no
+  document, ticket or profile can use it.
+- **An answer is a requirement like any other (real).** Active answers are
+  statements of `inputs/statement-inventory.json`, so `source_get` and
+  `source_search` return them and cases cite them by id. The strategy gate
+  refuses a strategy that places an active answer neither in a group nor in
+  `excluded`. The file and the inventory must agree: a file changed or deleted
+  by hand stops the run before the first model call, `source_get` and
+  `source_search` serve nothing from it, and no answer can be added, edited or
+  revoked until `intake-requirements` has rebuilt the inventory. That rebuild
+  warns about every answer that leaves the inventory.
+- **A changed answer makes its cases stale (real).** Adding, editing or revoking
+  an answer is one transaction over the file, the inventory, the question queue,
+  the inputs fingerprint and the verify stamp; any error restores all of them
+  (`v2/owner-answer-changes.ts`). Each area records the hashes of the answers
+  its Analyst read. A run that skips the Analyst stops with `staleInputs` that
+  name the changed answer, publication refuses the cases that cite it, and a
+  pending case suggestion that cites it cannot be accepted. A revoked answer
+  leaves the inventory, reopens its question, and its id is never used again.
 - **Source freshness (real).** Documents and designs carry
-  `status: current | stale | unknown`. An expectation that rests only on stale
-  sources is rejected.
-- **Three-count onboarding report (real).** The counts are **verified against a
-  requirement**, **observed only** and **awaiting owner answer**.
-- **Onboarding question queue (real).** Onboarding questions get their own
-  queue. It does not rely on `smoke-only`, which blocks on references it cannot
-  resolve. The release hard gate always stays `all`.
+  `status: current | stale | unknown`, in the target profile
+  (`sources.docs[].status`) or with `intake-requirements --status`. Without a
+  status a source counts as current. A rule, a check step or an expectation of a
+  ready case that rests only on stale sources is rejected
+  (`v2/orchestrator/source-freshness.ts`). One current or unknown source next to
+  the stale one is enough, with a warning, so unconfirmed documents do not block
+  a first run. A statement the area itself reads as informational in every part
+  states no requirement and is not such a second source. A clarification may
+  cite a stale source, to ask whether it still applies.
+- **Onboarding question queue (real).** Every open gap clarification of a project
+  workspace becomes one question in
+  `<controlDir>/onboarding-questions.json` (`v2/onboarding-questions.ts`). The
+  same question asked again keeps its id and its answer; one the cases no longer
+  ask is dismissed by the orchestrator. A question is answered only while the
+  active answer it names was given to that question; one that points at another
+  question's answer is open again. The questions do not enter the Findings
+  Inbox and do not start triage, so forty of them do not stop a first run whose
+  specs are green. Conflicts between sources still go to triage and the inbox.
+  `smoke-only` is unchanged.
+- **Open questions hold a release (real).** Under the release hard gate the exit
+  code is `2` while a question is open. It is `3` when the queue, the cases or
+  the owner answers cannot be read, when damaged metadata leaves it unclear
+  whether the workspace keeps a queue, or when the workspace path is a symlink:
+  no owner answer settles that, so it is an infrastructure problem, and the pull
+  request, chat and tracker messages say so. Deleting or
+  emptying the queue file hides nothing, because the current cases are read again
+  (`v2/exit-codes.ts`, `v2/decision-delivery.ts`).
+- **Three-count onboarding report (real).** The run report and the PRD analysis
+  separate **verified against a requirement**, **observed only** and **awaiting
+  owner answer** (`v2/report.ts`). A passing case is verified only when it is
+  ready, its checks map to its spec, at least one of its rules or expectations
+  cites a source that is `current`, and none rests on stale sources alone. A case
+  that rests on `unknown` sources, with or without stale ones, may run but is
+  observed only, like every other passing case, testability debt and
+  informational document parts. A queue that cannot be read is reported as
+  unknown, never as zero; a bench workspace keeps no queue and reports zero.
+- **Commands (real).** `onboarding-questions` lists the queue,
+  `answer-question` answers one question, and `owner-answers` lists, edits
+  (`--edit`) and revokes (`--revoke`) answers.
+- **Known limits (real).** The queue recognizes a question by its content, so a
+  question the Analyst words differently is a new one, even when the old one was
+  answered. Any change of the answers file reopens every area on the next run,
+  because the whole folder `inputs/docs/` is hashed; the answer hashes only
+  decide which cases are refused. A revoked entry does not record who revoked it.
+  The inventory lists only active answers, so removing a revoked entry from the
+  end of the answers file by hand is not noticed and its number can be given out
+  again; the recorded answer hashes still keep cases written for the old text
+  stale.
+  An approver name is what the caller passes, not a verified identity. No command
+  records an answer with the origin `discovery` yet; Phase 3 adds it.
+  Publication does not wait for open questions, only a release run does.
 
 ### Phase 1d: signed-in capture
 
@@ -339,10 +404,10 @@ adapters and local fixtures.
   changed designed name is a finding, not a repair.
 - A project with thin documents gets questions instead of invented refusal
   tests. The number of open questions grows with the gaps in the documents, and
-  until Phase 1c an answer still has to be written into a source document before
-  a case can cite it.
-- Until Phase 1c lands, an outdated document counts like a current one. Review
-  the first cases of a new project with that in mind.
+  a release waits until the owner has answered all of them.
+- An outdated document counts like a current one until somebody marks it
+  `stale`. Nothing detects that on its own, so ask for the status of every
+  document when a project starts.
 - Each phase is a separate change with its own review. Nothing here approves a
   live model run, a crawl of a customer's system or a load run.
 

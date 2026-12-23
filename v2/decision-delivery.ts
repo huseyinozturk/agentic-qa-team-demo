@@ -22,6 +22,7 @@ import { runPipeline, type EngineOptions, type EngineOutcome } from './orchestra
 import { approveRepairProposal, rejectRepairProposal, type CaseExecutor } from './orchestrator/repair-transition.ts';
 import type { RunRecord } from './orchestrator/runner.ts';
 import { decideItem } from './inbox.ts';
+import { inspectOnboardingQuestions } from './onboarding-questions.ts';
 import { redact } from '../scripts/redact.ts';
 import {
   validateDecisionInbox,
@@ -193,6 +194,8 @@ export type DecisionNotification = {
   blockingIds: string[];
   nonBlockingIds: string[];
   items: DecisionNotificationItem[];
+  /** Onboarding questions without an owner answer; they hold a release, never another run. Absent when there are none. */
+  onboarding?: { open: string[]; problem?: string };
   /** sha256 over everything above except the local `workspaceDir` path. */
   contentHash: string;
 };
@@ -475,6 +478,7 @@ export function buildDecisionNotification(
     ? allItems.filter((item) => item.stage === 'strategy' && item.status === 'rejected').map((item) => cleanText(item.id, 200))
     : [];
 
+  const questions = inspectOnboardingQuestions(workspaceDir);
   const content = {
     scenario: metadata.scenario,
     stage: metadata.stage,
@@ -490,6 +494,14 @@ export function buildDecisionNotification(
     blockingIds: inspection.blockingItems.map((item) => cleanText(item.id, 200)),
     nonBlockingIds: inspection.nonBlockingItems.map((item) => cleanText(item.id, 200)),
     items,
+    ...(questions.open.length > 0 || questions.problem !== undefined
+      ? {
+          onboarding: {
+            open: questions.open.map((question) => cleanText(question.id, 200)),
+            ...(questions.problem === undefined ? {} : { problem: cleanText(questions.problem, 300) }),
+          },
+        }
+      : {}),
   };
   // The local workspace path is not part of the hash: the same decisions read
   // through `./ws`, an absolute path or a moved workspace are the same content.
@@ -502,7 +514,8 @@ export function buildDecisionNotification(
 
 export type PrCheckPayload = {
   channel: 'pr-check';
-  conclusion: 'action_required' | 'neutral' | 'success';
+  /** `failure`: a release whose onboarding questions cannot be read; no decision or answer settles that. */
+  conclusion: 'action_required' | 'failure' | 'neutral' | 'success';
   title: string;
   summary: string;
   markdown: string;
@@ -518,6 +531,33 @@ function strategyRejectedText(
   if (notification.strategyRejected !== true) return null;
   const ids = (notification.rejectedStrategyIds ?? []).map((id) => escape(id, 200)).filter(Boolean);
   return `The test strategy was rejected${ids.length > 0 ? ` (${ids.join(', ')})` : ''}; the run cannot continue until a new strategy is proposed and approved.`;
+}
+
+const RELEASE_WAITS_TITLE = 'QA release waits for owner answers';
+const QUEUE_UNREADABLE_TITLE = 'QA release blocked by an infrastructure problem: onboarding question queue unreadable';
+
+/**
+ * What the onboarding questions mean for this run. Only the release hard gate
+ * holds: `waiting` for the owner (exit 2), or `unreadable`, which nobody can
+ * answer (exit 3) and which therefore titles the message before any decision.
+ */
+function onboardingNote(
+  notification: DecisionNotification,
+  escape: (value: unknown, max?: number) => string,
+): { holds: 'waiting' | 'unreadable' | null; text: string } | null {
+  const { onboarding, hardGate } = notification;
+  if (!onboarding) return null;
+  const effect = hardGate ? 'the release stays blocked until this is settled' : 'this does not block the run, but it blocks a release';
+  if (onboarding.problem !== undefined) {
+    return {
+      holds: hardGate ? 'unreadable' : null,
+      text: `The onboarding question queue cannot be read (${escape(onboarding.problem, 300)}); ${effect}. This is an infrastructure problem, not a question for the owner: repair the file it names and run again.`,
+    };
+  }
+  return {
+    holds: hardGate ? 'waiting' : null,
+    text: `${onboarding.open.length} onboarding question(s) wait for an owner answer; ${effect}. List them with the onboarding-questions command and answer with answer-question.`,
+  };
 }
 
 function notificationContextLines(
@@ -576,23 +616,30 @@ export function renderPrCheckPayload(notification: DecisionNotification): PrChec
   const blockingCount = notification.blockingIds.length;
   const nonBlockingCount = notification.nonBlockingIds.length;
   const rejected = strategyRejectedText(notification, markdownText);
+  const questions = onboardingNote(notification, markdownText);
+  const unreadable = questions?.holds === 'unreadable';
+  const held = rejected !== null || Boolean(questions?.holds);
   const conclusion: PrCheckPayload['conclusion'] =
-    blockingCount > 0 || rejected !== null ? 'action_required' : nonBlockingCount > 0 ? 'neutral' : 'success';
+    unreadable ? 'failure' : blockingCount > 0 || held ? 'action_required' : nonBlockingCount > 0 ? 'neutral' : 'success';
   const title =
-    conclusion === 'action_required'
-      ? blockingCount > 0 ? `QA decisions required (${blockingCount} blocking)` : 'QA strategy rejected'
-      : conclusion === 'neutral'
-        ? `QA decisions pending (${nonBlockingCount} non-blocking)`
-        : 'No pending QA decisions';
+    conclusion === 'failure'
+      ? QUEUE_UNREADABLE_TITLE
+      : conclusion === 'action_required'
+        ? blockingCount > 0
+          ? `QA decisions required (${blockingCount} blocking)`
+          : rejected !== null ? 'QA strategy rejected' : RELEASE_WAITS_TITLE
+        : conclusion === 'neutral'
+          ? `QA decisions pending (${nonBlockingCount} non-blocking)`
+          : 'No pending QA decisions';
   const pendingSummary =
     blockingCount > 0
       ? `${blockingCount} blocking pending decision(s)${nonBlockingCount > 0 ? ` and ${nonBlockingCount} non-blocking` : ''} await a human owner.`
       : nonBlockingCount > 0
-        ? `${nonBlockingCount} non-blocking pending decision(s) await a human owner${rejected !== null ? '' : '; the run is not blocked'}.`
-        : rejected !== null
+        ? `${nonBlockingCount} non-blocking pending decision(s) await a human owner${held ? '' : '; the run is not blocked'}.`
+        : held
           ? ''
           : 'All QA decisions are resolved and no pending decisions remain.';
-  const summary = [rejected, pendingSummary].filter((part): part is string => Boolean(part)).join(' ');
+  const summary = [rejected, pendingSummary, questions?.text].filter((part): part is string => Boolean(part)).join(' ');
   const { blocking, nonBlocking } = splitNotificationItems(notification);
   const lines: string[] = [`## ${title}`, '', summary, '', ...notificationContextLines(notification), ''];
   lines.push(`### Blocking decisions (${blockingCount})`, '', ...decisionTableMarkdown(blocking), '');
@@ -632,16 +679,19 @@ export function renderChatPayload(notification: DecisionNotification): ChatPaylo
   const blockingCount = notification.blockingIds.length;
   const nonBlockingCount = notification.nonBlockingIds.length;
   const rejected = strategyRejectedText(notification, chatText);
+  const questions = onboardingNote(notification, chatText);
   const severity: ChatPayload['severity'] =
-    blockingCount > 0 || rejected !== null ? 'blocking' : nonBlockingCount > 0 ? 'info' : 'resolved';
+    blockingCount > 0 || rejected !== null || questions?.holds ? 'blocking' : nonBlockingCount > 0 ? 'info' : 'resolved';
   const headline =
-    severity === 'blocking'
-      ? blockingCount > 0
-        ? `QA decisions required: ${blockingCount} blocking (${nonBlockingCount} non-blocking)`
-        : `QA strategy rejected (${nonBlockingCount} non-blocking)`
-      : severity === 'info'
-        ? `QA decisions pending: ${nonBlockingCount} non-blocking`
-        : 'QA decisions resolved: no pending decisions';
+    questions?.holds === 'unreadable'
+      ? `${QUEUE_UNREADABLE_TITLE} (${blockingCount} blocking, ${nonBlockingCount} non-blocking decisions)`
+      : severity === 'blocking'
+        ? blockingCount > 0
+          ? `QA decisions required: ${blockingCount} blocking (${nonBlockingCount} non-blocking)`
+          : `${rejected !== null ? 'QA strategy rejected' : RELEASE_WAITS_TITLE} (${nonBlockingCount} non-blocking)`
+        : severity === 'info'
+          ? `QA decisions pending: ${nonBlockingCount} non-blocking`
+          : 'QA decisions resolved: no pending decisions';
   const { blocking, nonBlocking } = splitNotificationItems(notification);
   const sectionFor = (label: string, items: DecisionNotificationItem[]): ChatBlock => {
     if (items.length === 0) return { type: 'section', text: `${label}: none` };
@@ -659,6 +709,7 @@ export function renderChatPayload(notification: DecisionNotification): ChatPaylo
     { type: 'header', text: headline },
     { type: 'context', text: chatContextLines.join(' | ') },
     ...(rejected !== null ? [{ type: 'section' as const, text: rejected }] : []),
+    ...(questions ? [{ type: 'section' as const, text: questions.text }] : []),
     sectionFor('Blocking decisions', blocking),
     sectionFor('Non-blocking decisions', nonBlocking),
     {
@@ -675,6 +726,7 @@ export function renderChatPayload(notification: DecisionNotification): ChatPaylo
     headline,
     ...chatContextLines,
     ...(rejected !== null ? [rejected] : []),
+    ...(questions ? [questions.text] : []),
   ];
   if (notification.items.length === 0) {
     textLines.push('No pending decisions.');
@@ -717,16 +769,22 @@ export function renderTrackerPayload(notification: DecisionNotification): Tracke
     notification.items.flatMap((item) => item.affectedTickets).filter((key) => typeof key === 'string' && key.trim().length > 0),
   );
   const rejected = strategyRejectedText(notification, markdownText);
+  const questions = onboardingNote(notification, markdownText);
   const title =
-    blockingCount > 0
-      ? `QA decisions required (${blockingCount} blocking)`
-      : rejected !== null
-        ? 'QA strategy rejected'
-        : nonBlockingCount > 0
-          ? `QA decisions pending (${nonBlockingCount} non-blocking)`
-          : 'QA decisions resolved';
+    questions?.holds === 'unreadable'
+      ? QUEUE_UNREADABLE_TITLE
+      : blockingCount > 0
+        ? `QA decisions required (${blockingCount} blocking)`
+        : rejected !== null
+          ? 'QA strategy rejected'
+          : questions?.holds === 'waiting'
+            ? RELEASE_WAITS_TITLE
+            : nonBlockingCount > 0
+              ? `QA decisions pending (${nonBlockingCount} non-blocking)`
+              : 'QA decisions resolved';
   const lines: string[] = [`### ${title}`, ''];
   if (rejected !== null) lines.push(rejected, '');
+  if (questions) lines.push(questions.text, '');
   lines.push(...notificationContextLines(notification), '');
   lines.push(
     ticketKeys.length > 0

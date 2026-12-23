@@ -11,7 +11,12 @@
 //   node v2/cli.ts suggest-cases --workspace <dir> --area <area> [--focus "<text>"] [--source <id> ...] [--ticket <key> ...] [--max-cases N] [--allow-fallback] [--reopen] [--json]
 //   node v2/cli.ts suggestions --workspace <dir> [--area <area>] [--status pending|accepted|rejected|edited|all] [--json]
 //   node v2/cli.ts decide-suggestion --workspace <dir> --id <id> --status accepted|rejected|edited [--by human:owner] [--rationale "..."] [--file edited-case.json] [--no-promote] [--json]
-//   node v2/cli.ts intake-requirements --workspace <dir> [--doc <file> ...] [--design <file> ...] [--tickets <file.json>] [--mode auto|free-text|tagged-only] [--replace] [--json]
+//   node v2/cli.ts intake-requirements --workspace <dir> [--doc <file> ...] [--design <file> ...] [--tickets <file.json>] [--mode auto|free-text|tagged-only] [--status current|stale|unknown] [--replace] [--json]
+//   node v2/cli.ts onboarding-questions --workspace <dir> [--status open|answered|dismissed|all] [--json]
+//   node v2/cli.ts answer-question --workspace <dir> --id <question-id> --answer "<text>" [--by human:owner] [--json]
+//   node v2/cli.ts owner-answers --workspace <dir> [--status active|revoked|all] [--json]
+//   node v2/cli.ts owner-answers --workspace <dir> --edit <answer-id> --answer "<text>" [--by human:owner] [--json]
+//   node v2/cli.ts owner-answers --workspace <dir> --revoke <answer-id> [--json]
 //   node v2/cli.ts deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]
 //   node v2/cli.ts ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [resume run flags] [--with-visual]
 //   node v2/cli.ts publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]
@@ -24,7 +29,9 @@
 //
 // Exit codes for run/resume/decide --resume/ingest-decision --resume: 0 green,
 // 1 real failure, 2 waiting for a human decision, 3 infrastructure problem or
-// paused run (v2/exit-codes.ts). publish-specs exits 0 on success (including
+// paused run (v2/exit-codes.ts). An open onboarding question never changes the
+// code of an ordinary run; with `--suite release` it exits 2, and questions that
+// cannot be read exit 3. publish-specs exits 0 on success (including
 // --dry-run), 2 when blocked by a pending human decision, and 3 on invalid
 // input, lint, symlink, git or other infrastructure errors.
 //
@@ -102,7 +109,15 @@ import {
   suggestCases,
   validateSuggestionArea,
 } from './case-suggestions.ts';
-import { intakeRequirements, validateIntakeMode } from './requirements-intake.ts';
+import { intakeRequirements, openInputsTarget, validateIntakeMode, validateSourceStatus } from './requirements-intake.ts';
+import { loadOwnerAnswersFailClosed, renderOwnerAnswersMarkdown } from './owner-answers.ts';
+import { answerOnboardingQuestion, editOwnerAnswer, revokeOwnerAnswer } from './owner-answer-changes.ts';
+import {
+  ONBOARDING_QUESTION_STATUSES,
+  currentOnboardingQuestions,
+  renderOnboardingQuestionsMarkdown,
+  tracksOnboardingQuestions,
+} from './onboarding-questions.ts';
 import {
   VISUAL_SCREENS_FILE,
   combineVisualExitCode,
@@ -167,6 +182,9 @@ function parseFlags(args: string[], command: string) {
     'screen',
     'compare-max-usd',
     'compare-max-screens',
+    'answer',
+    'edit',
+    'revoke',
   ]);
   const allowedByCommand: Record<string, string[]> = {
     init: ['scenario', 'project', 'workspace', 'allow-remote-target', 'help'],
@@ -331,10 +349,14 @@ function parseFlags(args: string[], command: string) {
       'design',
       'tickets',
       'mode',
+      'status',
       'replace',
       'json',
       'help',
     ],
+    'onboarding-questions': ['workspace', 'status', 'json', 'help'],
+    'answer-question': ['workspace', 'id', 'answer', 'by', 'json', 'help'],
+    'owner-answers': ['workspace', 'status', 'edit', 'revoke', 'answer', 'by', 'json', 'help'],
     retest: ['workspace', 'cases', 'allow-remote-target', 'help'],
     export: ['workspace', 'out', 'help'],
     score: ['workspace', 'out', 'help'],
@@ -366,7 +388,7 @@ function parseFlags(args: string[], command: string) {
     multipleFlags.add('design');
   }
   const singleOnlyFlags =
-    command === 'intake-requirements' ? new Set(['workspace', 'tickets', 'mode']) : new Set<string>();
+    command === 'intake-requirements' ? new Set(['workspace', 'tickets', 'mode', 'status']) : new Set<string>();
   const options = Object.fromEntries(
     allowed.map((name) => [
       name,
@@ -426,7 +448,10 @@ function usage(): void {
       '  suggest-cases --workspace <dir> --area <area> [--focus "<text>"] [--source <id> ...] [--ticket <key> ...] [--max-cases N] [--allow-fallback] [--reopen] [--json]',
       '  suggestions --workspace <dir> [--area <area>] [--status pending|accepted|rejected|edited|all] [--json]',
       '  decide-suggestion --workspace <dir> --id <id> --status accepted|rejected|edited [--by human:owner] [--rationale "..."] [--file edited-case.json] [--no-promote] [--json]',
-      '  intake-requirements --workspace <dir> [--doc <file> ...] [--design <file> ...] [--tickets <file.json>] [--mode auto|free-text|tagged-only] [--replace] [--json]',
+      '  intake-requirements --workspace <dir> [--doc <file> ...] [--design <file> ...] [--tickets <file.json>] [--mode auto|free-text|tagged-only] [--status current|stale|unknown] [--replace] [--json]',
+      '  onboarding-questions --workspace <dir> [--status open|answered|dismissed|all] [--json]',
+      '  answer-question --workspace <dir> --id <question-id> --answer "<text>" [--by human:owner] [--json]',
+      '  owner-answers --workspace <dir> [--status active|revoked|all] [--json] | --edit <answer-id> --answer "<text>" [--by human:owner] [--json] | --revoke <answer-id> [--json]',
       '  deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]',
       '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]',
@@ -644,6 +669,27 @@ async function runVisualPostStep(
   }
 }
 
+const MAX_LISTED_QUESTIONS = 10;
+
+/** Open onboarding questions of a finished run; only a release waits for them. */
+function printOnboarding(exit: ExitCodeResolution): void {
+  if (!exit.onboarding) return;
+  const { open, problem } = exit.onboarding;
+  if (problem !== undefined) {
+    console.log(`onboarding questions cannot be read: ${problem}`);
+    return;
+  }
+  const listed = open.slice(0, MAX_LISTED_QUESTIONS).join(', ');
+  const more = open.length > MAX_LISTED_QUESTIONS ? ` and ${open.length - MAX_LISTED_QUESTIONS} more` : '';
+  console.log(`onboarding questions awaiting an owner answer (they block a release): ${open.length}: ${listed}${more}`);
+}
+
+function listStatus(raw: string | undefined, allowed: readonly string[]): string {
+  if (raw === undefined) return 'all';
+  if (raw === 'all' || allowed.includes(raw)) return raw;
+  throw new Error(`invalid --status value "${raw}" (allowed: ${[...allowed, 'all'].join(', ')})`);
+}
+
 function printDecisionResult(result: ApplyDecisionResult, opts: { exitLine?: boolean } = {}): void {
   const exitLine = opts.exitLine !== false;
   if (result.duplicateEvent) console.log('duplicate inbound decision event ignored');
@@ -664,6 +710,7 @@ function printDecisionResult(result: ApplyDecisionResult, opts: { exitLine?: boo
     if (exit.nonBlockingDecisions.length > 0 && exit.code === EXIT_CODES.GREEN) {
       console.log(`non-blocking pending decisions (policy=${exit.policy}): ${exit.nonBlockingDecisions.join(', ')}`);
     }
+    printOnboarding(exit);
     if (exitLine) console.log(`exit code: ${exit.code} (${exit.reason})`);
   } else if (result.exitCode !== undefined) {
     if (result.reason === 'blocking_decisions_remain' && result.remainingBlockingDecisions.length > 0) {
@@ -831,6 +878,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     if (exit.nonBlockingDecisions.length > 0 && exit.code === EXIT_CODES.GREEN) {
       console.log(`non-blocking pending decisions (policy=${exit.policy}): ${exit.nonBlockingDecisions.join(', ')}`);
     }
+    printOnboarding(exit);
     let final: FinalExit = { code: exit.code, reason: exit.reason };
     if (f.has('with-visual')) final = await runVisualPostStep(ws, out, final, deps);
     console.log(`exit code: ${final.code} (${final.reason})`);
@@ -849,6 +897,9 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       cmd === 'suggestions' ||
       cmd === 'decide-suggestion' ||
       cmd === 'intake-requirements' ||
+      cmd === 'onboarding-questions' ||
+      cmd === 'answer-question' ||
+      cmd === 'owner-answers' ||
       cmd === 'visual-check' ||
       (cmd === 'decide' && rest.includes('--resume'))
     ) {
@@ -1159,8 +1210,10 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       const modeRaw = f.get('mode');
       const mode = modeRaw === undefined ? undefined : validateIntakeMode(modeRaw);
       const ticketsFile = f.get('tickets');
+      const statusRaw = f.get('status');
       const result = intakeRequirements(ws, {
         ...(mode !== undefined ? { mode } : {}),
+        ...(statusRaw !== undefined ? { status: validateSourceStatus(statusRaw) } : {}),
         docs: f.getAll('doc'),
         designs: f.getAll('design'),
         ...(ticketsFile !== undefined ? { ticketsFile } : {}),
@@ -1178,6 +1231,71 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
         for (const warning of result.warnings) console.log(`warning: ${warning}`);
         console.log(`inventory: ${result.inventoryPath}`);
       }
+      return EXIT_CODES.GREEN;
+    } catch (error) {
+      console.error(`v2 error: ${(error as Error).message}`);
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+  }
+
+  if (cmd === 'onboarding-questions' || cmd === 'answer-question' || cmd === 'owner-answers') {
+    const ws = f.get('workspace');
+    if (!ws) {
+      console.error('v2 error: --workspace is required');
+      usage();
+      return EXIT_CODES.INFRA_OR_PAUSED;
+    }
+    const asJson = f.has('json');
+    const by = f.get('by');
+    const answer = f.get('answer');
+    const who = by !== undefined ? { by } : {};
+    try {
+      // A mistyped path must not read as "nothing is open".
+      openInputsTarget(ws);
+      if (cmd === 'onboarding-questions') {
+        const status = listStatus(f.get('status'), ONBOARDING_QUESTION_STATUSES);
+        const tracked = tracksOnboardingQuestions(ws);
+        const items = (tracked ? currentOnboardingQuestions(ws).items : []).filter((item) => status === 'all' || item.status === status);
+        if (asJson) console.log(JSON.stringify({ version: 1, tracked, items }, null, 2));
+        else process.stdout.write(renderOnboardingQuestionsMarkdown(items));
+        return EXIT_CODES.GREEN;
+      }
+      if (cmd === 'answer-question') {
+        const id = f.get('id');
+        if (id === undefined || answer === undefined) throw new Error('--id and --answer are required');
+        const result = answerOnboardingQuestion(ws, id, answer, who);
+        if (asJson) console.log(JSON.stringify(result, null, 2));
+        else {
+          console.log(`answered ${result.question.id} as ${result.entry.id}: ${result.entry.answer}`);
+          console.log('the next run reads the answer again from the strategist on; until then dependent results are stale');
+        }
+        return EXIT_CODES.GREEN;
+      }
+      const edit = f.get('edit');
+      const revoke = f.get('revoke');
+      if (edit !== undefined && revoke !== undefined) throw new Error('--edit and --revoke cannot be combined');
+      if ((edit !== undefined || revoke !== undefined) && f.has('status')) throw new Error('--status only filters the list');
+      if (edit === undefined && (answer !== undefined || by !== undefined)) throw new Error('--answer and --by are only accepted with --edit');
+      if (edit !== undefined) {
+        if (answer === undefined) throw new Error('--edit needs --answer');
+        const entry = editOwnerAnswer(ws, edit, answer, who);
+        if (asJson) console.log(JSON.stringify({ entry }, null, 2));
+        else console.log(`changed ${entry.id}: ${entry.answer}\nevery case that cites it is stale until the analyst has run again`);
+        return EXIT_CODES.GREEN;
+      }
+      if (revoke !== undefined) {
+        const result = revokeOwnerAnswer(ws, revoke);
+        if (asJson) console.log(JSON.stringify(result, null, 2));
+        else {
+          const reopened = result.reopened.length > 0 ? `; open again: ${result.reopened.join(', ')}` : '';
+          console.log(`revoked ${result.entry.id}${reopened}\nevery case that cites it is stale until the analyst has run again`);
+        }
+        return EXIT_CODES.GREEN;
+      }
+      const status = listStatus(f.get('status'), ['active', 'revoked']);
+      const entries = (loadOwnerAnswersFailClosed(ws)?.entries ?? []).filter((entry) => status === 'all' || entry.status === status);
+      if (asJson) console.log(JSON.stringify({ version: 1, entries }, null, 2));
+      else process.stdout.write(renderOwnerAnswersMarkdown(entries));
       return EXIT_CODES.GREEN;
     } catch (error) {
       console.error(`v2 error: ${(error as Error).message}`);
@@ -1646,6 +1764,9 @@ if (isMain) {
         argv[0] === 'suggestions' ||
         argv[0] === 'decide-suggestion' ||
         argv[0] === 'intake-requirements' ||
+        argv[0] === 'onboarding-questions' ||
+        argv[0] === 'answer-question' ||
+        argv[0] === 'owner-answers' ||
         argv[0] === 'visual-check' ||
         (argv[0] === 'decide' && argv.includes('--resume'));
       flushAndExit(usesExitContract ? EXIT_CODES.INFRA_OR_PAUSED : 1);

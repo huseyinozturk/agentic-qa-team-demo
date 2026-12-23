@@ -27,7 +27,7 @@ import {
 } from './schemas.ts';
 import type { AdapterRegistry, AdapterResult, JobRequest } from './adapters/index.ts';
 import { checkAreaCasesGate, type GateResult } from './orchestrator/gates.ts';
-import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from './profile.ts';
+import { isSourceFreshness, loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from './profile.ts';
 import { renderWorkspaceSkillGuide, WORKSPACE_SKILL_GUIDE_PATH } from './skills/test-case-design/render.ts';
 import {
   checkSuggestionV3,
@@ -46,6 +46,15 @@ import {
   type RuleQuestion,
   type SuggestionV3Context,
 } from './case-suggestions-v3.ts';
+import {
+  activeAnswerHashes,
+  assertOwnerAnswerInventory,
+  changedOwnerAnswers,
+  isOwnerAnswerStatementId,
+  loadOwnerAnswersFailClosed,
+  ownerAnswerHashes,
+} from './owner-answers.ts';
+import { analystSourceNotes } from './orchestrator/source-freshness.ts';
 import { redact } from '../scripts/redact.ts';
 
 // ---------------------------------------------------------------- constants & types
@@ -81,6 +90,8 @@ export type CaseSuggestionItem = {
   rules: AtomicRule[];
   /** Schema v3 only: the statement parts and owner questions the rules need. */
   v3_context?: SuggestionV3Context;
+  /** SHA-256 of every owner answer the suggestion cites, as it read when the suggestion was written. */
+  owner_answer_hashes?: Record<string, string>;
 };
 
 export type CaseSuggestionsLedger = {
@@ -103,6 +114,7 @@ const SUGGESTION_ITEM_KEYS = [
   'case',
   'rules',
 ] as const;
+const OPTIONAL_SUGGESTION_ITEM_KEYS: readonly string[] = ['v3_context', 'owner_answer_hashes'];
 
 export function caseSuggestionsPath(workspaceDir: string): string {
   return path.join(controlDirFor(workspaceDir), 'case-suggestions.json');
@@ -311,7 +323,7 @@ function validateCaseSuggestionsLedgerObject(raw: unknown): LedgerValidation {
       continue;
     }
     for (const key of Object.keys(entry)) {
-      if (key !== 'v3_context' && !(SUGGESTION_ITEM_KEYS as readonly string[]).includes(key)) errors.push(`${label} has unknown field ${key}`);
+      if (!OPTIONAL_SUGGESTION_ITEM_KEYS.includes(key) && !(SUGGESTION_ITEM_KEYS as readonly string[]).includes(key)) errors.push(`${label} has unknown field ${key}`);
     }
     for (const key of SUGGESTION_ITEM_KEYS) {
       if (!Object.hasOwn(entry, key)) errors.push(`${label}.${key} is required`);
@@ -403,6 +415,13 @@ function validateCaseSuggestionsLedgerObject(raw: unknown): LedgerValidation {
     }
     if (!isPlainObject(entry.case)) errors.push(`${label}.case must be an object`);
     if (!Array.isArray(entry.rules)) errors.push(`${label}.rules must be an array`);
+    if (
+      entry.owner_answer_hashes !== undefined &&
+      !(isPlainObject(entry.owner_answer_hashes) &&
+        Object.values(entry.owner_answer_hashes).every((hash) => typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)))
+    ) {
+      errors.push(`${label}.owner_answer_hashes must map owner answer ids to SHA-256 hashes`);
+    }
     if (entry.v3_context !== undefined) {
       const context = entry.v3_context;
       if (!isPlainObject(context)) {
@@ -640,12 +659,18 @@ function loadStatementInventoryFailClosed(workspaceDir: string): StatementEntry[
     if (entry.file !== undefined && typeof entry.file !== 'string') {
       throw new Error(`${relative}: statements[${i}].file must be a string`);
     }
+    if (entry.status !== undefined && !isSourceFreshness(entry.status)) {
+      throw new Error(`${relative}: statements[${i}].status must be current, stale or unknown`);
+    }
     statements.push({
       id: entry.id,
       file: typeof entry.file === 'string' ? entry.file : '',
       text: entry.text,
+      ...(typeof entry.sha256 === 'string' ? { sha256: entry.sha256 } : {}),
+      ...(isSourceFreshness(entry.status) ? { status: entry.status } : {}),
     });
   }
+  assertOwnerAnswerInventory(workspaceDir, statements);
   return statements;
 }
 
@@ -933,6 +958,8 @@ export type CaseSuggestionPromptInputs = {
   /** Set in Schema v3 mode: the profile and the area file the suggestions extend. */
   schemaV3?: { profile: TargetProfile; existingArea: AreaCasesOutput | null };
   priorErrors?: string[];
+  /** Which sources are outdated or unconfirmed, and how to cite owner answers; empty when there is nothing to say. */
+  sourceNotes?: string[];
 };
 
 function retryBlock(priorErrors: string[]): string {
@@ -1004,6 +1031,7 @@ export function buildCaseSuggestionPrompt(role: RoleSpec, input: CaseSuggestionP
   lines.push('4. Every case covers at least one rule, and every covers_rules[] entry references a rule_id defined in rules[]; every rule is covered by a case. Every cited source must be a statement id from the inputs or a ticket key present in inputs/tracker/all-tickets.json (clarifications are not carried into a promoted case, so never cite "Clarification C<n>"); every case tickets[] entry must exist in inputs/tracker/all-tickets.json.');
   lines.push('5. Keep every case atomic and verifiable: steps with setup/check kinds, 1-to-1 check items, valid source citations, and can_fail_rationale.');
   lines.push('6. Write ONLY valid JSON to the output path in a single Write call; call validate_output after writing if it is in your MCP tools.');
+  lines.push(...(input.sourceNotes ?? []));
   lines.push(retryBlock(input.priorErrors ?? []));
   lines.push(
     'Rules:',
@@ -1296,6 +1324,7 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
           requireSchemaV2: requireV2,
           ...(v3Profile ? { schemaV3: { profile: v3Profile, existingArea } } : {}),
           priorErrors,
+          sourceNotes: analystSourceNotes(inventory, inventory.some((statement) => isOwnerAnswerStatementId(statement.id))),
         }),
         contextFiles: resolveRoleReads(role, { area }),
         // Pinned for the broker's `validate_output`: with `case_suggestions` it
@@ -1432,6 +1461,7 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
       .sort((a, b) => a.rule_id.localeCompare(b.rule_id));
     const v3Context = v3Profile ? sliceSuggestionContext(validatedOutput, candidateCase.id, coveredRules, existingArea) : undefined;
     const digest = caseDigest(candidateCase, coveredRules, v3Context);
+    const answerHashes = ownerAnswerHashes([candidateCase, coveredRules, v3Context ?? null], inventory);
     if (existingCaseIds.has(candidateCase.id)) {
       skippedExistingIds.push(candidateCase.id);
       continue;
@@ -1473,6 +1503,8 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
       rejected.case_digest = digest;
       if (v3Context) rejected.v3_context = v3Context;
       else delete rejected.v3_context;
+      if (answerHashes) rejected.owner_answer_hashes = answerHashes;
+      else delete rejected.owner_answer_hashes;
       reopened.push(rejected);
       ledgerChanged = true;
       continue;
@@ -1501,6 +1533,7 @@ export async function suggestCases(workspaceDir: string, opts: SuggestCasesOptio
       case: cloneJson(candidateCase),
       rules: cloneJson(coveredRules),
       ...(v3Context ? { v3_context: v3Context } : {}),
+      ...(answerHashes ? { owner_answer_hashes: answerHashes } : {}),
     };
     ledger.items.push(item);
     added.push(item);
@@ -1683,6 +1716,21 @@ export function decideCaseSuggestion(workspaceDir: string, opts: DecideCaseSugge
     if (blocked.length > 0) throw new Error(blocked.join('; '));
   }
 
+  // An accepted case must answer the owner's current words; an edit is written against them.
+  let answerHashes = item.owner_answer_hashes;
+  if (shouldPromote && opts.status !== 'edited') {
+    const changed = changedOwnerAnswers(
+      [item.case, item.rules, item.v3_context ?? null],
+      answerHashes,
+      activeAnswerHashes(loadOwnerAnswersFailClosed(wsAbs)),
+    );
+    if (changed.length > 0) {
+      throw new Error(
+        `${item.id} rests on owner answer(s) ${changed.join(', ')} that changed or were revoked after it was suggested; edit it or reject it and run suggest-cases again`,
+      );
+    }
+  }
+
   if (opts.status === 'edited') {
     const editedCase = opts.editedCase;
     assertNoPrototypeKeys(editedCase, 'editedCase');
@@ -1751,6 +1799,7 @@ export function decideCaseSuggestion(workspaceDir: string, opts: DecideCaseSugge
     newCase = cloneJson(candidateCase);
     newRules = cloneJson(candidateRules);
     newDigest = caseDigest(newCase, newRules, newContext);
+    answerHashes = ownerAnswerHashes([newCase, newRules, newContext ?? null], loadStatementInventoryFailClosed(wsAbs));
   }
 
   let promotedContent: string | null = null;
@@ -1834,6 +1883,10 @@ export function decideCaseSuggestion(workspaceDir: string, opts: DecideCaseSugge
           );
         }
         job.outputHash = newHash;
+        // Cases already in the area keep the answer text they were written for.
+        if (answerHashes) {
+          job.ownerAnswerHashes = { ...answerHashes, ...(isPlainObject(job.ownerAnswerHashes) ? job.ownerAnswerHashes : {}) };
+        }
         changed = true;
       }
       // New case output invalidates an earlier verify stamp, as in the engine.
@@ -1855,6 +1908,8 @@ export function decideCaseSuggestion(workspaceDir: string, opts: DecideCaseSugge
     item.rules = newRules;
     item.case_digest = newDigest;
     if (newContext) item.v3_context = newContext;
+    if (answerHashes) item.owner_answer_hashes = answerHashes;
+    else delete item.owner_answer_hashes;
   }
   item.status = opts.status;
   item.decided_by = by;

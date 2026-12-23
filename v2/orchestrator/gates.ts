@@ -34,6 +34,8 @@ import { listRegularFiles, readJsonFile, readRegularFile, resolveRegularFile } f
 import { auditorAreaWebFiles, loadRolesManifest, resolveRoleReads } from '../roles.ts';
 import { checkAreaDesignObligations, checkRefusalUnchanged } from './design-obligations.ts';
 import { locatorPolicy } from './locator-policy.ts';
+import { isOwnerAnswerStatementId } from '../owner-answers.ts';
+import { checkSourceFreshness } from './source-freshness.ts';
 import {
   profileApiStatementPattern,
   profileKnownBareRoutePattern,
@@ -166,6 +168,14 @@ export function checkStrategyGate(
     const mentionedByStatement = [...coveredInputs].some((x) => ticketStatementId.test(x));
     if (!mentionedByKey && !mentionedByStatement) {
       errors.push(`in-scope ticket ${t.key} (${t.status}) is neither in a strategy group nor in excluded`);
+    }
+  }
+
+  // An answered question is settled, so its answer must reach an area (or be
+  // excluded with a reason): otherwise nothing would ever test it.
+  for (const s of inventory) {
+    if (isOwnerAnswerStatementId(s.id) && !coveredInputs.has(s.id) && !excludedInputs.has(s.id)) {
+      errors.push(`owner answer ${s.id} is neither in a strategy group nor in excluded`);
     }
   }
 
@@ -528,12 +538,16 @@ export function checkAreaCasesGate(
     }
   }
 
-  let warnings: string[] | undefined;
+  // An outdated document may raise a question, never settle an expectation.
+  const freshness = checkSourceFreshness(out, inventory, allTicketKeys);
+  errors.push(...freshness.errors);
+
+  let warnings: string[] | undefined = freshness.warnings.length > 0 ? freshness.warnings : undefined;
   if (out.schema_version === 3) {
     if (requiresV3) {
       const design = checkAreaDesignObligations(out, profile, inventory);
       errors.push(...design.errors);
-      if (design.warnings.length > 0) warnings = design.warnings;
+      if (design.warnings.length > 0) warnings = [...(warnings ?? []), ...design.warnings];
     } else {
       errors.push(...checkRefusalUnchanged(out));
     }

@@ -140,7 +140,7 @@ const TOP_LEVEL_KEYS = new Set([
   'models',
 ]);
 const SOURCES_KEYS = new Set(['docs', 'tickets', 'intake_mode', 'hierarchy']);
-const DOC_KEYS = new Set(['path', 'prefix', 'kind']);
+const DOC_KEYS = new Set(['path', 'prefix', 'kind', 'status']);
 const TICKET_KEYS = new Set(['path', 'key_pattern']);
 const SURFACE_KEYS = new Set(['base_url', 'enabled']);
 const TARGET_KEYS = new Set(['allow_hosts', 'environment', 'routes', 'route_pattern']);
@@ -193,10 +193,27 @@ export type PromptFactKey = (typeof PROMPT_FACT_KEYS)[number];
 
 export type TargetProfileSourceKind = 'prd' | 'api' | 'design' | 'doc';
 
+/**
+ * How far a document may be trusted today. `stale`: it described the product
+ * once and may no longer be the only source of an expectation. `unknown`:
+ * nobody has confirmed it. A source without a status counts as `current`.
+ */
+export const SOURCE_FRESHNESS = ['current', 'stale', 'unknown'] as const;
+export type SourceFreshness = (typeof SOURCE_FRESHNESS)[number];
+
+export function isSourceFreshness(value: unknown): value is SourceFreshness {
+  return typeof value === 'string' && (SOURCE_FRESHNESS as readonly string[]).includes(value);
+}
+
+/** Statement prefix of the owner's approved answers (v2/owner-answers.ts); no document may claim it. */
+export const OWNER_ANSWER_PREFIX = 'OWNER-ANS';
+
 export type TargetProfileSource = {
   path: string;
   prefix: string;
   kind: TargetProfileSourceKind;
+  /** Present only when the profile declares it; absent means `current`. */
+  status?: SourceFreshness;
 };
 
 export type TargetProfileTicketSource = {
@@ -642,6 +659,8 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
         let prefix: string | null = null;
         if (typeof entry.prefix !== 'string' || !PREFIX_RE.test(entry.prefix)) {
           add(`${where}.prefix`, 'must match /^[A-Z][A-Z0-9_-]{0,31}$/');
+        } else if (entry.prefix === OWNER_ANSWER_PREFIX) {
+          add(`${where}.prefix`, `"${OWNER_ANSWER_PREFIX}" is reserved for the owner's approved answers`);
         } else {
           prefix = entry.prefix;
           if (seenPrefixes.has(prefix)) add(`${where}.prefix`, `duplicate prefix "${prefix}"`);
@@ -653,7 +672,12 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
         } else {
           kind = entry.kind;
         }
-        if (docPath && prefix && kind) docs.push({ path: docPath, prefix, kind });
+        let status: SourceFreshness | undefined;
+        if (Object.hasOwn(entry, 'status')) {
+          if (!isSourceFreshness(entry.status)) add(`${where}.status`, `must be one of ${SOURCE_FRESHNESS.join(', ')}`);
+          else status = entry.status;
+        }
+        if (docPath && prefix && kind) docs.push({ path: docPath, prefix, kind, ...(status === undefined ? {} : { status }) });
       });
     }
 

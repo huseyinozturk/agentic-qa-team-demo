@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ROOT } from '../../control/lib.ts';
-import { loadTargetProfile, writeEffectiveProfile, type TargetProfile } from '../profile.ts';
+import { loadTargetProfile, writeEffectiveProfile, type SourceFreshness, type TargetProfile } from '../profile.ts';
 import { locatorPolicy, type LocatorPolicy } from './locator-policy.ts';
 import { intakeRequirements } from '../requirements-intake.ts';
 import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
@@ -371,6 +371,7 @@ export function initProjectWorkspace(opts: InitProjectOptions): WorkspaceMeta {
     const docs: string[] = [];
     const designs: string[] = [];
     const prefixes: Record<string, string> = {};
+    const statuses: Record<string, SourceFreshness> = {};
     for (const [index, doc] of profile.sources.docs.entries()) {
       const source = resolveProjectFile(projectRoot, doc.path, `sources.docs[${index}]`);
       const baseName = path.basename(source);
@@ -380,6 +381,7 @@ export function initProjectWorkspace(opts: InitProjectOptions): WorkspaceMeta {
       const category = doc.kind === 'design' ? 'designs' : 'docs';
       const relativeTarget = `${category}/${baseName}`;
       prefixes[relativeTarget] = doc.prefix;
+      if (doc.status !== undefined) statuses[relativeTarget] = doc.status;
       if (category === 'designs') designs.push(source);
       else docs.push(source);
     }
@@ -409,6 +411,7 @@ export function initProjectWorkspace(opts: InitProjectOptions): WorkspaceMeta {
       designs,
       ...(ticketsFile === undefined ? {} : { ticketsFile }),
       prefixes,
+      ...(Object.keys(statuses).length === 0 ? {} : { statuses }),
     });
 
     // Always provide the tracker file the engine reads, even without tickets.
