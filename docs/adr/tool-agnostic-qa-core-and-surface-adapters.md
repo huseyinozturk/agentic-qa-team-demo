@@ -68,9 +68,9 @@ belong to the Phase 2 adapter extraction rather than to the core:
   the target profile's policy (`v2/orchestrator/locator-policy.ts`); without
   that option, also through `validateBySchema`, it accepts every supported
   Playwright locator call, and the repair checks apply the policy;
-- the `spec_lint` input schema in `v2/broker/tools.ts` (line 68), whose files
+- the `spec_lint` input schema in `v2/broker/tools.ts` (line 69), whose files
   must match `e2e/web/<name>.spec.ts`;
-- the `aria_snapshot` input schema in `v2/broker/tools.ts` (line 84), which
+- the `aria_snapshot` input schema in `v2/broker/tools.ts` (line 85), which
   takes a hash route of the web app under test.
 
 ## Decision

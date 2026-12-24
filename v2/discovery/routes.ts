@@ -115,10 +115,36 @@ export function isFilePath(pathname: string): boolean {
 
 const UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
-/** A segment that names one record (`42`, a UUID, `ORD-1042`, a long key), not a screen. */
+const HEX_RUN_RE = /(?<![A-Za-z0-9])[0-9a-f]{16,}(?![A-Za-z0-9])/i;
+/** One acronym in a camelCase name: `CSV` in `exportOrdersCSV`, `API` in `listAPIKeys`. */
+const ACRONYM_RE = /[A-Z]{2,4}(?![a-z])/;
+/** Words with a vowel each, the second one and those after it with a capital. */
+const CAMEL_WORDS_RE = /^(?:(?=[a-z]*[aeiouy])[a-z]+)?(?:(?=[AEIOUY]|[A-Z][a-z]*[aeiouy])[A-Z][a-z]+)*$/;
+
+/** Whether letters are words, also in camelCase, and not a random mix of cases: about 1 of 400 random runs of 20 letters passes. */
+export function readsAsWords(letters: string): boolean {
+  return CAMEL_WORDS_RE.test(letters.replace(ACRONYM_RE, ''));
+}
+
+/**
+ * Whether a decoded path segment holds a key or a token: a session, a hash, the
+ * code of a reset link. It says yes too often rather than too seldom. Words, also
+ * long ones in camelCase, and numbers are none.
+ */
+export function looksLikeToken(segment: string): boolean {
+  if (UUID_RE.test(segment) || HEX_RUN_RE.test(segment)) return true;
+  if ((segment.match(/[A-Za-z0-9_=~]{12,}/g) ?? []).some((run) => /[A-Za-z]/.test(run) && /\d/.test(run))) return true;
+  // The base64url alphabet has "-" too, as words in an address do. Only a mix of cases tells them apart.
+  return (segment.match(/[A-Za-z0-9_=~-]{12,}/g) ?? []).some((run: string) =>
+    /[A-Z]/.test(run) && /[a-z]/.test(run) &&
+    (run.length >= 20 || (run === segment && /\d/.test(run))) &&
+    !run.split(/[^A-Za-z0-9]+/).every((part) => readsAsWords(part.replace(/\d+$/, ''))));
+}
+
+/** A segment that names one record (`42`, a UUID, `ORD-1042`, a long key), not a screen. An escape makes no difference. */
 function isRecordSegment(segment: string): boolean {
-  if (/^\d+$/.test(segment) || UUID_RE.test(segment) || /^[A-Z]{2,8}-\d{2,}$/.test(segment)) return true;
-  return (segment.match(/[A-Za-z0-9_=~]{12,}/g) ?? []).some((run) => /[A-Za-z]/.test(run) && /\d/.test(run));
+  const text = fullyDecoded(segment) ?? segment;
+  return /^\d+$/.test(text) || /^[A-Z]{2,8}-\d{2,}$/.test(text) || looksLikeToken(text);
 }
 
 /**

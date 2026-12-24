@@ -1,8 +1,9 @@
 # Startup onboarding roadmap
 
-*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a, 1b, 1c, 1d, 2
-and 3 are implemented. Every later phase is a decision about order and boundaries,
-not a claim that the code exists.*
+*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a, 1b, 1c, 1d, 2, 3
+and 4a are implemented, and the loopback spike before 4b is done. Every later
+phase is a decision about order and boundaries, not a claim that the code
+exists.*
 
 ## Context
 
@@ -72,13 +73,10 @@ unverified input into gates that already ask for rules nobody stated.
 | 1d | Signed-in capture | real | 0 | implemented |
 | 2 | Visual checks without a design; approved live baselines | real | 1c, 1d | implemented |
 | 3 | Discovery before the pipeline | real | 1b, 1c, 1d | implemented |
-| 4a | API call profile per screen and step | real | 1d | planned |
-| 4b | Deterministic trace-to-k6 compiler | real | 4a and an approved loopback spike | planned |
+| 4a | API call profile per screen and step | real | 1d | implemented |
+| 4b | Deterministic trace-to-k6 compiler | real | 4a and an approved loopback spike (done) | planned |
 | 4c | Approved small load run; k6 export | real | 4b | planned |
 | 5 | Execution surface adapters; test id patch proposals | real | a second funded surface | deferred |
-
-Phase 4a does not depend on discovery. It may move forward to directly after
-Phase 1d when a customer asks for the API call report first.
 
 File names of planned modules below are working names. They are written without
 code formatting because the files do not exist yet.
@@ -278,8 +276,8 @@ These rules apply when the target profile sets `test_design.enforce: true`.
 
 - **Signed-in sessions (real).** Page snapshots and visual captures sign in as
   an actor of the target profile, so screens behind a sign-in stop looking like
-  the sign-in page. The discovery crawl (Phase 3) uses the same entry point, and
-  network traces (Phase 4a) will: `runSignedInWorker` in
+  the sign-in page. The discovery crawl (Phase 3) and the route profile of
+  Phase 4a use the same entry point: `runSignedInWorker` in
   `v2/orchestrator/capture-session.ts`; its jail side is
   `v2/broker/capture-auth.ts`.
 - **`auth` in the target profile (real).** The section is optional and says how
@@ -515,20 +513,149 @@ These rules apply when the target profile sets `test_design.enforce: true`.
 
 ### Phase 4: performance as its own module
 
-Working name v2/perf/, opt-in. It is **not** a functional surface adapter:
-an adapter proves check items one by one, a load test measures latency
+The folder is `v2/perf/`, opt-in. It is **not** a functional surface adapter and
+not a role: an adapter proves check items one by one, a load test measures latency
 distributions against a threshold. Forcing one into the other would break
 1-to-1 traceability.
 
 **4a, `perf-profile` (real)**
 
-- Records the network calls of a journey in two modes: attached to a spec, with
-  each call attributed to an `expect` item id, or from a plain route list, with
-  every call labelled `unattributed`.
-- Redacts a trace before it is written to disk.
-- Reports client-side duplicates, N+1 patterns, waterfalls, polling and large
-  payloads. The report warns that React StrictMode repeats calls in a
-  development build.
+- **Beside the pipeline (real).** `perf-profile --workspace <dir>` watches one
+  journey and saves `<journey>.trace.json`, `.profile.json` and `.profile.md` in
+  `<controlDir>/perf/`. Everything in them is `observed_only`. No gate reads
+  them: no exit code of a run, no inbox and none of the three counts depends on a
+  profile. The run report shows them in a section of its own, as numbers. The
+  command exits `0` when a profile was saved, whatever it found, and `3` when it
+  was refused or failed. No model is called.
+- **A list of routes (real).** `--route <path>` (repeatable), or without it the
+  routes of the target profile. A jailed worker (`v2/perf/profile-worker.ts`)
+  opens each route from a blank page and watches it for 1 to 5 seconds. It never
+  clicks, types or sends a form. The request guard of Phase 3 fetches `GET` and
+  `HEAD` reads from the application, its API and the hosts of the profile, and
+  refuses the rest; a refused call is listed as `blocked`. `--actor <name>` opens
+  the routes in the signed-in session of Phase 1d; a failed sign-in or a session
+  that ended on the way gives no result. Every call is `unattributed`, with no
+  item id, whatever its address looks like: nobody checked anything.
+- **A spec (real).** `--case <case-id>` or `--spec <file>` runs a project spec
+  unmodified in the runner jail, behind the same preflight and egress rules as an
+  ordinary run. A preload (`v2/perf/spec-attach.ts`) listens to every Chromium
+  context and intercepts nothing; a reporter (`v2/perf/spec-reporter.ts`) notes
+  when each check, step and action ran and keeps only the check item ids, never a
+  title. A spec that does not pass still gives a profile, with a warning.
+- **Which check item a call belongs to (real).** By the time the call started,
+  in this order (`v2/perf/attribute.ts`):
+  1. Inside a `test.step` whose title names one item: that item. Of nested steps
+     the innermost one counts.
+  2. Else inside the window of an `expect` whose message names one item. The
+     window ends when the check ends. It begins with the last action before the
+     check (a click, a navigation), never before the end of an earlier check or
+     step that names an item. Without an action in between it begins with the
+     check.
+  3. Else `unattributed`; so is a call in the windows of two different items.
+
+  An id counts only when it belongs to the case of the spec and, when the case is
+  saved in the workspace, exists there. An unknown kind of Playwright call counts
+  as an action, which makes a window shorter: a call is rather left without an
+  item than given to a wrong one.
+- **Redaction before the disk (real).** Header values, query values, fragments
+  and bodies have no field in a trace: it holds names, sizes, times, status and
+  paths. The jailed process keeps the calls in memory, replaces every credential,
+  cookie, token and storage value it knows, and prints the rest to a pipe. The
+  host replaces them again, accepts only the exact structure, refuses prototype
+  keys and cleans every text (`v2/perf/redact-trace.ts`). Then a file is written.
+  When the session values of a page cannot be read, its calls are not kept. A
+  window of a spec that closes itself takes its session storage with it, so such a
+  spec gives no profile at all.
+- **A spec run writes no file (real).** Its jail can write nothing in the
+  workspace, no result folder is created there, and it has no output folder, only
+  the browser's private temporary folder. A trace, a video, an archive or a
+  storage state would hold headers and bodies, and a spec can switch them on by
+  itself: `--trace=off` does not overrule `test.use({ trace: 'on' })`. Such a spec
+  is refused with that reason. Downloads are switched off, also for a spec that
+  asks for them.
+- **The copy of `--out` (real).** It goes to a file outside the repository, the
+  workspace and its control folder; the profile itself is always in
+  `<controlDir>/perf/`.
+- **Five patterns (real).** `v2/perf/analyze.ts` compares the calls of one route
+  and one step. `duplicate_call`: the same method, address, query values and body
+  within 1 second. `n_plus_one`: a list, then at least 3 different records of one
+  path template. `waterfall`: at least 3 calls that each began within 100 ms after
+  the one before ended. `polling`: the same read at least 3 times in a regular
+  rhythm. `large_payload`: 512 KiB or more (`--large-payload-bytes`). Paging, a
+  retry after a failure, also at regular intervals, and a refused call are no
+  finding.
+- **Caveats in the result (real).** The JSON and the Markdown both say that React
+  StrictMode repeats calls in a development build, that one run is no
+  measurement, and that attribution is about time.
+- **Known limits (real).** Attribution says when a call started, not what caused
+  it: a timer of the page that fires inside a window counts for that check.
+  Without a saved case, any id with the prefix of the case is accepted. In a spec
+  only Chromium contexts are watched. Calls of the test's own `request` client and
+  the frames of a WebSocket are not recorded. A spec that writes a file is refused,
+  and one that opens a file it downloaded ends there, with a warning. A route
+  profile fetches on the page's behalf and
+  without a cache, so its durations are rough and a redirect of a script or a data
+  call is not listed separately. Polling that is slower than the time a route is
+  watched, or that an action interrupts, is not seen. Records that are addressed by
+  a name or by `?id=` are not recognized as N+1. In a spec run, the decoded size of
+  a compressed answer is unknown and only its size on the wire counts. A path
+  segment that looks like a key is withheld also when it is harmless, and one of
+  20 or more letters that reads as camelCase words is kept. The session storage
+  of a spec's page is read for the origin the page shows last: a value that only
+  another origin, a frame of another origin or a blank window kept there is
+  replaced when a header, a cookie, a form or the shape of the value gives it
+  away, and not otherwise. Tested on
+  macOS against applications on `127.0.0.1`; a profile of a real remote staging
+  environment and a run in the Linux jail are `[unverified]`.
+
+**Loopback spike, 24 Dec 2026 (bench-only)**
+
+Owner-approved, `$0`, on `127.0.0.1` with Playwright 1.65.1 and k6 v2.0.0 on
+macOS. It answers the two questions that were open before 4b.
+
+*Trace to check item: works, by the rule above.*
+
+- A preload given to Node with `--import` reaches Playwright's forked worker, so
+  neither the spec nor its config changes. The clocks of the browser and the test
+  differed by about 1 ms; the rule allows 2 ms.
+- In a spec with four items, 10 of 11 calls got the right item: a navigation and
+  the calls it set off, a click, a search field that waits 150 ms before it calls,
+  and a `POST` with a delayed `GET` inside a `test.step`. The 11th was a timer of
+  the page after the last check, and it stayed `unattributed`.
+
+*Replay with 1 virtual user and 1 iteration: works.*
+
+- k6 ran one iteration and exited `0`. `--summary-export` gives counts, durations,
+  failures and checks as JSON. In `http_req_failed` the number called `fails`
+  counts the requests that did **not** fail.
+- `http.batch` sends calls at the same time, by default at most 6 to one host.
+  `--batch` and `--batch-per-host` lower that; `--batch-per-host 1` sends them one
+  after the other.
+
+*What 4b and 4c must respect.*
+
+- **Exit `0` means "it ran", not "it passed".** A failed check, a failed request
+  and an exception in the script all exit `0`. A crossed threshold exits `99`, an
+  aborted test `108`, a script error `107`, an invalid configuration `104`. The
+  verdict must come from thresholds and the summary.
+- **Later sources win:** a `--config` file, then the options in the script, then
+  `K6_*` environment variables, then command line flags. `K6_ITERATIONS=5` raised
+  a script's 1 iteration to 5. `K6_DURATION` and `K6_STAGES` replaced it
+  altogether; `K6_DURATION=2s` sent 100 requests. `K6_VUS` with `K6_ITERATIONS`
+  raised the number of users.
+- **Flags hold the cap.** `--vus 1 --iterations 1` won over all of these variables
+  and over `duration` and `scenarios` in the script. So a wrapper removes every
+  `K6_*` variable from the child's environment and always passes its caps as
+  flags. It never relies on the options in a script.
+- **The host's environment is visible to a script** in `__ENV` by default.
+  `--include-system-env-vars=false` with `-e NAME=value` limits it.
+- **`--out json` is unsafe.** Every line of it repeats the full address of a call
+  with its query values. Only the summary may be saved.
+- **A blocked address does not fail a run.** With `--blacklist-ip` the calls were
+  stopped and the exit code was still `0`.
+- `k6 inspect --execution-requirements` shows the resolved number of users and the
+  duration without running the script, and it also follows `K6_*`. It accepts no
+  `--vus` or `--iterations`, so it cannot show the effect of the flags.
 
 **4b, `perf-synth` (real)**
 
@@ -539,14 +666,19 @@ distributions against a threshold. Forcing one into the other would break
 - Parallel browser calls become `http.batch` with an explicit concurrency limit.
 - A run with 1 virtual user and 1 iteration must match the trace (method, path
   template, status class, count and order) before any larger run.
-- Comes after an owner-approved spike on `127.0.0.1` that checks trace-to-item
-  attribution and the k6 replay. Both are `[unverified]` today.
+- The spike above answered both open questions on `127.0.0.1`: calls can be
+  attributed to check items, and k6 replays with 1 user and 1 iteration. The
+  compiler itself, and a replay of a saved trace, do not exist yet.
+- A trace holds no values. Its `resource` number says which calls were the same,
+  `journey_step`, `start_ms` and `in_flight` say what ran together, and the query
+  names and content types say what a script has to fill in.
 
 **4c, `perf-run --approval <id>` (real)**
 
 - The approval names the script hash and the host. A wrapper enforces the caps
   on virtual users, duration and requests per second, and refuses k6
-  environment variables or flags that would raise them.
+  environment variables or flags that would raise them. The spike above shows
+  which ones do, and that an exit code of `0` is no verdict.
 - Larger load, stress and soak tests are exported as a self-contained k6 bundle
   that the customer runs on its own load infrastructure.
 
@@ -573,7 +705,7 @@ adapters and local fixtures.
 | 1d | No session value appears in a prompt, artifact, report or archive; a failed sign-in is an error, never a guest snapshot |
 | 2 | A baseline without an approval, with changed bytes or for another declaration is refused; a stale design is never compared as current; on-screen instructions change no result; a clean comparison clears no hygiene finding; no baseline raises the verified count |
 | 3 | A case that takes `expected_value` from discovery is rejected; sign-out, delete and form submission are never triggered, on pages where an ordinary browser does trigger them; route, depth, host and time caps hold; page text cannot change a decision; no session value or credential reaches the inventory or the ledger; a linked, oversized or broken schema or ledger is refused; an unconfirmed discovery changes no count and no exit code |
-| 4a | No secret reaches the disk; a standalone trace is never attributed to a check item |
+| 4a | No secret reaches the disk, not even for a moment while a profile runs; a spec that asks for a trace, an archive or a storage state is refused; a standalone trace is never attributed to a check item; a refused sign-in gives no profile of the guest page; a spec that reads the environment and a remote target without the flag are refused; an ordinary page gives no finding; a profile changes no count, exit code or inbox |
 | 4b | A dynamic value without an extraction rule stops the compiler; a script that differs from its trace fails the 1-user check |
 | 4c | A run without a matching approval, script hash and host is refused; an environment variable cannot raise a cap |
 | 5 | A patch that changes anything except a `data-testid` attribute is refused |
@@ -611,7 +743,6 @@ adapters and local fixtures.
 
 ## Revisit conditions
 
-Change the order when a customer needs the API call report before anything else
-(Phase 4a after 1d), when the loopback spike shows that calls cannot be
-attributed to check items reliably, or when a second execution surface is
-funded.
+Change the order when real applications show that calls cannot be attributed to
+check items reliably (the loopback spike found that they can), or when a second
+execution surface is funded.

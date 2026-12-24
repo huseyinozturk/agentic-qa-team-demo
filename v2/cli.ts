@@ -20,6 +20,7 @@
 //   node v2/cli.ts discover --workspace <dir> [--web-url <url>] [--actor <name>] [--schema <file> ...] [--max-routes N] [--max-depth N] [--max-duration-ms N] [--no-crawl] [--allow-remote-target] [--json]
 //   node v2/cli.ts discovery-ledger --workspace <dir> [--status pending|approved|dismissed|stale|all] [--json]
 //   node v2/cli.ts decide-discovery --workspace <dir> --id <id> --status approved|dismissed [--statement "<text>"] [--by human:<name>] [--rationale "..."] [--json]
+//   node v2/cli.ts perf-profile --workspace <dir> [--case <case-id> | --spec <file> | --route <path> ...] [--web-url <url>] [--api-url <url>] [--actor <name>] [--max-routes N] [--max-duration-ms N] [--large-payload-bytes N] [--allow-remote-target] [--out <file.md>] [--json]
 //   node v2/cli.ts deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]
 //   node v2/cli.ts ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [resume run flags] [--with-visual]
 //   node v2/cli.ts publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]
@@ -43,6 +44,11 @@
 // `discover` (v2/discovery/discover.ts) looks at the application before the
 // pipeline: it opens pages, sends nothing and reads API descriptions. Its three
 // commands exit 0, or 3 when something was refused or failed. What it finds never
+// changes the code of a run.
+//
+// `perf-profile` (v2/perf/profile.ts) watches the network calls of one spec or of
+// a list of routes and saves what it saw as advice. It exits 0 when a profile was
+// saved, whatever it found, and 3 when something was refused or failed. It never
 // changes the code of a run.
 //
 // Visual checks (v2/visual-check.ts) are advisory: `visual-check` exits 0 for
@@ -153,6 +159,8 @@ import {
   renderDiscoveryLedgerMarkdown,
   summarizeDiscovery,
 } from './discovery/ledger.ts';
+import { perfProfile, type PerfProfileOptions, type PerfProfileResult } from './perf/profile.ts';
+import { formatBytes } from './perf/render.ts';
 
 function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
@@ -215,6 +223,10 @@ function parseFlags(args: string[], command: string) {
     'max-depth',
     'max-duration-ms',
     'statement',
+    'spec',
+    'route',
+    'api-url',
+    'large-payload-bytes',
   ]);
   const allowedByCommand: Record<string, string[]> = {
     init: ['scenario', 'project', 'workspace', 'allow-remote-target', 'help'],
@@ -402,6 +414,22 @@ function parseFlags(args: string[], command: string) {
     ],
     'discovery-ledger': ['workspace', 'status', 'json', 'help'],
     'decide-discovery': ['workspace', 'id', 'status', 'statement', 'by', 'rationale', 'json', 'help'],
+    'perf-profile': [
+      'workspace',
+      'case',
+      'spec',
+      'route',
+      'web-url',
+      'api-url',
+      'actor',
+      'max-routes',
+      'max-duration-ms',
+      'large-payload-bytes',
+      'allow-remote-target',
+      'out',
+      'json',
+      'help',
+    ],
     retest: ['workspace', 'cases', 'allow-remote-target', 'help'],
     export: ['workspace', 'out', 'help'],
     score: ['workspace', 'out', 'help'],
@@ -435,12 +463,14 @@ function parseFlags(args: string[], command: string) {
     multipleFlags.add('design');
   }
   if (command === 'discover') multipleFlags.add('schema');
+  if (command === 'perf-profile') multipleFlags.add('route');
   const singleOnly: Record<string, string[]> = {
     'intake-requirements': ['workspace', 'tickets', 'mode', 'status'],
     'visual-baseline': ['workspace', 'screen', 'by', 'app-build'],
     discover: ['workspace', 'web-url', 'actor', 'max-routes', 'max-depth', 'max-duration-ms'],
     'discovery-ledger': ['workspace', 'status'],
     'decide-discovery': ['workspace', 'id', 'status', 'statement', 'by', 'rationale'],
+    'perf-profile': ['workspace', 'case', 'spec', 'web-url', 'api-url', 'actor', 'max-routes', 'max-duration-ms', 'large-payload-bytes', 'out'],
   };
   const singleOnlyFlags = new Set<string>(singleOnly[command] ?? []);
   const options = Object.fromEntries(
@@ -509,6 +539,7 @@ function usage(): void {
       '  discover --workspace <dir> [--web-url <url>] [--actor <name>] [--schema <file> ...] [--max-routes N] [--max-depth N] [--max-duration-ms N] [--no-crawl] [--allow-remote-target] [--json]',
       '  discovery-ledger --workspace <dir> [--status pending|approved|dismissed|stale|all] [--json]',
       '  decide-discovery --workspace <dir> --id <id> --status approved|dismissed [--statement "<text>"] [--by human:<name>] [--rationale "..."] [--json]',
+      '  perf-profile --workspace <dir> [--case <case-id> | --spec <file> | --route <path> ...] [--web-url <url>] [--api-url <url>] [--actor <name>] [--max-routes N] [--max-duration-ms N] [--large-payload-bytes N] [--allow-remote-target] [--out <file.md>] [--json]',
       '  deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]',
       '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]',
@@ -538,6 +569,8 @@ export type CliDeps = {
   visualComparer?: VisualCompareAdapter;
   /** One discovery run (`discover`); injectable for tests. */
   discover?: (opts: DiscoverOptions) => Promise<DiscoverResult>;
+  /** One performance profile (`perf-profile`); injectable for tests. */
+  perfProfile?: (opts: PerfProfileOptions) => Promise<PerfProfileResult>;
 };
 
 type EngineRunConfig = {
@@ -853,6 +886,53 @@ async function discoveryCommand(cmd: string, args: string[], deps: CliDeps): Pro
   }
 }
 
+function printPerfProfile({ profile, files }: PerfProfileResult): void {
+  const { journey, totals, attribution, findings } = profile;
+  const incomplete = journey.complete ? '' : ', incomplete';
+  console.log(`performance profile ${journey.id} (${journey.mode}, as ${journey.actor}${incomplete}): ${totals.requests} call(s), ${formatBytes(totals.transfer_bytes)}, ${totals.duration_ms} ms`);
+  if (journey.mode === 'spec-attached') console.log(`calls with a check item: ${attribution.attributed}, without one: ${attribution.unattributed}`);
+  if (totals.blocked > 0) console.log(`refused by the capture: ${totals.blocked} call(s)`);
+  for (const finding of findings) console.log(`${finding.kind}: ${finding.message}`);
+  if (findings.length === 0) console.log('none of the rules matched');
+  for (const warning of profile.warnings) console.log(`warning: ${warning}`);
+  for (const caveat of profile.caveats) console.log(`note: ${caveat.text}`);
+  console.log(`saved in the control folder: ${Object.values(files).join(', ')}`);
+  console.log('observed only: advice for a person, no test result and no performance requirement');
+}
+
+/** `perf-profile`: exit 0 when a profile was saved, whatever it found, and 3 when something was refused or failed. */
+async function perfProfileCommand(args: string[], deps: CliDeps): Promise<number> {
+  try {
+    const f = parseFlags(args, 'perf-profile');
+    if (f.has('help')) {
+      usage();
+      return EXIT_CODES.GREEN;
+    }
+    const ws = f.get('workspace');
+    if (!ws) throw new Error('--workspace is required');
+    const result = await (deps.perfProfile ?? perfProfile)({
+      workspaceDir: ws,
+      caseId: f.get('case'),
+      spec: f.get('spec'),
+      routes: f.getAll('route'),
+      webUrl: f.get('web-url'),
+      apiUrl: f.get('api-url'),
+      actor: f.get('actor'),
+      maxRoutes: wholeNumber(f, 'max-routes'),
+      maxDurationMs: wholeNumber(f, 'max-duration-ms'),
+      largePayloadBytes: wholeNumber(f, 'large-payload-bytes'),
+      allowRemoteTarget: f.has('allow-remote-target'),
+      out: f.get('out'),
+    });
+    if (f.has('json')) console.log(JSON.stringify(result, null, 2));
+    else printPerfProfile(result);
+    return EXIT_CODES.GREEN;
+  } catch (error) {
+    console.error(`v2 error: ${(error as Error).message}`);
+    return EXIT_CODES.INFRA_OR_PAUSED;
+  }
+}
+
 const MAX_LISTED_QUESTIONS = 10;
 
 /** Open onboarding questions of a finished run; only a release waits for them. */
@@ -914,6 +994,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
 
   if (cmd === 'visual-baseline') return visualBaselineCommand(rest);
   if (cmd === 'discover' || cmd === 'discovery-ledger' || cmd === 'decide-discovery') return discoveryCommand(cmd, rest, deps);
+  if (cmd === 'perf-profile') return perfProfileCommand(rest, deps);
 
   if (cmd === 'run' || cmd === 'resume') {
     let f: ReturnType<typeof parseFlags>;
@@ -1960,6 +2041,7 @@ if (isMain) {
         argv[0] === 'discover' ||
         argv[0] === 'discovery-ledger' ||
         argv[0] === 'decide-discovery' ||
+        argv[0] === 'perf-profile' ||
         (argv[0] === 'decide' && argv.includes('--resume'));
       flushAndExit(usesExitContract ? EXIT_CODES.INFRA_OR_PAUSED : 1);
     });

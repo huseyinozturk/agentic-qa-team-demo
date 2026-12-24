@@ -36,8 +36,12 @@ export type GuardPolicy = {
   basePath: string;
   /** Other origins the page may read scripts and data from. */
   resourceOrigins: readonly string[];
+  /** Resource types the page may read while it is open; by default what a page needs to render (`READ_TYPES`). */
+  readTypes?: readonly string[];
   /** Sees every answer the guard fetched, to collect the session values in it. */
   onAnswer?: (response: APIResponse) => void;
+  /** Sees every request the guard refused or did not pass on as it was answered. */
+  onRefused?: (request: Request) => void;
 };
 
 /** What became of the document the crawler asked for. */
@@ -60,7 +64,7 @@ export type BlockedRequests = {
 
 const READ_METHODS = ['GET', 'HEAD'];
 /** What a page needs to render. Images, fonts, media, event streams and prefetches add nothing to an inventory. */
-const READ_TYPES = ['script', 'stylesheet', 'xhr', 'fetch'];
+export const READ_TYPES: readonly string[] = ['script', 'stylesheet', 'xhr', 'fetch'];
 /** The app's own code may carry a denied word in its file name (`Checkout-a1b2.js`), and only there. */
 const CODE_FILE_RE = /^[^;/\\\p{C}]*\.(?:[cm]?js|css|tsx?|jsx|vue|svelte)$/iu;
 /** Headers some frameworks read as the real method of a request. */
@@ -290,6 +294,7 @@ export class RequestGuard {
 
   /** Refuse a request. A top-level document gets "no content", which leaves the current page in place. */
   private async refuse(route: Route, document: boolean): Promise<void> {
+    this.policy.onRefused?.(route.request());
     if (!document) return route.abort('blockedbyclient');
     this.stopped = true;
     await route.fulfill({ status: 204 });
@@ -364,7 +369,7 @@ export class RequestGuard {
 
   private async readResource(route: Route, url: URL): Promise<void> {
     const type = route.request().resourceType();
-    if (!READ_TYPES.includes(type)) return this.refuse(route, false);
+    if (!(this.policy.readTypes ?? READ_TYPES).includes(type)) return this.refuse(route, false);
     if (!this.allowedOrigin(url)) {
       this.blocked.off_origin += 1;
       return this.refuse(route, false);

@@ -201,6 +201,16 @@ unchanged:
   count, prompt or exit code (`v2/test/discovery-phase3.test.ts`). The bench
   profile and its prompts are unchanged
   (`v2/test/profile-tokenmart-parity.test.ts`).
+- The network calls of one journey can be profiled beside the pipeline, at `$0`.
+  `perf-profile` (`v2/perf/`) runs a project spec unmodified and gives each call
+  the check item that waited for it, or opens a list of routes as a guest or as an
+  actor, whose calls never have an item. It reports duplicate calls, N+1,
+  waterfalls, polling and large answers as advice, with the React StrictMode
+  caveat. Calls stay in memory until the jail and the host have removed session
+  values, header values, query values and bodies, and the jail of a spec run can
+  write no file outside the browser's temporary folder. Profiles are kept in
+  `<controlDir>/perf/`; the report shows their numbers apart, and no count, exit
+  code or inbox depends on them (`v2/test/perf-profile-phase4a.test.ts`).
 - Reports and traceability moved from implicit to generated documents
   (`v2/report.ts`, `v2/prd-analysis.ts`,
   `v2/test/day12-reports-audit-gate.test.ts`).
@@ -248,12 +258,13 @@ unchanged:
 - **Live evidence for the newer paths.** No live model run through a native
   provider adapter, on a project without test ids or against a real remote
   environment is recorded here; each needs owner approval.
-- **Onboarding roadmap.** Phases 0, 1a, 1b, 1c, 1d, 2 and 3 of
-  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 4 and 5
-  (performance, more surfaces) are planned or deferred. Signed-in capture and the
-  discovery crawl have run only against applications on `127.0.0.1` (a remote
-  staging environment is `[unverified]`), and the live-baseline comparison only
-  with a fake comparer.
+- **Onboarding roadmap.** Phases 0, 1a, 1b, 1c, 1d, 2, 3 and 4a of
+  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phases 4b and 4c
+  (load scripts and small load runs) are planned; the `$0` loopback spike before
+  them is done and its results are in the roadmap. Phase 5 (more surfaces) is
+  deferred. Signed-in capture, the discovery crawl and `perf-profile` have run only
+  against applications on `127.0.0.1` (a remote staging environment is
+  `[unverified]`), and the live-baseline comparison only with a fake comparer.
 - **Linux local parity.** The 8 Linux backend cases in
   `v2/test/jail-contract.test.ts` are skipped on macOS. CI has a separate Linux
   job; a local Linux run is not part of this baseline.

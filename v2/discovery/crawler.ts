@@ -15,25 +15,21 @@
 //   and never quotes unreadable output uncleaned.
 // - Everything is an observation (`observed_only`). There is no field for an
 //   expected value, and nothing here reads one from a page.
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runSandboxedCommand, selectSandboxBackend } from '../adapters/sandbox-backend.ts';
-import { buildRunnerEnv, runnerJailSpec } from '../broker/tools.ts';
-import { scrubSecrets } from '../orchestrator/actor-env.ts';
+import { resolveCaptureActor, runSignedInWorker, type CaptureActor } from '../orchestrator/capture-session.ts';
+import { runGuestWorker } from '../orchestrator/guest-worker.ts';
 import {
-  CAPTURE_WORKER_FILES,
-  createSessionDir,
-  resolveCaptureActor,
-  runSignedInWorker,
-  type CaptureActor,
-} from '../orchestrator/capture-session.ts';
-import { assertTargetEgress, isLoopbackHost, startTargetProxy, type ActiveTargetProxy } from '../orchestrator/target-egress.ts';
+  assertTargetEgress,
+  isLoopbackHost,
+  startTargetProxy,
+  type ActiveTargetProxy,
+  type TargetEgressPlan,
+} from '../orchestrator/target-egress.ts';
 import { prototypeKeyPath } from '../owner-answers.ts';
 import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from '../profile.ts';
 import { resolveVisualWebUrl } from '../visual-check.ts';
-import { cleanPageText, safePageText } from '../visual-page-text.ts';
+import { safePageText } from '../visual-page-text.ts';
 import type { CrawlInput, RawCrawl, RawRoute } from './crawler-worker.ts';
 import { DiscoveryError } from './ids.ts';
 import { CRAWL_LIMITS, deniedAddress, type CrawlLimits } from './routes.ts';
@@ -47,7 +43,6 @@ const DISCOVERY_WORKER_FILES = ['request-guard.ts', 'routes.ts'].map((name) => p
 /** Time around the crawl itself: browser start, sign-in, the last look at the session. */
 const GUEST_OVERHEAD_MS = 45_000;
 const SIGNED_IN_OVERHEAD_MS = 150_000;
-const MAX_ERROR_CHARS = 800;
 
 function fail(message: string): never {
   throw new DiscoveryError(message);
@@ -248,6 +243,14 @@ function httpsOrigin(host: string, port: number): string {
   return new URL(['https:', '', `${host.includes(':') ? `[${host}]` : host}:${port}`].join('/')).origin;
 }
 
+/** The origins besides the app's own that a page may read from: its API and the remote hosts of the egress plan. */
+export function readableOrigins(plan: TargetEgressPlan, apiUrl: string | undefined): string[] {
+  return [
+    ...(apiUrl === undefined ? [] : [new URL(apiUrl).origin]),
+    ...plan.allowedTargets.filter(({ host }) => !isLoopbackHost(host)).map(({ host, port }) => httpsOrigin(host, port)),
+  ];
+}
+
 /** Resolve the target from the workspace's profile, fail-closed, before anything runs. */
 export function resolveCrawlTarget(
   controlDir: string,
@@ -271,10 +274,7 @@ export function resolveCrawlTarget(
       ...(apiUrl === undefined ? {} : { apiUrl }),
       seeds: [...new Set(['/', ...routesOfProfile])],
       entry: routesOfProfile.find(opens) ?? '/',
-      resourceOrigins: [
-        ...(apiUrl === undefined ? [] : [new URL(apiUrl).origin]),
-        ...plan.allowedTargets.filter(({ host }) => !isLoopbackHost(host)).map(({ host, port }) => httpsOrigin(host, port)),
-      ],
+      resourceOrigins: readableOrigins(plan, apiUrl),
       ...(opts.actor === undefined ? {} : { actor: resolveCaptureActor(profile, opts.actor, env) }),
       startProxy: () => startTargetProxy(profile, { ...target, job: 'discovery', auditLog: path.join(controlDir, 'egress.jsonl') }),
     };
@@ -298,50 +298,6 @@ export type CrawlRequest = {
 /** Runs the worker and returns its raw value; tests replace it. */
 export type CrawlFn = (request: CrawlRequest) => Promise<unknown>;
 
-/** Run the worker as a guest in the runner jail. */
-async function crawlAsGuest(request: CrawlRequest, workerEnv: Record<string, string>): Promise<unknown> {
-  const { target, proxy, workspaceDir, controlDir } = request;
-  let backend: ReturnType<typeof selectSandboxBackend>;
-  try {
-    backend = selectSandboxBackend();
-  } catch (error) {
-    fail(`the crawl needs the runner jail: ${errorMessage(error)}`);
-  }
-  const jobDir = createSessionDir(request.tmpRoot ?? os.tmpdir(), [workspaceDir, controlDir]);
-  try {
-    const env = buildRunnerEnv(workspaceDir, jobDir, {
-      ...workerEnv,
-      WEB_URL: target.webUrl,
-      API_URL: target.apiUrl ?? null,
-      ...(proxy?.env ?? {}),
-    });
-    const jail = runnerJailSpec(workspaceDir, jobDir, env, {
-      controlDir,
-      extraRead: [DISCOVERY_WORKER, ...DISCOVERY_WORKER_FILES, ...CAPTURE_WORKER_FILES],
-      profile: target.profile,
-    });
-    const timeoutMs = request.limits.maxDurationMs + GUEST_OVERHEAD_MS;
-    const res = await runSandboxedCommand(backend, jail, process.execPath, [DISCOVERY_WORKER], env, { timeoutMs });
-    if (res.timedOut) fail(`the crawl did not end within ${timeoutMs} ms`);
-    // The proxy token goes first: half a token would no longer be recognized.
-    const [stdout, stderr] = [res.stdout, res.stderr].map((output) => scrubSecrets(output, proxy ? [proxy.authToken] : []));
-    let line: unknown;
-    try {
-      line = JSON.parse(stdout.trim().split('\n').at(-1) ?? '');
-    } catch {
-      // Unreadable output of the worker may hold page text that nobody cleaned, so only the error stream is quoted.
-      fail(`the crawl worker failed: ${cleanPageText(stderr || 'no output').slice(-MAX_ERROR_CHARS)}`);
-    }
-    if (!line || typeof line !== 'object' || (line as { ok?: unknown }).ok !== true) {
-      const reason = line && typeof line === 'object' ? String((line as { error?: unknown }).error ?? 'unknown error') : 'malformed worker output';
-      fail(`the crawl failed: ${cleanPageText(reason).slice(0, MAX_ERROR_CHARS)}`);
-    }
-    return (line as { value?: unknown }).value;
-  } finally {
-    fs.rmSync(jobDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
-}
-
 /** Run one crawl in the jail, as a guest or signed in as the target's actor. */
 export const crawlInJail: CrawlFn = async (request) => {
   const { target, limits } = request;
@@ -353,10 +309,8 @@ export const crawlInJail: CrawlFn = async (request) => {
     limits,
   };
   const workerEnv = { DISCOVERY_CRAWL_INPUT: JSON.stringify(input) };
-  if (target.actor === undefined) return crawlAsGuest(request, workerEnv);
-  return runSignedInWorker({
+  const job = {
     profile: target.profile,
-    actor: target.actor,
     worker: DISCOVERY_WORKER,
     extraRead: DISCOVERY_WORKER_FILES,
     workerEnv,
@@ -365,9 +319,11 @@ export const crawlInJail: CrawlFn = async (request) => {
     webUrl: target.webUrl,
     ...(target.apiUrl === undefined ? {} : { apiUrl: target.apiUrl }),
     proxy: request.proxy,
-    timeoutMs: limits.maxDurationMs + SIGNED_IN_OVERHEAD_MS,
     ...(request.tmpRoot === undefined ? {} : { tmpRoot: request.tmpRoot }),
-  });
+  };
+  return target.actor === undefined
+    ? runGuestWorker({ ...job, what: 'crawl', timeoutMs: limits.maxDurationMs + GUEST_OVERHEAD_MS })
+    : runSignedInWorker({ ...job, actor: target.actor, timeoutMs: limits.maxDurationMs + SIGNED_IN_OVERHEAD_MS });
 };
 
 /** Crawl the target and return the cleaned inventory. An app that answered nothing is an error, not an empty app. */

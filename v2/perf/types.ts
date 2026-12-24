@@ -1,0 +1,307 @@
+// What a performance profile is made of (real, Phase 4a of
+// docs/adr/startup-onboarding-roadmap.md).
+//
+// `Raw...` types travel from the jail to the host in memory and are not trusted.
+// The other types are what the host writes, after it checked and cleaned them.
+// There is no field for a header value, a query value, a body or an expected
+// result, so none can be saved by mistake.
+//
+// Pure and without imports: the jailed side can read only a few files.
+
+/** Limits of one profile: the default and the accepted range. */
+export const PERF_LIMITS = {
+  maxRoutes: { default: 10, min: 1, max: 50 },
+  /** All route visits together, or one run of a spec (whose default is higher, `SPEC_DURATION_MS`). */
+  maxDurationMs: { default: 60_000, min: 1_000, max: 300_000 },
+  largePayloadBytes: { default: 512 * 1024, min: 1, max: 100_000_000 },
+} as const;
+export const SPEC_DURATION_MS = 180_000;
+/** Further requests of a journey are counted, not recorded. */
+export const MAX_REQUESTS = 5_000;
+export const MAX_MARKS = 20_000;
+
+// ---------------------------------------------------------------- jail to host
+
+/**
+ * Environment variable with the random prefix of the lines that the preload and
+ * the reporter print. Everything else a spec prints is not theirs.
+ */
+export const LINE_PREFIX_ENV = 'QA_PERF_LINE_PREFIX';
+
+export const RAW_OUTCOMES = ['answered', 'failed', 'aborted', 'blocked', 'pending'] as const;
+export type RawOutcome = (typeof RAW_OUTCOMES)[number];
+
+/** One network call. Times are milliseconds since the epoch, by the browser's clock. */
+export type RawRequest = {
+  method: string;
+  /** Scheme, host and port. */
+  origin: string;
+  path: string;
+  /** Names only, sorted; the values stay in the browser. */
+  query_params: string[];
+  /** Calls with the same method, address, query values and body share this number. It says "the same again" without saying what. */
+  resource: number;
+  resource_type: string;
+  navigation: boolean;
+  /** Route of the page that made the call; null when it is not a page of the application. */
+  page_route: string | null;
+  /** The route visit it belongs to, from 1; 0 in a spec, where the actions decide. */
+  visit: number;
+  outcome: RawOutcome;
+  status: number | null;
+  started_at: number;
+  ended_at: number | null;
+  request_content_type: string | null;
+  response_content_type: string | null;
+  request_body_bytes: number;
+  /** Decoded size; null when only the compressed size is known. */
+  response_body_bytes: number | null;
+  /** Bytes on the wire, headers included; null when the size is unknown. */
+  transfer_bytes: number | null;
+  /** Names of the headers the application set itself; never a value. */
+  request_header_names: string[];
+  /** Whether it is the next hop of a redirect. */
+  redirected: boolean;
+};
+
+export type RawVisit = {
+  /** Position in the list of requested routes, from 1. */
+  visit: number;
+  outcome: 'page' | 'not_html' | 'left_app' | 'failed';
+  status: number | null;
+  /** Route that was finally shown; null when there is none. */
+  shown_route: string | null;
+  /** The page tried to open another page by itself, which was stopped. */
+  tried_to_leave: boolean;
+  started_at: number;
+  ended_at: number;
+};
+
+export type RawRouteRun = {
+  started_at: number;
+  ended_at: number;
+  visits: RawVisit[];
+  requests: RawRequest[];
+  /** Requests beyond `MAX_REQUESTS`. */
+  omitted: number;
+  time_limit_reached: boolean;
+};
+
+/**
+ * What the reporter saw of the test: a check (`expect`), a `test.step`, or an
+ * action such as a click. Titles never leave the jail: only the check item ids
+ * in the title of a check or a step do.
+ */
+export type RawMark = {
+  kind: 'action' | 'expect' | 'step';
+  /** Which test of the file, from 1. */
+  test: number;
+  item_ids: string[];
+  /** Position of the nearest enclosing `step` mark in the list; null when there is none. */
+  inside: number | null;
+  started_at: number;
+  ended_at: number;
+};
+
+export type RawSpecRun = {
+  started_at: number;
+  ended_at: number;
+  /** Status of every test that ran. */
+  tests: string[];
+  /** Browser projects of the Playwright config that ran the spec. */
+  projects: number;
+  /** Browser contexts that were opened, and those whose calls arrived. */
+  contexts_opened: number;
+  contexts_recorded: number;
+  /** Contexts whose session values could not be read, so that nothing of them was kept. */
+  contexts_unreadable: number;
+  /** A test ended because it tried to write a file, which the jail refuses. */
+  write_refused: boolean;
+  marks: RawMark[];
+  requests: RawRequest[];
+  omitted: number;
+};
+
+// ---------------------------------------------------------------- the saved trace
+
+export type PerfMode = 'spec-attached' | 'standalone';
+export type StatusClass = '1xx' | '2xx' | '3xx' | '4xx' | '5xx' | 'failed' | 'aborted' | 'blocked' | 'pending';
+export type AttributionBasis = 'step' | 'expect' | 'before_expect';
+
+/**
+ * Which check item a call belongs to. Only a spec has check items: a call of a
+ * route profile is always `unattributed`.
+ */
+export type Attribution =
+  | { attribution: 'attributed'; item_id: string; attribution_basis: AttributionBasis }
+  | { attribution: 'unattributed'; item_id: null; attribution_basis: null };
+
+export const UNATTRIBUTED: Attribution = { attribution: 'unattributed', item_id: null, attribution_basis: null };
+
+export type TraceRequest = {
+  /** Order of the start times, from 1. */
+  seq: number;
+  method: string;
+  surface: 'web' | 'api' | 'other';
+  /** Host and port, only for a surface the profile does not name. */
+  host: string | null;
+  path: string;
+  /** The path with `:id` for every record. */
+  path_template: string;
+  query_params: string[];
+  resource: number;
+  resource_type: string;
+  navigation: boolean;
+  route: string | null;
+  /** Route visit, or how many actions of the test had started. Calls of one step were set off together. */
+  journey_step: number;
+  status: number | null;
+  status_class: StatusClass;
+  /** Milliseconds since the journey began. */
+  start_ms: number;
+  end_ms: number | null;
+  duration_ms: number | null;
+  /** Other calls that were running when this one started. */
+  in_flight: number;
+  request_content_type: string | null;
+  response_content_type: string | null;
+  request_body_bytes: number;
+  response_body_bytes: number | null;
+  transfer_bytes: number | null;
+  request_header_names: string[];
+  redirected: boolean;
+  observed_only: true;
+} & Attribution;
+
+/** The window in which a call counts for a check, as evidence for the attribution. */
+export type TraceCheck = {
+  item_id: string;
+  kind: 'expect' | 'step';
+  window_start_ms: number;
+  start_ms: number;
+  end_ms: number;
+};
+
+export type TraceVisit = {
+  visit: number;
+  route: string;
+  outcome: RawVisit['outcome'];
+  status: number | null;
+  shown_route: string | null;
+  tried_to_leave: boolean;
+  duration_ms: number;
+};
+
+export type PerfTrace = {
+  version: 1;
+  kind: 'perf-trace';
+  observed_only: true;
+  /** File name stem in `<controlDir>/perf/`. */
+  journey: string;
+  mode: PerfMode;
+  /** `guest`, a profile actor, or `as-the-spec-signs-in`. */
+  actor: string;
+  web_url: string;
+  api_url: string | null;
+  spec: { path: string; case_id: string; outcome: 'passed' | 'not_passed' } | null;
+  visits: TraceVisit[];
+  captured_at: string;
+  duration_ms: number;
+  /** False when a limit cut the journey short, a call was not recorded, or the spec did not pass. */
+  complete: boolean;
+  omitted_requests: number;
+  checks: TraceCheck[];
+  requests: TraceRequest[];
+  warnings: string[];
+};
+
+// ---------------------------------------------------------------- the analysis
+
+export const FINDING_KINDS = ['duplicate_call', 'n_plus_one', 'waterfall', 'polling', 'large_payload'] as const;
+export type FindingKind = (typeof FINDING_KINDS)[number];
+
+export type PerfFinding = {
+  kind: FindingKind;
+  observed_only: true;
+  route: string | null;
+  /** The one check item all calls of the finding belong to, else null. */
+  item_id: string | null;
+  journey_step: number;
+  method: string;
+  path_template: string;
+  count: number;
+  /** `seq` of the calls in the trace. */
+  requests: number[];
+  message: string;
+};
+
+export type InventoryRow = {
+  route: string | null;
+  item_id: string | null;
+  method: string;
+  path_template: string;
+  surface: TraceRequest['surface'];
+  host: string | null;
+  count: number;
+  status_classes: Partial<Record<StatusClass, number>>;
+  duration_ms: { min: number; p95: number; max: number } | null;
+  /** Known bytes on the wire. */
+  transfer_bytes: number;
+};
+
+/** What a page loads to render: counted, not listed one by one. */
+export type AssetRow = { resource_type: string; count: number; transfer_bytes: number };
+
+export type PerfCaveat = { code: string; text: string };
+
+export type PerfProfile = {
+  version: 1;
+  kind: 'perf-profile';
+  observed_only: true;
+  journey: {
+    id: string;
+    mode: PerfMode;
+    actor: string;
+    web_url: string;
+    api_url: string | null;
+    spec: PerfTrace['spec'];
+    visits: TraceVisit[];
+    captured_at: string;
+    complete: boolean;
+  };
+  totals: {
+    requests: number;
+    duration_ms: number;
+    /** Known bytes on the wire; `unknown_sizes` calls are not in it. */
+    transfer_bytes: number;
+    unknown_sizes: number;
+    blocked: number;
+  };
+  attribution: { attributed: number; unattributed: number; by_item: Record<string, number> };
+  thresholds: AnalysisThresholds;
+  /** Documents and data calls. */
+  inventory: InventoryRow[];
+  assets: AssetRow[];
+  findings: PerfFinding[];
+  caveats: PerfCaveat[];
+  warnings: string[];
+};
+
+export type AnalysisThresholds = {
+  duplicate_window_ms: number;
+  n_plus_one_min_calls: number;
+  waterfall_min_depth: number;
+  waterfall_max_gap_ms: number;
+  polling_min_calls: number;
+  polling_min_interval_ms: number;
+  polling_max_jitter: number;
+  large_payload_bytes: number;
+};
+
+/** A profile that was refused or failed; the message is safe to show. */
+export class PerfProfileError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PerfProfileError';
+  }
+}

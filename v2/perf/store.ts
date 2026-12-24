@@ -1,0 +1,91 @@
+// Saved performance profiles (real, Phase 4a of
+// docs/adr/startup-onboarding-roadmap.md): three files for each journey in
+// `<control folder>/perf/`, where no agent of the pipeline can write:
+//   <journey>.trace.json    every call, for Phase 4b and for a person
+//   <journey>.profile.json  totals, inventory and findings
+//   <journey>.profile.md    the same for reading
+// Another run of the same journey replaces them. Every write is atomic and
+// refuses a symlink (v2/orchestrator/safe-fs.ts).
+import fs from 'node:fs';
+import path from 'node:path';
+import { listRegularFiles, readOptionalRegularFileBytes, writeRegularFileAtomic } from '../orchestrator/safe-fs.ts';
+import { controlDirFor } from '../orchestrator/workspace.ts';
+import { parseStrictJson } from '../owner-answers.ts';
+import { safePageText } from '../visual-page-text.ts';
+import { renderPerfProfileMarkdown } from './render.ts';
+import { FINDING_KINDS, PerfProfileError, type FindingKind, type PerfProfile, type PerfTrace } from './types.ts';
+
+export const PERF_DIR = 'perf';
+const PROFILE_SUFFIX = '.profile.json';
+const MAX_PROFILE_BYTES = 32 * 1024 * 1024;
+
+export type PerfFiles = { trace: string; profile: string; markdown: string };
+
+/** Refuse a planted folder before the browser starts, not only when the result is written. */
+export function assertPerfDir(controlDir: string): void {
+  const stat = fs.lstatSync(path.join(controlDir, PERF_DIR), { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) throw new PerfProfileError(`${PERF_DIR} in the control folder must be a real directory, not a symlink or a file`);
+}
+
+/** Write one journey; the names are relative to the control folder. */
+export function writePerfProfile(controlDir: string, trace: PerfTrace, profile: PerfProfile): { files: PerfFiles; markdown: string } {
+  const stem = `${PERF_DIR}/${trace.journey}`;
+  const files = { trace: `${stem}.trace.json`, profile: `${stem}${PROFILE_SUFFIX}`, markdown: `${stem}.profile.md` };
+  const markdown = renderPerfProfileMarkdown(profile);
+  writeRegularFileAtomic(controlDir, files.trace, `${JSON.stringify(trace, null, 2)}\n`);
+  writeRegularFileAtomic(controlDir, files.profile, `${JSON.stringify(profile, null, 2)}\n`);
+  writeRegularFileAtomic(controlDir, files.markdown, markdown);
+  return { files, markdown };
+}
+
+// ---------------------------------------------------------------- for the run report
+
+export type PerfSummaryRow = {
+  journey: string;
+  mode: string;
+  actor: string;
+  requests: number;
+  transfer_bytes: number;
+  findings: Partial<Record<FindingKind, number>>;
+};
+
+export type PerfSummary = { journeys: PerfSummaryRow[]; unreadable: string[] };
+
+function summaryRow(raw: unknown): PerfSummaryRow | null {
+  const profile = raw as Partial<PerfProfile> | null;
+  if (profile?.kind !== 'perf-profile' || profile.version !== 1 || profile.observed_only !== true) return null;
+  const { journey, totals, findings } = profile;
+  if (typeof journey?.id !== 'string' || typeof journey.mode !== 'string' || typeof journey.actor !== 'string') return null;
+  if (![totals?.requests, totals?.transfer_bytes].every((count) => Number.isInteger(count) && count! >= 0) || !Array.isArray(findings)) return null;
+  const counts: PerfSummaryRow['findings'] = {};
+  for (const item of findings) {
+    if (!FINDING_KINDS.includes(item?.kind)) return null;
+    counts[item.kind] = (counts[item.kind] ?? 0) + 1;
+  }
+  return {
+    journey: safePageText(journey.id),
+    mode: safePageText(journey.mode),
+    actor: safePageText(journey.actor),
+    requests: totals!.requests,
+    transfer_bytes: totals!.transfer_bytes,
+    findings: counts,
+  };
+}
+
+/** What the saved profiles say, for the run report; undefined when there are none. It never throws. */
+export function inspectPerfProfiles(workspaceDir: string): PerfSummary | undefined {
+  const controlDir = controlDirFor(workspaceDir);
+  const summary: PerfSummary = { journeys: [], unreadable: [] };
+  for (const { name } of listRegularFiles(controlDir, PERF_DIR, PROFILE_SUFFIX)) {
+    let row: PerfSummaryRow | null = null;
+    try {
+      const bytes = readOptionalRegularFileBytes(controlDir, `${PERF_DIR}/${name}`, { maxBytes: MAX_PROFILE_BYTES });
+      row = bytes === null ? null : summaryRow(parseStrictJson(bytes, name));
+    } catch {
+      // Listed below; a report never fails because of a profile.
+    }
+    if (row) summary.journeys.push(row);
+    else summary.unreadable.push(safePageText(name));
+  }
+  return summary.journeys.length + summary.unreadable.length === 0 ? undefined : summary;
+}

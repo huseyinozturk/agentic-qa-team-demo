@@ -252,6 +252,8 @@ export type RunnerSandboxProfileOptions = {
   extraReadSubpaths?: string[];
   extraWriteSubpaths?: string[];
   writeSubpaths?: string[];
+  /** true takes away the runner's own result folders in the workspace; default false. */
+  readOnlyWorkspace?: boolean;
   denyWriteLiterals?: string[];
   /** false denies loopback too (a jail with no network at all); default true. */
   allowLoopback?: boolean;
@@ -275,9 +277,7 @@ export function buildRunnerSandboxProfile(opts: RunnerSandboxProfileOptions): st
   const hostTmpDir = canonical(process.env.TMPDIR ?? os.tmpdir());
   const writes = [
     jobTmp,
-    path.join(ws, 'results'),
-    path.join(ws, '.mock-state'),
-    path.join(ws, 'e2e', 'web', '.mock-state'),
+    ...(opts.readOnlyWorkspace ? [] : [path.join(ws, 'results'), path.join(ws, '.mock-state'), path.join(ws, 'e2e', 'web', '.mock-state')]),
     ...(opts.writeSubpaths ?? []),
     ...(opts.extraWriteSubpaths ?? []),
   ].map(canonical);

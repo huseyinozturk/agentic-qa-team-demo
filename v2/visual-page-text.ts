@@ -14,6 +14,7 @@
 //
 // Pure. Text is cut last: half a token would no longer be recognized.
 import { redact } from '../scripts/redact.ts';
+import { fullyDecoded, looksLikeToken } from './discovery/routes.ts';
 
 export const MAX_PAGE_TEXT_LENGTH = 300;
 
@@ -188,7 +189,22 @@ export function safePageText(raw: string): string {
   return clean(raw, cut) || '(no message)';
 }
 
-/** The path of a request: no query, no fragment, and no segment that looks like a token or an id. */
+const DOT_SEGMENT_RE = /(?<=^|[/\\])\.{1,2}(?=[/\\]|$)/g;
+
+/**
+ * The path of a request: no query, no fragment, and no segment that looks like a
+ * token. An escape hides nothing (`token%3Dabc` is `token=abc`): the rules read
+ * the decoded path. Without a secret in it the path keeps its own spelling, and
+ * a segment that cannot be decoded is withheld.
+ */
 export function safePagePath(raw: string): string {
-  return clean(raw.split(/[?#]/)[0]!, cut) || '/';
+  const segments = raw.split(/[?#]/)[0]!.split('/').map((given) => {
+    const decoded = fullyDecoded(given)?.replace(INVISIBLE_RE, '');
+    return decoded === undefined || looksLikeToken(decoded) ? { given: OPAQUE, decoded: OPAQUE } : { given, decoded };
+  });
+  const decoded = segments.map((segment) => segment.decoded).join('/').replace(BREAKS_RE, ' ').trim();
+  const hidesNothing = cleanPageText(decoded) === decoded;
+  // A `..` that was escaped must not become one that leads somewhere.
+  const shown = hidesNothing ? segments.map((segment) => segment.given).join('/') : decoded.replace(DOT_SEGMENT_RE, OPAQUE);
+  return clean(shown, cut) || '/';
 }

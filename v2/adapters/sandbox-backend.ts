@@ -52,6 +52,8 @@ export type JailSpec = {
   /** An agent with neither writeSubpaths nor writeLiterals writes the whole workspace. */
   writeSubpaths?: string[];
   writeLiterals?: string[];
+  /** Seatbelt lets a runner write its result folders in the workspace unless this is set; the other backends grant only what is listed. */
+  readOnlyWorkspace?: boolean;
   /** Files that stay read-only under a writable parent. Default: the web harness files. */
   denyWriteLiterals?: string[];
   /**
@@ -1114,6 +1116,7 @@ export class SeatbeltBackend implements SandboxBackend {
             ...(n.allowNodeModulesAndPlaywright ? [path.join(n.repoRoot, 'node_modules'), ...playwrightCachePaths()] : []),
           ],
           writeSubpaths: [...n.writes, ...n.writeFiles],
+          readOnlyWorkspace: job.readOnlyWorkspace,
           denyWriteLiterals: n.denied,
           allowLoopback,
         });

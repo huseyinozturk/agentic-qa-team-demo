@@ -20,6 +20,8 @@ import { caseHasCurrentRequirement, sourceFreshnessLookup, type FreshnessLookup 
 import { activeAnswerHashes, casesWithChangedAnswers, loadOwnerAnswersFailClosed, type ActiveAnswerHashes } from './owner-answers.ts';
 import { inspectOnboardingQuestions } from './onboarding-questions.ts';
 import { inspectDiscoveryLedger, type DiscoverySummary } from './discovery/ledger.ts';
+import { formatBytes } from './perf/render.ts';
+import { inspectPerfProfiles, type PerfSummary } from './perf/store.ts';
 import {
   listDirectories,
   listRegularFiles,
@@ -146,6 +148,8 @@ export type RunReport = {
   onboarding: RunReportOnboarding;
   /** Present only when the workspace has a discovery ledger. It never changes `onboarding`. */
   discovery?: RunReportDiscovery;
+  /** Present only when the workspace has performance profiles. It never changes `onboarding`. */
+  performance?: PerfSummary;
   /** Present only when the pinned test design skill is enforced in this workspace. */
   design?: RunReportDesign;
   /** Present only when the run recorded non-blocking testability debt. */
@@ -860,6 +864,7 @@ export function buildRunReport(
   const design = designSummary(workspaceDir);
   const debt = testabilityDebt(workspaceDir, state);
   const discovery = inspectDiscoveryLedger(workspaceDir);
+  const performance = inspectPerfProfiles(workspaceDir);
   const auditCompleted =
     opts.audit === undefined
       ? Boolean(
@@ -880,6 +885,7 @@ export function buildRunReport(
     auditorWaiver: waiverReason === undefined ? null : { reason: waiverReason },
     onboarding: onboardingSummary(workspaceDir),
     ...(discovery === undefined ? {} : { discovery }),
+    ...(performance === undefined ? {} : { performance }),
     ...(design === undefined ? {} : { design }),
     ...(debt === undefined ? {} : { testabilityDebt: debt }),
     totals,
@@ -1008,6 +1014,26 @@ function discoveryLines(discovery: RunReportDiscovery): string[] {
   ];
 }
 
+/** Numbers only, like the discovery section: routes and paths of the application stay in the control folder. */
+function perfLines(perf: PerfSummary): string[] {
+  const lines = [
+    '## Performance profiles (observed only, not coverage)',
+    '',
+    'What single journeys did on the network. Advice for a person: no profile counts as verified, and none changes a result of this run.',
+    '',
+  ];
+  if (perf.journeys.length > 0) {
+    lines.push('| Journey | Mode | Actor | Calls | Transferred | Findings |', '| --- | --- | --- | --- | --- | --- |');
+    for (const row of perf.journeys) {
+      const findings = Object.entries(row.findings).map(([kind, count]) => `${kind}: ${count}`).join(', ') || 'none';
+      lines.push(`| ${cell(row.journey)} | ${cell(row.mode)} | ${cell(row.actor)} | ${row.requests} | ${formatBytes(row.transfer_bytes)} | ${findings} |`);
+    }
+    lines.push('');
+  }
+  if (perf.unreadable.length > 0) lines.push(`These saved profiles cannot be read, so nothing is known about them: ${perf.unreadable.map(cell).join(', ')}`, '');
+  return lines;
+}
+
 export function renderRunReportMarkdown(report: RunReport): string {
   const lines: string[] = ['# Run report', ''];
   lines.push(report.audit.markdown);
@@ -1016,6 +1042,7 @@ export function renderRunReportMarkdown(report: RunReport): string {
   for (const row of onboardingCountRows(report.onboarding)) lines.push(`| ${row.label} | ${row.count} | ${cell(row.meaning)} |`);
   lines.push('');
   if (report.discovery) lines.push(...discoveryLines(report.discovery));
+  if (report.performance) lines.push(...perfLines(report.performance));
   lines.push('## Totals');
   lines.push('');
   lines.push('| Metric | Value |');

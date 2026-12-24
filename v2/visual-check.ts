@@ -1599,29 +1599,39 @@ export async function runVisualCheck(opts: RunVisualCheckOptions): Promise<Visua
 /**
  * Validate a `--out` target for a copy of the Markdown report: a `.md` file
  * in an existing directory, outside the repository and the workspace, and
- * never an existing symlink or special file. Returns the canonical path.
+ * never an existing symlink or special file. Returns the canonical path. A
+ * command whose report lies elsewhere says so in `hint`; with `controlDir` the
+ * control folder is refused too.
  */
-export function resolveVisualReportOutPath(out: string, workspaceDir: string): string {
+export function resolveVisualReportOutPath(
+  out: string,
+  workspaceDir: string,
+  { hint = `the report is already in ${VISUAL_REPORT_MD}`, controlDir }: { hint?: string; controlDir?: string } = {},
+): string {
   if (typeof out !== 'string' || out.trim() === '' || out.includes('\0')) fail('--out must be a non-empty path');
   if (!/\.md$/i.test(out)) fail('--out must name a .md file');
   const abs = path.resolve(out);
   let parentReal: string;
   try {
-    parentReal = fs.realpathSync(path.dirname(abs));
+    // `native` also gives the letter case of the disk: macOS opens `/WS` and `/ws` as one folder.
+    parentReal = fs.realpathSync.native(path.dirname(abs));
     if (!fs.statSync(parentReal).isDirectory()) fail(`--out directory is not a directory: ${path.dirname(abs)}`);
   } catch (error) {
     if (error instanceof VisualCheckError) throw error;
     fail(`--out directory does not exist: ${path.dirname(abs)}`);
   }
   const target = path.join(parentReal, path.basename(abs));
-  if (isInsideOrEqual(fs.realpathSync(ROOT), target)) fail('--out must be outside the repository');
-  let wsReal = path.resolve(workspaceDir);
-  try {
-    wsReal = fs.realpathSync(wsReal);
-  } catch {
-    // A missing workspace is reported by the check itself.
+  if (isInsideOrEqual(fs.realpathSync.native(ROOT), target)) fail('--out must be outside the repository');
+  for (const [name, dir] of [['workspace', workspaceDir], ['control folder', controlDir]] as const) {
+    if (dir === undefined) continue;
+    let real = path.resolve(dir);
+    try {
+      real = fs.realpathSync.native(real);
+    } catch {
+      // A missing folder is reported by the check itself.
+    }
+    if (isInsideOrEqual(real, target)) fail(`--out must be outside the ${name} (${hint})`);
   }
-  if (isInsideOrEqual(wsReal, target)) fail(`--out must be outside the workspace (the report is already in ${VISUAL_REPORT_MD})`);
   assertReplaceableFile(target);
   return target;
 }

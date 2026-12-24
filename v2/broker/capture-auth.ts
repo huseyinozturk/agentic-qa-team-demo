@@ -385,6 +385,8 @@ export type SignedInSession = {
   open(url: string): Promise<void>;
   /** Throw unless the current page is still signed in; also records session values issued since. */
   confirm(): Promise<void>;
+  /** Every credential and session value seen so far. */
+  values: SessionValues;
   /** Elements that show a credential or session value, to be masked in a screenshot. */
   secretElements(): Promise<Locator[]>;
   /** How many values are known; a growth tells that a value was issued in between. */
@@ -589,6 +591,7 @@ async function signIn(
       await confirm();
     },
     confirm,
+    values,
     knownValues: () => values.size,
     secretElements: async () => {
       const found: Array<{ frame: Frame; elements: Locator[] }> = [];

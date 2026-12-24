@@ -14,6 +14,7 @@ import { PAYMENT_MODES, SHIPPING_MODES, SELLERS_MODES, webIdMatches } from '../.
 import { CONNECTOR_TOOL_DEFINITIONS } from './connectors.ts';
 import { isActorName, loadBuiltinTokenMartProfile, loadEffectiveProfile, profileTicketKeyPattern, signInActors, type TargetProfile } from '../profile.ts';
 import { resolveActorEnv, scrubSecrets } from '../orchestrator/actor-env.ts';
+import { createSessionDir } from '../orchestrator/capture-session.ts';
 import { locatorPolicy, policyAllowsTestId } from '../orchestrator/locator-policy.ts';
 import { startTargetProxy } from '../orchestrator/target-egress.ts';
 import { runProjectSpecs } from '../orchestrator/project-runner.ts';
@@ -371,6 +372,7 @@ export function runnerJailSpec(
     controlDir?: string;
     extraRead?: string[];
     extraWrite?: string[];
+    readOnlyWorkspace?: boolean;
     profile?: TargetProfile;
   } = {},
 ): JailSpec {
@@ -391,11 +393,14 @@ export function runnerJailSpec(
       ...(opts.extraRead ?? []),
     ])],
     writeSubpaths: [
-      path.join(workspaceDir, 'results'),
-      path.join(workspaceDir, '.mock-state'),
-      path.join(workspaceDir, 'e2e', 'web', '.mock-state'),
+      ...(opts.readOnlyWorkspace ? [] : [
+        path.join(workspaceDir, 'results'),
+        path.join(workspaceDir, '.mock-state'),
+        path.join(workspaceDir, 'e2e', 'web', '.mock-state'),
+      ]),
       ...(opts.extraWrite ?? []),
     ],
+    readOnlyWorkspace: opts.readOnlyWorkspace ?? false,
     denyWriteLiterals: PROTECTED_WEB_HARNESS_FILES.map((rel) => path.join(workspaceDir, ...rel.split('/'))),
     allowedLoopbackPorts: runnerLoopbackPorts(
       env,
@@ -452,7 +457,11 @@ export async function runnerCommand(
   opts: {
     extraRead?: string[];
     extraWrite?: string[];
+    /** The job writes nothing in the workspace, and neither are its result folders created there. */
+    readOnlyWorkspace?: boolean;
     controlDir?: string;
+    /** Parent of the job's private temporary folder, never in the workspace or its control folder; defaults to the system's one. */
+    tmpRoot?: string;
     timeoutMs?: number;
     profile?: TargetProfile;
     actorSecrets?: string[];
@@ -468,11 +477,16 @@ export async function runnerCommand(
     path.join(workspaceDir, 'e2e', 'web', '.mock-state'),
     ...(opts.extraWrite ?? []),
   ]);
-  const modulesLease = acquireNodeModules(workspaceDir);
-  const jobTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-broker-run-'));
+  const jobTmp = opts.tmpRoot === undefined
+    ? fs.mkdtempSync(path.join(os.tmpdir(), 'qa-broker-run-'))
+    : createSessionDir(opts.tmpRoot, [workspaceDir, opts.controlDir ?? `${path.resolve(workspaceDir)}.control`]);
+  let modulesLease: NodeModulesLease | undefined;
   try {
-    fs.mkdirSync(path.join(workspaceDir, 'results'), { recursive: true });
-    fs.mkdirSync(path.join(workspaceDir, 'e2e', 'web', '.mock-state'), { recursive: true });
+    modulesLease = acquireNodeModules(workspaceDir);
+    if (!opts.readOnlyWorkspace) {
+      fs.mkdirSync(path.join(workspaceDir, 'results'), { recursive: true });
+      fs.mkdirSync(path.join(workspaceDir, 'e2e', 'web', '.mock-state'), { recursive: true });
+    }
     const backend = selectSandboxBackend();
     const env = buildRunnerEnv(workspaceDir, jobTmp, envOverrides);
     for (const key of opts.omitEnv ?? []) delete env[key];
@@ -502,7 +516,7 @@ export async function runnerCommand(
     }
     return result;
   } finally {
-    releaseNodeModules(modulesLease);
+    if (modulesLease) releaseNodeModules(modulesLease);
     fs.rmSync(jobTmp, { recursive: true, force: true });
   }
 }
