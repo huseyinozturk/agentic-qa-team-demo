@@ -1,6 +1,7 @@
 // Shared module for the control plane: the five environment variables, YAML loading,
 // the state file (active scenario + simulated clock) and small date/duration helpers.
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
@@ -18,6 +19,31 @@ export const scenariosDir = () => fromRoot(process.env.SCENARIOS_DIR ?? 'scenari
 export const scenariosLocalDir = () => fromRoot(process.env.SCENARIOS_LOCAL_DIR ?? 'scenarios-local');
 export const bugsRegistryFile = () => fromRoot(process.env.BUGS_REGISTRY ?? 'bugs/registry.yaml');
 export const servicePort = (def: number) => (process.env.PORT ? Number(process.env.PORT) : def);
+
+/**
+ * Whether anything holds a loopback port, found without an HTTP request. Both
+ * ways are needed: macOS lets a second server bind 127.0.0.1 beside one that
+ * listens on every address, and a server that does not accept yet shows only
+ * when the port is bound.
+ */
+export async function portInUse(port: number): Promise<boolean> {
+  const answers = await new Promise<boolean>((resolve) => {
+    const socket = net.connect({ port, host: '127.0.0.1' });
+    const done = (used: boolean): void => {
+      socket.destroy();
+      resolve(used);
+    };
+    socket.setTimeout(2000, () => done(true));
+    socket.once('connect', () => done(socket.localPort !== port)); // a connection to a free port can end in itself
+    socket.once('error', (error: NodeJS.ErrnoException) => done(error.code !== 'ECONNREFUSED'));
+  });
+  if (answers) return true;
+  return new Promise<boolean>((resolve) => {
+    const server = net.createServer();
+    server.once('error', () => resolve(true));
+    server.listen(port, '127.0.0.1', () => server.close(() => resolve(false)));
+  });
+}
 
 export function loadYaml<T>(file: string): T {
   return YAML.parse(fs.readFileSync(file, 'utf8')) as T;

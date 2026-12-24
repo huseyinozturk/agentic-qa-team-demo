@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { parseArgs } from 'node:util';
+import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { loadRegistry, SURFACES, type RegistryEntry } from '../../control/registry.ts';
 import { controlDirFor } from '../orchestrator/workspace.ts';
@@ -20,6 +20,7 @@ import {
   type PreflightRunner,
 } from '../orchestrator/preflight.ts';
 import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from '../profile.ts';
+import { reportLine } from './clearledger/outputs.ts';
 
 export const FROZEN_BENCHMARK_BUGS = new Set(['BE-order-visible-to-others']);
 
@@ -28,6 +29,10 @@ export type KillMatrixRow = {
   surface: string;
   killed_by: string[];
   flaky_excluded: string[];
+  /** First error line of each kill: what failed, so a kill can be judged later. */
+  kill_errors: Record<string, string | null>;
+  /** Killers that failed again with the bug on and passed again with it off (only with confirmKills). */
+  confirmed_by?: string[];
 };
 
 export type KillMatrixReport = {
@@ -48,6 +53,8 @@ export type KillMatrixReport = {
   kill_rate: number;
   per_surface: Record<string, { total: number; killed: number; kill_rate: number }>;
   rows: KillMatrixRow[];
+  /** Reported beside the kill rate and never part of it: the kill definition stays the same. */
+  confirmation?: { repeats: number; confirmed_bugs: number; unconfirmed_bugs: string[] };
 };
 
 export type FlagController = {
@@ -66,6 +73,8 @@ export type KillMatrixOptions = {
   workspaceDir: string;
   surfaces: string[];
   repeatClean?: number;
+  /** Re-run every killer this many times with the bug on and again with it off. 0 (default): off. */
+  confirmKills?: number;
   outDir?: string;
   apiUrl?: string;
   webUrl?: string;
@@ -202,7 +211,7 @@ function discoverCases(workspaceDir: string, requested: string[] | undefined): s
   return result;
 }
 
-function validateOptions(opts: KillMatrixOptions): { surfaces: string[]; repeatClean: number } {
+function validateOptions(opts: KillMatrixOptions): { surfaces: string[]; repeatClean: number; confirmKills: number } {
   const surfaces = [...new Set(opts.surfaces)];
   if (surfaces.length === 0 || surfaces.some((surface) => !SURFACES.includes(surface))) {
     throw new Error(`invalid surface; expected one of: ${SURFACES.join(', ')}`);
@@ -211,7 +220,11 @@ function validateOptions(opts: KillMatrixOptions): { surfaces: string[]; repeatC
   if (!Number.isInteger(repeatClean) || repeatClean < 1) {
     throw new Error('--repeat-clean must be a positive integer');
   }
-  return { surfaces, repeatClean };
+  const confirmKills = opts.confirmKills ?? 0;
+  if (!Number.isInteger(confirmKills) || confirmKills < 0) {
+    throw new Error('--confirm-kills must be zero or a positive integer');
+  }
+  return { surfaces, repeatClean, confirmKills };
 }
 
 function escapeCell(value: string): string {
@@ -225,6 +238,9 @@ function markdown(report: KillMatrixReport): string {
     `Generated: ${report.generated_at}`,
     `Cases: ${report.total_cases}; stable: ${report.stable_cases.length}; flaky excluded: ${report.flaky_excluded.length}`,
     `Overall kill rate: ${report.killed_bugs}/${report.total_bugs} (${report.kill_rate})`,
+    ...(report.confirmation
+      ? [`Confirmed kills (${report.confirmation.repeats} repeat(s) with the bug on and off): ${report.confirmation.confirmed_bugs}/${report.total_bugs}; unconfirmed: ${report.confirmation.unconfirmed_bugs.join(', ') || 'none'}`]
+      : []),
     '',
     '## Per surface',
     '',
@@ -256,7 +272,7 @@ function markdown(report: KillMatrixReport): string {
 }
 
 export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrixReport> {
-  const { surfaces, repeatClean } = validateOptions(opts);
+  const { surfaces, repeatClean, confirmKills } = validateOptions(opts);
   const workspaceDir = path.resolve(opts.workspaceDir);
   const caseList = discoverCases(workspaceDir, opts.caseIds);
   const requestedBugIds = opts.bugIds ? new Set(opts.bugIds) : null;
@@ -267,6 +283,12 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
     .filter((entry) => !requestedBugIds || requestedBugIds.has(entry.id));
   const outDir = path.resolve(opts.outDir ?? path.join(workspaceDir, 'work', 'eval'));
   const outputFile = (name: string): string => path.join(outDir, name);
+  // What a spec prints is not trusted: it can hold a folder of this machine or a
+  // secret, also one that color codes take apart.
+  const safeErrorLine = (error?: string | null): string | null => {
+    const line = firstErrorLine(error);
+    return line === null ? null : reportLine(stripVTControlCharacters(line), { [workspaceDir]: '<workspace>', [outDir]: '<out>' });
+  };
   const removeOutputs = (...names: string[]): void => {
     for (const name of names) fs.rmSync(outputFile(name), { force: true });
   };
@@ -374,7 +396,7 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
         if (result.ok) stats.pass_count++;
         else {
           stats.fail_count++;
-          stats.first_error_line ??= firstErrorLine(result.error);
+          stats.first_error_line ??= safeErrorLine(result.error);
           flakyExcluded.add(caseId);
         }
         clean.set(caseId, stats);
@@ -387,16 +409,34 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
       opts.onProgress?.(`bug ${idx + 1}/${registry.length}: ${bug.id} (${stableCases.length} stable cases)`);
       await assertNoBundleDrift('kill-matrix', bug.id);
       await flags.setFlags([bug.id], allFlagIds.filter((id) => id !== bug.id));
-      const killedBy = new Set<string>();
+      const killErrors = new Map<string, string | null>();
       for (const caseId of stableCases) {
         const result = await caseRunner(caseId, bug.id);
-        if (!result.ok) killedBy.add(caseId);
+        if (!result.ok) killErrors.set(caseId, safeErrorLine(result.error));
+      }
+      const killedBy = [...killErrors.keys()].sort();
+      // An intermittent case that happened to pass every clean run can fail
+      // here for a reason of its own; only on/off repeats tell the two apart.
+      const confirmed = new Set(killedBy);
+      if (confirmKills > 0 && killedBy.length > 0) {
+        const repeat = async (wantOk: boolean): Promise<void> => {
+          for (const caseId of killedBy) {
+            for (let i = 0; i < confirmKills && confirmed.has(caseId); i++) {
+              if ((await caseRunner(caseId, bug.id)).ok !== wantOk) confirmed.delete(caseId);
+            }
+          }
+        };
+        await repeat(false);
+        await flags.setFlags([], allFlagIds);
+        await repeat(true);
       }
       rows.push({
         bug_id: bug.id,
         surface: bug.surface,
-        killed_by: [...killedBy].sort(),
+        killed_by: killedBy,
         flaky_excluded: [...flakyExcluded].sort(),
+        kill_errors: Object.fromEntries(killedBy.map((caseId) => [caseId, killErrors.get(caseId) ?? null])),
+        ...(confirmKills > 0 ? { confirmed_by: [...confirmed].sort() } : {}),
       });
     }
     const lastBugId = rows[rows.length - 1]?.bug_id;
@@ -436,6 +476,15 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
       kill_rate: totalBugs ? killedBugs / totalBugs : 0,
       per_surface: perSurface,
       rows,
+      ...(confirmKills > 0
+        ? {
+            confirmation: {
+              repeats: confirmKills,
+              confirmed_bugs: rows.filter((row) => (row.confirmed_by ?? []).length > 0).length,
+              unconfirmed_bugs: rows.filter((row) => row.killed_by.length > 0 && row.confirmed_by?.length === 0).map((row) => row.bug_id),
+            },
+          }
+        : {}),
     };
     fs.mkdirSync(outDir, { recursive: true });
     fs.writeFileSync(outputFile('kill-matrix.json'), JSON.stringify(report, null, 2) + '\n');
@@ -516,6 +565,7 @@ export function parseKillMatrixArgs(args: string[]): KillMatrixOptions {
       workspace: { type: 'string' },
       surfaces: { type: 'string' },
       'repeat-clean': { type: 'string' },
+      'confirm-kills': { type: 'string' },
       'api-url': { type: 'string' },
       'web-url': { type: 'string' },
       'out-dir': { type: 'string' },
@@ -525,18 +575,23 @@ export function parseKillMatrixArgs(args: string[]): KillMatrixOptions {
     },
   });
   if (!values.workspace) {
-    throw new Error('usage: kill-matrix.ts --workspace <dir> [--surfaces be,web] [--repeat-clean 3]');
+    throw new Error('usage: kill-matrix.ts --workspace <dir> [--surfaces be,web] [--repeat-clean 3] [--confirm-kills 2]');
   }
   const rawRepeat = values['repeat-clean'];
   if (rawRepeat !== undefined && !/^[1-9][0-9]*$/.test(rawRepeat)) {
     throw new Error('--repeat-clean must be a positive integer');
   }
   const repeatClean = rawRepeat === undefined ? 3 : Number(rawRepeat);
+  const rawConfirm = values['confirm-kills'];
+  if (rawConfirm !== undefined && !/^[0-9]+$/.test(rawConfirm)) {
+    throw new Error('--confirm-kills must be zero or a positive integer');
+  }
   const surfaces = parseCsv(values.surfaces) ?? ['be', 'web'];
   return {
     workspaceDir: values.workspace,
     surfaces,
     repeatClean,
+    ...(rawConfirm === undefined ? {} : { confirmKills: Number(rawConfirm) }),
     apiUrl: values['api-url'],
     webUrl: values['web-url'],
     outDir: values['out-dir'],

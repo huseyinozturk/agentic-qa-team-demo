@@ -43,7 +43,9 @@ export type AstRuleId =
   | 'empty-page-assertion'
   | 'ambiguous-substring'
   | 'tautology-assertion'
-  | 'soft-assertion';
+  | 'soft-assertion'
+  | 'app-network-rewrite'
+  | 'unstimulated-reread';
 
 export type AstFinding = {
   rule: AstRuleId;
@@ -667,6 +669,298 @@ function modifierFindings(info: SourceInfo): AstFinding[] {
   return out;
 }
 
+export type AppNetworkRewrite = {
+  kind: 'route-url' | 'route-proxy' | 'fetch-patch';
+  /** The forwarding call, the request of its own, or the patching statement or script. */
+  node: ts.Node;
+};
+
+const ROUTE_FORWARDERS = new Set(['continue', 'fallback', 'fetch']);
+const HTTP_CLIENT_METHODS = new Set(['fetch', 'get', 'post', 'put', 'patch', 'delete', 'head']);
+const GLOBAL_OBJECTS = new Set(['window', 'globalThis', 'self']);
+const PAGE_FUNCTION_METHODS = new Set(['addInitScript', 'evaluate', 'evaluateHandle']);
+const NETWORK_PATCH_TEXT = /\b(?:window|globalThis|self)\s*(?:\.\s*fetch|\[\s*['"]fetch['"]\s*\])\s*=(?!=)|\bXMLHttpRequest\s*\.\s*prototype\s*\.\s*open\s*=(?!=)/;
+
+/** The expression without its parentheses, type assertions and `!`. */
+function unwrapped(expr: ts.Expression): ts.Expression {
+  let current = expr;
+  while (
+    ts.isParenthesizedExpression(current) || ts.isAsExpression(current) || ts.isSatisfiesExpression(current) ||
+    ts.isNonNullExpression(current) || ts.isTypeAssertionExpression(current)
+  ) current = current.expression;
+  return current;
+}
+
+function containsNode(root: ts.Node, predicate: (node: ts.Node) => boolean): boolean {
+  let found = false;
+  const visit = (node: ts.Node) => {
+    found ||= predicate(node);
+    if (!found) ts.forEachChild(node, visit);
+  };
+  visit(root);
+  return found;
+}
+
+/** The object and the key of `a.b` and `a['b']`. */
+function memberOf(expr: ts.Expression): { object: ts.Expression; key: string } | null {
+  const node = unwrapped(expr);
+  if (ts.isPropertyAccessExpression(node)) return { object: unwrapped(node.expression), key: node.name.text };
+  if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
+    return { object: unwrapped(node.expression), key: node.argumentExpression.text };
+  }
+  return null;
+}
+
+function propertyKey(name: ts.PropertyName): string | undefined {
+  if (!ts.isComputedPropertyName(name)) return name.text;
+  return ts.isStringLiteralLike(name.expression) ? name.expression.text : undefined;
+}
+
+/** What a local name was last given before `at`, or undefined. */
+function boundValue(name: ts.Identifier, at: ts.Node): ts.Expression | undefined {
+  const sf = name.getSourceFile();
+  return variableBindings(sf, at.getStart(sf), enclosingFunction(at)).get(name.text);
+}
+
+/** Whether an object expression sets a key: directly, through a local name, a spread or one side of a condition. */
+function objectSets(expr: ts.Expression, at: ts.Node, wanted: (key: string) => boolean, seen = new Set<ts.Node>()): boolean {
+  const node = unwrapped(expr);
+  if (seen.has(node)) return false;
+  seen.add(node);
+  if (ts.isIdentifier(node)) {
+    const bound = boundValue(node, at);
+    return bound !== undefined && objectSets(bound, bound, wanted, seen);
+  }
+  if (ts.isConditionalExpression(node)) return objectSets(node.whenTrue, at, wanted, seen) || objectSets(node.whenFalse, at, wanted, seen);
+  if (ts.isBinaryExpression(node)) return objectSets(node.left, at, wanted, seen) || objectSets(node.right, at, wanted, seen); // `on && { url }`
+  return ts.isObjectLiteralExpression(node) && node.properties.some((p) => {
+    if (ts.isSpreadAssignment(p)) return objectSets(p.expression, at, wanted, seen);
+    const key = propertyKey(p.name);
+    return key !== undefined && wanted(key);
+  });
+}
+
+/** The functions an argument stands for: an inline one, or those of this file that its name can mean there. */
+function functionsBehind(expr: ts.Expression): ts.SignatureDeclaration[] {
+  const node = unwrapped(expr);
+  if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return [node];
+  if (!ts.isIdentifier(node)) return [];
+  const scopes = new Set<ts.Node | null>([null, ...ancestors(node).filter((parent) => ts.isFunctionLike(parent))]);
+  const out: ts.SignatureDeclaration[] = [];
+  const visit = (n: ts.Node) => {
+    if (ts.isFunctionDeclaration(n) && n.name?.text === node.text && scopes.has(enclosingFunction(n))) out.push(n);
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === node.text && n.initializer && scopes.has(enclosingFunction(n))) {
+      const value = unwrapped(n.initializer);
+      if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) out.push(value);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(node.getSourceFile());
+  return out;
+}
+
+type NetworkScope = {
+  /** Functions that `*.route(pattern, handler)` calls with a Route, inline or by name. */
+  handlers: Set<ts.Node>;
+  /** Functions that run in the page. */
+  pageFunctions: Set<ts.Node>;
+  /** What this file calls Playwright's `Route` type. */
+  routeTypes: Set<string>;
+};
+
+function networkScope(sf: ts.SourceFile): NetworkScope {
+  const scope: NetworkScope = { handlers: new Set(), pageFunctions: new Set(), routeTypes: new Set(['Route']) };
+  const visit = (node: ts.Node) => {
+    if (ts.isImportSpecifier(node) && node.propertyName?.text === 'Route') scope.routeTypes.add(node.name.text);
+    if (ts.isTypeAliasDeclaration(node) && ts.isTypeReferenceNode(node.type) && namesRoute(node.type, scope)) scope.routeTypes.add(node.name.text);
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const method = node.expression.name.text;
+      if (method === 'route') for (const fn of node.arguments.slice(1).flatMap(functionsBehind)) scope.handlers.add(fn);
+      if (PAGE_FUNCTION_METHODS.has(method) && node.arguments[0]) for (const fn of functionsBehind(node.arguments[0])) scope.pageFunctions.add(fn);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return scope;
+}
+
+const namesRoute = (type: ts.TypeNode, scope: NetworkScope): boolean =>
+  containsNode(type, (n) => ts.isIdentifier(n) && scope.routeTypes.has(n.text));
+
+const saysNothing = (type: ts.TypeNode): boolean => type.kind === ts.SyntaxKind.AnyKeyword || type.kind === ts.SyntaxKind.UnknownKeyword;
+
+// `route` in `page.route(url, async (route) => ...)`, the first parameter of a
+// function that is passed there by name, one typed `Route`, a local name for
+// one of these, or an untyped parameter simply named like one.
+function isRouteObject(expr: ts.Expression, scope: NetworkScope): boolean {
+  const node = unwrapped(expr);
+  if (!ts.isIdentifier(node)) return false;
+  const sf = node.getSourceFile();
+  for (const fn of ancestors(node)) {
+    if (!ts.isFunctionLike(fn)) continue;
+    let local: ts.VariableDeclaration | undefined;
+    containsNode(fn, (n) => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === node.text && n.getEnd() <= node.getStart(sf) && enclosingFunction(n) === fn) local = n;
+      return false;
+    });
+    const declared: ts.VariableDeclaration | ts.ParameterDeclaration | undefined =
+      local ?? fn.parameters.find((p) => ts.isIdentifier(p.name) && p.name.text === node.text);
+    if (!declared) continue;
+    // A declared type is an answer of its own, whatever the name suggests.
+    if (declared.type && !saysNothing(declared.type)) return namesRoute(declared.type, scope);
+    if (ts.isVariableDeclaration(declared)) return declared.initializer !== undefined && isRouteObject(declared.initializer, scope);
+    return (scope.handlers.has(fn) && fn.parameters[0] === declared) || /route/i.test(node.text);
+  }
+  return false;
+}
+
+/** Playwright's own HTTP client: `request`, `page.request`, `context.request`, a new context, or a local name for one. */
+function isHttpClient(expr: ts.Expression, at: ts.Node, seen = new Set<ts.Node>()): boolean {
+  let node = unwrapped(expr);
+  if (ts.isAwaitExpression(node)) node = unwrapped(node.expression);
+  if (seen.has(node)) return false;
+  seen.add(node);
+  if (ts.isCallExpression(node)) {
+    const callee = memberOf(node.expression);
+    return callee?.key === 'newContext' && isHttpClient(callee.object, at, seen);
+  }
+  if (!ts.isIdentifier(node)) return memberOf(node)?.key === 'request';
+  if (node.text === 'request') return true;
+  const bound = boundValue(node, at);
+  return bound !== undefined && isHttpClient(bound, bound, seen);
+}
+
+/** `fetch(...)`, `window.fetch(...)`, `request.post(...)`, `page.request.get(...)`; never `route.fetch()`. */
+function sendsOwnRequest(call: ts.CallExpression): boolean {
+  if (ts.isIdentifier(call.expression)) return call.expression.text === 'fetch';
+  const callee = memberOf(call.expression);
+  if (!callee) return false;
+  return (callee.key === 'fetch' && isNetworkMember(callee.object, 'fetch')) ||
+    (HTTP_CLIENT_METHODS.has(callee.key) && isHttpClient(callee.object, call));
+}
+
+/** The page's own `fetch`, or `open` of every XMLHttpRequest. */
+function isNetworkMember(object: ts.Expression, key: string): boolean {
+  if (key === 'fetch') return ts.isIdentifier(object) && GLOBAL_OBJECTS.has(object.text);
+  return key === 'open' && /(?:^|\.)XMLHttpRequest\.prototype$/.test(object.getText().replace(/\s+/g, ''));
+}
+
+/** A statement that replaces `fetch` or `XMLHttpRequest.prototype.open`. A bare `fetch = ...` counts only in the page. */
+function isNetworkPatch(node: ts.Node, inPage: () => boolean): boolean {
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    const left = unwrapped(node.left);
+    if (ts.isIdentifier(left)) return left.text === 'fetch' && inPage();
+    const target = memberOf(left);
+    return target !== null && isNetworkMember(target.object, target.key);
+  }
+  if (!ts.isCallExpression(node)) return false;
+  const callee = memberOf(node.expression);
+  const [target, ...rest] = node.arguments;
+  if (!callee || !ts.isIdentifier(callee.object) || !target || rest.length === 0) return false;
+  const object = unwrapped(target);
+  switch (`${callee.object.text}.${callee.key}`) {
+    case 'Object.defineProperty':
+    case 'Reflect.defineProperty':
+    case 'Reflect.set':
+      return ts.isStringLiteralLike(rest[0]) && isNetworkMember(object, rest[0].text);
+    case 'Object.assign':
+    case 'Object.defineProperties':
+      return rest.some((source) => objectSets(source, node, (key) => isNetworkMember(object, key)));
+    default:
+      return false;
+  }
+}
+
+/** The texts a script argument is built from, followed through local names: `PATCH`, `{ content: PATCH }`, `A + B`. */
+function scriptTexts(script: ts.Expression): string[] {
+  const out: string[] = [];
+  const seen = new Set<ts.Node>();
+  const visit = (node: ts.Node, at: ts.Node): void => {
+    if (seen.has(node) || ts.isFunctionLike(node)) return;
+    seen.add(node);
+    if (ts.isIdentifier(node)) {
+      const bound = boundValue(node, at);
+      if (bound) visit(bound, bound);
+    } else if (ts.isStringLiteralLike(node)) {
+      out.push(node.text);
+    } else if (ts.isTemplateExpression(node)) {
+      out.push(node.head.text + node.templateSpans.map((span) => `0${span.literal.text}`).join(''));
+      for (const span of node.templateSpans) visit(span.expression, at);
+    } else if (ts.isPropertyAssignment(node)) {
+      visit(node.initializer, at);
+    } else if (ts.isPropertyAccessExpression(node)) {
+      visit(node.expression, at);
+    } else {
+      ts.forEachChild(node, (child) => visit(child, at));
+    }
+  };
+  visit(script, script);
+  return out;
+}
+
+function scriptPatchesNetwork(script: ts.Expression): boolean {
+  // A string inside a function is data unless it is a plain patch that something evaluates.
+  if (literalParts(script).some((part) => NETWORK_PATCH_TEXT.test(part))) return true;
+  return scriptTexts(script).some((text) => NETWORK_PATCH_TEXT.test(text) || (
+    /\b(?:fetch|open)\b/.test(text) &&
+    containsNode(ts.createSourceFile('page-script.js', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS), (n) => isNetworkPatch(n, () => true))
+  ));
+}
+
+/**
+ * Places where a spec sends the application's own requests to another address:
+ * a Playwright route forwarded with a new `url`, a route handler that asks a
+ * server itself, or a replaced `fetch` or `XMLHttpRequest.open`. Delaying,
+ * aborting and fulfilling a request, and forwarding it with other headers or
+ * data, are not rewrites.
+ */
+export function appNetworkRewrites(sf: ts.SourceFile): AppNetworkRewrite[] {
+  const out: AppNetworkRewrite[] = [];
+  const scope = networkScope(sf);
+  const within = (node: ts.Node, functions: Set<ts.Node>): boolean => ancestors(node).some((parent) => functions.has(parent));
+  const inRouteHandler = (node: ts.Node): boolean => within(node, scope.handlers) || ancestors(node).some((parent) =>
+    ts.isFunctionLike(parent) && parent.parameters.some((p) => p.type !== undefined && namesRoute(p.type, scope)));
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node)) {
+      const callee = memberOf(node.expression);
+      const [first] = node.arguments;
+      if (callee && first && ROUTE_FORWARDERS.has(callee.key) && isRouteObject(callee.object, scope) && objectSets(first, node, (key) => key === 'url')) {
+        out.push({ kind: 'route-url', node });
+      }
+      // A script passed as text: its statements are not nodes of this file.
+      if (callee && first && (PAGE_FUNCTION_METHODS.has(callee.key) || callee.key === 'addScriptTag') && scriptPatchesNetwork(first)) {
+        out.push({ kind: 'fetch-patch', node });
+      }
+      // A handler that asks a server itself and fulfills with the answer is a proxy.
+      if (sendsOwnRequest(node) && inRouteHandler(node)) out.push({ kind: 'route-proxy', node });
+    }
+    if (isNetworkPatch(node, () => within(node, scope.pageFunctions))) out.push({ kind: 'fetch-patch', node });
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return out;
+}
+
+const REWRITE_MESSAGES: Record<AppNetworkRewrite['kind'], string> = {
+  'route-url': 'the spec forwards the application\'s request to another address; test the application as it is served, and report a wrong backend address as an environment problem (delaying, aborting or fulfilling a request is allowed)',
+  'route-proxy': 'the route handler sends a request of its own, so the application may get an answer it did not ask for; use route.fetch() or route.continue() without a url, make other calls outside the handler, and report a wrong backend address as an environment problem',
+  'fetch-patch': 'the spec replaces the page\'s fetch or XMLHttpRequest; test the application as it is served, and use page.route or page.on(\'request\') to delay, stub or observe requests',
+};
+
+// A spec that repairs the application's wiring hides an environment fault: the
+// page under test is no longer the page that was deployed, and any request the
+// repair forgets fails without a word.
+function networkRewriteFindings(info: SourceInfo): AstFinding[] {
+  return appNetworkRewrites(info.sourceFile).map(({ kind, node }) => ({
+    rule: 'app-network-rewrite',
+    severity: 'error',
+    file: info.relPath,
+    line: lineAt(info.sourceFile, node.getStart(info.sourceFile)),
+    message: REWRITE_MESSAGES[kind],
+    code: oneLine(nodeText(node, info.sourceFile)).slice(0, 200),
+  }));
+}
+
 function isPageExpression(node: ts.Node | undefined, sf: ts.SourceFile, env?: Map<string, ts.Expression>, seen = new Set<string>()): boolean {
   if (!node) return false;
   const text = nodeText(node, sf).replace(/\s+/g, '');
@@ -1226,6 +1520,144 @@ function tautologyFinding(assertion: AstAssertion, info: SourceInfo): AstFinding
   return make('expected value is derived from the actual value in the same scope');
 }
 
+// `await apiCall('GET', path)` or `await request.get(path)`: a call that only
+// reads. Two identical POSTs in a row are an action, not a repeated read.
+function awaitedHttpRead(node: ts.Node): ts.CallExpression | null {
+  if (!ts.isAwaitExpression(node)) return null;
+  let call: ts.Expression = node.expression;
+  while (ts.isParenthesizedExpression(call)) call = call.expression;
+  if (!ts.isCallExpression(call)) return null;
+  const verb = call.arguments[0];
+  if (verb && ts.isStringLiteralLike(verb) && verb.text.toUpperCase() === 'GET') return call;
+  return ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === 'get' && verb ? call : null;
+}
+
+type ReadValue = { read: ts.AwaitExpression; path: string };
+
+// The HTTP read a value comes from, followed through local names, and the
+// property path from the response to the value.
+function readBehind(node: ts.Expression, sf: ts.SourceFile, env: Map<string, ts.Expression>, depth = 0): ReadValue | null {
+  if (depth > 6) return null;
+  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)) return readBehind(node.expression, sf, env, depth);
+  if (ts.isPropertyAccessExpression(node)) {
+    const inner = readBehind(node.expression, sf, env, depth);
+    return inner && { ...inner, path: `${inner.path}.${node.name.text}` };
+  }
+  if (ts.isElementAccessExpression(node)) {
+    const inner = readBehind(node.expression, sf, env, depth);
+    return inner && { ...inner, path: `${inner.path}[${expressionKey(node.argumentExpression, sf)}]` };
+  }
+  if (ts.isAwaitExpression(node)) return awaitedHttpRead(node) ? { read: node, path: '' } : null;
+  if (ts.isIdentifier(node)) {
+    const bound = env.get(node.text);
+    return bound && bound !== node ? readBehind(bound, sf, env, depth + 1) : null;
+  }
+  return null;
+}
+
+// `const before = await get(x); const after = await get(x);
+// expect(after.status).toBe(before.status)`: with nothing but other reads
+// between the two, "it did not change" holds whatever the application does, so the check
+// proves nothing the first read did not. A flag and not an error: a case may
+// rightly ask that reading twice gives the same answer.
+function unstimulatedRereadFinding(assertion: AstAssertion, info: SourceInfo): AstFinding | null {
+  if (assertion.poll || assertion.resolves || assertion.rejects) return null;
+  const sf = info.sourceFile;
+  const actual = assertion.expectCall.arguments[0];
+  const expected = assertion.matcherArgs[0];
+  if (!actual) return null;
+  const fn = enclosingFunction(assertion.matcherCall);
+  const env = variableBindings(sf, assertion.expectCall.getStart(sf), fn);
+  const repeats = (first: ReadValue | null, second: ReadValue | null): boolean =>
+    first !== null && second !== null && first.read !== second.read && first.path === second.path &&
+    // The HTTP status of the second response is a guard, not a claim about data.
+    second.path !== '.status' && second.path !== '.ok' &&
+    first.read.getEnd() <= second.read.getStart(sf) &&
+    enclosingFunction(first.read) === fn && enclosingFunction(second.read) === fn &&
+    expressionKey(first.read, sf) === expressionKey(second.read, sf) &&
+    !stimulusBetween(fn, sf, first.read.getEnd(), second.read.getStart(sf)) &&
+    !readTargetChanges(second.read, fn, sf, first.read.getEnd());
+  const actualRead = readBehind(actual, sf, env);
+  const expectedRead = expected ? readBehind(expected, sf, env) : null;
+  // Either side of the comparison may hold the later read.
+  let vacuous = repeats(expectedRead, actualRead) || repeats(actualRead, expectedRead);
+  if (!vacuous && actualRead) {
+    // The same value checked against the same expectation on the first read.
+    const checkKey = (a: AstAssertion) => `${a.not}:${a.matcher}(${a.matcherArgs.map((arg) => expressionKey(arg, sf)).join(',')})`;
+    vacuous = info.assertions.some((earlier) => {
+      if (earlier === assertion || earlier.poll || checkKey(earlier) !== checkKey(assertion)) return false;
+      const start = earlier.expectCall.getStart(sf);
+      if (start >= actualRead.read.getStart(sf) || enclosingFunction(earlier.matcherCall) !== fn || !earlier.expectCall.arguments[0]) return false;
+      return repeats(readBehind(earlier.expectCall.arguments[0], sf, variableBindings(sf, start, fn)), actualRead);
+    });
+  }
+  if (!vacuous) return null;
+  return {
+    rule: 'unstimulated-reread',
+    severity: 'flag',
+    file: info.relPath,
+    line: assertion.line,
+    message: 'the value was already checked by an identical read and nothing but reading happens between the two, so this check cannot see a change; perform the step\'s action between them',
+    code: assertion.code,
+  };
+}
+
+// Anything awaited between two reads that can change the application or let
+// time pass: every call but a plain assertion, another read and the body of an
+// answer that is already there. `expect.poll` and `toPass` wait.
+function stimulusBetween(fn: ts.Node | null, sf: ts.SourceFile, start: number, end: number): boolean {
+  let found = false;
+  const visit = (n: ts.Node) => {
+    if (found || n.getEnd() <= start || n.getStart(sf) >= end) return;
+    if (n.getStart(sf) >= start) {
+      if (ts.isAwaitExpression(n)) {
+        const operand = unwrapped(n.expression);
+        found = !rootExpectFromExpression(operand) && !awaitedHttpRead(n) && !isBodyRead(operand);
+      } else if (ts.isCallExpression(n)) {
+        const check = rootExpectFromExpression(n);
+        found = check !== null && (check.poll || check.matcher === 'toPass');
+      }
+      if (found) return;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(fn ?? sf);
+  return found;
+}
+
+/** `response.json()`, `response.text()` or `response.body()`. */
+function isBodyRead(node: ts.Expression): boolean {
+  return ts.isCallExpression(node) && node.arguments.length === 0 && ['json', 'text', 'body'].includes(memberOf(node.expression)?.key ?? '');
+}
+
+// Two reads with the same text ask for different things when a name in them got
+// another value after the first: `id = 'ord-2'`, `page++`, or a new `const id`
+// in another block.
+function readTargetChanges(read: ts.Node, fn: ts.Node | null, sf: ts.SourceFile, start: number): boolean {
+  const names = new Set<string>();
+  containsNode(read, (n) => {
+    if (ts.isIdentifier(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n)) names.add(n.text);
+    return false;
+  });
+  const holdsName = (node: ts.Node): boolean => containsNode(node, (n) => ts.isIdentifier(n) && names.has(n.text));
+  const changes = (target: ts.Expression): boolean => {
+    const node = unwrapped(target);
+    // `seen[id] = ...` changes `seen`, not `id`; `[id, other] = ...` changes both.
+    return holdsName(ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) ? node : chainRoot(node));
+  };
+  return containsNode(fn ?? sf, (n) => {
+    if (n.getStart(sf) < start || n.getEnd() > read.getEnd()) return false;
+    if (ts.isBinaryExpression(n)) {
+      const operator = n.operatorToken.kind;
+      return operator >= ts.SyntaxKind.FirstAssignment && operator <= ts.SyntaxKind.LastAssignment && changes(n.left);
+    }
+    if (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) {
+      return (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken) && changes(n.operand);
+    }
+    return ts.isVariableDeclaration(n) && holdsName(n.name);
+  });
+}
+
 // Calls that return an array: `toContain` on their result is exact
 // membership (`['12'].includes('2')` is false), not a substring check.
 const ARRAY_PRODUCERS = new Set([
@@ -1400,6 +1832,7 @@ function findingForAssertion(assertion: AstAssertion, info: SourceInfo, loadedHe
   addFinding(out, emptyPageFinding(assertion, info, loadedHelpers), ids);
   addFinding(out, ambiguousFinding(assertion, info), ids);
   addFinding(out, tautologyFinding(assertion, info), ids);
+  addFinding(out, unstimulatedRereadFinding(assertion, info), ids);
   return out;
 }
 
@@ -1469,7 +1902,7 @@ export function analyzeSpecFile(
   const addMap = (id: string, value: MappedAssertion) => byItemId.set(id, [...(byItemId.get(id) ?? []), value]);
 
   for (const source of allSources) {
-    findings.push(...modifierFindings(source));
+    findings.push(...modifierFindings(source), ...networkRewriteFindings(source));
     for (const assertion of source.assertions) {
       const sourceIds = assertion.itemIds.filter((id) => !caseId || id.startsWith(`${caseId}.`));
       const belongsToOtherCase =

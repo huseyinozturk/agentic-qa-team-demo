@@ -251,6 +251,32 @@ unchanged:
   that voids the run without a kill rate. A leak scan keeps the bug list out of the application,
   a new workspace, the prompts, and what the server answers and logs
   (`v2/evals/clearledger/leak-scan.ts`, `v2/test/clearledger-kill-matrix.test.ts`).
+- A run checks its target before the first model turn, at `$0`: the profile and
+  addresses, the health of the services, which API the served web build calls, and
+  one request as a browser would send it. A failure stops the run as an
+  `infra_error`, and a web build that changes during a run stops it too
+  (`v2/orchestrator/preflight.ts`, `v2/test/preflight.test.ts`). On the bench each
+  stack has its own web build, so a test run no longer replaces the one that is
+  being served (`control/stack.ts`, `control/test/stack.test.ts`).
+- Three general checks came out of the diagnosis of the December 2026 kill rates
+  (`docs/adr/variance-preflight-diagnosis-2026-12.md`). `error:app-network-rewrite`
+  refuses a spec that sends the page's requests to another address or replaces its
+  `fetch`; delaying, stubbing, aborting and watching requests stay allowed.
+  `flag:unstimulated-reread` warns about a value that is checked twice with nothing
+  done in between. The case gate warns with the rules that only blocked cases cover
+  and the question that would release them. No prompt changed, and the effect on a
+  live run is `[not measured: pending owner approval]`
+  (`v2/orchestrator/mapping-ast.ts`, `v2/orchestrator/gates.ts`,
+  `v2/test/variance-funnel.test.ts`).
+- **Bench-only:** a finished TokenMart kill matrix can be audited, at `$0`.
+  `v2/evals/variance-funnel.ts` judges whether the credited kills hold up and places
+  every missed bug in one stage, from no rule to a spec that passed with the bug on.
+  `kill-matrix.ts` stores the first error of each kill, and `--confirm-kills <n>`
+  repeats every killer with the bug on and off; that number stands beside the kill
+  rate and is never part of it. `v2/evals/remeasure-heldout.ts` repeats the matrix of
+  finished runs on copies of their workspaces. The table that links a bug to its rules
+  and cases (`v2/evals/variance-probes.ts`) is judge-side data that nothing but the
+  diagnosis imports (`v2/test/variance-funnel.test.ts`).
 - Reports and traceability moved from implicit to generated documents
   (`v2/report.ts`, `v2/prd-analysis.ts`,
   `v2/test/day12-reports-audit-gate.test.ts`).
@@ -270,6 +296,19 @@ unchanged:
   refuses a live call without owner approval and refuses repository outputs.
 
 ## Still open (consolidated live runs and Phase 2)
+
+- **Kill-rate variance (project-tracker ticket `#250`).** The 17 of 17 of
+  `conflicting-specs-r3` is invalid: 14 of its kills hold up. The served web build
+  called a dead address in all six December runs, so the web numbers of the five valid
+  runs are too low.
+  Open: the matrix of the same specs on a sound stack
+  (`[pending $0 re-measurement run]`, one command in
+  `docs/adr/variance-preflight-diagnosis-2026-12.md`), and a new live series
+  against the target in `v2/EVAL-PROTOCOL.md` section 7.6
+  (`[not measured: pending owner approval]`). `flaky-environment` and
+  `conflicting-specs` are no longer held out; `noisy-tickets` is. Turning on
+  `test_design.enforce` for the bench profile needs an owner decision and a new
+  protocol version.
 
 - **The rest of the held-out series.** The primary held-out series ran on the
   frozen commit `e6ab0b0` (6 of 6 runs, 10 and 11 Dec 2026), together with the

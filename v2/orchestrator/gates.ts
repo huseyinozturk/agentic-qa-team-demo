@@ -32,6 +32,7 @@ import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
 import { lintSpecFile } from '../broker/tools.ts';
 import { listRegularFiles, readJsonFile, readRegularFile, resolveRegularFile } from './safe-fs.ts';
 import { auditorAreaWebFiles, loadRolesManifest, resolveRoleReads } from '../roles.ts';
+import { escapeRegExp } from './cue-packs.ts';
 import { checkAreaDesignObligations, checkRefusalUnchanged } from './design-obligations.ts';
 import { locatorPolicy } from './locator-policy.ts';
 import { isOwnerAnswerStatementId } from '../owner-answers.ts';
@@ -328,6 +329,42 @@ export function checkStatementPartsCoverage(
   return errors;
 }
 
+/**
+ * Rules that only blocked cases cover: the coverage check counts them as
+ * covered, but no test of theirs ever runs. A warning and not an error, since a
+ * blocked case is the right answer to a gap in the sources. It names the rules
+ * and the clarification that would release them, so the run report shows what
+ * went untested and which question to answer first.
+ */
+function blockedOnlyRulesWarning(out: AreaCasesOutput): string | null {
+  const ready = new Set<string>();
+  const blockedBy = new Map<string, Set<string>>();
+  for (const c of out.cases) {
+    for (const rule of c.covers_rules) {
+      if (c.status === 'ready') ready.add(rule);
+      else (blockedBy.get(rule) ?? blockedBy.set(rule, new Set()).get(rule)!).add(c.id);
+    }
+  }
+  const untested = out.rules.map((r) => r.rule_id).filter((id) => blockedBy.has(id) && !ready.has(id));
+  if (untested.length === 0) return null;
+  const cases = new Set(untested.flatMap((id) => [...blockedBy.get(id)!]));
+  const waiting = out.cases.filter((c) => c.status !== 'ready' && cases.has(c.id));
+  // `blocks_cases` is optional, so a case may name its question only in its reason or sources.
+  const reasons = new Set(out.clarifications
+    .filter((cl) => (Array.isArray(cl.blocks_cases) && cl.blocks_cases.some((id) => cases.has(id))) ||
+      waiting.some((c) => waitsFor(c, cl.id)))
+    .map((cl) => `${cl.id} "${cl.title}"`));
+  return `${untested.length} of ${out.rules.length} rule(s) in area "${out.area}" are covered only by blocked cases, so no test checks them: ` +
+    `${untested.join(', ')} (${cases.size} blocked case(s)${reasons.size ? `; waiting for ${[...reasons].join(', ')}` : ''})`;
+}
+
+/** Whether a case names a clarification in its blocked reason or cites it as a source. */
+function waitsFor(c: TestCase, clarificationId: string): boolean {
+  const source = `Clarification ${clarificationId}`;
+  return new RegExp(`\\b${escapeRegExp(clarificationId)}\\b`).test(c.blocked_reason ?? '') ||
+    c.steps.some((s) => s.sources.includes(source) || (s.items ?? []).some((it) => getItemSources(it).includes(source)));
+}
+
 export function checkAreaCasesGate(
   raw: unknown,
   areaGroups: StrategyGroup[],
@@ -372,6 +409,12 @@ export function checkAreaCasesGate(
   }
 
   errors.push(...checkNoDiscoverySource(out, inventory));
+  for (const [i, cl] of out.clarifications.entries()) {
+    const blocks: unknown = cl.blocks_cases;
+    if (blocks !== undefined && !(Array.isArray(blocks) && blocks.every((id) => typeof id === 'string'))) {
+      errors.push(`clarifications[${i}].blocks_cases must be an array of case ids`);
+    }
+  }
 
   const validStmtIds = new Set(inventory.map((s) => s.id));
   const ticketKeyPattern = profileTicketKeyPattern(profile);
@@ -577,7 +620,9 @@ export function checkAreaCasesGate(
   const freshness = checkSourceFreshness(out, inventory, allTicketKeys);
   errors.push(...freshness.errors);
 
-  let warnings: string[] | undefined = freshness.warnings.length > 0 ? freshness.warnings : undefined;
+  const untested = blockedOnlyRulesWarning(out);
+  const baseWarnings = untested ? [...freshness.warnings, untested] : freshness.warnings;
+  let warnings: string[] | undefined = baseWarnings.length > 0 ? baseWarnings : undefined;
   if (out.schema_version === 3) {
     if (requiresV3) {
       const design = checkAreaDesignObligations(out, profile, inventory);

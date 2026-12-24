@@ -5,9 +5,10 @@
 // order: the modes shape the feed the sync imports.
 // State lives in $MOCK_STATE_DIR/stack.json, logs in $MOCK_STATE_DIR/logs/.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { ROOT, stateDir } from './lib.ts';
+import { ROOT, portInUse, stateDir } from './lib.ts';
 import { readState } from './lib.ts';
 import { loadScenario } from './scenario.ts';
 import { checkBundleApi, fetchServedBundle, normalizeOrigin, readDistBundle } from './web-bundle.ts';
@@ -124,6 +125,21 @@ function startDetached(cmd: string, args: string[], logFile: string, env: NodeJS
   return child;
 }
 
+type StartedService = { name: keyof StackJson['pids']; child: ChildProcess };
+
+/** The services whose process has ended: whatever answers on their port is not this stack. */
+export function endedServices(started: readonly StartedService[]): string[] {
+  return started.filter(({ child }) => {
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return true;
+    try {
+      process.kill(child.pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  }).map(({ name }) => name);
+}
+
 const PORT_ENV: Array<[string, keyof StackJson['ports']]> = [
   ['BE_PORT', 'be'],
   ['PAYMENT_PORT', 'payment'],
@@ -211,6 +227,17 @@ export async function stackStart(): Promise<number> {
   const shippingLog = path.join(logs, 'shipping.log');
   const webLog = path.join(logs, 'web.log');
 
+  // A server that already holds one of the ports would answer the health checks
+  // below in the place of a service that could not start. Asked before the build,
+  // so a refused start changes nothing.
+  const ports = { be, payment, sellers, shipping, web };
+  const taken: string[] = [];
+  for (const [name, key] of PORT_ENV) if (await portInUse(ports[key])) taken.push(`${name}=${ports[key]}`);
+  if (taken.length > 0) {
+    console.error(`stack start refused: port(s) already in use: ${taken.join(', ')}\nStop what runs there (\`stack stop\` for a stack of this state folder) or choose other ports.`);
+    return 1;
+  }
+
   // (1) build the web app pointing at this stack's backend, into this stack's own folder
   const webDistDir = webDistPath();
   const apiUrl = `http://127.0.0.1:${be}`;
@@ -226,8 +253,29 @@ export async function stackStart(): Promise<number> {
     return 1;
   }
 
-  // (2) start the four services, detached
-  const started: { name: keyof StackJson['pids']; child: ChildProcess }[] = [];
+  // (2) start the five services, detached
+  const started: StartedService[] = [];
+  const killStarted = (): void => {
+    for (const s of started) {
+      try {
+        if (s.child.pid) process.kill(s.child.pid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+    }
+  };
+  const assertOwnServices = (): void => {
+    const ended = endedServices(started);
+    if (ended.length > 0) throw new Error(`service(s) ended during the start: ${ended.join(', ')}; what answers on their ports is another process`);
+  };
+  // The services outlive this process, and until stack.json is written only this
+  // process knows them: an interrupted start has to take them down itself.
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+  const onSignal = (signal: NodeJS.Signals): void => {
+    killStarted();
+    process.exit(128 + os.constants.signals[signal]);
+  };
+  for (const signal of signals) process.on(signal, onSignal);
   try {
     const beChild = startDetached(
       process.execPath,
@@ -292,10 +340,11 @@ export async function stackStart(): Promise<number> {
         (await up(`http://127.0.0.1:${shipping}/health`)) &&
         (await up(`http://127.0.0.1:${web}/`));
       if (ready) break;
-      if (started.some((s) => s.child.exitCode !== null)) break; // a child died: stop waiting
+      if (endedServices(started).length > 0) break; // a child died: stop waiting
       await new Promise((r) => setTimeout(r, 250));
     }
     if (!ready) throw new Error('one or more services did not answer within 90 s');
+    assertOwnServices();
 
     // The web port must serve exactly the build made above, pointed at this backend.
     const disk = readDistBundle(webDistDir);
@@ -326,9 +375,10 @@ export async function stackStart(): Promise<number> {
     await syncCatalog(be);
 
     // (5) record the stack
+    assertOwnServices(); // asked again: a service that lost its port may need a moment to end
     const stack: StackJson = {
       startedAt: new Date().toISOString(),
-      ports: { be, payment, sellers, shipping, web },
+      ports,
       pids: { be: beChild.pid!, payment: payChild.pid!, sellers: sellersChild.pid!, shipping: shippingChild.pid!, web: webChild.pid! },
       web: { distDir: webDistDir, apiUrl, bundleHash: served.bundleHash! },
     };
@@ -338,13 +388,7 @@ export async function stackStart(): Promise<number> {
     return 0;
   } catch (e) {
     // stop what was started, print the last 20 lines of each log, exit 1
-    for (const s of started) {
-      try {
-        if (s.child.pid) process.kill(s.child.pid, 'SIGKILL');
-      } catch {
-        // already gone
-      }
-    }
+    killStarted();
     console.error(`stack start failed: ${(e as Error).message}`);
     for (const [name, log] of [['be', beLog], ['payment', payLog], ['sellers', sellersLog], ['shipping', shippingLog], ['web', webLog]] as const) {
       if (!fs.existsSync(log)) continue;
@@ -352,6 +396,8 @@ export async function stackStart(): Promise<number> {
       if (tail.trim()) console.error(`--- last lines of ${name} log (${log}):\n${tail}`);
     }
     return 1;
+  } finally {
+    for (const signal of signals) process.removeListener(signal, onSignal);
   }
 }
 

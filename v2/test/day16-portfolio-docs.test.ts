@@ -26,6 +26,7 @@ const ADR_FILES = [
   'docs/adr/startup-onboarding-roadmap.md',
   'docs/adr/tool-agnostic-qa-core-and-surface-adapters.md',
   'docs/adr/v1-productization-profile-skill-providers.md',
+  'docs/adr/variance-preflight-diagnosis-2026-12.md',
   'docs/adr/visual-human-eye-testing.md',
 ].sort();
 
@@ -432,7 +433,7 @@ test('the checkers catch seeded defects and accept the honest wording', () => {
 
 // ----------------------------------------------------------------- the real documents
 
-test('all nine decision records exist with headings and no numbered names', () => {
+test('all ten decision records exist with headings and no numbered names', () => {
   const files = fs.readdirSync(path.join(ROOT, 'docs', 'adr')).filter((name) => name.endsWith('.md')).sort();
   assert.deepEqual(files, ADR_FILES.map((file) => path.basename(file)));
   for (const file of ADR_FILES) {

@@ -201,6 +201,10 @@ development scenarios, never on these.
 | `noisy-tickets` | Day 15 secondary, budget permitting | 3 | pending |
 | `change-rename-ticket` | not scheduled in this series | 0 | held out, not run |
 
+This table holds for the December 2026 series only. After that series closed,
+`flaky-environment` and `conflicting-specs` were inspected and are not held out
+for any later series (section 7.6).
+
 The Day 14 primary series is six runs: `flaky-environment` three times and
 `conflicting-specs` three times. The runs are interleaved
 (`flaky-environment` r1, `conflicting-specs` r1, then r2, then r3) so that a
@@ -956,6 +960,59 @@ path outside the workspace is rejected.
   old commit; the new series starts at run 1 under a new commit.
 - The Day 15 report may aggregate only runs that share one commit and one
   backend. A mixed series is reported as separate groups, never as one n.
+
+### 7.6 Amendment of 24 December 2026: two scenarios are no longer held out
+
+This amendment was written after the December 2026 series was closed and
+reported. It changes no metric, threshold, scenario table or result of that
+series. It sets rules for later series only.
+
+**Deviation.** With the owner's explicit permission, the six primary runs
+(`flaky-environment-r1` to `-r3` and `conflicting-specs-r1` to `-r3`) were
+opened read-only to find out why their kill rates differ so much
+(project-tracker ticket `#250`). Their cases, specs, evidence and kill matrices
+were read, and general pipeline changes followed from what was found
+(`docs/adr/variance-preflight-diagnosis-2026-12.md`). Therefore:
+
+- `flaky-environment` and `conflicting-specs` count as **development**
+  scenarios from this date on. A later result on them is never presented as
+  held-out evidence, whatever the commit.
+- The December 2026 results on them stay held-out results: their commit was
+  locked before the first run, and the inspection came after the last one.
+- `noisy-tickets` was not opened for this work and has no run. It stays the
+  clean held-out candidate; reading any of its data ends that status.
+  `change-rename-ticket` also stays held out.
+
+**Pre-registered variance target.** Before any later live "After" series on
+TokenMart, this target is fixed for each scenario of the series:
+
+| Condition | Target |
+| --- | --- |
+| Runs per scenario | n ≥ 3, on one commit and one backend |
+| Backend bugs killed | at least 9 of 10 on **every** run, not on average |
+| Best run minus worst run, all 17 bugs | at most 1 bug |
+
+- Every run is published with its numerator and denominator, also when the
+  target is missed. A missed target is reported as missed; no run is dropped or
+  repeated to reach it.
+- The 17 frozen bugs and the kill definition of section 4 stay the same.
+  `--confirm-kills` (re-running each killer with the bug on and off) is
+  reported beside the kill rate and is never part of it.
+- A matrix that ran against a web build other than the one its stack made is
+  void, and `v2/evals/variance-funnel.ts` audits every matrix before its number
+  is published.
+- A repeated kill matrix on the workspaces of the December 2026 runs
+  (`v2/evals/remeasure-heldout.ts`) measures the old specs on a sound stack. It
+  is a separate series and never an "After" result.
+- ClearLedger results (project-tracker ticket `#249`) have other bugs and
+  another application. They are a separate series and never continue the
+  TokenMart numbers.
+
+**Reading note for metric 8.** Later commits check two more AST rules:
+`error:app-network-rewrite` and the warning `flag:unstimulated-reread`. The bar
+of 0 covers the first one too; the second is reported beside the bar, as
+`flag:soft-assertion` is. A metric 8 value of a later series is therefore
+measured with stricter rules than those of the December 2026 series.
 
 ## 8. Results status
 
