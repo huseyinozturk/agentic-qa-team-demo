@@ -1,9 +1,8 @@
 # Startup onboarding roadmap
 
-*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a, 1b, 1c, 1d, 2, 3
-and 4a are implemented, and the loopback spike before 4b is done. Every later
-phase is a decision about order and boundaries, not a claim that the code
-exists.*
+*Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a, 1b, 1c, 1d, 2, 3,
+4a and 4b are implemented. Every later phase is a decision about order and
+boundaries, not a claim that the code exists.*
 
 ## Context
 
@@ -74,7 +73,7 @@ unverified input into gates that already ask for rules nobody stated.
 | 2 | Visual checks without a design; approved live baselines | real | 1c, 1d | implemented |
 | 3 | Discovery before the pipeline | real | 1b, 1c, 1d | implemented |
 | 4a | API call profile per screen and step | real | 1d | implemented |
-| 4b | Deterministic trace-to-k6 compiler | real | 4a and an approved loopback spike (done) | planned |
+| 4b | Deterministic trace-to-k6 compiler | real | 4a and an approved loopback spike (done) | implemented |
 | 4c | Approved small load run; k6 export | real | 4b | planned |
 | 5 | Execution surface adapters; test id patch proposals | real | a second funded surface | deferred |
 
@@ -659,19 +658,83 @@ macOS. It answers the two questions that were open before 4b.
 
 **4b, `perf-synth` (real)**
 
-- Compiles a trace into a k6 script deterministically, at `$0`. No model writes
-  a load script.
-- `perf-correlations.json` holds extraction rules only, never a captured token
-  or cookie. A dynamic value without a rule stops the compiler.
-- Parallel browser calls become `http.batch` with an explicit concurrency limit.
-- A run with 1 virtual user and 1 iteration must match the trace (method, path
-  template, status class, count and order) before any larger run.
-- The spike above answered both open questions on `127.0.0.1`: calls can be
-  attributed to check items, and k6 replays with 1 user and 1 iteration. The
-  compiler itself, and a replay of a saved trace, do not exist yet.
-- A trace holds no values. Its `resource` number says which calls were the same,
-  `journey_step`, `start_ms` and `in_flight` say what ran together, and the query
-  names and content types say what a script has to fill in.
+- **From a trace to a script (real).** `perf-synth --workspace <dir> --journey
+  <id>` reads `<controlDir>/perf/<id>.trace.json` and writes a k6 script and a
+  meta file below `<controlDir>/perf/scripts/`. It costs `$0`, and no model writes
+  any part of a load script. The same trace, rules and `--batch-per-host` give the
+  same bytes, so the hash in the meta file identifies the script. The script holds
+  no host, no credential and no date.
+- **Which calls are sent (real).** `v2/perf/replay-plan.ts` decides it once, for
+  the script and for the check. Left out, and counted in `excluded_calls`: calls
+  that were `blocked`, `aborted` or `pending`; static files (scripts, styles,
+  pictures, fonts, media, manifests); streams (`eventsource`, `websocket`); and
+  calls to a host the profile does not name, because nobody may load a third
+  party. Everything else is sent, also a call that failed and each hop of a
+  redirect. An incomplete trace is refused.
+- **Parallel calls (real).** Calls of one journey step that each overlapped with
+  all others are one wave and become `http.batch`. A call that waited for any of
+  them starts the next wave. `--batch-per-host` (default 6, from 1 to 20) limits
+  how many run together. Every call has the tags `wave`, `seq` and
+  `path_template`, and `item_id` only when a spec run gave it one.
+- **Values come from rules (real).** A trace holds no values, so a person writes
+  `perf-correlations.json` (`v2/perf/correlations.ts` describes the format). An
+  extraction reads a variable from an earlier answer: from JSON, a header, a
+  cookie, or by a pattern. A binding fills a path segment, a query parameter, a
+  header or a body with a variable, an environment variable or a harmless
+  constant. The sign-in is taken from `auth.request` of the target profile or from
+  `auth` in the file; the credentials are read from the environment at run time.
+- **One missing rule stops the compiler (real).** A hidden path segment, a query
+  parameter, a header the application set, or a body without a rule ends it with
+  exit code `3`, a list of all open values, and no script. The same holds for a
+  variable that is read later or in the same wave, for two rules that fill one
+  place, for a rule that fits no call or that a more exact rule replaces at every
+  call, and for an extraction whose path template fits several calls: `from_seq`
+  names the one to read.
+- **The rules file holds no secret (real).** Tokens, cookies, credentials of the
+  test accounts and any constant for a name such as `password`, `x-api-key` or
+  `pinCode` are refused, and the message does not repeat them. The text of a
+  pattern is read without its syntax, so `(?:)` or `[a]` hides no token, and a
+  pattern that can backtrack without an end is refused. Links, prototype keys and
+  names, unknown fields, files over 256 KiB, and a file inside the workspace,
+  where an agent could have written it, are refused too. Only a body may hold a
+  line break or a tab.
+- **The check with 1 virtual user (real).** `--verify` replays the script once and
+  compares it with the trace: count (in total and in each wave), method, path
+  template, status class and order. Calls inside a parallel wave are compared as a
+  set. One difference gives exit code `3` and `fidelity_verified: false`, whatever
+  k6 returned. Without `--verify` the script is saved as `not_run`. Compiling
+  again resets the result, so Phase 4c can trust `passed` for exactly this hash.
+- **How k6 runs (real).** `v2/perf/k6-runner.ts` follows the findings of the
+  spike: every `K6_*` variable is removed, the caps are flags, the script sees
+  only its own variables, and there is no `--out`. k6 runs in the runner jail,
+  which shows it the script and an empty folder, not the workspace. The facts come
+  back on a pipe behind a random prefix, without addresses, header values or
+  bodies, and nothing but the script is written to the disk. A k6 program inside
+  the workspace or its control folder is refused. A remote target needs
+  `--allow-remote-target` and goes through the egress proxy.
+- **Known limits (real).**
+  - *Credentials on this computer.* k6 gets them with `-e`, so other processes of
+    the same computer can read them in its arguments while the check runs.
+  - *Constants.* A short secret under a harmless name looks like any other
+    constant and is not recognized. Neither is a secret that somebody hides in a
+    pattern on purpose, for example with optional characters between its parts.
+  - *What cannot be compiled.* Multipart bodies, withheld names, and paths that
+    were cut or withheld whole. A sign-in form (`auth.mode: form`) needs an explicit `auth` rule.
+  - *What the trace does not tell.* Of a query name that was sent twice only one
+    is known. A redirect of a data call in a route profile is not listed. The
+    script has no thinking time between waves.
+  - *What the check does not see.* Whether the calls of a batch really overlapped,
+    and which record a call was about: two calls that differ only in an id look
+    the same. A `304` of the browser's cache is expected as `2xx`.
+  - *Recorded ids.* A path such as `/api/orders/42` that was not hidden is sent as
+    recorded unless a rule replaces it, so every virtual user would ask for the
+    same record.
+  - *Cookies.* A `Secure` cookie is not sent to a plain HTTP address on loopback.
+  - *Where it ran.* Tested with k6 v2.0.0 on macOS against applications on
+    `127.0.0.1`. k6 in the Linux jails and a replay against a real remote staging
+    environment are `[unverified]`. The CI workflow does not install k6: without it
+    the replays are skipped, and only the refusals, the plan and the comparison
+    are tested.
 
 **4c, `perf-run --approval <id>` (real)**
 
@@ -706,7 +769,7 @@ adapters and local fixtures.
 | 2 | A baseline without an approval, with changed bytes or for another declaration is refused; a stale design is never compared as current; on-screen instructions change no result; a clean comparison clears no hygiene finding; no baseline raises the verified count |
 | 3 | A case that takes `expected_value` from discovery is rejected; sign-out, delete and form submission are never triggered, on pages where an ordinary browser does trigger them; route, depth, host and time caps hold; page text cannot change a decision; no session value or credential reaches the inventory or the ledger; a linked, oversized or broken schema or ledger is refused; an unconfirmed discovery changes no count and no exit code |
 | 4a | No secret reaches the disk, not even for a moment while a profile runs; a spec that asks for a trace, an archive or a storage state is refused; a standalone trace is never attributed to a check item; a refused sign-in gives no profile of the guest page; a spec that reads the environment and a remote target without the flag are refused; an ordinary page gives no finding; a profile changes no count, exit code or inbox |
-| 4b | A dynamic value without an extraction rule stops the compiler; a script that differs from its trace fails the 1-user check |
+| 4b | A dynamic value without an extraction rule stops the compiler and no script is written; a rules file with a secret, a link, a prototype key or a variable that is not known yet is refused; the same input gives the same bytes; a script that differs from its trace in count, method, path template, status class or order fails the 1-user check, also when k6 exits `0`; `K6_*` variables cannot raise that check and the script sees no other variable of the host (with a real k6, where it is installed); a script changes no count and no inbox |
 | 4c | A run without a matching approval, script hash and host is refused; an environment variable cannot raise a cap |
 | 5 | A patch that changes anything except a `data-testid` attribute is refused |
 

@@ -4,8 +4,12 @@
 //   <journey>.trace.json    every call, for Phase 4b and for a person
 //   <journey>.profile.json  totals, inventory and findings
 //   <journey>.profile.md    the same for reading
+// and, from Phase 4b, two files for each load script in `perf/scripts/`:
+//   <journey>.k6.js         the script; it holds no host and no credential
+//   <journey>.k6.meta.json  hashes, expected calls and the result of the check
 // Another run of the same journey replaces them. Every write is atomic and
 // refuses a symlink (v2/orchestrator/safe-fs.ts).
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { listRegularFiles, readOptionalRegularFileBytes, writeRegularFileAtomic } from '../orchestrator/safe-fs.ts';
@@ -13,18 +17,27 @@ import { controlDirFor } from '../orchestrator/workspace.ts';
 import { parseStrictJson } from '../owner-answers.ts';
 import { safePageText } from '../visual-page-text.ts';
 import { renderPerfProfileMarkdown } from './render.ts';
-import { FINDING_KINDS, PerfProfileError, type FindingKind, type PerfProfile, type PerfTrace } from './types.ts';
+import { FINDING_KINDS, PerfProfileError, type FindingKind, type PerfProfile, type PerfScriptMeta, type PerfTrace } from './types.ts';
 
 export const PERF_DIR = 'perf';
+const SCRIPTS_DIR = `${PERF_DIR}/scripts`;
+/** File name stem of a journey: `routes-guest`, `spec-orders-001-as-member`. */
+export const SAVED_JOURNEY_RE = /^[a-z0-9][a-z0-9-]{0,199}$/;
 const PROFILE_SUFFIX = '.profile.json';
 const MAX_PROFILE_BYTES = 32 * 1024 * 1024;
 
 export type PerfFiles = { trace: string; profile: string; markdown: string };
 
-/** Refuse a planted folder before the browser starts, not only when the result is written. */
+export function sha256Hex(bytes: Buffer | string): string {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+/** Refuse a planted folder before the browser or k6 starts, not only when the result is written. */
 export function assertPerfDir(controlDir: string): void {
-  const stat = fs.lstatSync(path.join(controlDir, PERF_DIR), { throwIfNoEntry: false });
-  if (stat && !stat.isDirectory()) throw new PerfProfileError(`${PERF_DIR} in the control folder must be a real directory, not a symlink or a file`);
+  for (const dir of [PERF_DIR, SCRIPTS_DIR]) {
+    const stat = fs.lstatSync(path.join(controlDir, dir), { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) throw new PerfProfileError(`${dir} in the control folder must be a real directory, not a symlink or a file`);
+  }
 }
 
 /** Write one journey; the names are relative to the control folder. */
@@ -36,6 +49,26 @@ export function writePerfProfile(controlDir: string, trace: PerfTrace, profile: 
   writeRegularFileAtomic(controlDir, files.profile, `${JSON.stringify(profile, null, 2)}\n`);
   writeRegularFileAtomic(controlDir, files.markdown, markdown);
   return { files, markdown };
+}
+
+export type PerfScriptFiles = { script: string; meta: string };
+
+function scriptFiles(journey: string): PerfScriptFiles {
+  const stem = `${SCRIPTS_DIR}/${journey}.k6`;
+  return { script: `${stem}.js`, meta: `${stem}.meta.json` };
+}
+
+/** Write what is known about a script, for example after the check. */
+export function writePerfScriptMeta(controlDir: string, meta: PerfScriptMeta): PerfScriptFiles {
+  const files = scriptFiles(meta.journey);
+  writeRegularFileAtomic(controlDir, files.meta, `${JSON.stringify(meta, null, 2)}\n`);
+  return files;
+}
+
+/** Write a script. Between the two writes the old hash does not match the new script, so nobody takes it for a checked one. */
+export function writePerfScript(controlDir: string, meta: PerfScriptMeta, script: string): PerfScriptFiles {
+  writeRegularFileAtomic(controlDir, scriptFiles(meta.journey).script, script);
+  return writePerfScriptMeta(controlDir, meta);
 }
 
 // ---------------------------------------------------------------- for the run report

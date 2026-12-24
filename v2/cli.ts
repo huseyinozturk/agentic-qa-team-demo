@@ -21,6 +21,7 @@
 //   node v2/cli.ts discovery-ledger --workspace <dir> [--status pending|approved|dismissed|stale|all] [--json]
 //   node v2/cli.ts decide-discovery --workspace <dir> --id <id> --status approved|dismissed [--statement "<text>"] [--by human:<name>] [--rationale "..."] [--json]
 //   node v2/cli.ts perf-profile --workspace <dir> [--case <case-id> | --spec <file> | --route <path> ...] [--web-url <url>] [--api-url <url>] [--actor <name>] [--max-routes N] [--max-duration-ms N] [--large-payload-bytes N] [--allow-remote-target] [--out <file.md>] [--json]
+//   node v2/cli.ts perf-synth --workspace <dir> --journey <id> [--correlations <file.json>] [--batch-per-host N] [--verify] [--web-url <url>] [--api-url <url>] [--actor <name>] [--allow-remote-target] [--json]
 //   node v2/cli.ts deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]
 //   node v2/cli.ts ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [resume run flags] [--with-visual]
 //   node v2/cli.ts publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]
@@ -50,6 +51,11 @@
 // a list of routes and saves what it saw as advice. It exits 0 when a profile was
 // saved, whatever it found, and 3 when something was refused or failed. It never
 // changes the code of a run.
+//
+// `perf-synth` (v2/perf/synth.ts) turns a saved profile into a k6 load script and,
+// with `--verify`, replays it once and compares it with the profile. It exits 0
+// when the script was saved and, if asked for, checked without a difference. A
+// value without a rule, a difference and every other problem exit 3.
 //
 // Visual checks (v2/visual-check.ts) are advisory: `visual-check` exits 0 for
 // ok, advisory findings or a skip without visual references, and 3 on invalid
@@ -161,6 +167,8 @@ import {
 } from './discovery/ledger.ts';
 import { perfProfile, type PerfProfileOptions, type PerfProfileResult } from './perf/profile.ts';
 import { formatBytes } from './perf/render.ts';
+import { perfSynth, type PerfSynthOptions, type PerfSynthResult } from './perf/synth.ts';
+import { PerfSynthError } from './perf/types.ts';
 
 function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
@@ -227,6 +235,9 @@ function parseFlags(args: string[], command: string) {
     'route',
     'api-url',
     'large-payload-bytes',
+    'journey',
+    'correlations',
+    'batch-per-host',
   ]);
   const allowedByCommand: Record<string, string[]> = {
     init: ['scenario', 'project', 'workspace', 'allow-remote-target', 'help'],
@@ -430,6 +441,19 @@ function parseFlags(args: string[], command: string) {
       'json',
       'help',
     ],
+    'perf-synth': [
+      'workspace',
+      'journey',
+      'correlations',
+      'batch-per-host',
+      'verify',
+      'web-url',
+      'api-url',
+      'actor',
+      'allow-remote-target',
+      'json',
+      'help',
+    ],
     retest: ['workspace', 'cases', 'allow-remote-target', 'help'],
     export: ['workspace', 'out', 'help'],
     score: ['workspace', 'out', 'help'],
@@ -471,6 +495,7 @@ function parseFlags(args: string[], command: string) {
     'discovery-ledger': ['workspace', 'status'],
     'decide-discovery': ['workspace', 'id', 'status', 'statement', 'by', 'rationale'],
     'perf-profile': ['workspace', 'case', 'spec', 'web-url', 'api-url', 'actor', 'max-routes', 'max-duration-ms', 'large-payload-bytes', 'out'],
+    'perf-synth': ['workspace', 'journey', 'correlations', 'batch-per-host', 'web-url', 'api-url', 'actor'],
   };
   const singleOnlyFlags = new Set<string>(singleOnly[command] ?? []);
   const options = Object.fromEntries(
@@ -540,6 +565,7 @@ function usage(): void {
       '  discovery-ledger --workspace <dir> [--status pending|approved|dismissed|stale|all] [--json]',
       '  decide-discovery --workspace <dir> --id <id> --status approved|dismissed [--statement "<text>"] [--by human:<name>] [--rationale "..."] [--json]',
       '  perf-profile --workspace <dir> [--case <case-id> | --spec <file> | --route <path> ...] [--web-url <url>] [--api-url <url>] [--actor <name>] [--max-routes N] [--max-duration-ms N] [--large-payload-bytes N] [--allow-remote-target] [--out <file.md>] [--json]',
+      '  perf-synth --workspace <dir> --journey <id> [--correlations <file.json>] [--batch-per-host N] [--verify] [--web-url <url>] [--api-url <url>] [--actor <name>] [--allow-remote-target] [--json]',
       '  deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]',
       '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]',
@@ -571,6 +597,8 @@ export type CliDeps = {
   discover?: (opts: DiscoverOptions) => Promise<DiscoverResult>;
   /** One performance profile (`perf-profile`); injectable for tests. */
   perfProfile?: (opts: PerfProfileOptions) => Promise<PerfProfileResult>;
+  /** One load script (`perf-synth`); injectable for tests. */
+  perfSynth?: (opts: PerfSynthOptions) => Promise<PerfSynthResult>;
 };
 
 type EngineRunConfig = {
@@ -933,6 +961,59 @@ async function perfProfileCommand(args: string[], deps: CliDeps): Promise<number
   }
 }
 
+function printPerfSynth({ meta, files }: PerfSynthResult): void {
+  const { fidelity, expected_waves: waves, excluded_calls: excluded } = meta;
+  const calls = waves.reduce((sum, wave) => sum + wave.calls.length, 0);
+  console.log(`load script ${meta.journey} (${meta.mode}): ${calls} call(s) in ${waves.length} wave(s), at most ${meta.batch_per_host} at the same time to one host`);
+  if (Object.keys(excluded).length > 0) console.log(`calls left out: ${Object.entries(excluded).map(([reason, count]) => `${reason} ${count}`).join(', ')}`);
+  console.log(`k6 needs with -e: ${meta.required_env_vars.join(', ')}`);
+  for (const warning of meta.warnings) console.log(`warning: ${warning}`);
+  if (fidelity.status === 'passed') console.log(`check with 1 user and 1 iteration: passed on ${fidelity.verified_target_hosts.join(', ')} (k6 ${fidelity.k6_version})`);
+  else if (fidelity.status === 'not_run') console.log('check with 1 user and 1 iteration: not run; use --verify, an unchecked script must not carry load');
+  else {
+    const total = fidelity.differences.length + fidelity.omitted_differences;
+    console.log(`check with 1 user and 1 iteration: FAILED with ${total} difference(s) (exit code of k6: ${fidelity.k6_exit_code}, which is no verdict)`);
+    for (const { dimension, wave, expected, observed } of fidelity.differences) {
+      console.log(`${dimension}${wave === null ? '' : ` in wave ${wave}`}: expected ${expected}, observed ${observed}`);
+    }
+  }
+  console.log(`saved in the control folder: ${Object.values(files).join(', ')}`);
+}
+
+/** `perf-synth`: exit 0 when a script was saved and no asked-for check failed; 3 for a missing rule, a difference and everything else. */
+async function perfSynthCommand(args: string[], deps: CliDeps): Promise<number> {
+  try {
+    const f = parseFlags(args, 'perf-synth');
+    if (f.has('help')) {
+      usage();
+      return EXIT_CODES.GREEN;
+    }
+    const [ws, journey] = [f.get('workspace'), f.get('journey')];
+    if (!ws) throw new Error('--workspace is required');
+    if (!journey) throw new Error('--journey is required: the name of a journey that perf-profile saved');
+    const result = await (deps.perfSynth ?? perfSynth)({
+      workspaceDir: ws,
+      journey,
+      correlations: f.get('correlations'),
+      batchPerHost: wholeNumber(f, 'batch-per-host'),
+      verify: f.has('verify'),
+      webUrl: f.get('web-url'),
+      apiUrl: f.get('api-url'),
+      actor: f.get('actor'),
+      allowRemoteTarget: f.has('allow-remote-target'),
+    });
+    if (f.has('json')) console.log(JSON.stringify(result, null, 2));
+    else printPerfSynth(result);
+    return result.meta.fidelity.status === 'failed' ? EXIT_CODES.INFRA_OR_PAUSED : EXIT_CODES.GREEN;
+  } catch (error) {
+    console.error(`v2 error: ${(error as Error).message}`);
+    if (error instanceof PerfSynthError) {
+      for (const { seq, call, problem } of error.unresolved) console.error(`- ${seq === null ? call : `call ${seq}, ${call}`}: ${problem}`);
+    }
+    return EXIT_CODES.INFRA_OR_PAUSED;
+  }
+}
+
 const MAX_LISTED_QUESTIONS = 10;
 
 /** Open onboarding questions of a finished run; only a release waits for them. */
@@ -995,6 +1076,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
   if (cmd === 'visual-baseline') return visualBaselineCommand(rest);
   if (cmd === 'discover' || cmd === 'discovery-ledger' || cmd === 'decide-discovery') return discoveryCommand(cmd, rest, deps);
   if (cmd === 'perf-profile') return perfProfileCommand(rest, deps);
+  if (cmd === 'perf-synth') return perfSynthCommand(rest, deps);
 
   if (cmd === 'run' || cmd === 'resume') {
     let f: ReturnType<typeof parseFlags>;
@@ -2042,6 +2124,7 @@ if (isMain) {
         argv[0] === 'discovery-ledger' ||
         argv[0] === 'decide-discovery' ||
         argv[0] === 'perf-profile' ||
+        argv[0] === 'perf-synth' ||
         (argv[0] === 'decide' && argv.includes('--resume'));
       flushAndExit(usesExitContract ? EXIT_CODES.INFRA_OR_PAUSED : 1);
     });

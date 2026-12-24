@@ -183,7 +183,7 @@ this has been considered, even though the concrete answer is project-specific.
 | The target app never changes, so bench runs pass no build identifier and the Stage 6 checkpoint's `appBuildHash` stays constant (`hashAppBuildInputs` in `v2/orchestrator/engine.ts`) | The app is frozen | CI names the deployed build with `--app-build` or `QA_APP_BUILD` (optionally `inputs/app-build.json`, or the engine's `appBuildProvider` option); a changed build reruns Stage 6 |
 | Requirements are read only from tagged lines such as `§1.2` (`extractStatementInventory`) | We wrote and tagged the sources | `v2/requirements-intake.ts`, `extractStatementInventory` intake modes and `intake-requirements` extract free-text documents, designs and real-world tickets (including untagged acceptance criteria and descriptions), with deterministic statement IDs, provenance, redaction and fail-closed workspace intake |
 | The Decision Inbox is a local JSON file (`v2/inbox.ts`) | One person, one machine | `v2/decision-delivery.ts` renders pending decisions for a pull request check, chat or tracker (the `deliver-decisions` CLI writes them with the file connector; integrations post them with the webhook connector), records receipts in an idempotent ledger, ingests `/qa decide` comments or structured events, and resumes the waiting run with `ingest-decision --resume` or `decide --resume` |
-| The runner reaches only loopback by default | Everything runs on one machine | `--allow-remote-target` lets the runner reach an HTTPS test environment whose host the target profile lists in `target.allow_hosts`, through a proxy created for the run (`v2/orchestrator/target-egress.ts`); plain HTTP and unlisted hosts are refused. `visual-check`, `discover` and `perf-profile` take the same flag |
+| The runner reaches only loopback by default | Everything runs on one machine | `--allow-remote-target` lets the runner reach an HTTPS test environment whose host the target profile lists in `target.allow_hosts`, through a proxy created for the run (`v2/orchestrator/target-egress.ts`); plain HTTP and unlisted hosts are refused. `visual-check`, `discover`, `perf-profile` and `perf-synth` take the same flag |
 | A signed-in page snapshot is the bench app's own sign-in: a new customer with a one-time code from a local mailbox (`v2/broker/aria-worker.ts`) | The bench app creates its own accounts | The target profile's `auth` section and test accounts from environment variables: `aria_snapshot` and `screens.json` take an `actor` (`v2/orchestrator/capture-session.ts`) |
 | Messy onboarding fixture (`v2/test/fixtures/onboarding-messy/`: no test ids, untagged prose, an outdated design note, thin tickets; documents only, no running app) | Tests the first day at a new customer at `$0` | The customer's own documents and application, following the [onboarding roadmap](adr/startup-onboarding-roadmap.md) |
 | `--auto-accept-strategy` | Unattended bench runs | None; a person approves the strategy |
@@ -715,8 +715,22 @@ tests, no test ids) is decided in the
   saved. Tested at `$0` against local applications
   (`v2/test/perf-profile-phase4a.test.ts`); a profile of a real remote staging
   environment is `[unverified]` and needs the owner's approval.
-- **Open — The rest of onboarding (real):** load scripts and small load runs
-  (Phases 4b and 4c) and further surfaces (Phase 5) are planned or deferred in the
+- **Implemented — A checked load script from a recorded journey (real):** Phase
+  4b of the onboarding roadmap, for a team that has no performance test yet.
+  `perf-synth --workspace <dir> --journey <id>` turns a profile of
+  `perf-profile` into a k6 script, at `$0` and without a model. A profile holds no
+  values, so a person writes in `perf-correlations.json` where each one comes
+  from: an earlier answer, the environment or a harmless constant. One value
+  without a rule stops the command, which lists everything that is missing. A
+  secret in the file is refused. `--verify` runs the script once with one virtual
+  user and compares it with the recording; only a script without a difference is
+  marked as checked. That run sends the recorded calls, writes included, so use a
+  test environment and a test account. It is no load test: it says that the script
+  is the journey, not how fast the application is. Tested at `$0` with k6 v2.0.0 on
+  macOS against local applications (`v2/test/perf-synth-phase4b.test.ts`); a real
+  remote staging environment and k6 in the Linux jails are `[unverified]`.
+- **Open — The rest of onboarding (real):** approved small load runs (Phase 4c)
+  and further surfaces (Phase 5) are planned or deferred in the
   [onboarding roadmap](adr/startup-onboarding-roadmap.md). Test design that
   never invents a refusal rule (Phase 1b) is implemented.
 - **Partly done — Visual ("human-eye") testing:** Recorded in

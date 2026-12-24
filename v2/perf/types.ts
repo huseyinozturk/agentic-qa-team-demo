@@ -305,3 +305,120 @@ export class PerfProfileError extends Error {
     this.name = 'PerfProfileError';
   }
 }
+
+// ---------------------------------------------------------------- the load script (Phase 4b)
+
+/** Parallel calls to one host: the default of k6 and of browsers, and the accepted range. */
+export const BATCH_PER_HOST = { default: 6, min: 1, max: 20 } as const;
+
+/** Environment variables of every generated script, beside those a rule names. */
+export const WEB_ORIGIN_ENV = 'QA_PERF_WEB_ORIGIN';
+export const API_ORIGIN_ENV = 'QA_PERF_API_ORIGIN';
+
+/** One call as the trace says it was made. The same facts are read back from k6 and compared. */
+export type ExpectedCall = {
+  /** `seq` of the call in the trace; 0 is the sign-in that a signed-in route profile leaves out. */
+  seq: number;
+  method: string;
+  surface: 'web' | 'api';
+  path_template: string;
+  status_class: StatusClass;
+  /** Only for a call of a spec that belongs to a check item. */
+  item_id?: string;
+};
+
+/** Calls that are sent at the same time (`parallel`), or one call. Wave 0 is the sign-in. */
+export type ExpectedWave = { wave: number; parallel: boolean; calls: ExpectedCall[] };
+
+/** A call that was really sent. It has no field for an address, a value, a header or a body. */
+export type ReplayFact = {
+  wave: number;
+  method: string;
+  surface: 'web' | 'api' | 'other';
+  path_template: string;
+  status_class: StatusClass;
+};
+
+/** `replay` stands for a replay that ended early or whose own numbers do not agree. */
+export const FIDELITY_DIMENSIONS = ['count', 'method', 'path_template', 'status_class', 'order', 'replay'] as const;
+export type FidelityDimension = (typeof FIDELITY_DIMENSIONS)[number];
+
+export type FidelityDifference = {
+  dimension: FidelityDimension;
+  /** Null when the difference is about the whole journey. */
+  wave: number | null;
+  expected: string;
+  observed: string;
+};
+
+export type Fidelity =
+  | { status: 'not_run'; fidelity_verified: false }
+  | {
+      status: 'passed';
+      fidelity_verified: true;
+      verified_at: string;
+      verified_target_hosts: string[];
+      /** Hash of the script that k6 really ran. */
+      script_sha256: string;
+      k6_version: string;
+      k6_exit_code: number;
+    }
+  | {
+      status: 'failed';
+      fidelity_verified: false;
+      checked_at: string;
+      checked_target_hosts: string[];
+      script_sha256: string;
+      k6_version: string;
+      k6_exit_code: number;
+      differences: FidelityDifference[];
+      /** Differences beyond the listed ones. */
+      omitted_differences: number;
+    };
+
+/** Why calls of the trace are not in the script, and how many. */
+export const EXCLUSIONS = ['blocked', 'aborted', 'pending', 'static_asset', 'stream', 'other_host'] as const;
+export type Exclusion = (typeof EXCLUSIONS)[number];
+
+/**
+ * What is known about a generated script. Phase 4c may run a script only when
+ * `fidelity.status` is `passed` and both hashes still match the files.
+ */
+export type PerfScriptMeta = {
+  version: 1;
+  kind: 'perf-script-meta';
+  observed_only: true;
+  journey: string;
+  mode: PerfMode;
+  trace_sha256: string;
+  /** Null when the journey needed no rules. */
+  correlations_sha256: string | null;
+  script_sha256: string;
+  batch_per_host: number;
+  target_hosts: string[];
+  /** Names only. The values are given to k6 at run time. */
+  required_env_vars: string[];
+  expected_waves: ExpectedWave[];
+  excluded_calls: Partial<Record<Exclusion, number>>;
+  warnings: string[];
+  fidelity: Fidelity;
+};
+
+/** One value of the journey that no rule supplies. */
+export type Unresolved = {
+  /** Null when it is about the whole journey. */
+  seq: number | null;
+  /** Method and path template. */
+  call: string;
+  problem: string;
+};
+
+/** A script that was refused or a check that could not run; the message is safe to show. */
+export class PerfSynthError extends Error {
+  readonly unresolved: Unresolved[];
+  constructor(message: string, unresolved: Unresolved[] = []) {
+    super(message);
+    this.name = 'PerfSynthError';
+    this.unresolved = unresolved;
+  }
+}

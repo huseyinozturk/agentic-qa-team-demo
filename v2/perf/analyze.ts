@@ -39,7 +39,8 @@ export const DEFAULT_THRESHOLDS: AnalysisThresholds = {
 
 /** Chains reported for one step of one route; a longer list helps nobody. */
 const MAX_CHAINS = 10;
-const ASSET_TYPES = new Set(['script', 'stylesheet', 'image', 'font', 'media', 'texttrack', 'manifest', 'other']);
+/** What a page loads to render: counted here, and left out of a load script (replay-plan.ts). */
+export const ASSET_TYPES: ReadonlySet<string> = new Set(['script', 'stylesheet', 'image', 'font', 'media', 'texttrack', 'manifest', 'other']);
 
 export const STRICT_MODE_CAVEAT: PerfCaveat = {
   code: 'react_strict_mode',
@@ -63,7 +64,7 @@ const MAX_END_SKEW_MS = 10;
 const END_SKEW_SHARE = 0.2;
 
 /** Milliseconds from the answer of `before` to the start of `call`; null when `call` did not wait for it. */
-function gapAfter(before: TraceRequest, call: TraceRequest): number | null {
+export function gapAfter(before: TraceRequest, call: TraceRequest): number | null {
   if (before.end_ms === null) return null;
   const gap = call.start_ms - before.end_ms;
   return gap >= -Math.min(MAX_END_SKEW_MS, END_SKEW_SHARE * (before.end_ms - before.start_ms)) ? Math.max(0, gap) : null;

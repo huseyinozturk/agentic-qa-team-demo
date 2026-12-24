@@ -449,7 +449,8 @@ export function signInActors(profile: TargetProfile): string[] {
   return Object.keys(profile.actors).filter((name) => hasSignInCredentials(profile.actors[name]));
 }
 
-function looksLikeSecretLiteral(value: string): boolean {
+/** Whether a text that a person wrote into a file holds a credential or a token. */
+export function looksLikeSecretLiteral(value: string): boolean {
   return Object.keys(redact(value).hits).length > 0 || /\b(?:Bearer|Basic)\s+\S/i.test(value) || OPAQUE_LITERAL_RE.test(value);
 }
 
@@ -492,7 +493,7 @@ function findPrototypeKey(value: unknown, where: string, seen: WeakSet<object> =
  * (`(a+)+`, `(a*)*`, `(a|aa)+`, `(?:...+) {m,n}`) while accepting bounded
  * optional groups such as `(?:\?...)?` used by the TokenMart route pattern.
  */
-function nestedRegexProblem(pattern: string): string | null {
+export function nestedRegexProblem(pattern: string): string | null {
   type Frame = { hasQuantifier: boolean; hasAlternation: boolean };
   const stack: Frame[] = [{ hasQuantifier: false, hasAlternation: false }];
   let i = 0;

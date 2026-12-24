@@ -145,7 +145,7 @@ function limit(given: number | undefined, name: keyof typeof PERF_LIMITS, flag: 
 }
 
 /** The base URL of the API; `assertTargetEgress` decides whether its host may be reached. */
-function apiAddress(raw: string, label: string): string {
+export function apiAddress(raw: string, label: string): string {
   let url: URL;
   try {
     url = new URL(raw);

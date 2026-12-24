@@ -75,7 +75,7 @@ function safeName(value: unknown): string | null {
  * Whether a file is in one of these folders, by the identity of the folders
  * above it: a disk that ignores letter case knows one folder by many paths.
  */
-function isInsideFolder(file: string, folders: readonly string[]): boolean {
+export function isInsideFolder(file: string, folders: readonly string[]): boolean {
   const identity = (target: string): string | null => {
     const stat = fs.statSync(target, { bigint: true, throwIfNoEntry: false });
     return stat === undefined ? null : `${stat.dev}:${stat.ino}`;

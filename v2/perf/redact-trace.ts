@@ -123,6 +123,9 @@ function contentType(value: unknown, where: string): string | null {
   });
 }
 
+// For read-trace.ts, which reads a saved trace back by the same rules.
+export { contentType, count, flag, list, number, object, oneOf, optional, safeName, status, text, word };
+
 const REQUEST_KEYS: ReadonlyArray<keyof RawRequest> = [
   'method', 'origin', 'path', 'query_params', 'resource', 'resource_type', 'navigation', 'page_route', 'visit', 'outcome', 'status', 'started_at',
   'ended_at', 'request_content_type', 'response_content_type', 'request_body_bytes', 'response_body_bytes', 'transfer_bytes',
