@@ -1,0 +1,272 @@
+# ClearLedger seeded bugs (bench-only): 12 API and 3 Web bugs that measure whether
+# generated tests notice a broken rule. This file is an answer key: it must never
+# reach a role, a prompt, a workspace or a served file.
+#
+# Each patch is applied alone to an isolated copy of demo-app/, never to demo-app/
+# itself. `find` must occur exactly once. `expected_failure` is the error of the
+# named application test, not of a generated test.
+version: 1
+label: bench-only
+bugs:
+  - id: cap-boundary
+    surface: api
+    rule_ref: PRD 5.2
+    severity: high
+    summary: An amount exactly at the category cap is refused.
+    clean_behavior: An expense may be exactly as high as the cap of its category; one cent more is refused.
+    buggy_behavior: An expense exactly at the cap is refused with CATEGORY_CAP_EXCEEDED.
+    patch:
+      file: lib/domain.ts
+      find: '  if (amountCents > capCents) {'
+      replace: '  if (amountCents >= capCents) {'
+    target_tests:
+      - file: test/smoke.test.ts
+        name: amount bounds, category caps, receipt threshold, and dual-approval threshold
+    expected_failure: 'CATEGORY_CAP_EXCEEDED.*"capCents":7500,"amountCents":7500\D+400 !== 201'
+
+  - id: meals-cap
+    surface: api
+    rule_ref: PRD 5.2
+    severity: high
+    summary: The category cap is not applied to meals.
+    clean_behavior: A meals expense above $75.00 is refused with CATEGORY_CAP_EXCEEDED.
+    buggy_behavior: A meals expense of any amount is accepted; the other categories keep their caps.
+    patch:
+      file: lib/domain.ts
+      find: '  if (amountCents > capCents) {'
+      replace: '  if (typedCategory !== "meals" && amountCents > capCents) {'
+    target_tests:
+      - file: test/smoke.test.ts
+        name: amount bounds, category caps, receipt threshold, and dual-approval threshold
+    expected_failure: '^Expected values to be strictly equal:\s+201 !== 400'
+
+  - id: receipt-boundary
+    surface: api
+    rule_ref: PRD 5.3
+    severity: high
+    summary: An expense of exactly $50.00 can be submitted without a receipt.
+    clean_behavior: From $50.00 upwards an expense needs a receipt reference before it can be submitted.
+    buggy_behavior: The receipt is required only above $50.00, so exactly $50.00 passes without one.
+    patch:
+      file: server.ts
+      find: 'expense.amountCents >= RECEIPT_THRESHOLD_CENTS &&'
+      replace: 'expense.amountCents > RECEIPT_THRESHOLD_CENTS &&'
+    target_tests:
+      - file: test/smoke.test.ts
+        name: amount bounds, category caps, receipt threshold, and dual-approval threshold
+    expected_failure: '^Expected values to be strictly equal:\s+200 !== 400'
+
+  - id: escalation-boundary
+    surface: api
+    rule_ref: PRD 5.4
+    severity: high
+    summary: An expense one cent above $1,000.00 skips the Finance approval.
+    clean_behavior: Above $1,000.00 a manager approval sends the expense to Finance.
+    buggy_behavior: At $1,000.01 the manager approval is final; escalation starts one cent later.
+    patch:
+      file: server.ts
+      find: 'if (expense.amountCents > FINANCE_ESCALATION_THRESHOLD_CENTS) {'
+      replace: 'if (expense.amountCents > FINANCE_ESCALATION_THRESHOLD_CENTS + 1) {'
+    target_tests:
+      - file: test/smoke.test.ts
+        name: amount bounds, category caps, receipt threshold, and dual-approval threshold
+    expected_failure: '\+ ''approved''\s+- ''pending_finance'''
+
+  - id: self-approval
+    surface: api
+    rule_ref: PRD 3.1
+    severity: critical
+    summary: A manager can approve an expense that the manager owns.
+    clean_behavior: Nobody can approve their own expense; the API answers 403 SELF_APPROVAL_FORBIDDEN.
+    buggy_behavior: The ownership check skips managers, so a manager approves their own expense.
+    patch:
+      file: server.ts
+      find: |2-
+                if (expense.ownerId === user.id) {
+                  sendError(res, 403, "SELF_APPROVAL_FORBIDDEN"
+      replace: |2-
+                if (expense.ownerId === user.id && user.role !== "manager") {
+                  sendError(res, 403, "SELF_APPROVAL_FORBIDDEN"
+    target_tests:
+      - file: test/smoke.test.ts
+        name: 'RBAC: visibility scoping, self-approval block, finance-only reimburse and CSV'
+    expected_failure: '^Expected values to be strictly equal:\s+200 !== 403'
+
+  - id: dept-read
+    surface: api
+    rule_ref: PRD 3.1
+    severity: critical
+    summary: A manager can read the expenses of other departments.
+    clean_behavior: A manager sees their own expenses and those of their own department only.
+    buggy_behavior: The department is not compared, so a manager sees every expense.
+    patch:
+      file: lib/domain.ts
+      find: 'if (user.role === "manager" && expense.department === user.department) return true;'
+      replace: 'if (user.role === "manager") return true;'
+    target_tests:
+      - file: test/adversarial.test.ts
+        name: callers without read access get 403 before any state rule (no status disclosure)
+    expected_failure: '^other-department manager on a draft read expected 403 FORBIDDEN, got 200'
+
+  - id: date-window
+    surface: api
+    rule_ref: PRD 5.5
+    severity: medium
+    summary: An expense date 91 days ago is accepted.
+    clean_behavior: 90 days ago is the oldest allowed expense date; 91 days ago is refused with EXPENSE_TOO_OLD.
+    buggy_behavior: The window is one day too long, so 91 days ago is accepted.
+    patch:
+      file: lib/domain.ts
+      find: 'addUtcDays(today, -EXPENSE_WINDOW_DAYS)'
+      replace: 'addUtcDays(today, -EXPENSE_WINDOW_DAYS - 1)'
+    target_tests:
+      - file: test/smoke.test.ts
+        name: 'date window: tomorrow blocked, 90 days ago allowed, 91 days ago blocked'
+    expected_failure: '^Expected values to be strictly equal:\s+201 !== 400'
+
+  - id: budget-reimbursed
+    surface: api
+    rule_ref: PRD 5.6
+    severity: high
+    summary: Reimbursed expenses no longer count against the monthly department budget.
+    clean_behavior: Approved and reimbursed expenses of the month both use up the department budget.
+    buggy_behavior: Only approved expenses count, so a reimbursement frees budget that is already spent.
+    patch:
+      file: server.ts
+      find: '          (candidate.status === "approved" || candidate.status === "reimbursed"),'
+      replace: '          candidate.status === "approved",'
+    target_tests:
+      - file: test/smoke.test.ts
+        name: monthly department budget cap blocks approval and leaves expense unchanged
+    expected_failure: '^Expected values to be strictly equal:\s+\d+ !== \d+'
+
+  - id: patch-submitted
+    surface: api
+    rule_ref: PRD 3
+    severity: high
+    summary: A submitted expense can still be edited by its owner.
+    clean_behavior: Only a draft can be edited; every other status answers 409 INVALID_STATE.
+    buggy_behavior: The owner can change an expense while it waits for approval.
+    patch:
+      file: server.ts
+      find: |2-
+                if (expense.status !== "draft") {
+                  sendError(res, 409, "INVALID_STATE", "Only draft expenses can be edited.");
+      replace: |2-
+                if (expense.status !== "draft" && expense.status !== "submitted") {
+                  sendError(res, 409, "INVALID_STATE", "Only draft expenses can be edited.");
+    target_tests:
+      - file: test/adversarial.test.ts
+        name: 'state matrix: every forbidden (status, action) pair returns 409/403 and mutates nothing'
+    expected_failure: '^edit on submitted expected 409 INVALID_STATE, got 200'
+
+  - id: manager-reimburse
+    surface: api
+    rule_ref: PRD 3
+    severity: critical
+    summary: A manager can mark an expense as reimbursed.
+    clean_behavior: Only Finance can reimburse; every other role gets 403 FORBIDDEN.
+    buggy_behavior: Only employees are refused, so a manager can issue a reimbursement.
+    patch:
+      file: server.ts
+      find: |2-
+                if (user.role !== "finance") {
+                  sendError(res, 403, "FORBIDDEN", "Only Finance users can mark expenses as reimbursed.");
+      replace: |2-
+                if (user.role === "employee") {
+                  sendError(res, 403, "FORBIDDEN", "Only Finance users can mark expenses as reimbursed.");
+    target_tests:
+      - file: test/smoke.test.ts
+        name: 'RBAC: visibility scoping, self-approval block, finance-only reimburse and CSV'
+    expected_failure: '^Expected values to be strictly equal:\s+200 !== 403'
+
+  - id: manager-csv
+    surface: api
+    rule_ref: PRD 6.3
+    severity: high
+    summary: A manager can export the expense CSV of the whole company.
+    clean_behavior: Only Finance can export the CSV; every other role gets 403 FORBIDDEN.
+    buggy_behavior: Only employees are refused, so a manager can download the export.
+    patch:
+      file: server.ts
+      find: |2-
+              if (user.role !== "finance") {
+                sendError(res, 403, "FORBIDDEN", "Only Finance users can export expense data.");
+      replace: |2-
+              if (user.role === "employee") {
+                sendError(res, 403, "FORBIDDEN", "Only Finance users can export expense data.");
+    target_tests:
+      - file: test/smoke.test.ts
+        name: 'RBAC: visibility scoping, self-approval block, finance-only reimburse and CSV'
+    expected_failure: '^Expected values to be strictly equal:\s+200 !== 403'
+
+  - id: csv-month
+    surface: api
+    rule_ref: PRD 6.3
+    severity: medium
+    summary: The CSV export ignores the selected month.
+    clean_behavior: With a month, the export holds only the expenses of that month.
+    buggy_behavior: The export always holds every month, whatever month was asked for.
+    patch:
+      file: server.ts
+      find: |-
+        (expense.status === "approved" || expense.status === "reimbursed") &&
+                    (!month || expense.expenseDate.slice(0, 7) === month),
+      replace: '(expense.status === "approved" || expense.status === "reimbursed"),'
+    target_tests:
+      - file: test/smoke.test.ts
+        name: CSV escaping, filtering, pagination, and budget summaries
+    expected_failure: '\+ +''exp_[\s\S]+\n- ''id,title,merchant,category,department,amount_usd,expense_date,status,owner_email,reimbursement_ref'''
+
+  - id: web-employee-approve
+    surface: web
+    rule_ref: DESIGN 4.5
+    severity: high
+    summary: The expense drawer offers Approve to the employee who submitted the expense.
+    clean_behavior: On a submitted expense the owner sees "Withdraw to draft" and no approval action.
+    buggy_behavior: An employee also sees an Approve button on their own submitted expense.
+    patch:
+      file: public/app.js
+      find: '      hints.push("You can withdraw this expense while it is still waiting for manager approval.");'
+      replace: |2-
+              if (user.role === "employee") {
+                buttons.push(`<button type="button" class="btn btn-success btn-sm" data-drawer-action="approve">Approve</button>`);
+              }
+              hints.push("You can withdraw this expense while it is still waiting for manager approval.");
+    target_tests:
+      - file: test/ui.e2e.test.ts
+        name: 'employee: a submitted expense offers withdraw only, never approve or reject'
+    expected_failure: '''Withdraw to draft'',\s+\+ +''Approve'''
+
+  - id: web-budget-figure
+    surface: web
+    rule_ref: DESIGN 4.2
+    severity: medium
+    summary: The dashboard adds pending spend to the committed budget figure.
+    clean_behavior: The budget bar shows the committed amount of the budget API.
+    buggy_behavior: The committed amount on the dashboard also contains the pending expenses.
+    patch:
+      file: public/app.js
+      find: '<span class="budget-figures"><strong>${esc(formatMoney(budget.committedCents))}</strong>'
+      replace: '<span class="budget-figures"><strong>${esc(formatMoney(budget.committedCents + budget.pendingCents))}</strong>'
+    target_tests:
+      - file: test/ui.e2e.test.ts
+        name: 'dashboard: department budget figures match the budget API'
+    expected_failure: '\+ ''\$[\d,.]+ committed of \$[\d,.]+''\s+- ''\$[\d,.]+ committed of'
+
+  - id: web-finance-banner
+    surface: web
+    rule_ref: DESIGN 4.7
+    severity: medium
+    summary: The Finance queue shows no lasting error when an approval is refused.
+    clean_behavior: A refused approval leaves an error banner in the Finance queue with the reason.
+    buggy_behavior: Only the short toast appears; the banner with the budget reason is missing.
+    patch:
+      file: public/app.js
+      find: |2+
+            showBanner(errorContainer, error.message);
+      replace: ''
+    target_tests:
+      - file: test/ui.e2e.test.ts
+        name: 'finance: final approval, budget-exceeded banner, reimburse, CSV export, drawer errors, session expiry'
+    expected_failure: '^persistent budget banner$'

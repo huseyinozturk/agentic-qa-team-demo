@@ -34,6 +34,7 @@ jobs:
         env:
           QA_SANDBOX_BACKEND: bwrap
       - run: node --test demo-app/test/*.test.ts
+      - run: node v2/evals/clearledger/kill-matrix.ts --mode validity --out-dir "$RUNNER_TEMP/clearledger-validity"
 
   linux-jail-contract:
     runs-on: ubuntu-latest

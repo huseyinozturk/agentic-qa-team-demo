@@ -236,6 +236,21 @@ unchanged:
   new folder for load tests on other infrastructure. No count, exit code of the
   pipeline, report or inbox depends on any of it
   (`v2/test/perf-run-phase4c.test.ts`).
+- **Bench-only:** ClearLedger has seeded bugs and a kill matrix, at `$0`. They
+  measure the QA team on the demo application and are no part of how the team works
+  on a real project. `v2/evals/clearledger/seeded-bugs.yaml` holds 15 bugs (12 API,
+  3 Web), each a small patch that is applied alone to a temporary copy of
+  `demo-app/`, never to the repository. `kill-matrix.ts --mode validity` checks the
+  bugs with ClearLedger's own tests: a clean copy passes, and each bug makes its named
+  test fail first and for the documented reason. That is the validity of the bug list,
+  not a detection score of the team. `--mode specs` runs the generated specs of one
+  ClearLedger workspace against a clean copy and each bug, with a new server and new
+  data for every run; any other workspace is refused. A case that fails once on the
+  clean copy is excluded and no stable case is an error. A crash, a timeout, a failed
+  pre-flight or a request without an answer, on the clean copy too, is an `infra_error`
+  that voids the run without a kill rate. A leak scan keeps the bug list out of the application,
+  a new workspace, the prompts, and what the server answers and logs
+  (`v2/evals/clearledger/leak-scan.ts`, `v2/test/clearledger-kill-matrix.test.ts`).
 - Reports and traceability moved from implicit to generated documents
   (`v2/report.ts`, `v2/prd-analysis.ts`,
   `v2/test/day12-reports-audit-gate.test.ts`).
@@ -283,6 +298,11 @@ unchanged:
 - **Live evidence for the newer paths.** No live model run through a native
   provider adapter, on a project without test ids or against a real remote
   environment is recorded here; each needs owner approval.
+- **ClearLedger detection score (bench-only).** Not measured: `--mode specs` has run
+  only with the synthetic specs of its test, never on a workspace that the team
+  produced. One known obstacle: `signInAs` in `demo-app/qa/support.ts` finds two
+  "Work email" fields, because the hidden registration form has one too, so a web
+  spec that uses it fails on the clean application and is excluded.
 - **Onboarding roadmap.** Phases 0, 1a, 1b, 1c, 1d, 2, 3, 4a, 4b and 4c of
   `docs/adr/startup-onboarding-roadmap.md` are implemented. Phase 5 (more
   surfaces) is deferred. Signed-in capture, the discovery crawl, `perf-profile`,
@@ -311,6 +331,13 @@ are the 8 Linux backend cases. Without k6, which the CI workflow does not instal
 the 7 tests with a real k6 in `v2/test/perf-synth-phase4b.test.ts` and the 4 in
 `v2/test/perf-run-phase4c.test.ts` are skipped too, and on Linux also the 5 with a
 stand-in for k6 (2 and 3). The command prints the exact test count.
+
+The CI workflow also runs ClearLedger's own tests and the validity check of all 15
+seeded bugs (bench-only, no model call):
+
+```sh
+node v2/evals/clearledger/kill-matrix.ts --mode validity --out-dir <dir outside the repository>
+```
 
 ## Deterministically enforced today
 

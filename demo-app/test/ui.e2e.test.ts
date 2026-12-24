@@ -685,6 +685,53 @@ test("finance: final approval, budget-exceeded banner, reimburse, CSV export, dr
   assert.equal(await page.getByTestId("app-shell").isVisible(), false);
 });
 
+test("employee: a submitted expense offers withdraw only, never approve or reject", { timeout: TEST_TIMEOUT }, async () => {
+  const alice = await apiToken("alice@example.test", "EmployeePass123!");
+  await apiExpense(alice, { title: "Employee drawer actions", amountCents: 2_100 });
+  const own = await browser.newContext({ viewport: { width: 1366, height: 900 }, reducedMotion: "reduce" });
+  const target = await own.newPage();
+  watch(target);
+  try {
+    await target.goto(baseUrl);
+    await signInWithDemo(target, "Alice Chen", "alice@example.test", "EmployeePass123!");
+    const view = await goTo(target, /^My Expenses/, "expenses-view");
+    const panel = await openDrawer(view, "Employee drawer actions");
+    assert.equal(await drawerStatus(panel), "Submitted");
+    assert.deepEqual(
+      (await panel.locator(".drawer-actions button").allTextContents()).map((text) => text.trim()),
+      ["Withdraw to draft"],
+    );
+  } finally {
+    await own.close();
+  }
+});
+
+test("dashboard: department budget figures match the budget API", { timeout: TEST_TIMEOUT }, async () => {
+  const alice = await apiToken("alice@example.test", "EmployeePass123!");
+  await apiExpense(alice, { title: "Pending for budget figures", amountCents: 2_300 });
+  const { budgets } = (await api("GET", "/api/budgets", { token: alice })).json;
+  const engineering = budgets.find((budget: any) => budget.department === "Engineering");
+  assert.ok(engineering.pendingCents > 0 && engineering.committedCents > 0, "precondition: committed and pending spend differ from zero");
+  const usd = (cents: number) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(cents / 100);
+  const own = await browser.newContext({ viewport: { width: 1366, height: 900 }, reducedMotion: "reduce" });
+  const target = await own.newPage();
+  watch(target);
+  try {
+    await target.goto(baseUrl);
+    await signInWithDemo(target, "Alice Chen", "alice@example.test", "EmployeePass123!");
+    for (const budget of budgets) {
+      const row = target.locator("#budget-bars .budget-row").filter({ hasText: budget.department });
+      await row.waitFor();
+      assert.equal(await textOf(row.locator(".budget-figures")), usd(budget.committedCents) + " committed of " + usd(budget.capCents));
+      const meta = await textOf(row.locator(".budget-meta"));
+      assert.ok(meta.includes("Pending " + usd(budget.pendingCents)), meta);
+      assert.ok(meta.includes("Remaining " + usd(budget.remainingCents)), meta);
+    }
+  } finally {
+    await own.close();
+  }
+});
+
 // ---------------------------------------------------------------- mobile
 
 test("mobile 390x844: hamburger drawer opens and closes, and no view overflows horizontally", { timeout: TEST_TIMEOUT }, async () => {
