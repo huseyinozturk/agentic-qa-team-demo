@@ -729,9 +729,26 @@ tests, no test ids) is decided in the
   is the journey, not how fast the application is. Tested at `$0` with k6 v2.0.0 on
   macOS against local applications (`v2/test/perf-synth-phase4b.test.ts`); a real
   remote staging environment and k6 in the Linux jails are `[unverified]`.
-- **Open — The rest of onboarding (real):** approved small load runs (Phase 4c)
-  and further surfaces (Phase 5) are planned or deferred in the
-  [onboarding roadmap](adr/startup-onboarding-roadmap.md). Test design that
+- **Implemented — An approved small load run and a k6 export (real):** Phase 4c of
+  the onboarding roadmap. A person allows one checked script for a small load with
+  `perf-approve --workspace <dir> --journey <id> --by human:<name> --max-vus N
+  --max-duration-s N --max-rps N`, at most 10 virtual users, 60 seconds and 25
+  requests per second. `perf-run --approval <id>` runs exactly that script on
+  exactly the web and API addresses of its check, at `$0`, and saves requests, checks
+  and latency as observations. A changed script, address or recording, a revoked or
+  expired approval and a cap above the approval stop it before anything is sent; two
+  swapped addresses and `http` in place of `https` do too. It answers "does the
+  journey still work with a few users at once", not "how much can the application
+  serve". For load, stress and soak tests, `perf-export --journey <id> --out <dir>`
+  writes the script, its hashes and instructions for the team's own load
+  infrastructure; the approval of whoever owns the target is then up to the team.
+  Every journey signs in again and repeats its writes, so use a test environment
+  and a test account. In a company the approver should be the owner of the target;
+  the name is not a verified identity. Tested at `$0` with k6 v2.0.0 on macOS
+  against a local application (`v2/test/perf-run-phase4c.test.ts`); a real remote
+  staging environment and k6 in the Linux jails are `[unverified]`.
+- **Open — The rest of onboarding (real):** further surfaces (Phase 5) are deferred
+  in the [onboarding roadmap](adr/startup-onboarding-roadmap.md). Test design that
   never invents a refusal rule (Phase 1b) is implemented.
 - **Partly done — Visual ("human-eye") testing:** Recorded in
   [visual testing](adr/visual-human-eye-testing.md). Step 1 is implemented in

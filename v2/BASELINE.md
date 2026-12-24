@@ -220,8 +220,22 @@ unchanged:
   replays the script once with one virtual user in the runner jail and compares
   count, method, path template, status class and order with the trace; an exit code
   of `0` from k6 is no verdict. Scripts are kept in `<controlDir>/perf/scripts/`
-  and no gate reads them (`v2/test/perf-synth-phase4b.test.ts`). The load run
-  itself (Phase 4c) does not exist.
+  and no gate reads them (`v2/test/perf-synth-phase4b.test.ts`).
+- A checked load script can run with a few virtual users, at `$0`, when a person
+  approved it. `perf-approve` (`v2/perf/approvals.ts`) binds an approval to the hash
+  of the script, the scheme, host and port of each surface in its check and caps of
+  at most 10 users, 60 seconds and 25 requests per second; `perf-approvals` lists and
+  revokes. `perf-run` (`v2/perf/run.ts`) refuses everything that does not match before
+  k6 starts, allows one run of a workspace at a time, removes every `K6_*` variable,
+  passes the caps as flags and compares the numbers with them afterwards. A run
+  without a complete journey or a passed check, with a failed check or over a cap is
+  saved as `failed` and exits `3`, whatever k6 returned. A recording that changed
+  after the script was compiled stops an approval, a run and an export. Results are
+  `observed_only` in `<controlDir>/perf/runs/`, without a secret. `perf-export`
+  (`v2/perf/export.ts`) writes the checked script, its hashes and instructions to a
+  new folder for load tests on other infrastructure. No count, exit code of the
+  pipeline, report or inbox depends on any of it
+  (`v2/test/perf-run-phase4c.test.ts`).
 - Reports and traceability moved from implicit to generated documents
   (`v2/report.ts`, `v2/prd-analysis.ts`,
   `v2/test/day12-reports-audit-gate.test.ts`).
@@ -269,13 +283,13 @@ unchanged:
 - **Live evidence for the newer paths.** No live model run through a native
   provider adapter, on a project without test ids or against a real remote
   environment is recorded here; each needs owner approval.
-- **Onboarding roadmap.** Phases 0, 1a, 1b, 1c, 1d, 2, 3, 4a and 4b of
-  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phase 4c (approved
-  small load runs) is planned. Phase 5 (more surfaces) is deferred. Signed-in
-  capture, the discovery crawl, `perf-profile` and `perf-synth --verify` have run
-  only against applications on `127.0.0.1` (a remote staging environment is
-  `[unverified]`), and the live-baseline comparison only with a fake comparer. k6
-  has run in the macOS jail only; in the Linux jails it is `[unverified]`.
+- **Onboarding roadmap.** Phases 0, 1a, 1b, 1c, 1d, 2, 3, 4a, 4b and 4c of
+  `docs/adr/startup-onboarding-roadmap.md` are implemented. Phase 5 (more
+  surfaces) is deferred. Signed-in capture, the discovery crawl, `perf-profile`,
+  `perf-synth --verify` and `perf-run` have run only against applications on
+  `127.0.0.1` (a remote staging environment is `[unverified]`), and the
+  live-baseline comparison only with a fake comparer. k6 has run in the macOS jail
+  only; in the Linux jails it is `[unverified]`.
 - **Linux local parity.** The 8 Linux backend cases in
   `v2/test/jail-contract.test.ts` are skipped on macOS. CI has a separate Linux
   job; a local Linux run is not part of this baseline.
@@ -294,9 +308,9 @@ role contracts and the threat-model matrix, runs the privacy check, and runs the
 local benchmark checker when that optional tool is installed. At the current
 checkout the result is 0 fail, 0 todo; on macOS with k6 installed the only skips
 are the 8 Linux backend cases. Without k6, which the CI workflow does not install,
-the 7 real replays in `v2/test/perf-synth-phase4b.test.ts` are skipped too, and on
-Linux also the one with a stand-in for k6. The command prints the exact test
-count.
+the 7 tests with a real k6 in `v2/test/perf-synth-phase4b.test.ts` and the 4 in
+`v2/test/perf-run-phase4c.test.ts` are skipped too, and on Linux also the 5 with a
+stand-in for k6 (2 and 3). The command prints the exact test count.
 
 ## Deterministically enforced today
 

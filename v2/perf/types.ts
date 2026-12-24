@@ -381,6 +381,13 @@ export const EXCLUSIONS = ['blocked', 'aborted', 'pending', 'static_asset', 'str
 export type Exclusion = (typeof EXCLUSIONS)[number];
 
 /**
+ * Scheme, host and port of each surface, as `URL.origin` spells them. A list of
+ * hosts does not say which one is the API, or whether a call is encrypted.
+ * `api` is null when the journey has no API surface.
+ */
+export type TargetOrigins = { web: string; api: string | null };
+
+/**
  * What is known about a generated script. Phase 4c may run a script only when
  * `fidelity.status` is `passed` and both hashes still match the files.
  */
@@ -396,6 +403,7 @@ export type PerfScriptMeta = {
   script_sha256: string;
   batch_per_host: number;
   target_hosts: string[];
+  target_origins: TargetOrigins;
   /** Names only. The values are given to k6 at run time. */
   required_env_vars: string[];
   expected_waves: ExpectedWave[];
@@ -420,5 +428,109 @@ export class PerfSynthError extends Error {
     super(message);
     this.name = 'PerfSynthError';
     this.unresolved = unresolved;
+  }
+}
+
+// ---------------------------------------------------------------- the load run (Phase 4c)
+
+/** The most an approval can allow. A larger load belongs on the customer's own infrastructure (`perf-export`). */
+export const SMOKE_CEILINGS = { max_vus: 10, max_duration_s: 60, max_rps: 25 } as const;
+/** k6 starts no new journey after the duration, and lets the running ones finish for at most this time. No flag changes it. */
+export const K6_GRACE_S = 30;
+
+export const APPROVAL_STATUSES = ['active', 'revoked'] as const;
+export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
+
+/** What a person allowed: exactly this script, with exactly this origin for each surface, up to these caps. */
+export type PerfApproval = {
+  /** `PERF-APR-<n>`, by the position in the file. */
+  id: string;
+  journey: string;
+  script_sha256: string;
+  /** Hosts of the check with one virtual user, sorted. */
+  target_hosts: string[];
+  /** The same check, by surface and with the scheme. */
+  target_origins: TargetOrigins;
+  batch_per_host: number;
+  max_vus: number;
+  max_duration_s: number;
+  max_rps: number;
+  approved_by: string;
+  approved_at: string;
+  /** Null: until it is revoked. */
+  expires_at: string | null;
+  status: ApprovalStatus;
+  revoked_at: string | null;
+  /** Hash of the other fields. It shows an edit by hand; it is no signature. */
+  entry_sha256: string;
+};
+
+export type LoadCaps = { vus: number; duration_s: number; rps: number };
+
+/** What k6 measured, as numbers. */
+export type LoadMetrics = {
+  /** Journeys that ran to their end. */
+  iterations: number;
+  requests: number;
+  /** k6 counts every answer from 400 on as failed, also one that the recording had. */
+  failed_requests: { count: number; rate: number } | null;
+  /** The answers compared with the recording, and whether each journey reached its end. */
+  checks: { passed: number; failed: number; rate: number } | null;
+  latency_ms: { min: number; avg: number; med: number; p90: number; p95: number; max: number } | null;
+  effective_rps: number;
+  /** From the start to the end of the last journey. Without a request k6 does not say it; then it is how long k6 ran. */
+  duration_s: number;
+  max_vus: number;
+  thresholds: 'passed' | 'crossed' | 'not_evaluated';
+};
+
+/** One load run. It has no field for an address, a value, a header or a body. */
+export type PerfLoadRun = {
+  version: 1;
+  kind: 'perf-load-run';
+  observed_only: true;
+  run_id: string;
+  approval_id: string;
+  approved_by: string;
+  journey: string;
+  mode: PerfMode;
+  script_sha256: string;
+  target_hosts: string[];
+  target_origins: TargetOrigins;
+  batch_per_host: number;
+  approved_caps: LoadCaps;
+  caps: LoadCaps;
+  started_at: string;
+  k6_version: string;
+  k6_exit_code: number;
+  /** `failed`: at least one of `problems`; the numbers are then no measurement of the journey. */
+  status: 'completed' | 'failed';
+  problems: string[];
+  metrics: LoadMetrics;
+  caveats: string[];
+};
+
+export type PerfExportManifest = {
+  version: 1;
+  kind: 'perf-export-manifest';
+  observed_only: true;
+  journey: string;
+  mode: PerfMode;
+  script_file: string;
+  script_sha256: string;
+  trace_sha256: string;
+  batch_per_host: number;
+  target_hosts: string[];
+  target_origins: TargetOrigins;
+  /** Names only. */
+  required_env_vars: string[];
+  fidelity: Extract<Fidelity, { status: 'passed' }>;
+};
+
+/** An approval, a load run or an export that was refused or failed; the message is safe to show. */
+export class PerfLoadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PerfLoadError';
   }
 }

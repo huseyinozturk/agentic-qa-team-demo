@@ -1,7 +1,8 @@
-// A performance profile as Markdown (real, Phase 4a of
+// A performance profile and a load run as Markdown (real, Phases 4a and 4c of
 // docs/adr/startup-onboarding-roadmap.md). Pure. Everything it shows comes from
-// the cleaned profile; `cell` only keeps a text inside its table cell.
-import type { InventoryRow, PerfProfile } from './types.ts';
+// the cleaned profile or from the numbers of a run; `cell` only keeps a text inside
+// its table cell.
+import type { InventoryRow, PerfLoadRun, PerfProfile } from './types.ts';
 
 const MAX_ROWS = 100;
 const MAX_LISTED_CALLS = 12;
@@ -81,4 +82,57 @@ export function renderPerfProfileMarkdown(profile: PerfProfile): string {
     lines.push(...profile.assets.map((row) => `| ${row.resource_type} | ${row.count} | ${formatBytes(row.transfer_bytes)} |`));
   }
   return `${lines.join('\n')}\n`;
+}
+
+const percent = (rate: number): string => `${Math.round(rate * 10_000) / 100} %`;
+
+/** The numbers of a load run, one row each: for the Markdown and for the command line. */
+export function loadRunRows({ metrics }: PerfLoadRun): Array<[string, string]> {
+  const { failed_requests: failed, checks, latency_ms: latency } = metrics;
+  return [
+    ['Journeys completed', String(metrics.iterations)],
+    ['Requests', `${metrics.requests} in ${metrics.duration_s} s (${metrics.effective_rps} per second)`],
+    ['Most virtual users', String(metrics.max_vus)],
+    ['Answers with HTTP 400 or higher, or none', failed === null ? '-' : `${failed.count} (${percent(failed.rate)})`],
+    ['Checks against the recording', checks === null ? '-' : `${checks.passed} of ${checks.passed + checks.failed} passed (${percent(checks.rate)})`],
+    ['Latency min / avg / med (ms)', latency === null ? '-' : `${latency.min} / ${latency.avg} / ${latency.med}`],
+    ['Latency p90 / p95 / max (ms)', latency === null ? '-' : `${latency.p90} / ${latency.p95} / ${latency.max}`],
+    ['Threshold (every check passes)', metrics.thresholds.replace('_', ' ')],
+  ];
+}
+
+export function renderPerfRunMarkdown(run: PerfLoadRun): string {
+  const caps = ({ vus, duration_s: duration, rps }: PerfLoadRun['caps']): string => `${vus} virtual user(s), ${duration} s, ${rps} request(s) per second`;
+  const rows = (entries: ReadonlyArray<readonly [string, string]>): string[] => entries.map(([name, value]) => `| ${name} | ${value} |`);
+  return `${[
+    `# Load run: ${cell(run.journey)}`,
+    '',
+    '**Observed only.** A small smoke run. It proves no requirement, changes no test result and is no capacity test.',
+    '',
+    '| Run | Value |',
+    '| --- | --- |',
+    ...rows([
+      ['Id', cell(run.run_id)],
+      ['Result', run.status === 'completed' ? 'completed' : '**failed**'],
+      ['Approval', `${cell(run.approval_id)} by ${cell(run.approved_by)}`],
+      ['Target', cell(run.target_hosts.join(', '))],
+      ['Script SHA-256', run.script_sha256],
+      ['Started at', run.started_at],
+      ['Caps of this run', caps(run.caps)],
+      ['Caps of the approval', caps(run.approved_caps)],
+      ['Parallel calls of one user to one host', `at most ${run.batch_per_host}`],
+      ['k6', `${cell(run.k6_version)}, exit code ${run.k6_exit_code} (no verdict by itself)`],
+    ]),
+    '',
+    ...(run.problems.length === 0 ? [] : ['## Problems', '', ...run.problems.map((problem) => `- ${cell(problem)}`), '']),
+    '## Numbers',
+    '',
+    '| Measured | Value |',
+    '| --- | --- |',
+    ...rows(loadRunRows(run)),
+    '',
+    '## How to read this',
+    '',
+    ...run.caveats.map((caveat) => `- ${caveat}`),
+  ].join('\n')}\n`;
 }

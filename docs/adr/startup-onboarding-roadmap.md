@@ -1,7 +1,7 @@
 # Startup onboarding roadmap
 
 *Owner-approved consensus plan, 23 Dec 2026. Phases 0, 1a, 1b, 1c, 1d, 2, 3,
-4a and 4b are implemented. Every later phase is a decision about order and
+4a, 4b and 4c are implemented. Every later phase is a decision about order and
 boundaries, not a claim that the code exists.*
 
 ## Context
@@ -74,7 +74,7 @@ unverified input into gates that already ask for rules nobody stated.
 | 3 | Discovery before the pipeline | real | 1b, 1c, 1d | implemented |
 | 4a | API call profile per screen and step | real | 1d | implemented |
 | 4b | Deterministic trace-to-k6 compiler | real | 4a and an approved loopback spike (done) | implemented |
-| 4c | Approved small load run; k6 export | real | 4b | planned |
+| 4c | Approved small load run; k6 export | real | 4b | implemented |
 | 5 | Execution surface adapters; test id patch proposals | real | a second funded surface | deferred |
 
 File names of planned modules below are working names. They are written without
@@ -738,12 +738,90 @@ macOS. It answers the two questions that were open before 4b.
 
 **4c, `perf-run --approval <id>` (real)**
 
-- The approval names the script hash and the host. A wrapper enforces the caps
-  on virtual users, duration and requests per second, and refuses k6
-  environment variables or flags that would raise them. The spike above shows
-  which ones do, and that an exit code of `0` is no verdict.
-- Larger load, stress and soak tests are exported as a self-contained k6 bundle
-  that the customer runs on its own load infrastructure.
+Four commands beside the pipeline: `perf-approve`, `perf-approvals`, `perf-run` and
+`perf-export`. They cost `$0`, call no model and are no role, no gate and no
+surface. Each exits `0` on success and `3` when something was refused or failed.
+
+- **A person approves one script (real).** `perf-approve --workspace <dir>
+  --journey <id> --by human:<name> --max-vus N --max-duration-s N --max-rps N
+  [--expires-at <ISO time>]` accepts only a script whose bytes have the hash of its
+  meta file and of its passed check. The approval records that hash, the scheme,
+  host and port of each surface in the check (`target_origins`), the limit of
+  parallel calls, the three caps, the person and the time. Nobody is the default
+  approver. The command says how many requests one run can send and which calls can
+  change data. A script that was compiled before `target_origins` existed needs
+  `perf-synth --verify` once more.
+- **The ceilings are low on purpose (real).** An approval allows at most 10 virtual
+  users, 60 seconds and 25 requests per second (`SMOKE_CEILINGS` in
+  `v2/perf/types.ts`). A larger load belongs on the customer's infrastructure.
+- **An approval goes stale by itself (real).** `perf-run` asks everything again: a
+  script, a check, a recording or an address that changed since the approval stops
+  it. A recording that changed or is gone stops `perf-approve` and `perf-export` too.
+  `perf-approvals` lists every approval with the answer that `perf-run` would give
+  now. `--revoke <id>` takes one back for good, and its id is never used again.
+- **An edit by hand is noticed (real).** `<controlDir>/perf/approvals.json` has a
+  hash in each entry, and the ids follow the order of the entries. A raised cap, a
+  removed entry, a link, a prototype key or a broken file stops all commands that
+  read it, and none of them repairs the file.
+- **`perf-run --approval <id>` (real).** `--vus`, `--duration-s` and `--rps` default
+  to the caps of the approval and can only be lower. Each surface must have exactly
+  its approved scheme, host and port: the web and the API address cannot be swapped,
+  which would send credentials and writes to the wrong host, and `https` cannot
+  become `http`. A remote target also needs `--allow-remote-target` and goes through
+  the egress proxy. A credential or a `QA_PERF_VALUE_*` value with a line break is
+  refused. Everything that can be refused is refused before k6 starts, so nothing is
+  sent.
+- **One load run at a time (real).** Two at once would add up to more than one
+  approval allows, so a run marks the workspace with its process number in
+  `perf/runs/.running`. The mark of a process that is dead is taken away, by one run
+  at a time (`.running.reclaim`); a mark that cannot be read, a link and the mark of
+  a living process stop the command. A run takes away only the mark it made.
+- **The caps hold against the environment (real).** They are flags, every `K6_*`
+  variable is removed, and k6 gets an empty home folder in the runner jail.
+  Afterwards the numbers of k6 are compared with the caps again. Measured with k6
+  v2.0.0 on loopback: the flags for users, duration, requests per second and
+  parallel calls won over each `K6_*` variable that was tried, but they did not
+  stop `K6_OUT`, `K6_LOG_OUTPUT`, `K6_CONSOLE_OUTPUT` and `K6_SUMMARY_EXPORT` from
+  writing files, or `K6_HTTP_DEBUG` from printing requests with their query values.
+  So removing the variables is as necessary as the flags.
+- **Exit code `0` of k6 is no verdict (real).** A run counts as `completed` only when
+  at least one journey ran to its end, a request was sent, at least one check passed,
+  every answer had the recorded status class and every cap held. Otherwise it is
+  saved as `failed` with its problems, and the command exits `3`. Without a request
+  k6 does not say how long it ran, so the clock of the command does.
+- **What is saved (real).** `<controlDir>/perf/runs/<run-id>.json` and `.md`, and a
+  copy with `--out <file.md>`: journeys, requests, failed requests, checks, latency
+  (min, average, median, p90, p95, max), effective requests per second, the caps
+  and the approval, all `observed_only`. The script prints one line of numbers and
+  the runner reads only the named ones, so no address, header or body can get into
+  a report. What k6 prints is never shown.
+- **`perf-export --journey <id> --out <new-dir>` (real).** Writes the checked script
+  byte for byte, `manifest.json` with its hashes and hosts, `env.example` with the
+  names of the variables and no value, and a `README.md`. A test runs the command
+  of that README. The folder must be new or empty, outside the repository, the
+  workspace and its control folder, and not behind a link. Load, stress and soak
+  tests are then the customer's, with the approval of whoever owns the target.
+- **Known limits (real).**
+  - *Who approved.* The name is what the caller passes, not a verified identity.
+    The hash of an entry is a checksum and no signature: whoever can write in the
+    control folder can write an approval.
+  - *Time.* `--duration` ends the start of new journeys. Running ones get up to 30
+    more seconds, which no flag of k6 changes, so a run can take longer than its cap.
+  - *Requests per second.* The first request does not wait, so one second can have
+    one request more than the cap. The cap also hides how many requests the
+    application could serve, and the latency leaves out the time a call waited.
+  - *Data.* Every journey signs in again and repeats its writes with the recorded
+    ids, all users with one test account. Use a test environment.
+  - *Failed requests.* k6 counts every answer of HTTP 400 or higher, also one that
+    the recording had. The checks compare with the recording.
+  - *Credentials on this computer.* As in 4b, other processes can read them in the
+    arguments of k6, now for the whole run.
+  - *An exported script.* Nothing of this phase protects it any more: the caps, the
+    variables and the approval are up to the person who runs it.
+  - *Where it ran.* Tested with k6 v2.0.0 on macOS against an application on
+    `127.0.0.1`. k6 in the Linux jails and a run against a real remote staging
+    environment are `[unverified]`. The CI workflow does not install k6, so the real
+    runs are skipped there; approvals, refusals and exports are tested.
 
 ### Phase 5: deferred
 
@@ -770,7 +848,7 @@ adapters and local fixtures.
 | 3 | A case that takes `expected_value` from discovery is rejected; sign-out, delete and form submission are never triggered, on pages where an ordinary browser does trigger them; route, depth, host and time caps hold; page text cannot change a decision; no session value or credential reaches the inventory or the ledger; a linked, oversized or broken schema or ledger is refused; an unconfirmed discovery changes no count and no exit code |
 | 4a | No secret reaches the disk, not even for a moment while a profile runs; a spec that asks for a trace, an archive or a storage state is refused; a standalone trace is never attributed to a check item; a refused sign-in gives no profile of the guest page; a spec that reads the environment and a remote target without the flag are refused; an ordinary page gives no finding; a profile changes no count, exit code or inbox |
 | 4b | A dynamic value without an extraction rule stops the compiler and no script is written; a rules file with a secret, a link, a prototype key or a variable that is not known yet is refused; the same input gives the same bytes; a script that differs from its trace in count, method, path template, status class or order fails the 1-user check, also when k6 exits `0`; `K6_*` variables cannot raise that check and the script sees no other variable of the host (with a real k6, where it is installed); a script changes no count and no inbox |
-| 4c | A run without a matching approval, script hash and host is refused; an environment variable cannot raise a cap |
+| 4c | A run without a matching approval, script hash and origin of each surface is refused before anything is sent, also when the web and the API address are swapped or `https` becomes `http`, as is a cap above the approval or the ceilings; a script that never passed its check, or whose recording changed, cannot be approved, run or exported; of several runs that find the mark of a killed one, only one starts; an approval that was edited, revoked or expired allows nothing; exit code `0` of k6 with no journey, a failed check or a broken cap is a failed run; an environment variable cannot raise a cap or make k6 write a file (with a real k6, where it is installed); no secret reaches the disk, not even for a moment while a run goes on; an export holds the same bytes and no value of a variable; approvals, runs and exports change no count and no inbox |
 | 5 | A patch that changes anything except a `data-testid` attribute is refused |
 
 ### Non-goals

@@ -17,19 +17,18 @@
 //    script without any difference is marked as checked, for Phase 4c.
 import path from 'node:path';
 import { actorEnvKey, resolveActorEnv } from '../orchestrator/actor-env.ts';
-import { assertTargetEgress, startTargetProxy } from '../orchestrator/target-egress.ts';
+import { startTargetProxy } from '../orchestrator/target-egress.ts';
 import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from '../profile.ts';
 import { openInputsTarget } from '../requirements-intake.ts';
-import { resolveVisualWebUrl } from '../visual-check.ts';
-import { loadCorrelations, VALUE_ENV_RE, type Correlations, type RuleContext } from './correlations.ts';
+import { loadCorrelations, type Correlations, type RuleContext } from './correlations.ts';
 import { compareReplay } from './fidelity.ts';
 import { findK6, replayOnce, type ReplayJob } from './k6-runner.ts';
 import { renderK6Script, requiredEnv } from './k6-script.ts';
-import { apiAddress } from './profile.ts';
 import { readSavedTrace, type ReplayTrace } from './read-trace.ts';
 import { expectedWaves, planReplay, type SignIn } from './replay-plan.ts';
 import { assertPerfDir, sha256Hex, writePerfScript, writePerfScriptMeta, type PerfScriptFiles } from './store.ts';
-import { API_ORIGIN_ENV, BATCH_PER_HOST, PerfSynthError, WEB_ORIGIN_ENV, type Fidelity, type PerfScriptMeta } from './types.ts';
+import { basePath, hostsOf, originsOf, resolveReplayTarget, scriptEnv, type ReplayTarget } from './target.ts';
+import { BATCH_PER_HOST, PerfSynthError, type Fidelity, type PerfScriptMeta } from './types.ts';
 
 /** A script that differs everywhere needs no longer list. */
 const MAX_DIFFERENCES = 50;
@@ -63,26 +62,6 @@ export type PerfSynthOptions = {
 
 export type PerfSynthResult = { version: 1; observed_only: true; files: PerfScriptFiles; meta: PerfScriptMeta };
 
-// ---------------------------------------------------------------- the target
-
-type Target = { webUrl: string; apiUrl?: string };
-
-const basePath = (url: string): string => new URL(url).pathname.replace(/\/+$/, '');
-
-/** The addresses to replay on. The egress policy decides about the hosts, for the saved script too, because its meta file names them. */
-function resolveTarget(opts: PerfSynthOptions, env: NodeJS.ProcessEnv, profile: TargetProfile, trace: ReplayTrace): Target {
-  if (!profile.surfaces.web.enabled) fail(`the web surface is disabled in target profile "${profile.project}"`);
-  const webUrl = resolveVisualWebUrl(opts.webUrl ?? trace.web_url, env, { allowRemote: true });
-  if (trace.api_url === null && opts.apiUrl !== undefined) fail('--api-url is not used: the journey was recorded without an API surface');
-  if (trace.api_url !== null && !profile.surfaces.api.enabled) fail(`the journey has an API surface, which target profile "${profile.project}" disables`);
-  const target: Target = { webUrl, ...(trace.api_url === null ? {} : { apiUrl: apiAddress(opts.apiUrl ?? trace.api_url, '--api-url') }) };
-  // A recorded path starts with the base path, so it fits only an address with the same one.
-  if (basePath(target.webUrl) !== basePath(trace.web_url)) fail('--web-url must have the same base path as the address the journey was recorded on');
-  if (target.apiUrl !== undefined && basePath(target.apiUrl) !== basePath(trace.api_url!)) fail('--api-url must have the same base path as the address the journey was recorded on');
-  assertTargetEgress(profile, { allowRemoteTarget: opts.allowRemoteTarget === true, ...target });
-  return target;
-}
-
 // ---------------------------------------------------------------- the sign-in
 
 /**
@@ -90,7 +69,7 @@ function resolveTarget(opts: PerfSynthOptions, env: NodeJS.ProcessEnv, profile: 
  * too. A spec signs in with calls of its own, which are in the trace; it gets a
  * sign-in only when the rules ask for one.
  */
-function resolveSignIn(opts: PerfSynthOptions, profile: TargetProfile, trace: ReplayTrace, rules: Correlations, target: Target): { signIn: SignIn | null; problem: string | null } {
+function resolveSignIn(opts: PerfSynthOptions, profile: TargetProfile, trace: ReplayTrace, rules: Correlations, target: ReplayTarget): { signIn: SignIn | null; problem: string | null } {
   const none = { signIn: null, problem: null };
   if (trace.mode === 'standalone' && trace.actor === 'guest') {
     return rules.auth === null && opts.actor === undefined ? none : fail('the journey was recorded as a guest, so nobody signs in; leave out "auth" and --actor');
@@ -136,20 +115,7 @@ function credentialNames(profile: TargetProfile): Map<string, string> {
 
 // ---------------------------------------------------------------- the check
 
-/** The values of the script's variables, all of them, or an error that names the missing ones. */
-function scriptEnv(names: readonly string[], target: Target, credentials: Record<string, string>, env: NodeJS.ProcessEnv): Record<string, string> {
-  const known: Record<string, string | undefined> = {
-    ...credentials,
-    [WEB_ORIGIN_ENV]: new URL(target.webUrl).origin,
-    ...(target.apiUrl === undefined ? {} : { [API_ORIGIN_ENV]: new URL(target.apiUrl).origin }),
-  };
-  const values = names.map((name) => [name, VALUE_ENV_RE.test(name) ? env[name] : known[name]] as const);
-  const unusable = values.filter(([, value]) => !value?.trim() || value.includes('\0')).map(([name]) => name);
-  if (unusable.length > 0) fail(`the check needs environment variables that are not set: ${unusable.join(', ')} (QA_ACTOR_* come from user_env and secret_env of the actor)`);
-  return Object.fromEntries(values) as Record<string, string>;
-}
-
-async function checkFidelity(opts: PerfSynthOptions, target: Target, meta: PerfScriptMeta, job: Omit<ReplayJob, 'proxyEnv' | 'webUrl' | 'apiUrl'>): Promise<Fidelity> {
+async function checkFidelity(opts: PerfSynthOptions, target: ReplayTarget, meta: PerfScriptMeta, job: Omit<ReplayJob, 'proxyEnv' | 'webUrl' | 'apiUrl'>): Promise<Fidelity> {
   const proxy = await startTargetProxy(job.profile, {
     allowRemoteTarget: opts.allowRemoteTarget === true, ...target, job: 'perf-synth', auditLog: path.join(job.controlDir, 'egress.jsonl'),
   });
@@ -193,7 +159,7 @@ export async function perfSynth(opts: PerfSynthOptions): Promise<PerfSynthResult
     const profile = loadEffectiveProfile(ctrlDir) ?? loadBuiltinTokenMartProfile();
     const { trace, sha256: traceSha256 } = readSavedTrace(ctrlDir, opts.journey);
     if (!trace.complete) fail('the trace is incomplete: a limit cut the journey short, calls were not recorded, or the spec did not pass. Record it again with perf-profile');
-    const target = resolveTarget(opts, env, profile, trace);
+    const target = resolveReplayTarget(opts, env, profile, trace);
 
     const accounts = resolveActorEnv(profile, env);
     const context: RuleContext = { journey: trace.journey, envNames: credentialNames(profile), credentials: accounts.secrets };
@@ -201,6 +167,7 @@ export async function perfSynth(opts: PerfSynthOptions): Promise<PerfSynthResult
     const { signIn, problem } = resolveSignIn(opts, profile, trace, rules, target);
     const plan = planReplay(trace, rules, signIn, problem);
     const script = renderK6Script(plan, batchPerHost);
+    const origins = originsOf(target);
     const meta: PerfScriptMeta = {
       version: 1,
       kind: 'perf-script-meta',
@@ -211,7 +178,8 @@ export async function perfSynth(opts: PerfSynthOptions): Promise<PerfSynthResult
       correlations_sha256: correlationsSha256,
       script_sha256: sha256Hex(script),
       batch_per_host: batchPerHost,
-      target_hosts: [...new Set([target.webUrl, ...(target.apiUrl === undefined ? [] : [target.apiUrl])].map((url) => new URL(url).host))].sort(),
+      target_hosts: hostsOf(origins),
+      target_origins: origins,
       required_env_vars: requiredEnv(plan),
       expected_waves: expectedWaves(plan),
       excluded_calls: plan.excluded,
@@ -221,7 +189,7 @@ export async function perfSynth(opts: PerfSynthOptions): Promise<PerfSynthResult
     if (opts.verify !== true) return { version: 1, observed_only: true, files: writePerfScript(ctrlDir, meta, script), meta };
 
     const job = {
-      k6: findK6(env, [wsAbs, ctrlDir]), script, batchPerHost, scriptEnv: scriptEnv(meta.required_env_vars, target, accounts.env, env), secrets: accounts.secrets,
+      k6: findK6(env, [wsAbs, ctrlDir]), script, batchPerHost, scriptEnv: scriptEnv(meta.required_env_vars, target, accounts.env, env, 'the check'), secrets: accounts.secrets,
       profile, workspaceDir: wsAbs, controlDir: ctrlDir, ...(opts.tmpRoot === undefined ? {} : { tmpRoot: opts.tmpRoot }),
     };
     writePerfScript(ctrlDir, meta, script);

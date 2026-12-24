@@ -22,6 +22,11 @@
 //   node v2/cli.ts decide-discovery --workspace <dir> --id <id> --status approved|dismissed [--statement "<text>"] [--by human:<name>] [--rationale "..."] [--json]
 //   node v2/cli.ts perf-profile --workspace <dir> [--case <case-id> | --spec <file> | --route <path> ...] [--web-url <url>] [--api-url <url>] [--actor <name>] [--max-routes N] [--max-duration-ms N] [--large-payload-bytes N] [--allow-remote-target] [--out <file.md>] [--json]
 //   node v2/cli.ts perf-synth --workspace <dir> --journey <id> [--correlations <file.json>] [--batch-per-host N] [--verify] [--web-url <url>] [--api-url <url>] [--actor <name>] [--allow-remote-target] [--json]
+//   node v2/cli.ts perf-approve --workspace <dir> --journey <id> --by human:<name> --max-vus N --max-duration-s N --max-rps N [--expires-at <ISO time>] [--json]
+//   node v2/cli.ts perf-approvals --workspace <dir> [--status active|revoked|all] [--json]
+//   node v2/cli.ts perf-approvals --workspace <dir> --revoke <approval-id> [--json]
+//   node v2/cli.ts perf-run --workspace <dir> --approval <approval-id> [--vus N] [--duration-s N] [--rps N] [--web-url <url>] [--api-url <url>] [--allow-remote-target] [--out <file.md>] [--json]
+//   node v2/cli.ts perf-export --workspace <dir> --journey <id> --out <new-dir> [--json]
 //   node v2/cli.ts deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]
 //   node v2/cli.ts ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [resume run flags] [--with-visual]
 //   node v2/cli.ts publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]
@@ -56,6 +61,14 @@
 // with `--verify`, replays it once and compares it with the profile. It exits 0
 // when the script was saved and, if asked for, checked without a difference. A
 // value without a rule, a difference and every other problem exit 3.
+//
+// `perf-approve`, `perf-approvals` (v2/perf/approvals.ts) and `perf-run`
+// (v2/perf/run.ts) put a small load on a target, and only with the approval of a
+// person for one checked script, its hosts and three caps. `perf-run` exits 0 only
+// when journeys ran to their end, every answer was like the recorded one and every
+// cap held. `perf-export` (v2/perf/export.ts) writes the script for a larger test
+// on other infrastructure. A refusal, a run that failed and every other problem
+// exit 3. None of them changes the code of a run of the pipeline.
 //
 // Visual checks (v2/visual-check.ts) are advisory: `visual-check` exits 0 for
 // ok, advisory findings or a skip without visual references, and 3 on invalid
@@ -165,10 +178,13 @@ import {
   renderDiscoveryLedgerMarkdown,
   summarizeDiscovery,
 } from './discovery/ledger.ts';
+import { approvePerfRun, listPerfApprovals, revokePerfApproval, type ListedApproval } from './perf/approvals.ts';
+import { perfExport } from './perf/export.ts';
 import { perfProfile, type PerfProfileOptions, type PerfProfileResult } from './perf/profile.ts';
-import { formatBytes } from './perf/render.ts';
+import { formatBytes, loadRunRows } from './perf/render.ts';
+import { perfRun, type PerfRunOptions, type PerfRunResult } from './perf/run.ts';
 import { perfSynth, type PerfSynthOptions, type PerfSynthResult } from './perf/synth.ts';
-import { PerfSynthError } from './perf/types.ts';
+import { APPROVAL_STATUSES, PerfSynthError, type ApprovalStatus, type PerfApproval } from './perf/types.ts';
 
 function parseFlags(args: string[], command: string) {
   const stringFlags = new Set([
@@ -238,6 +254,14 @@ function parseFlags(args: string[], command: string) {
     'journey',
     'correlations',
     'batch-per-host',
+    'max-vus',
+    'max-duration-s',
+    'max-rps',
+    'expires-at',
+    'approval',
+    'vus',
+    'duration-s',
+    'rps',
   ]);
   const allowedByCommand: Record<string, string[]> = {
     init: ['scenario', 'project', 'workspace', 'allow-remote-target', 'help'],
@@ -454,6 +478,10 @@ function parseFlags(args: string[], command: string) {
       'json',
       'help',
     ],
+    'perf-approve': ['workspace', 'journey', 'by', 'max-vus', 'max-duration-s', 'max-rps', 'expires-at', 'json', 'help'],
+    'perf-approvals': ['workspace', 'status', 'revoke', 'json', 'help'],
+    'perf-run': ['workspace', 'approval', 'vus', 'duration-s', 'rps', 'web-url', 'api-url', 'allow-remote-target', 'out', 'json', 'help'],
+    'perf-export': ['workspace', 'journey', 'out', 'json', 'help'],
     retest: ['workspace', 'cases', 'allow-remote-target', 'help'],
     export: ['workspace', 'out', 'help'],
     score: ['workspace', 'out', 'help'],
@@ -496,6 +524,10 @@ function parseFlags(args: string[], command: string) {
     'decide-discovery': ['workspace', 'id', 'status', 'statement', 'by', 'rationale'],
     'perf-profile': ['workspace', 'case', 'spec', 'web-url', 'api-url', 'actor', 'max-routes', 'max-duration-ms', 'large-payload-bytes', 'out'],
     'perf-synth': ['workspace', 'journey', 'correlations', 'batch-per-host', 'web-url', 'api-url', 'actor'],
+    'perf-approve': ['workspace', 'journey', 'by', 'max-vus', 'max-duration-s', 'max-rps', 'expires-at'],
+    'perf-approvals': ['workspace', 'status', 'revoke'],
+    'perf-run': ['workspace', 'approval', 'vus', 'duration-s', 'rps', 'web-url', 'api-url', 'out'],
+    'perf-export': ['workspace', 'journey', 'out'],
   };
   const singleOnlyFlags = new Set<string>(singleOnly[command] ?? []);
   const options = Object.fromEntries(
@@ -566,6 +598,10 @@ function usage(): void {
       '  decide-discovery --workspace <dir> --id <id> --status approved|dismissed [--statement "<text>"] [--by human:<name>] [--rationale "..."] [--json]',
       '  perf-profile --workspace <dir> [--case <case-id> | --spec <file> | --route <path> ...] [--web-url <url>] [--api-url <url>] [--actor <name>] [--max-routes N] [--max-duration-ms N] [--large-payload-bytes N] [--allow-remote-target] [--out <file.md>] [--json]',
       '  perf-synth --workspace <dir> --journey <id> [--correlations <file.json>] [--batch-per-host N] [--verify] [--web-url <url>] [--api-url <url>] [--actor <name>] [--allow-remote-target] [--json]',
+      '  perf-approve --workspace <dir> --journey <id> --by human:<name> --max-vus N --max-duration-s N --max-rps N [--expires-at <ISO time>] [--json]',
+      '  perf-approvals --workspace <dir> [--status active|revoked|all] [--json] | --revoke <approval-id> [--json]',
+      '  perf-run --workspace <dir> --approval <approval-id> [--vus N] [--duration-s N] [--rps N] [--web-url <url>] [--api-url <url>] [--allow-remote-target] [--out <file.md>] [--json]',
+      '  perf-export --workspace <dir> --journey <id> --out <new-dir> [--json]',
       '  deliver-decisions --workspace <dir> [--channel pr-check|chat|tracker ...] [--out <dir>] [--block-on-decision all|smoke-only] [--suite regression|smoke|merge|nightly|release] [--pr-ref <ref>] [--force] [--json]',
       '  ingest-decision --workspace <dir> [--source pr|chat|tracker|cli] [--event <file.json>] [--comment "<text>"] [--by <actor>] [--ref <external-ref>] [--event-id <id>] [--resume] [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  publish-specs --workspace <dir> --target-repo <dir> [--branch <name>] [--base-branch <name>] [--spec-prefix <dir>] [--case <id> ...] [--area <area> ...] [--out <dir>] [--dry-run] [--commit] [--no-git] [--allow-dirty] [--allow-existing-branch] [--allow-default-branch] [--require-verified] [--json]',
@@ -599,6 +635,8 @@ export type CliDeps = {
   perfProfile?: (opts: PerfProfileOptions) => Promise<PerfProfileResult>;
   /** One load script (`perf-synth`); injectable for tests. */
   perfSynth?: (opts: PerfSynthOptions) => Promise<PerfSynthResult>;
+  /** One approved load run (`perf-run`); injectable for tests. */
+  perfRun?: (opts: PerfRunOptions) => Promise<PerfRunResult>;
 };
 
 type EngineRunConfig = {
@@ -1014,6 +1052,114 @@ async function perfSynthCommand(args: string[], deps: CliDeps): Promise<number> 
   }
 }
 
+const describeApproval = (approval: PerfApproval): string =>
+  `${approval.journey} on ${approval.target_hosts.join(', ')}, at most ${approval.max_vus} virtual user(s), ${approval.max_duration_s} s and ${approval.max_rps} request(s) per second; by ${approval.approved_by} at ${approval.approved_at}, ${approval.expires_at === null ? 'without an end' : `until ${approval.expires_at}`}`;
+
+function printApprovals(approvals: readonly ListedApproval[]): void {
+  if (approvals.length === 0) console.log('no approvals of load runs');
+  for (const approval of approvals) {
+    console.log(`${approval.id} ${approval.state}: ${describeApproval(approval)}`);
+    if (approval.state === 'revoked') console.log(`  revoked at ${approval.revoked_at}`);
+    if (approval.detail !== null) console.log(`  perf-run refuses it: ${approval.detail}`);
+  }
+}
+
+function printPerfRun({ run, files }: PerfRunResult): void {
+  console.log(`load run ${run.run_id} of ${run.journey} with approval ${run.approval_id}: ${run.status === 'completed' ? 'completed' : 'FAILED'} (exit code of k6: ${run.k6_exit_code}, which is no verdict)`);
+  for (const [name, value] of loadRunRows(run)) console.log(`${name}: ${value}`);
+  for (const problem of run.problems) console.log(`problem: ${problem}`);
+  for (const caveat of run.caveats) console.log(`note: ${caveat}`);
+  console.log(`saved in the control folder: ${Object.values(files).join(', ')}`);
+  console.log('observed only: no test result, no performance requirement and no capacity test');
+}
+
+/**
+ * `perf-approve`, `perf-approvals`, `perf-run` and `perf-export`: exit 0 on
+ * success, 3 for a refusal, a load run that failed and everything else.
+ */
+async function perfLoadCommand(cmd: 'perf-approve' | 'perf-approvals' | 'perf-run' | 'perf-export', args: string[], deps: CliDeps): Promise<number> {
+  try {
+    const f = parseFlags(args, cmd);
+    if (f.has('help')) {
+      usage();
+      return EXIT_CODES.GREEN;
+    }
+    const ws = f.get('workspace');
+    if (!ws) throw new Error('--workspace is required');
+    const needed = (name: string, what: string): string => {
+      const value = f.get(name);
+      if (!value) throw new Error(`--${name} is required: ${what}`);
+      return value;
+    };
+    /** Print the result as JSON, or as text for a person. */
+    const show = (result: unknown, print: () => void): void => {
+      if (f.has('json')) console.log(JSON.stringify(result, null, 2));
+      else print();
+    };
+
+    if (cmd === 'perf-approve') {
+      const result = approvePerfRun({
+        workspaceDir: ws,
+        journey: needed('journey', 'the name of a journey whose script passed perf-synth --verify'),
+        approvedBy: f.get('by'),
+        maxVus: wholeNumber(f, 'max-vus'),
+        maxDurationS: wholeNumber(f, 'max-duration-s'),
+        maxRps: wholeNumber(f, 'max-rps'),
+        expiresAt: f.get('expires-at'),
+      });
+      show(result, () => {
+        console.log(`approved ${result.approval.id}: ${describeApproval(result.approval)}`);
+        for (const warning of result.warnings) console.log(`warning: ${warning}`);
+        console.log(`saved in the control folder: ${result.file}`);
+      });
+      return EXIT_CODES.GREEN;
+    }
+
+    if (cmd === 'perf-approvals') {
+      const id = f.get('revoke');
+      if (id !== undefined) {
+        if (f.has('status')) throw new Error('--revoke and --status cannot be used together');
+        const approval = revokePerfApproval(ws, id);
+        show({ version: 1, approval }, () => console.log(`revoked ${approval.id} at ${approval.revoked_at}; perf-run refuses it from now on`));
+        return EXIT_CODES.GREEN;
+      }
+      const approvals = listPerfApprovals(ws, { status: listStatus(f.get('status'), APPROVAL_STATUSES) as ApprovalStatus | 'all' });
+      show({ version: 1, approvals }, () => printApprovals(approvals));
+      return EXIT_CODES.GREEN;
+    }
+
+    if (cmd === 'perf-export') {
+      const result = perfExport({
+        workspaceDir: ws,
+        journey: needed('journey', 'the name of a journey whose script passed perf-synth --verify'),
+        out: needed('out', 'a new folder outside the repository and the workspace'),
+      });
+      show(result, () => {
+        console.log(`exported ${result.manifest.journey} to ${result.directory}: ${result.files.join(', ')}`);
+        console.log('read README.md there before a run; load on a system needs the approval of its owner');
+      });
+      return EXIT_CODES.GREEN;
+    }
+
+    const result = await (deps.perfRun ?? perfRun)({
+      workspaceDir: ws,
+      approval: needed('approval', 'the id of an approval that perf-approve gave, for example PERF-APR-1'),
+      vus: wholeNumber(f, 'vus'),
+      durationS: wholeNumber(f, 'duration-s'),
+      rps: wholeNumber(f, 'rps'),
+      webUrl: f.get('web-url'),
+      apiUrl: f.get('api-url'),
+      allowRemoteTarget: f.has('allow-remote-target'),
+      out: f.get('out'),
+    });
+    show(result, () => printPerfRun(result));
+    return result.run.status === 'completed' ? EXIT_CODES.GREEN : EXIT_CODES.INFRA_OR_PAUSED;
+  } catch (error) {
+    console.error(`v2 error: ${(error as Error).message}`);
+    return EXIT_CODES.INFRA_OR_PAUSED;
+  }
+}
+
 const MAX_LISTED_QUESTIONS = 10;
 
 /** Open onboarding questions of a finished run; only a release waits for them. */
@@ -1077,6 +1223,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
   if (cmd === 'discover' || cmd === 'discovery-ledger' || cmd === 'decide-discovery') return discoveryCommand(cmd, rest, deps);
   if (cmd === 'perf-profile') return perfProfileCommand(rest, deps);
   if (cmd === 'perf-synth') return perfSynthCommand(rest, deps);
+  if (cmd === 'perf-approve' || cmd === 'perf-approvals' || cmd === 'perf-run' || cmd === 'perf-export') return perfLoadCommand(cmd, rest, deps);
 
   if (cmd === 'run' || cmd === 'resume') {
     let f: ReturnType<typeof parseFlags>;
@@ -2125,6 +2272,10 @@ if (isMain) {
         argv[0] === 'decide-discovery' ||
         argv[0] === 'perf-profile' ||
         argv[0] === 'perf-synth' ||
+        argv[0] === 'perf-approve' ||
+        argv[0] === 'perf-approvals' ||
+        argv[0] === 'perf-run' ||
+        argv[0] === 'perf-export' ||
         (argv[0] === 'decide' && argv.includes('--resume'));
       flushAndExit(usesExitContract ? EXIT_CODES.INFRA_OR_PAUSED : 1);
     });

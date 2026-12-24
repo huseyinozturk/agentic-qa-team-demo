@@ -7,8 +7,10 @@
 // and, from Phase 4b, two files for each load script in `perf/scripts/`:
 //   <journey>.k6.js         the script; it holds no host and no credential
 //   <journey>.k6.meta.json  hashes, expected calls and the result of the check
-// Another run of the same journey replaces them. Every write is atomic and
-// refuses a symlink (v2/orchestrator/safe-fs.ts).
+// Another run of the same journey replaces them. From Phase 4c, `perf/` also has:
+//   approvals.json          who allowed which load (approvals.ts)
+//   runs/<run-id>.json, .md the numbers of one load run; no run replaces another
+// Every write is atomic and refuses a symlink (v2/orchestrator/safe-fs.ts).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,11 +18,13 @@ import { listRegularFiles, readOptionalRegularFileBytes, writeRegularFileAtomic 
 import { controlDirFor } from '../orchestrator/workspace.ts';
 import { parseStrictJson } from '../owner-answers.ts';
 import { safePageText } from '../visual-page-text.ts';
-import { renderPerfProfileMarkdown } from './render.ts';
-import { FINDING_KINDS, PerfProfileError, type FindingKind, type PerfProfile, type PerfScriptMeta, type PerfTrace } from './types.ts';
+import { renderPerfProfileMarkdown, renderPerfRunMarkdown } from './render.ts';
+import { FINDING_KINDS, PerfProfileError, type FindingKind, type PerfLoadRun, type PerfProfile, type PerfScriptMeta, type PerfTrace } from './types.ts';
 
 export const PERF_DIR = 'perf';
 const SCRIPTS_DIR = `${PERF_DIR}/scripts`;
+export const RUNS_DIR = `${PERF_DIR}/runs`;
+export const APPROVALS_FILE = `${PERF_DIR}/approvals.json`;
 /** File name stem of a journey: `routes-guest`, `spec-orders-001-as-member`. */
 export const SAVED_JOURNEY_RE = /^[a-z0-9][a-z0-9-]{0,199}$/;
 const PROFILE_SUFFIX = '.profile.json';
@@ -34,7 +38,7 @@ export function sha256Hex(bytes: Buffer | string): string {
 
 /** Refuse a planted folder before the browser or k6 starts, not only when the result is written. */
 export function assertPerfDir(controlDir: string): void {
-  for (const dir of [PERF_DIR, SCRIPTS_DIR]) {
+  for (const dir of [PERF_DIR, SCRIPTS_DIR, RUNS_DIR]) {
     const stat = fs.lstatSync(path.join(controlDir, dir), { throwIfNoEntry: false });
     if (stat && !stat.isDirectory()) throw new PerfProfileError(`${dir} in the control folder must be a real directory, not a symlink or a file`);
   }
@@ -53,7 +57,7 @@ export function writePerfProfile(controlDir: string, trace: PerfTrace, profile: 
 
 export type PerfScriptFiles = { script: string; meta: string };
 
-function scriptFiles(journey: string): PerfScriptFiles {
+export function scriptFiles(journey: string): PerfScriptFiles {
   const stem = `${SCRIPTS_DIR}/${journey}.k6`;
   return { script: `${stem}.js`, meta: `${stem}.meta.json` };
 }
@@ -69,6 +73,17 @@ export function writePerfScriptMeta(controlDir: string, meta: PerfScriptMeta): P
 export function writePerfScript(controlDir: string, meta: PerfScriptMeta, script: string): PerfScriptFiles {
   writeRegularFileAtomic(controlDir, scriptFiles(meta.journey).script, script);
   return writePerfScriptMeta(controlDir, meta);
+}
+
+export type PerfRunFiles = { json: string; markdown: string };
+
+/** Write the numbers of one load run. */
+export function writePerfRun(controlDir: string, run: PerfLoadRun): { files: PerfRunFiles; markdown: string } {
+  const files = { json: `${RUNS_DIR}/${run.run_id}.json`, markdown: `${RUNS_DIR}/${run.run_id}.md` };
+  const markdown = renderPerfRunMarkdown(run);
+  writeRegularFileAtomic(controlDir, files.json, `${JSON.stringify(run, null, 2)}\n`);
+  writeRegularFileAtomic(controlDir, files.markdown, markdown);
+  return { files, markdown };
 }
 
 // ---------------------------------------------------------------- for the run report
