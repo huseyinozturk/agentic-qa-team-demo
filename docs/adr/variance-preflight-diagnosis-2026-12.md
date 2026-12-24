@@ -194,9 +194,12 @@ better kill rate: whether agents then write better specs is
 
 ### Recommended, not done
 
-- **Enforced test design for the bench profile** (`test_design.enforce`). It
-  targets rules without a deciding case. It changes prompts and gates of the
-  frozen profile, so it needs an owner decision and a new protocol version.
+- **Enforced test design for the bench profile** (`test_design.enforce`).
+  Approved by the owner on 25 December 2026 as protocol v2 via
+  `v2/profiles/tokenmart-v3.yaml` (`v2/EVAL-PROTOCOL.md` section 7.7;
+  `init --scenario <name> --profile v2/profiles/tokenmart-v3.yaml`). The frozen
+  baseline `v2/profiles/tokenmart.yaml` keeps `enforce: false`, and live runs
+  under protocol v2 remain `[not measured: pending owner approval]`.
 - **Hidden checks.** When an early check fails, later checks of the case never
   run. Smaller cases or soft checks would show them.
 - **"Current value" rules** should need a case that changes the value first.

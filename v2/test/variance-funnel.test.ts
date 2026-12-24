@@ -1120,6 +1120,42 @@ test('re-measurement: an address in the caller\'s shell never reaches a command'
   assert.deepEqual([...new Set(seen)], ['http://127.0.0.1:4010,http://127.0.0.1:5173,4010']);
 });
 
+test('protocol v2 profile: tokenmart-v3.yaml enables test_design.enforce without changing frozen tokenmart.yaml', async () => {
+  const { loadBuiltinTokenMartProfile, loadEffectiveProfile, loadTargetProfile } = await import('../profile.ts');
+  const { initWorkspace } = await import('../orchestrator/workspace.ts');
+  const frozen = loadBuiltinTokenMartProfile();
+  const v3Path = path.join(ROOT, 'v2', 'profiles', 'tokenmart-v3.yaml');
+  const v3 = loadTargetProfile(v3Path);
+  assert.equal(frozen.test_design.enforce, false);
+  assert.equal(v3.test_design.enforce, true);
+  assert.equal(v3.test_design.method, 'pinned-test-case-design-skill');
+  assert.deepEqual({ ...v3, test_design: frozen.test_design }, frozen);
+
+  const wsV3 = path.join(base, 'ws-tokenmart-v3');
+  const metaV3 = initWorkspace('baseline-clean', wsV3, { profilePath: v3Path });
+  const persisted = loadEffectiveProfile(metaV3.controlDir);
+  assert.ok(persisted);
+  assert.equal(persisted.test_design.enforce, true);
+  assert.equal(persisted.test_design.method, 'pinned-test-case-design-skill');
+
+  const wsDefault = path.join(base, 'ws-tokenmart-default');
+  const metaDefault = initWorkspace('baseline-clean', wsDefault);
+  assert.equal(loadEffectiveProfile(metaDefault.controlDir), null);
+
+  assert.throws(
+    () => initWorkspace('baseline-clean', path.join(base, 'ws-non-bench'), { profilePath: path.join(ROOT, 'demo-app', 'qa-project.yaml') }),
+    /requires a bench target profile/,
+  );
+
+  const cliConflict = spawnSync(
+    process.execPath,
+    ['v2/cli.ts', 'init', '--project', path.join(ROOT, 'demo-app', 'qa-project.yaml'), '--profile', v3Path, '--workspace', path.join(base, 'ws-conflict')],
+    { cwd: ROOT, encoding: 'utf8' },
+  );
+  assert.notEqual(cliConflict.status, 0);
+  assert.match(cliConflict.stderr, /only valid with --scenario/);
+});
+
 test('stack start: a service whose process has ended is named', async () => {
   const child = (code: string) => spawn(process.execPath, ['-e', code], { stdio: 'ignore' });
   const alive = child('setInterval(() => {}, 1000)');

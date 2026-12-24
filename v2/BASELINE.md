@@ -306,9 +306,11 @@ unchanged:
   `docs/adr/variance-preflight-diagnosis-2026-12.md`), and a new live series
   against the target in `v2/EVAL-PROTOCOL.md` section 7.6
   (`[not measured: pending owner approval]`). `flaky-environment` and
-  `conflicting-specs` are no longer held out; `noisy-tickets` is. Turning on
-  `test_design.enforce` for the bench profile needs an owner decision and a new
-  protocol version.
+  `conflicting-specs` are no longer held out; `noisy-tickets` is. The owner
+  approved `test_design.enforce: true` under protocol v2 via
+  `v2/profiles/tokenmart-v3.yaml` (`v2/EVAL-PROTOCOL.md` section 7.7;
+  `init --scenario <name> --profile v2/profiles/tokenmart-v3.yaml`), while
+  `v2/profiles/tokenmart.yaml` stays frozen for December 2026 parity.
 
 - **The rest of the held-out series.** The primary held-out series ran on the
   frozen commit `e6ab0b0` (6 of 6 runs, 10 and 11 Dec 2026), together with the
@@ -339,9 +341,9 @@ unchanged:
   environment is recorded here; each needs owner approval.
 - **ClearLedger detection score (bench-only).** Not measured: `--mode specs` has run
   only with the synthetic specs of its test, never on a workspace that the team
-  produced. One known obstacle: `signInAs` in `demo-app/qa/support.ts` finds two
-  "Work email" fields, because the hidden registration form has one too, so a web
-  spec that uses it fails on the clean application and is excluded.
+  produced. `signInAs` in `demo-app/qa/support.ts` is now scoped to
+  `#login-form` (verified in `v2/test/clearledger-kill-matrix.test.ts`), removing
+  the previous hidden-registration-form label collision.
 - **Onboarding roadmap.** Phases 0, 1a, 1b, 1c, 1d, 2, 3, 4a, 4b and 4c of
   `docs/adr/startup-onboarding-roadmap.md` are implemented. Phase 5 (more
   surfaces) is deferred. Signed-in capture, the discovery crawl, `perf-profile`,

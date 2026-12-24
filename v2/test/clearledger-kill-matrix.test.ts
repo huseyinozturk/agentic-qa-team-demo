@@ -484,10 +484,7 @@ const SPECS: Record<string, Spec> = {
       "const { committedCents, pendingCents } = body.budgets.find((entry) => entry.department === 'Engineering');",
       'expect(pendingCents).toBeGreaterThan(0);',
       "const committed = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(committedCents / 100);",
-      // Not `signInAs`: its "Work email" label also matches the hidden registration form.
-      "await page.goto('/');",
-      "await page.getByRole('listitem').filter({ hasText: 'Alice Chen' }).getByRole('button', { name: 'Use' }).click();",
-      "await page.getByRole('button', { name: 'Sign in', exact: true }).click();",
+      "await signInAs(page, 'employee');",
       "await expect(page.getByTestId('dashboard-view').getByText(`${committed} committed of`), 'EXPENSES-002.1.a').toBeVisible({ timeout: 3000 });",
     ],
   },
@@ -501,7 +498,7 @@ function writeSpec(workspaceDir: string, id: string, { args, body, head }: Spec,
   fs.writeFileSync(file, [
     `// case: ${id}`, '// tickets: [none]', `// name: ${id}`, '// tags: [regression]',
     "import { test, expect } from '@playwright/test';",
-    "import { apiCall, apiSignInAs } from './support.ts';",
+    "import { apiCall, apiSignInAs, signInAs } from './support.ts';",
     ...(head ? [head] : []),
     `test('${id}', async (${args}) => {`, ...body.map((line) => `  ${line}`), '});', '',
   ].join('\n'));

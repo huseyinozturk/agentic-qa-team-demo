@@ -26,7 +26,7 @@ import {
   type IntakeTicket,
 } from '../requirements-intake.ts';
 import type { OwnerAnswerOrigin } from '../owner-answers.ts';
-import type { SourceFreshness } from '../profile.ts';
+import { loadTargetProfile, writeEffectiveProfile, type SourceFreshness, type TargetProfile } from '../profile.ts';
 
 export type StatementEntry = {
   id: string;
@@ -165,11 +165,26 @@ function flowsMd(): string {
   return lines.join('\n') + '\n';
 }
 
-export function initWorkspace(scenarioName: string, workspaceDir: string): WorkspaceMeta {
+export function initWorkspace(
+  scenarioName: string,
+  workspaceDir: string,
+  opts: { profilePath?: string } = {},
+): WorkspaceMeta {
   const ws = path.resolve(workspaceDir);
   assertOutsideRepo(ws);
   const ctrl = controlDirFor(ws);
   assertOutsideRepo(ctrl);
+
+  let benchProfile: TargetProfile | null = null;
+  if (opts.profilePath !== undefined) {
+    const loaded = loadTargetProfile(opts.profilePath);
+    if (loaded.target.environment !== 'bench') {
+      throw new Error(
+        `init --scenario --profile requires a bench target profile (got environment "${loaded.target.environment}")`,
+      );
+    }
+    benchProfile = loaded;
+  }
 
   // Validate scenario without changing global .mock-state
   const clockIso = applyScenario(scenarioName);
@@ -333,6 +348,7 @@ export function initWorkspace(scenarioName: string, workspaceDir: string): Works
     createdAt: new Date().toISOString(),
   };
   fs.writeFileSync(path.join(ctrl, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
+  if (benchProfile) writeEffectiveProfile(ctrl, benchProfile);
   return meta;
 }
 

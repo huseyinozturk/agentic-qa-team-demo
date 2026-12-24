@@ -1014,6 +1014,25 @@ of 0 covers the first one too; the second is reported beside the bar, as
 `flag:soft-assertion` is. A metric 8 value of a later series is therefore
 measured with stricter rules than those of the December 2026 series.
 
+### 7.7 Amendment of 25 December 2026: protocol v2 profile for TokenMart (`test_design.enforce: true`)
+
+With the owner's explicit approval (25 Dec 2026), future TokenMart live runs
+may use the protocol v2 profile `v2/profiles/tokenmart-v3.yaml`, which is
+identical to the frozen December 2026 profile `v2/profiles/tokenmart.yaml`
+except that `test_design.enforce` is `true` with
+`method: pinned-test-case-design-skill` (Schema v3 test-design obligations):
+
+```sh
+node v2/cli.ts init --scenario <name> --profile v2/profiles/tokenmart-v3.yaml --workspace <dir>
+```
+
+- `v2/profiles/tokenmart.yaml` stays untouched (`test_design.enforce: false`)
+  so the December 2026 protocol v1 baseline remains byte-for-byte reproducible.
+- Protocol v2 runs change analyst prompts and Schema v3 case-design gates, so
+  they are reported as a separate protocol v2 series and are never pooled with
+  December 2026 protocol v1 numbers. The 17 frozen bugs, the kill definition of
+  section 4, and the variance target of section 7.6 remain unchanged.
+
 ## 8. Results status
 
 **No held-out run has been executed at pre-registration time.** Every planned

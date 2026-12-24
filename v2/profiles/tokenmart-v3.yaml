@@ -1,0 +1,86 @@
+# TokenMart Protocol v2 target profile (owner-approved 25 Dec 2026).
+#
+# Identical to the frozen December 2026 baseline profile
+# (v2/profiles/tokenmart.yaml) except that `test_design.enforce` is enabled
+# with the pinned test-case-design skill (Schema v3 obligations).
+#
+# Use with:
+#   node v2/cli.ts init --scenario <name> --profile v2/profiles/tokenmart-v3.yaml --workspace <dir>
+#
+# Keep v2/profiles/tokenmart.yaml untouched so December 2026 baseline parity
+# stays byte-for-byte reproducible. Runs under this profile are protocol v2
+# and are never pooled with December 2026 protocol v1 results
+# (see v2/EVAL-PROTOCOL.md section 7.7).
+version: 1
+project: tokenmart
+sources:
+  docs:
+    - path: inputs/docs/prd.md
+      prefix: PRD
+      kind: prd
+    - path: inputs/docs/api-spec.md
+      prefix: API
+      kind: api
+    - path: inputs/docs/design-notes.md
+      prefix: DESIGN-NOTES
+      kind: doc
+    - path: inputs/designs
+      prefix: DESIGN
+      kind: design
+  tickets:
+    path: inputs/tracker/all-tickets.json
+    key_pattern: '^TM-\d+$'
+  intake_mode: tagged-only
+  hierarchy:
+    - PRD
+    - API
+    - DESIGN-NOTES
+    - DESIGN
+    - ticket acceptance criteria
+    - ticket comments and chat
+surfaces:
+  api:
+    base_url: http://127.0.0.1:4010
+    enabled: true
+  web:
+    base_url: http://127.0.0.1:5173
+    enabled: true
+target:
+  allow_hosts:
+    - 127.0.0.1
+    - localhost
+  environment: bench
+  routes:
+    - /signin
+    - /cart
+    - /checkout
+  route_pattern: '^\/(?:signin|cart|checkout|product\/[A-Za-z0-9_-]+|order\/[A-Za-z0-9_-]+)(?:\?[A-Za-z0-9_=&.-]+)?$'
+actors:
+  shopper:
+    user_env: QA_TEST_CRED_SHOPPER
+    secret_env: QA_TEST_CRED_SHOPPER_PASSWORD
+    role: customer
+  admin:
+    secret_env: QA_TEST_CRED_ADMIN_TOKEN
+    role: admin
+domain:
+  money_minor_units: 2
+  timezone: UTC
+locators:
+  strategy: testid-only
+  testids: all
+  forbid:
+    - css
+    - xpath
+    - nth
+harness:
+  support_module: e2e/web/support.ts
+  prompt_facts:
+    tracker_statuses: 'Every active-sprint or ready-for-test / QA-failed / ready-to-release story or bug ticket must appear in a group or in excluded with a reason.'
+    analyst_service_note: 'Use only the services each rule needs (use first-party items unless testing third-party feeds).'
+    api_helper_line: 'These are API cases: open NO browser page. Use apiSignIn and apiCall from e2e/web/support.ts.'
+    web_locator_line: 'These are Web UI cases: use page.getByTestId(...) ONLY with IDs from app-facts/testids.json. After every screen navigation, assert an element unique to the destination screen is visible before the next action.'
+    spec_forbidden_line: 'NEVER neutralize an active scenario mode with withPaymentMode("none") / withShippingMode("none") / withSellersMode("none") and never call /admin/ directly.'
+test_design:
+  method: pinned-test-case-design-skill
+  enforce: true

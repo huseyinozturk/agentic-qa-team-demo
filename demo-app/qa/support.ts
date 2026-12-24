@@ -65,8 +65,9 @@ export async function apiSignInAs(actor: string): Promise<string> {
 export async function signInAs(page: Page, actor: string): Promise<void> {
   const { email, password } = actorCredentials(actor);
   await page.goto(`${WEB_URL}/`);
-  await page.getByLabel('Work email').fill(email);
-  await page.getByLabel('Password').fill(password);
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  const form = page.locator('#login-form');
+  await form.getByLabel('Work email').fill(email);
+  await form.getByLabel('Password').fill(password);
+  await form.getByRole('button', { name: 'Sign in', exact: true }).click();
   await expect(page.getByTestId('app-shell')).toBeVisible();
 }

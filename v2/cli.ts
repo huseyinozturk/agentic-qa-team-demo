@@ -262,9 +262,10 @@ function parseFlags(args: string[], command: string) {
     'vus',
     'duration-s',
     'rps',
+    'profile',
   ]);
   const allowedByCommand: Record<string, string[]> = {
-    init: ['scenario', 'project', 'workspace', 'allow-remote-target', 'help'],
+    init: ['scenario', 'project', 'profile', 'workspace', 'allow-remote-target', 'help'],
     run: [
       'workspace',
       'app-build',
@@ -580,7 +581,7 @@ function usage(): void {
   console.error(
     [
       'usage: node v2/cli.ts <command> [options]',
-      '  init    --scenario <name> --workspace <dir> | --project <file.yaml> [--allow-remote-target] --workspace <dir>',
+      '  init    --scenario <name> [--profile <file.yaml>] --workspace <dir> | --project <file.yaml> [--allow-remote-target] --workspace <dir>',
       '  run     --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  resume  --workspace <dir> [--app-build <id>] [--concurrency N] [--run-usd-cap N] [--role-token-cap N] [--job-turn-cap N] [--role-usd-cap role=N ...] [--auto-accept-strategy] [--allow-fallback] [--allow-remote-target] [--block-on-decision all|smoke-only] [--from <stage>] [--to <stage>] [--only <stage>] [--loop authoring|execution] [--suite regression|smoke|merge|nightly|release] [--flow <flow> ...] [--ticket <key> ...] [--pr-ref <ref>] [--reset-policy per-spec|flow-aware] [--with-visual]',
       '  status  --workspace <dir> [--json]',
@@ -1460,6 +1461,11 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       return EXIT_CODES.INFRA_OR_PAUSED;
     }
     if (project !== undefined) {
+      if (f.get('profile') !== undefined) {
+        console.error('v2 error: --profile is only valid with --scenario (--project already supplies the target profile)');
+        usage();
+        return EXIT_CODES.INFRA_OR_PAUSED;
+      }
       const meta = initProjectWorkspace({
         projectPath: project,
         workspaceDir: ws,
@@ -1470,10 +1476,11 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       console.log(`project: ${meta.scenario} | mode: project`);
       return 0;
     }
-    const meta = initWorkspace(scenario as string, ws);
+    const profilePath = f.get('profile');
+    const meta = initWorkspace(scenario as string, ws, profilePath ? { profilePath } : {});
     console.log(`v2 workspace initialized: ${meta.workspaceDir}`);
     console.log(`control directory (outside agent scope): ${meta.controlDir}`);
-    console.log(`scenario: ${meta.scenario} | clock: ${meta.clock}`);
+    console.log(`scenario: ${meta.scenario} | clock: ${meta.clock}${profilePath ? ` | profile: ${profilePath}` : ''}`);
     return 0;
   }
 
