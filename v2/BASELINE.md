@@ -300,16 +300,22 @@ unchanged:
 - **Kill-rate variance (project-tracker ticket `#250`).** The 17 of 17 of
   `conflicting-specs-r3` is invalid: 14 of its kills hold up. The served web build
   called a dead address in all six December runs, so the web numbers of the five valid
-  runs are too low.
-  Open: the matrix of the same specs on a sound stack
-  (`[pending $0 re-measurement run]`, one command in
-  `docs/adr/variance-preflight-diagnosis-2026-12.md`), and a new live series
-  against the target in `v2/EVAL-PROTOCOL.md` section 7.6
-  (`[not measured: pending owner approval]`). `flaky-environment` and
-  `conflicting-specs` are no longer held out; `noisy-tickets` is. The owner
-  approved `test_design.enforce: true` under protocol v2 via
-  `v2/profiles/tokenmart-v3.yaml` (`v2/EVAL-PROTOCOL.md` section 7.7;
-  `init --scenario <name> --profile v2/profiles/tokenmart-v3.yaml`), while
+  runs were too low.
+  **Measured (Contribution (b), 25 Dec 2026, `$0`):** repeating the kill matrix on
+  copies of the same six December workspaces against a verified web build
+  (`--confirm-kills 2`, `bd02a58` + `fcbe04f`) yielded **87/102** (51/60 BE,
+  36/42 Web; 87/87 confirmed, 6/6 valid): `flaky-environment` **16, 15, 15 of 17**
+  and `conflicting-specs` **15, 12, 14 of 17** (`conflicting-specs-r3` matched the
+  exact 14/17 predicted by `variance-funnel.ts`, and 4 of the 6 remaining web
+  misses are `WEB-campaign-error-sticky`, which is absent from TokenMart's official
+  requirement docs; full breakdown in
+  `docs/adr/variance-preflight-diagnosis-2026-12.md`).
+  **Still open (Contribution (c)):** a new live series against the target in
+  `v2/EVAL-PROTOCOL.md` section 7.6 (`[not measured: pending owner approval]`).
+  `flaky-environment` and `conflicting-specs` are no longer held out;
+  `noisy-tickets` is. The owner approved `test_design.enforce: true` under
+  protocol v2 via `v2/profiles/tokenmart-v3.yaml` (`v2/EVAL-PROTOCOL.md` section
+  7.7; `init --scenario <name> --profile v2/profiles/tokenmart-v3.yaml`), while
   `v2/profiles/tokenmart.yaml` stays frozen for December 2026 parity.
 
 - **The rest of the held-out series.** The primary held-out series ran on the

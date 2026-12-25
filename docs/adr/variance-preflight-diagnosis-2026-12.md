@@ -24,7 +24,7 @@ an answer key, and prints ids, codes and counts only.
 | | What it is | Status |
 | --- | --- | --- |
 | (a) December 2026 measurement | Six live runs on commit `e6ab0b0`, held out at the time | Published in `docs/eval-report-2026-12.md`, unchanged |
-| (b) Re-measurement on a sound stack | The **same** December specs, with the kill matrix repeated against a verified web build | `[pending $0 re-measurement run]` |
+| (b) Re-measurement on a sound stack | The **same** December specs, with the kill matrix repeated against a verified web build | Measured 25 Dec 2026 (`$0`): 87 of 102 killed (51/60 BE, 36/42 Web), 87/87 confirmed, 6/6 valid |
 | (c) Live series after the fixes | New runs of the changed pipeline | `[not measured: pending owner approval]` |
 
 (b) can only show what the stale build hid. It says nothing about the pipeline
@@ -211,10 +211,55 @@ better kill rate: whether agents then write better specs is
 | Contribution | `flaky-environment` | `conflicting-specs` |
 | --- | --- | --- |
 | (a) December, as published | 12, 14, 11 of 17 | 9, 11, 17 of 17 (the 17 is invalid; 14 hold up) |
-| (b) Same specs, sound stack | `[pending $0 re-measurement run]` | `[pending $0 re-measurement run]` |
+| (b) Same specs, sound stack (25 Dec 2026, `$0`) | **16, 15, 15 of 17** (mean 15.3, range 15–16; 100% confirmed) | **15, 12, 14 of 17** (mean 13.7, range 12–15; 100% confirmed) |
 | (c) New live series | `[not measured: pending owner approval]` | `[not measured: pending owner approval]` |
 
-(b) is one command, `remeasure-heldout.ts` (bench-only). It works on copies,
+### Contribution (b) per run (25 December 2026, `$0`, `--confirm-kills 2`)
+
+All six workspace copies ran sequentially against the same verified web build
+(`bundle_hash` `0a91cfd9…2eab0`, checked before and after each matrix; zero
+paid LLM calls). Four runs completed on commit `bd02a58`; the two `r2` runs
+initially stopped in clean pass 1/3 on two agent-leftover scratch files
+(`orders-and-shipment-tracking-099-diag.spec.ts` with `export {};` and
+`shipping-returns-probe.spec.ts` with non-case header
+`// case: shipping-returns-probe`). Commit `fcbe04f` excluded those defective
+scratch files during the clean pass only (keeping bug-pass and real
+infrastructure errors fail-closed), and both `r2` runs completed cleanly:
+
+| Run | Killed | Backend | Web | Confirmed (`--confirm-kills 2`) | Matrix audit (`variance-funnel.ts`) | Remaining misses |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| `flaky-environment-r1` | 16/17 | 9/10 | 7/7 | 16/16 | valid (0 suspects) | `BE-tracking-accepts-regression` |
+| `flaky-environment-r2` | 15/17 | 10/10 | 5/7 | 15/15 | valid (0 suspects) | `WEB-pay-double-submit`, `WEB-search-ignores-category` |
+| `flaky-environment-r3` | 15/17 | 9/10 | 6/7 | 15/15 | valid (0 suspects) | `BE-tracking-accepts-regression`, `WEB-campaign-error-sticky` |
+| `conflicting-specs-r1` | 15/17 | 9/10 | 6/7 | 15/15 | valid (0 suspects) | `BE-tracking-accepts-regression`, `WEB-campaign-error-sticky` |
+| `conflicting-specs-r2` | 12/17 | 6/10 | 6/7 | 12/12 | valid (0 suspects) | `BE-campaign-expired-applied`, `BE-campaign-stacks-twice`, `BE-pagination-off-by-one`, `BE-stale-price`, `WEB-campaign-error-sticky` |
+| `conflicting-specs-r3` | 14/17 | 8/10 | 6/7 | 14/14 | valid (0 suspects) | `BE-campaign-expired-applied`, `BE-stale-price`, `WEB-campaign-error-sticky` |
+| **Total** | **87/102** | **51/60** | **36/42** | **87/87** | **6/6 valid** | 9 BE, 6 Web |
+
+Three empirical conclusions from (b):
+
+1. **Stale build confirmed as the main web cause:** with zero edits to the
+   December specs, web kills rose from **21/42** (20 supported) to **36/42**
+   (+15 web kills, +16 supported; `conflicting-specs-r1` went from `0/7` to
+   `6/7`, `flaky-environment-r1` reached `7/7`), and `flaky-environment` total
+   range tightened from `11–14/17` to `15–16/17`.
+2. **`r3` forensic audit confirmed to the exact bug:** `conflicting-specs-r3`
+   measured **14/17** (14/14 confirmed), missing the exact three unsupported
+   bugs predicted by `variance-funnel.ts` (`BE-campaign-expired-applied`,
+   `BE-stale-price`, `WEB-campaign-error-sticky`).
+3. **Backend unchanged, and one benchmark-spec gap noted:** backend kills
+   (**51/60**) match the 51 supported backend kills of December exactly (as
+   expected: (b) cannot measure the new pipeline fixes). Of the 6 remaining web
+   misses across all 6 runs, **4 are `WEB-campaign-error-sticky`**, a behavior
+   not stated in TokenMart's official requirement documents (`PRD`, `API`,
+   `DESIGN`, or tickets — it appears only as a one-line flow title in the
+   bench-generated `inputs/flows.md`). The frozen denominator stays 17 for
+   TokenMart comparability, and this document gap is noted transparently; by
+   contrast, all 15 seeded bugs in ClearLedger (`v2/evals/clearledger/`) were
+   audited 15/15 traceable to explicit sections of `demo-app/docs/PRD.md` and
+   `demo-app/docs/DESIGN.md`.
+
+(b) is reproducible with one command, `remeasure-heldout.ts` (bench-only). It works on copies,
 calls no model and takes hours. Without `--confirm` it only prints the plan. The
 ports of the workspaces (4010, 4021, 4022, 4023 and 5173) must be free:
 
