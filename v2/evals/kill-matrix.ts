@@ -365,10 +365,21 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
   const cleanFailures: KillMatrixReport['clean_failures'] = {};
 
   const runWith = async (runCase: (caseId: string) => Promise<RunRecord>): Promise<KillMatrixReport> => {
+    // A scratch or empty spec file (zero tests, or a header whose flow name the
+    // runner refuses) is a defective spec, not a stack failure: in the clean
+    // pass exclude that single case instead of voiding the rest of the suite.
+    // Real infra errors (server_crash, timeout, bundle_drift, driver crash) and
+    // any infra error during a bug/confirmation pass still void fail-closed.
+    const isDefectiveSpecInCleanPass = (record: InfraErrorRecord): boolean =>
+      (record.code === 'driver' && /playwright reported no test results/i.test(record.message)) ||
+      (record.code === 'broker' && /invalid flow:/i.test(record.message));
     // A run that failed around the test is neither a clean failure nor a kill.
     const caseRunner = async (caseId: string, bugId?: string): Promise<RunRecord> => {
       const result = await runCase(caseId);
       if (result.infraError) {
+        if (bugId === undefined && isDefectiveSpecInCleanPass(result.infraError)) {
+          return { ...result, ok: false, error: result.error ?? result.infraError.message, infraError: undefined };
+        }
         throw new InfraError({
           ...result.infraError,
           case_id: result.infraError.case_id ?? caseId,

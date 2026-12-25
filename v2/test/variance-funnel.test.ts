@@ -1171,3 +1171,57 @@ test('stack start: a service whose process has ended is named', async () => {
     alive.kill('SIGKILL');
   }
 });
+
+test('kill matrix: defective scratch specs are excluded in clean pass while bug-pass and real infra errors still fail closed', async () => {
+  const ws = newFolder('matrix-defective');
+  for (const id of ['good-001', 'empty-099', 'bad-probe']) write(ws, `e2e/web/${id}.spec.ts`, specText(id, ''));
+  const state: Record<string, boolean> = { 'WEB-a': false };
+  const flags: FlagController = {
+    getFlags: () => ({ ...state }),
+    setFlags: (on, off) => {
+      for (const id of off) state[id] = false;
+      for (const id of on) state[id] = true;
+    },
+  };
+  const registry = [{ id: 'WEB-a', kind: 'bug' as const, surface: 'web', summary: 'WEB-a' }];
+
+  // Clean pass: empty spec (0 tests) and invalid-flow probe are excluded; good-001 still runs and kills WEB-a.
+  const report = await runKillMatrix({
+    workspaceDir: ws, surfaces: ['web'], repeatClean: 2, flagController: flags, registry,
+    caseRunner: async (caseId) => {
+      if (caseId === 'empty-099') {
+        return { caseId, ok: false, error: 'playwright reported no test results for this spec', infraError: { code: 'driver', message: 'playwright reported no test results for this spec' } };
+      }
+      if (caseId === 'bad-probe') {
+        return { caseId, ok: false, error: 'invalid flow: bad-probe', infraError: { code: 'broker', message: 'broker run of bad-probe failed: invalid flow: bad-probe' } };
+      }
+      return state['WEB-a'] ? { caseId, ok: false, error: 'bug caught' } : { caseId, ok: true };
+    },
+  });
+  assert.deepEqual(report.stable_cases, ['good-001']);
+  assert.deepEqual(report.flaky_excluded, ['bad-probe', 'empty-099']);
+  assert.equal(report.killed_bugs, 1);
+  assert.deepEqual(report.rows[0].killed_by, ['good-001']);
+
+  // Real infra error in clean pass still voids fail-closed.
+  await assert.rejects(
+    runKillMatrix({
+      workspaceDir: ws, surfaces: ['web'], repeatClean: 1, flagController: flags, registry,
+      caseRunner: async (caseId) => ({ caseId, ok: false, error: 'ECONNREFUSED', infraError: { code: 'server_crash', message: 'backend died' } }),
+    }),
+    /backend died/,
+  );
+
+  // Even "no test results" during a bug pass (on a previously stable case) still voids fail-closed.
+  await assert.rejects(
+    runKillMatrix({
+      workspaceDir: ws, surfaces: ['web'], repeatClean: 1, flagController: flags, registry,
+      caseRunner: async (caseId) => {
+        if (caseId !== 'good-001') return { caseId, ok: false, error: 'invalid flow: x', infraError: { code: 'broker', message: 'invalid flow: x' } };
+        if (!state['WEB-a']) return { caseId, ok: true };
+        return { caseId, ok: false, error: 'playwright reported no test results for this spec', infraError: { code: 'driver', message: 'playwright reported no test results for this spec' } };
+      },
+    }),
+    /playwright reported no test results/,
+  );
+});
