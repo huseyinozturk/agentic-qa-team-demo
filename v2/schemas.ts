@@ -4,6 +4,7 @@
 import { validateAreaCasesV3Fields, type RuleKind as RuleKindT, type RuleDesign as RuleDesignT, type VaguenessAxis as VaguenessAxisT } from './schemas-v3.ts'; export { getItemSources, getPrimaryItemSource, RULE_KINDS, VAGUENESS_AXES } from './schemas-v3.ts'; export type { RuleKind, AllowedSide, BoundaryDesign, EquivalencePartition, EquivalenceDesign, StateTransitionDesign, DecisionTableRow, DecisionTableDesign, RbacDesign, IndependentOracleDesign, RuleDesign, ClosureOption, VaguenessAxis } from './schemas-v3.ts';
 import { LOCATOR_METHODS, startsWithLocatorCall, type LocatorMethod } from './orchestrator/locator-policy.ts';
 import { uiTargetProblems, type UiTarget } from './ui-targets.ts';
+import { optOutReasonProblem } from './reason-quality.ts';
 export type { UiTarget } from './ui-targets.ts';
 export type ValidationResult = { ok: boolean; errors: string[] };
 
@@ -268,6 +269,23 @@ export const TEST_DATA_KINDS = ['reusable', 'ephemeral', 'created-and-kept'] as 
 export type TestDataKind = (typeof TEST_DATA_KINDS)[number];
 const TEST_DATA_KIND_SET = new Set<string>(TEST_DATA_KINDS);
 
+export const STIMULUS_KINDS = ['state-change', 'concurrency', 'filter-combination', 'refusal-receipt'] as const;
+export type StimulusKind = (typeof STIMULUS_KINDS)[number];
+
+/** The event of a case that causes its outcome. orchestrator/stimulus-gate.ts checks that the spec performs it. */
+export interface StimulusContract {
+  kind: StimulusKind;
+  /** The check item asserted before the event, when the case has one. */
+  baseline_item_id?: string;
+  /** Names the event in the spec: `test.step('stimulus: <marker>', ...)`. */
+  stimulus_marker: string;
+  stimulus_action: string;
+  /** Expectation items asserted after the event. */
+  outcome_item_ids: string[];
+  /** Why the chosen input fails when the application ignores the rule. */
+  discriminating_data: string;
+}
+
 export type TestCase = {
   id: string;
   title: string;
@@ -289,6 +307,7 @@ export type TestCase = {
   /** Semantic UI elements shared by several steps; a step's own `ui_targets` add to them. */
   ui_targets?: UiTarget[];
   steps: CaseStep[];
+  stimulus_contract?: StimulusContract;
 };
 
 export type Clarification = BlockedOnlyAcknowledgement & {
@@ -309,6 +328,64 @@ export type AreaCasesOutput = {
   cases: TestCase[];
   clarifications: Clarification[];
 };
+
+const STIMULUS_CONTRACT_KEYS = ['kind', 'baseline_item_id', 'stimulus_marker', 'stimulus_action', 'outcome_item_ids', 'discriminating_data'];
+export const STIMULUS_MARKER_RE = /^[a-z][a-z0-9-]{1,63}$/;
+const MAX_STIMULUS_TEXT_CHARS = 300;
+
+/** A model's value inside an error message: short, quoted and without hidden characters. */
+const shownValue = (value: unknown): string => JSON.stringify(String(value).slice(0, 80).replace(/[\p{Cc}\p{Cf}]/gu, '?'));
+
+/** What is wrong with a `stimulus_contract`, given the check items of its own case. */
+export function stimulusContractProblems(value: unknown, items: ReadonlyArray<{ id?: unknown; kind?: unknown }>, where: string): string[] {
+  if (!isObj(value)) return [`${where} must be an object`];
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return [`${where} must be a plain object`];
+  const errors = Object.keys(value)
+    .filter((key) => !STIMULUS_CONTRACT_KEYS.includes(key))
+    .map((key) => `${where} has unknown key ${shownValue(key)}`);
+  // Own fields only: `constructor` or a planted prototype never stands in for one.
+  const field = (key: string): unknown => (Object.hasOwn(value, key) ? value[key] : undefined);
+  const kindOf = new Map(items.map((item) => [item.id, item.kind]));
+
+  const kind = field('kind');
+  if (!(STIMULUS_KINDS as readonly unknown[]).includes(kind)) errors.push(`${where}.kind must be one of ${STIMULUS_KINDS.join(', ')}`);
+  const marker = field('stimulus_marker');
+  if (typeof marker !== 'string' || !STIMULUS_MARKER_RE.test(marker)) {
+    errors.push(`${where}.stimulus_marker must be a lowercase kebab-case slug of 2 to 64 characters`);
+  }
+  for (const key of ['stimulus_action', 'discriminating_data']) {
+    const text = field(key);
+    if (!isNonEmptyStr(text)) {
+      errors.push(`${where}.${key} is required`);
+    } else if (text.length > MAX_STIMULUS_TEXT_CHARS) {
+      errors.push(`${where}.${key} must be at most ${MAX_STIMULUS_TEXT_CHARS} characters`);
+    } else if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)) {
+      errors.push(`${where}.${key} must be a single line without control, bidi or zero-width characters`);
+    } else {
+      const problem = optOutReasonProblem(text);
+      if (problem) errors.push(`${where}.${key} says nothing concrete: ${problem.replace(/^its reason/, 'the text')}`);
+    }
+  }
+
+  const outcomes = field('outcome_item_ids');
+  if (!isNonEmptyStrArr(outcomes)) {
+    errors.push(`${where}.outcome_item_ids must be a non-empty array of check item ids`);
+  } else {
+    if (new Set(outcomes).size !== outcomes.length) errors.push(`${where}.outcome_item_ids must not contain duplicates`);
+    for (const id of new Set(outcomes)) {
+      if (!kindOf.has(id)) errors.push(`${where}.outcome_item_ids names ${shownValue(id)}, which is no check item of this case`);
+      else if (kindOf.get(id) !== 'expectation') errors.push(`${where}.outcome_item_ids names ${shownValue(id)}, which is not a kind:"expectation" item`);
+    }
+  }
+  if (Object.hasOwn(value, 'baseline_item_id')) {
+    const baseline = field('baseline_item_id');
+    if (!isNonEmptyStr(baseline)) errors.push(`${where}.baseline_item_id must be a check item id`);
+    else if (!kindOf.has(baseline)) errors.push(`${where}.baseline_item_id names ${shownValue(baseline)}, which is no check item of this case`);
+    else if (Array.isArray(outcomes) && outcomes.includes(baseline)) errors.push(`${where}.baseline_item_id must not be one of outcome_item_ids`);
+  }
+  return errors;
+}
 
 export function validateAreaCasesOutput(v: unknown): ValidationResult {
   const errors: string[] = [];
@@ -508,6 +585,10 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
               }
             }
           }
+        }
+        if (c.stimulus_contract !== undefined) {
+          const caseItems = c.steps.flatMap((s) => (isObj(s) && Array.isArray(s.items) ? s.items.filter(isObj) : []));
+          errors.push(...stimulusContractProblems(c.stimulus_contract, caseItems, `cases[${i}].stimulus_contract`));
         }
         if (c.status === 'ready' && !hasCheck) {
           errors.push(`cases[${i}] is ready and must have at least one check step`);

@@ -284,6 +284,20 @@ unchanged:
   The effect is `[not measured: pending owner approval]`
   (`v2/orchestrator/warning-routing.ts`, `v2/test/warning-routing-step1.test.ts`,
   `docs/adr/95pct-detection-loop-and-stimulus-gates.md`).
+- **Real:** a case can name the event that causes its outcome (`stimulus_contract`), and
+  must do so under `test_design.enforce: true` when it covers a state transition, a value
+  after a change, concurrent submissions, combined filters or ignored input. A source gate
+  refuses a spec without that event, with its checks on the wrong side of it, with one
+  action where two should overlap, with fewer than two filters, or with nothing that shows
+  a refused event arrived. For state changes and filters the engine then runs the spec
+  without the event, in a temporary copy and the runner jail: a spec that still passes is
+  refused as blind, and a crash or a failure that names no outcome is inconclusive, never a
+  success. A repair may not remove or weaken the event. The mapping and the run
+  report count the results. The TokenMart prompts are unchanged. The effect is
+  `[not measured: pending owner approval]` (`v2/orchestrator/stimulus-gate.ts`,
+  `v2/orchestrator/stimulus-trace.ts`,
+  `v2/orchestrator/stimulus-deletion.ts`, `v2/test/stimulus-gate-step2.test.ts`,
+  `docs/adr/95pct-detection-loop-and-stimulus-gates.md`).
 - **Bench-only:** a finished TokenMart kill matrix can be audited, at `$0`.
   `v2/evals/variance-funnel.ts` judges whether the credited kills hold up and places
   every missed bug in one stage, from no rule to a spec that passed with the bug on.
@@ -342,9 +356,9 @@ unchanged:
   `v2/profiles/tokenmart.yaml` stays frozen for December 2026 parity.
 
 - **The 95% bar (owner decision of 26 December 2026).** A bug-kill rate below 95% is a
-  failure of the product. The auditor comparison (bench-only) and the single warning
-  round (real) are implemented. Decided and not implemented: a Stimulus–Outcome
-  Contract with stimulus gates, a bounded audit loop with additive-only rework and a
+  failure of the product. The auditor comparison (bench-only), the single warning
+  round (real) and the Stimulus–Outcome Contract with its gates (real) are implemented.
+  Decided and not implemented: a bounded audit loop with additive-only rework and a
   fresh final audit, Schema v3 trigger fixes, and ClearLedger as the primary ground for
   the bar (`docs/adr/95pct-detection-loop-and-stimulus-gates.md`). Before the next live
   series `v2/EVAL-PROTOCOL.md` needs an amendment for the changed feedback loop.

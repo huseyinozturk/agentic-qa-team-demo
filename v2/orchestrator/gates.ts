@@ -27,7 +27,7 @@ import {
 } from '../schemas.ts';
 import { isDeferredPart } from '../schemas-v3.ts';
 import type { StatementEntry, WorkspaceMeta } from './workspace.ts';
-import { checkAndBuildAreaMapping, collectCaseItems, hasStepBeforeTestId, readMappingRows, writeMappingFiles, type SpecMappingRow } from './mapping.ts';
+import { checkAndBuildAreaMapping, collectCaseItems, hasStepBeforeTestId, readMappingRows, writeMappingFiles, type SpecMappingRow, type StimulusDeletionStatus } from './mapping.ts';
 import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
 import { lintSpecFile } from '../broker/tools.ts';
 import { listRegularFiles, readJsonFile, readRegularFile, resolveRegularFile } from './safe-fs.ts';
@@ -35,6 +35,8 @@ import { auditorAreaWebFiles, loadRolesManifest, resolveRoleReads } from '../rol
 import { escapeRegExp } from './cue-packs.ts';
 import { checkAreaDesignObligations, checkRefusalUnchanged } from './design-obligations.ts';
 import { locatorPolicy } from './locator-policy.ts';
+import type { StimulusDeletionResult } from './stimulus-deletion.ts';
+import { DELETION_KINDS, stimulusContractObligations } from './stimulus-gate.ts';
 import { blockedOnlyFeedback, blockedOnlyRules, blockedOnlyWarnings, rereadFeedback, rereadWarnings } from './warning-routing.ts';
 import { isOwnerAnswerStatementId } from '../owner-answers.ts';
 import { decompositionCitations, discoveryCitations, namesDiscovery } from '../discovery/ids.ts';
@@ -604,6 +606,7 @@ export function checkAreaCasesGate(
       const design = checkAreaDesignObligations(out, profile, inventory);
       errors.push(...design.errors);
       if (design.warnings.length > 0) warnings = [...(warnings ?? []), ...design.warnings];
+      if (enforceDesign) errors.push(...stimulusContractObligations(out.cases, out.rules));
     } else {
       errors.push(...checkRefusalUnchanged(out));
     }
@@ -813,20 +816,84 @@ function findLoosenedTimeThreshold(c: TestCase, specText: string): string | null
   return null;
 }
 
+export type AutomationGateOptions = {
+  flowVerificationCases?: Set<string>;
+  profile?: TargetProfile;
+  /** Send flagged checks without an opt-out back. The engine sets it until a job's one warning round is used. */
+  routeWarnings?: boolean;
+};
+
+/** Runs one verified spec without its stimulus; see stimulus-deletion.ts. */
+export type VerifyStimulusDeletion = (testCase: TestCase, specPath: string) => Promise<StimulusDeletionResult>;
+
+/**
+ * Judges the specs of one area. With `verifyStimulusDeletion` the gate also runs
+ * every verified spec whose stimulus can be deleted, once nothing else is wrong,
+ * and answers with a promise.
+ */
+export function checkAutomationAreaGate(
+  raw: unknown, expectedCases: TestCase[], workspaceDir: string, allAreaCases: TestCase[] | undefined,
+  opts: AutomationGateOptions & { verifyStimulusDeletion: VerifyStimulusDeletion },
+): Promise<GateResult>;
+export function checkAutomationAreaGate(
+  raw: unknown, expectedCases: TestCase[], workspaceDir: string, allAreaCases?: TestCase[], opts?: AutomationGateOptions & { verifyStimulusDeletion?: undefined },
+): GateResult;
 export function checkAutomationAreaGate(
   raw: unknown,
   expectedCases: TestCase[],
   workspaceDir: string,
   allAreaCases?: TestCase[],
-  opts: {
-    flowVerificationCases?: Set<string>;
-    profile?: TargetProfile;
-    /** Send flagged checks without an opt-out back. The engine sets it until a job's one warning round is used. */
-    routeWarnings?: boolean;
-  } = {},
-): GateResult {
+  opts: AutomationGateOptions & { verifyStimulusDeletion?: VerifyStimulusDeletion } = {},
+): GateResult | Promise<GateResult> {
+  const { result, out, rows } = judgeAutomationArea(raw, expectedCases, workspaceDir, allAreaCases, opts);
+  const write = (): void => {
+    if (!out || rows.length === 0) return;
+    writeMappingFiles(workspaceDir, `work/mapping/${out.kind}-${out.area}.json`, rows, `work/mapping/${out.kind}-${out.area}.md`);
+  };
+  const verify = opts.verifyStimulusDeletion;
+  if (!verify) {
+    if (result.ok) write();
+    return result;
+  }
+  return (async () => {
+    if (!result.ok || !out) return result;
+    const errors: string[] = [];
+    const warnings = [...(result.warnings ?? [])];
+    for (const c of expectedCases) {
+      const contract = c.stimulus_contract;
+      const entry = out.specs.find((s) => s.case_id === c.id);
+      // A spec that fails on the application as it is has shown something already.
+      if (!contract || !DELETION_KINDS.has(contract.kind) || entry?.state !== 'verified' || !entry.spec_path) continue;
+      let deletion: { status: StimulusDeletionStatus; detail: string };
+      try {
+        deletion = await verify(c, entry.spec_path);
+      } catch (error) {
+        deletion = { status: 'inconclusive', detail: `the check could not run: ${error instanceof Error ? error.message : String(error)}` };
+      }
+      // Only a known answer goes on: anything else is an error, never a silent pass.
+      if (!['sensitive', 'blind', 'inconclusive', 'not-run'].includes(deletion?.status)) {
+        errors.push(`error:stimulus-deletion-invalid ${entry.spec_path} (case ${c.id}): the check returned the unknown status ${JSON.stringify(deletion?.status) ?? 'undefined'}`);
+        continue;
+      }
+      for (const row of rows) if (row.case_id === c.id && row.stimulus) Object.assign(row.stimulus, { deletion: deletion.status, detail: deletion.detail });
+      if (deletion.status === 'blind') errors.push(`error:stimulus-deletion-blind ${entry.spec_path} (case ${c.id}): ${deletion.detail}. Assert something only the stimulus can cause, for example that the changed source really shows its new value`);
+      if (deletion.status === 'inconclusive' || deletion.status === 'not-run') warnings.push(`stimulus-deletion-${deletion.status} ${entry.spec_path} (case ${c.id}): ${deletion.detail}. Whether the spec depends on its stimulus is not shown`);
+    }
+    if (errors.length === 0) write();
+    return routedResult(errors, warnings.length > 0 ? warnings : undefined, []);
+  })();
+}
+
+/** Every check of the automation gate that runs nothing. Writes nothing. */
+function judgeAutomationArea(
+  raw: unknown,
+  expectedCases: TestCase[],
+  workspaceDir: string,
+  allAreaCases: TestCase[] | undefined,
+  opts: AutomationGateOptions,
+): { result: GateResult; out?: AutomationAreaOutput; rows: SpecMappingRow[] } {
   const schema = validateAutomationAreaOutput(raw);
-  if (!schema.ok) return fail(schema.errors);
+  if (!schema.ok) return { result: fail(schema.errors), rows: [] };
   const out = raw as AutomationAreaOutput;
   const errors: string[] = [];
 
@@ -930,17 +997,8 @@ export function checkAutomationAreaGate(
   }
 
   const routed = opts.routeWarnings ? rereadFeedback(mapping.rereads).map(({ message }) => message) : [];
-  if (errors.length === 0 && routed.length === 0 && mapping.rows.length > 0) {
-    writeMappingFiles(
-      workspaceDir,
-      `work/mapping/${out.kind}-${out.area}.json`,
-      mapping.rows,
-      `work/mapping/${out.kind}-${out.area}.md`,
-    );
-  }
-
   const warnings = rereadWarnings(mapping.rereads, out.warning_opt_outs).map(({ message }) => message);
-  return routedResult(errors, warnings.length > 0 ? warnings : undefined, routed);
+  return { result: routedResult(errors, warnings.length > 0 ? warnings : undefined, routed), out, rows: mapping.rows };
 }
 
 // ------------------------------------------------------------------ 6. Triage & Audit Gates

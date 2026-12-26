@@ -25,6 +25,7 @@ import { mappingHelperPaths } from '../roles.ts';
 import type { TargetProfile } from '../profile.ts';
 import { readRegularFile, writeRegularFile } from './safe-fs.ts';
 import { locatorPolicy, repairLocatorRank, startsWithLocatorCall, type LocatorPolicy } from './locator-policy.ts';
+import { checkStimulusContracts, stimulusFindingText, type StimulusFinding } from './stimulus-gate.ts';
 import { locatorChanges, semanticLocatorProblems } from './repair-locators.ts';
 import { caseUiTargets, type UiTarget } from '../ui-targets.ts';
 import { InfraError, isInfraError } from './infra-error.ts';
@@ -872,6 +873,8 @@ export type RepairCtx = {
   /** The case's own text (actions, expectations, items): the designed accessible names. */
   caseText?: string;
   caseItems?: CaseCheckItem[];
+  /** The case itself: a patch may not remove or weaken the stimulus its contract declares. */
+  testCase?: TestCase;
   /** Missing test ids that testability-judge owns, with the cases they block. */
   missingTestIds?: Array<{ test_id: string; cases: string[] }>;
   /** The spec the case maps to; a proposal for another file is stopped. */
@@ -1051,8 +1054,8 @@ function analyzeSpecText(
   text: string,
   caseId: string,
   items: CaseCheckItem[],
-  opts: { lint?: boolean; profile?: TargetProfile; allowRemoteTarget?: boolean } = {},
-): { findings: AstFinding[]; lint: LintProblem[] } {
+  opts: { lint?: boolean; profile?: TargetProfile; allowRemoteTarget?: boolean; testCase?: TestCase } = {},
+): { findings: AstFinding[]; stimulus: StimulusFinding[]; lint: LintProblem[] } {
   const scope = specAnalysisScope(workspaceDir, specFile);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-repair-ast-'));
   try {
@@ -1073,7 +1076,8 @@ function analyzeSpecText(
     const target = path.join(root, ...specFile.split('/'));
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, text);
-    const findings = analyzeSpecFile(target, root, items, caseId).findings;
+    const ast = analyzeSpecFile(target, root, items, caseId);
+    const stimulus = opts.testCase ? checkStimulusContracts(ast, opts.testCase) : [];
     const { semanticFirst } = locatorPolicy(opts.profile);
     const lint = opts.lint
       ? lintSpecFile(root, specFile, [], null, { profile: opts.profile }).problems
@@ -1083,7 +1087,7 @@ function analyzeSpecText(
             !problem.message.startsWith('AST '),
         )
       : [];
-    return { findings, lint };
+    return { findings: ast.findings, stimulus, lint };
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1268,11 +1272,14 @@ export function checkRepairProposal(
       const baseline = new Set(analyzeSpecText(ctx.workspaceDir, p.spec_file, before, p.case_id, items).findings.filter((f) => f.severity === 'error').map(findingKey));
       const patched = analyzeSpecText(ctx.workspaceDir, p.spec_file, after, p.case_id, items, {
         lint: true,
+        ...(ctx.testCase === undefined ? {} : { testCase: ctx.testCase }),
         ...(profile === undefined ? {} : { profile }),
       });
       for (const f of patched.findings) {
         if (f.severity === 'error' && !baseline.has(findingKey(f))) add(`new blocking AST error: ${f.message}`);
       }
+      // Never compared with the original: no repair leaves a spec that breaks its stimulus contract.
+      for (const f of patched.stimulus) add(`patched spec breaks its stimulus contract: ${stimulusFindingText(f)}`);
       for (const problem of patched.lint) add(`patched spec fails web lint (${problem.rule}, line ${problem.line}): ${problem.message}`);
     } catch (error) {
       add(`could not analyze patched spec: ${(error as Error).message}`);
@@ -1398,11 +1405,15 @@ export async function evaluateRepairProposal(
   let astFlags: string[] = [];
   if (before !== null) {
     try {
-      astFlags = analyzeSpecText(workspaceDir, proposal.spec_file, after, proposal.case_id, ctx.caseItems ?? [], {
+      const analysis = analyzeSpecText(workspaceDir, proposal.spec_file, after, proposal.case_id, ctx.caseItems ?? [], {
+        ...(ctx.testCase === undefined ? {} : { testCase: ctx.testCase }),
         ...(profile === undefined ? {} : { profile }),
         ...(allowRemoteTarget === undefined ? {} : { allowRemoteTarget }),
-      })
-        .findings.map((f) =>`${f.severity}:${f.rule}:${f.line}: ${f.message}`);
+      });
+      astFlags = [
+        ...analysis.findings.map((f) => `${f.severity}:${f.rule}:${f.line}: ${f.message}`),
+        ...analysis.stimulus.map((f) => `error:${f.rule}:${f.line}: ${f.message}`),
+      ];
     } catch (error) {
       astFlags = [`error:analysis: ${(error as Error).message}`];
     }

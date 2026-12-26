@@ -244,6 +244,8 @@ async function validateTriage(
 
 type RepairPinnedCase = {
   items?: unknown;
+  /** The case itself, for its stimulus contract. */
+  test_case?: unknown;
   test_ids?: unknown;
   text?: unknown;
   spec_file?: unknown;
@@ -330,12 +332,17 @@ async function validateRepair(
       continue;
     }
     const pinnedTestIds = stringList(pinned.test_ids);
+    if (pinned.test_case !== undefined && !(isRecord(pinned.test_case) && pinned.test_case.id === patch.case_id)) {
+      errors.push(`${patch.patch_id}: the pinned test_case is not ${patch.case_id}`);
+      continue;
+    }
     const repairCtx: RepairCtx = {
       workspaceDir,
       triage: triage as unknown as TriageOutput,
       proposedThisRun,
       allowedCases,
       ...(Array.isArray(pinned.items) ? { caseItems: pinned.items as CaseCheckItem[] } : {}),
+      ...(pinned.test_case === undefined ? {} : { testCase: pinned.test_case as TestCase }),
       ...(pinnedTestIds === null ? {} : { caseTestIds: pinnedTestIds }),
       ...(typeof pinned.text === 'string' ? { caseText: pinned.text } : {}),
       expectedSpecFile,

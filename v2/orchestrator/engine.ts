@@ -82,6 +82,7 @@ import {
 } from './repair.ts';
 import {
   buildEvidencePackets,
+  executeIsolatedWebCase,
   executeLiveWebSuite,
   rerunFailingCases,
   usesBenchRunner,
@@ -93,6 +94,7 @@ import {
   type SuiteExecutor,
   type SuiteSelectionContext,
 } from './runner.ts';
+import { runStimulusDeletionCheck } from './stimulus-deletion.ts';
 import {
   selectSuiteCases,
   validateSuiteSelectionInput,
@@ -177,6 +179,12 @@ export type EngineOptions = {
   allowFallback?: boolean;
   suiteExecutor?: SuiteExecutor;
   caseRerunExecutor?: CaseRerunExecutor;
+  /**
+   * Runs a spec copy without its stimulus (stimulus-deletion.ts) when the profile
+   * enforces test design. Default: an isolated broker run of the case; off when a
+   * suiteExecutor is injected (that run has no live target).
+   */
+  stimulusDeletionRunner?: CaseRerunExecutor;
   maxReruns?: number;
   pageTextCollector?: PageTextCollector;
   requireSchemaV2?: boolean;
@@ -988,7 +996,7 @@ async function runJobWithGate(params: {
   outputPath: string;
   contextFiles: string[];
   buildPrompt: (priorErrors: string[]) => string;
-  gate: (value: unknown, res: AdapterResult, opts: { routeWarnings: boolean }) => GateResult;
+  gate: (value: unknown, res: AdapterResult, opts: { routeWarnings: boolean }) => GateResult | Promise<GateResult>;
   /** The gate can send warnings back to the writer once (warning-routing.ts). */
   routesWarnings?: boolean;
   meta: WorkspaceMeta;
@@ -1290,7 +1298,7 @@ async function runJobWithGate(params: {
       }
 
       // With a cap reached there is no turn left to answer a warning.
-      const g = gate(res.parsed, res, { routeWarnings: routeWarnings && !afterUsageReason });
+      const g = await gate(res.parsed, res, { routeWarnings: routeWarnings && !afterUsageReason });
       // Only the latest attempt's warnings describe the output the job keeps.
       rec.gateWarnings = g.warnings ? [...g.warnings] : [];
       if (g.ok) {
@@ -1402,6 +1410,9 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     writeRunReport(meta.workspaceDir, undefined, { audit });
   };
   const enforceDesign = profile.test_design.enforce === true;
+  const liveCaseRun: CaseRerunExecutor = (workspaceDir, caseId) =>
+    executeIsolatedWebCase(workspaceDir, caseId, { controlDir: meta.controlDir, profile, allowRemoteTarget: opts.allowRemoteTarget });
+  const stimulusDeletionRunner = enforceDesign ? opts.stimulusDeletionRunner ?? (opts.suiteExecutor ? undefined : liveCaseRun) : undefined;
   const designSkillHash = enforceDesign ? skillVersionHash() : undefined;
   if (enforceDesign) {
     // Pin the method guide in the workspace before any agent can read it.
@@ -2296,11 +2307,16 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         contextFiles: declaredContextFiles(meta.workspaceDir, role, { area: shard.area }),
         buildPrompt: (errs) => buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, outputPath, errs, shardFlow, profile),
         routesWarnings: true,
-        gate: (v, _res, { routeWarnings }) => checkAutomationAreaGate(v, shard.cases, meta.workspaceDir, shard.allAreaCases, {
-          routeWarnings,
-          flowVerificationCases: new Set(Object.keys(shardFlow)),
-          profile,
-        }),
+        gate: (v, _res, { routeWarnings }) => {
+          const gateOptions = { routeWarnings, flowVerificationCases: new Set(Object.keys(shardFlow)), profile };
+          return stimulusDeletionRunner
+            ? checkAutomationAreaGate(v, shard.cases, meta.workspaceDir, shard.allAreaCases, {
+                ...gateOptions,
+                verifyStimulusDeletion: (testCase, specPath) =>
+                  runStimulusDeletionCheck({ workspaceDir: meta.workspaceDir, specPath, testCase, specRun: stimulusDeletionRunner }),
+              })
+            : checkAutomationAreaGate(v, shard.cases, meta.workspaceDir, shard.allAreaCases, gateOptions);
+        },
         meta,
         state,
         adapters: opts.adapters,
@@ -3052,7 +3068,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           caseId,
           {
             items: caseDef ? collectCaseItems(caseDef) : [],
-            ...(caseDef ? { test_ids: caseDef.steps.flatMap((s) => s.ui_testids ?? []) } : {}),
+            ...(caseDef ? { test_case: caseDef, test_ids: caseDef.steps.flatMap((s) => s.ui_testids ?? []) } : {}),
             text: caseDef ? caseDesignText(caseDef) : '',
             spec_file: findCaseSpec(meta.workspaceDir, caseId),
           },
@@ -3183,6 +3199,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           appTestIds,
           caseText: caseDef ? caseDesignText(caseDef) : '',
           caseItems: caseDef ? collectCaseItems(caseDef) : [],
+          ...(caseDef ? { testCase: caseDef } : {}),
           missingTestIds: blockingMissingIds,
           expectedSpecFile: findCaseSpec(meta.workspaceDir, proposal.case_id),
           watch,

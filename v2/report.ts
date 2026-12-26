@@ -9,7 +9,7 @@ import { controlDirFor, type StatementEntry } from './orchestrator/workspace.ts'
 import { jobHasRun, type JobRecord, type RunState } from './orchestrator/state.ts';
 import type { AreaCasesOutput, RepairProposalsOutput, TestCase, TriageOutput } from './schemas.ts';
 import { isDeferredPart } from './schemas-v3.ts';
-import { markdownCell as cell, readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
+import { countStimulusDeletions, markdownCell as cell, readMappingRows, stimulusDeletionLine, type SpecMappingRow, type StimulusDeletionCounts } from './orchestrator/mapping.ts';
 import { blockedOnlyRules, type BlockedOnlyRule } from './orchestrator/warning-routing.ts';
 import { isKnownTool } from './broker/tools.ts';
 import { loadEffectiveProfile, type TargetProfile } from './profile.ts';
@@ -168,6 +168,8 @@ export type RunReport = {
   testabilityDebt?: RunReportTestabilityDebt;
   /** Present only when a warning went back, a flagged check was kept or a rule has blocked cases only. */
   warningRouting?: RunReportWarningRouting;
+  /** Present only when a mapped case has a stimulus that is deleted to see whether its spec notices. */
+  stimulusDeletion?: StimulusDeletionCounts;
   totals: RunReportTotals;
   verifiedCases: number;
   /** Bug drafts the owner approved (or approved with edits) in the Decision Inbox. */
@@ -946,6 +948,7 @@ export function buildRunReport(
   const design = designSummary(workspaceDir);
   const debt = testabilityDebt(workspaceDir, state);
   const routing = warningRouting(workspaceDir, state, mappingRows);
+  const stimulusDeletion = countStimulusDeletions(mappingRows);
   const discovery = inspectDiscoveryLedger(workspaceDir);
   const performance = inspectPerfProfiles(workspaceDir);
   const auditCompleted =
@@ -972,6 +975,7 @@ export function buildRunReport(
     ...(design === undefined ? {} : { design }),
     ...(debt === undefined ? {} : { testabilityDebt: debt }),
     ...(routing === undefined ? {} : { warningRouting: routing }),
+    ...(stimulusDeletion === undefined ? {} : { stimulusDeletion }),
     totals,
     verifiedCases,
     confirmedBugs,
@@ -1260,6 +1264,9 @@ export function renderRunReportMarkdown(report: RunReport): string {
   }
   lines.push('');
   if (report.warningRouting) lines.push(...warningRoutingLines(report.warningRouting));
+  if (report.stimulusDeletion) {
+    lines.push('## Stimulus deletion', '', `${stimulusDeletionLine(report.stimulusDeletion)}. A sensitive spec fails without the event it tests. Inconclusive and not run prove nothing; the reason is in \`work/mapping/\`.`, '');
+  }
   if (report.testabilityDebt) lines.push('## Testability debt (not blocking)', '', ...testabilityDebtLines(report.testabilityDebt));
   return lines.join('\n');
 }

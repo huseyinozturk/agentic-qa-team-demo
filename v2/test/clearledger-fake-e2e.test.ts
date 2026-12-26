@@ -43,6 +43,7 @@ import { collectProjectPageTexts, runAriaWorker } from '../broker/aria.ts';
 import { buildEvidencePackets, executeLiveWebSuite } from '../orchestrator/runner.ts';
 import { checkRepairProposal, evaluateRepairProposal, recordRepairDecision } from '../orchestrator/repair.ts';
 import { isInfraError } from '../orchestrator/infra-error.ts';
+import { readMappingRows } from '../orchestrator/mapping.ts';
 import { planSpecPublication } from '../spec-publish.ts';
 import { archiveAttempt } from '../orchestrator/archive.ts';
 import {
@@ -59,6 +60,8 @@ import {
   type AtomicRule,
   type CaseCheckItem,
   type RepairProposal,
+  type StimulusContract,
+  type StimulusKind,
   type StrategyGroup,
   type StrategyOutput,
   type TestCase,
@@ -194,16 +197,28 @@ function item(
   };
 }
 
+/** What every case of a lifecycle rule declares under an enforced profile. */
+function lifecycleStimulus(id: string, kind: StimulusKind, event: string): StimulusContract {
+  return {
+    kind,
+    stimulus_marker: `${event}-expense`,
+    stimulus_action: `The owner sends ${event} for the expense of this test`,
+    outcome_item_ids: [`${id}.1.a`],
+    discriminating_data: 'A new expense whose status differs before and after the lifecycle event',
+  };
+}
+
 function positiveCase(
   id: string,
   title: string,
   ruleId: string,
   point: string,
   source: string,
-  opts: { expected: string | number; text: string; input?: string | number; type?: 'api' | 'regression'; uiTestIds?: string[] },
+  opts: { expected: string | number; text: string; input?: string | number; type?: 'api' | 'regression'; uiTestIds?: string[]; event?: string },
 ): TestCase {
   return {
     id,
+    ...(opts.event ? { stimulus_contract: lifecycleStimulus(id, 'state-change', opts.event) } : {}),
     title,
     type: opts.type ?? 'api',
     suite: 'regression',
@@ -239,10 +254,11 @@ function refusalCase(
   ruleId: string | null,
   point: string | null,
   source: string,
-  opts: { expected?: string; text: string; statusCode?: number; input?: string | number },
+  opts: { expected?: string; text: string; statusCode?: number; input?: string | number; event?: string },
 ): TestCase {
   return {
     id,
+    ...(opts.event ? { stimulus_contract: lifecycleStimulus(id, 'refusal-receipt', opts.event) } : {}),
     title,
     type: 'api',
     suite: 'regression',
@@ -421,19 +437,23 @@ function buildClearLedgerArea(inventory: StatementEntry[], opts: { includeWebCas
     positiveCase('policy-014', 'Draft submits to submitted', transitionRule, 'draft->submit->submitted', st.transition.id, {
       expected: 'submitted',
       text: 'draft submit succeeds',
+      event: 'submit',
     }),
     positiveCase('policy-015', 'Submitted withdraws to draft', transitionRule, 'submitted->withdraw->draft', st.transition.id, {
       expected: 'draft',
       text: 'submitted withdraw succeeds',
+      event: 'withdraw',
     }),
     refusalCase('policy-016', 'Draft cannot withdraw', transitionRule, 'draft->withdraw', st.transition.id, {
       expected: '409 INVALID_STATE',
       text: 'draft withdraw is refused',
+      event: 'withdraw',
       statusCode: 409,
     }),
     refusalCase('policy-017', 'Submitted cannot submit again', transitionRule, 'submitted->submit', st.transition.id, {
       expected: '409 INVALID_STATE',
       text: 'submitted submit is refused',
+      event: 'submit',
       statusCode: 409,
     }),
     refusalCase('policy-018', 'Over-budget approval fails unchanged', budgetRule, null, st.budget.id, {
@@ -454,6 +474,7 @@ function buildClearLedgerArea(inventory: StatementEntry[], opts: { includeWebCas
       covers_rules: [transitionRule],
       design_targets: [{ rule_id: transitionRule, point: 'draft->submit->submitted' }],
       can_fail_rationale: 'The dashboard shell must render for a signed-in user.',
+      stimulus_contract: lifecycleStimulus('policy-020', 'state-change', 'submit'),
       steps: [
         {
           kind: 'check',
@@ -826,7 +847,35 @@ async function startClearLedgerServer(): Promise<{ url: string; close: () => Pro
   };
 }
 
+/** A lifecycle case, sent to the real application; its stimulus is one request. */
+function lifecycleSpec(c: TestCase, contract: StimulusContract): string {
+  const event = contract.stimulus_marker.replace(/-expense$/, '');
+  const [check] = c.steps[0].items;
+  const refused = contract.kind === 'refusal-receipt';
+  const submittedFirst = (event === 'submit') === refused;
+  return [
+    `// case: ${c.id}`, '// tickets: [none]', `// name: ${c.id}-clearledger`, '// tags: [regression]',
+    "import { test, expect } from '@playwright/test';",
+    "import { apiCall, apiSignInAs } from './support.ts';",
+    `test('${c.id}', async () => {`,
+    "  const token = await apiSignInAs('employee');",
+    "  const body = { title: 'Train ticket', merchant: 'Rail', amountCents: 1200, category: 'travel', expenseDate: new Date().toISOString().slice(0, 10) };",
+    "  const draft = await apiCall('POST', '/api/expenses', { token, body });",
+    '  const route = `/api/expenses/${draft.body.id}`;',
+    ...(submittedFirst ? ["  await apiCall('POST', `${route}/submit`, { token });"] : []),
+    ...(refused ? ['  let answer = { status: 0, body: null as any };'] : []),
+    `  await test.step('stimulus: ${contract.stimulus_marker}', async () => {`,
+    `    ${refused ? 'answer = ' : ''}await apiCall('POST', \`\${route}/${event}\`, { token });`,
+    '  });',
+    ...(refused
+      ? [`  expect(\`\${answer.status} \${answer.body.error}\`, '${check.id}').toBe('${check.expected_value}');`]
+      : ["  const later = await apiCall('GET', route, { token });", `  expect(later.body.status, '${check.id}').toBe('${check.expected_value}');`]),
+    '});', '',
+  ].join('\n');
+}
+
 function specForCase(c: TestCase, liveApi: boolean): string {
+  if (c.stimulus_contract) return lifecycleSpec(c, c.stimulus_contract);
   const items = c.steps.flatMap((step) => step.items ?? []);
   const lines = [`// case: ${c.id}`, '// tickets: [none]', `// name: ${c.id}-clearledger`, '// tags: [regression]'];
   if (liveApi) {
@@ -942,6 +991,11 @@ test('API-only range skips testability, never wakes automation-web, and executes
       execDeps,
     );
     assert.equal(execAuthored.code, 0, execAuthored.stderr || execAuthored.stdout);
+    // Under an enforced profile the automation gate ran each lifecycle spec again in the runner jail,
+    // without its event, and both noticed. Refusals are proven by their answer and never deleted.
+    const deletions = buildRunReport(execWs.ws).stimulusDeletion;
+    assert.deepEqual(deletions, { sensitive: 2, blind: 0, inconclusive: 0, not_run: 0 }, JSON.stringify(readMappingRows(execWs.ws).flatMap((row) => row.stimulus ?? [])));
+    assert.match(renderRunReportMarkdown(buildRunReport(execWs.ws)), /## Stimulus deletion\n\nStimulus deletion \(cases\): 2 sensitive, 0 blind, 0 inconclusive, 0 not run/);
     assert.equal(fs.readFileSync(path.join(execWs.ws, 'e2e', 'web', 'policy-010-auto.spec.ts'), 'utf8').includes("apiSignInAs('finance')"), true);
     const executed = await captureCli(['run', '--workspace', execWs.ws, '--only', 'execution'], execDeps);
     assert.equal(executed.code, 0, executed.stderr || executed.stdout);

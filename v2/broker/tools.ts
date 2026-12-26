@@ -18,6 +18,7 @@ import { createSessionDir } from '../orchestrator/capture-session.ts';
 import { locatorPolicy, policyAllowsTestId } from '../orchestrator/locator-policy.ts';
 import { startTargetProxy } from '../orchestrator/target-egress.ts';
 import { runProjectSpecs } from '../orchestrator/project-runner.ts';
+import { checkStimulusContracts } from '../orchestrator/stimulus-gate.ts';
 import { REREAD_FLAG, rereadFeedback, rereadFlags, rereadWarnings } from '../orchestrator/warning-routing.ts';
 import { specCredentialAccessFindings, specLocatorPolicyFindings } from './spec-policy.ts';
 
@@ -997,6 +998,7 @@ export function lintSpecFile(
       const rule = finding.rule === 'forbidden-test-modifier' ? 'forbidden-construct' : finding.rule;
       add(finding.line, rule, `AST ${finding.rule}: ${finding.message}`);
     }
+    for (const finding of c ? checkStimulusContracts(ast, c) : []) add(finding.line, finding.rule, `AST ${finding.rule}: ${finding.message}`);
   } catch (e) {
     add(1, 'ast', `could not analyze AST assertions: ${(e as Error).message}`);
   }

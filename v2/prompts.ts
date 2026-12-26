@@ -175,6 +175,7 @@ export function buildAutomationPrompt(
     `- ${profilePromptFacts(profile).spec_forbidden_line}`,
     '- NEVER omit a case due to budget/time/length. Only mark "not-automated" when a concrete capability in inputs/env-capabilities.json is missing, and name that technical need in missing_need.',
     '- A failing app assertion is a valid finding: record state:"failed" with evidence; do not delete or skip assertions.',
+    ...automationStimulusLines(cases, profile),
     ...flowVerificationLines(flowVerification, locatorPolicy(profile)),
     '',
     'Required JSON shape:',
@@ -503,6 +504,32 @@ function analystFirstTaskLine(profile: TargetProfile): string {
     : ANALYST_FIRST_TASK_BASE;
 }
 
+// Only for profiles that enforce test design. orchestrator/stimulus-gate.ts checks what these lines ask for.
+const ANALYST_STIMULUS_LINES = [
+  '- cases[]: a ready case that covers a state_transition rule, or whose rule or steps declare a change of state, a value after an update, concurrent submissions, combined filters or ignored input, adds stimulus_contract:{"kind":"state-change|concurrency|filter-combination|refusal-receipt","baseline_item_id":"<optional check item asserted before the event>","stimulus_marker":"<kebab-case name of the event>","stimulus_action":"<the concrete event that causes the outcome>","outcome_item_ids":["<expectation item asserted after the event>"],"discriminating_data":"<why this input fails when the application ignores the rule>"}.',
+  '  * Kinds: state-change (something is updated, then checked), concurrency (two or more actions at the same time), filter-combination (two or more filters together), refusal-receipt (input that is refused or ignored).',
+  '  * Setting a mock or fault mode is setup, not the event. The event is what the user or client then does.',
+  '  * Choose data that makes a wrong application fail: the new value differs from the old one, and each filter alone returns something the combination must not.',
+  '  * When the rule says that a value stays the same after a change, also make "the changed source shows its new value" an outcome item. Otherwise the test passes without the change.',
+  '  * A refusal needs an outcome that shows the refusal itself (its status, error or message), not only "nothing changed".',
+];
+
+function automationStimulusLines(cases: readonly TestCase[], profile: TargetProfile): string[] {
+  if (profile.test_design.enforce !== true || !cases.some((c) => c.stimulus_contract)) return [];
+  return [
+    '- Stimulus contract (enforced mechanically for every case with stimulus_contract):',
+    "  * Wrap the triggering action, and nothing else, in one statement of the test: `await test.step('stimulus: <stimulus_marker>', async () => { ... });`. Use the marker exactly once. Setting a mock or fault mode is not the action.",
+    '  * Assert baseline_item_id before the step and every outcome_item_ids entry after it.',
+    '  * state-change: nothing written in the step may be read after it: no returned value, no variable declared outside, no property, no push. Read the state again after the step.',
+    '  * filter-combination: the step may only fill a variable declared before it with a starting value (`let rows: Row[] = [];`) with the answer of its search.',
+    '  * Write the action so that it surely runs: not in a condition, an event handler or a loop that may be empty, neither in the test nor in a helper.',
+    '  * Put the item id in every expect message. A failure without an outcome item id proves nothing when the step is taken out.',
+    '  * concurrency: start the actions together in the step (`await Promise.all([send(), send()])`). filter-combination: set at least two different filters in the step.',
+    '  * refusal-receipt: prove that the event arrived: assert the status or error of its own answer, await its response (start waiting before the step ends), or, after a user action, assert the visible reaction right after it as an outcome item.',
+    '  * For state-change and filter-combination the gate runs the spec again without the step. A spec that still passes is rejected, so at least one outcome must depend on the event.',
+  ];
+}
+
 export function analystGapLines(profile: TargetProfile): string[] {
   if (profile.test_design.enforce !== true) return [''];
   return [
@@ -516,6 +543,7 @@ export function analystGapLines(profile: TargetProfile): string[] {
     '- rules[].design of an rbac or state_transition rule may add closure:"stated|open", closure_quote:"<exact closing words, one line>", clarification_id:"C<n>" and sources:["<further statement id>"].',
     '- clarifications[]: a kind:"gap" entry adds sources:["<statement id>"] and, for vague wording, asks:["operations","actors","states","limits","threshold","conditions"] (only the ones that apply). It must be referenced by a needs_clarification part or by a rule\'s design.clarification_id.',
     '- statement_parts[].parts[]: a testable part whose vague wording the source makes concrete adds vague_exempt:{"reason":"<how, in the words of the source>"}.',
+    ...ANALYST_STIMULUS_LINES,
   ];
 }
 

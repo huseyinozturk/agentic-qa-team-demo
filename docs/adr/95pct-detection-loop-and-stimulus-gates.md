@@ -1,6 +1,6 @@
 # A 95% bug-kill bar, a bounded feedback loop and stimulus gates
 
-*Owner decision of 26 December 2026. Steps 0b and 1 are implemented. Steps 2 to 5
+*Owner decision of 26 December 2026. Steps 0b, 1 and 2 are implemented. Steps 3 to 5
 are decided and not implemented.*
 
 ## Context
@@ -51,7 +51,7 @@ bar of 95% can therefore not be met honestly on this TokenMart mix.
 | --- | --- | --- | --- |
 | 0b | Compare every missed bug with the auditor's reports | **bench-only** | implemented |
 | 1 | Send two existing warnings back to the writer once | **real** | implemented |
-| 2 | Stimulus–Outcome Contract, with stimulus deletion and stimulus receipt gates | **real** | decided |
+| 2 | Stimulus–Outcome Contract, with stimulus deletion and stimulus receipt gates | **real** | implemented |
 | 3 | Bounded cross-family audit, additive-only rework, fresh final audit | **real** | decided |
 | 3 | Planted defects with a missing stimulus in `v2/evals/audit-defects/` | **bench-only** | decided |
 | 4 | Schema v3 (`test_design`) trigger fixes | **real** | decided |
@@ -121,17 +121,106 @@ Limits:
 - Case suggestions are not routed.
 - The effect on the kill rate is `[not measured: pending owner approval]`.
 
-## Step 2: Stimulus–Outcome Contract (real, decided)
+## Step 2: Stimulus–Outcome Contract (real, implemented)
 
-Each check names the action that should cause its outcome. Two deterministic gates
-use that:
+A case names the event that should cause its outcome, and two deterministic gates use
+that. Nothing here calls a model, and nothing holds a name, route or value of an
+application under test.
 
-- **Stimulus deletion:** the spec runs again without the action. A check that still
-  passes does not test the rule.
-- **Stimulus receipt:** the run shows that the action really reached the target.
+### The contract
 
-Both stay general: they work for any surface, and they hold no name, route or value of
-an application under test.
+`cases[].stimulus_contract` (`v2/schemas.ts`) holds the `kind`, a `stimulus_marker`,
+the `stimulus_action`, the `outcome_item_ids`, the `discriminating_data` and an
+optional `baseline_item_id`. Unknown keys, invisible characters, filler text and item
+ids of another case are refused. The word check is the one of step 1
+(`v2/reason-quality.ts`).
+
+| Profile | Contract |
+| --- | --- |
+| `test_design.enforce: true` | required on a ready case that covers a `state_transition` rule, or whose rule or steps speak of a change and its effect, concurrent submissions, combined filters or ignored input (English and Turkish cues). `design_exempt` on a rule waives the wording cues, never a `state_transition` |
+| any other | optional; a declared contract is checked all the same. The prompts do not mention it |
+
+### The source gate
+
+`v2/orchestrator/stimulus-gate.ts` reads the syntax tree. The spec marks the event once:
+`await test.step('stimulus: <marker>', async () => { ... })`, or a
+`// stimulus: <marker>` comment directly above a statement. The gate, `spec_lint` and
+`work/mapping/` report the same findings.
+
+| Error | Meaning |
+| --- | --- |
+| `missing-stimulus`, `duplicate-stimulus` | the marker is not there exactly once |
+| `stimulus-not-executed` | the step is a declaration, is not awaited, is conditional, may never be reached (an empty or unknown loop, a handler, after a `return`), or stands outside the test |
+| `stimulus-no-event` | no awaited request that writes and no user action. A mock or fault mode alone is no event |
+| `stimulus-order` | an outcome is asserted before the event, or the baseline after it |
+| `stimulus-not-concurrent` | `concurrency`: never two actions in flight at once |
+| `stimulus-single-filter` | `filter-combination`: fewer than two different filters with values |
+| `stimulus-no-receipt` | `refusal-receipt`: nothing shows that the event arrived |
+| `stimulus-returns-value` | the rest of the spec reads something the step wrote: a returned value, an outer variable, a property or a collection. Only `filter-combination` may put the answer of its search into a variable that has a starting value |
+
+`v2/orchestrator/stimulus-trace.ts` follows the code as it would run, also into the
+helpers and page objects of the workspace. A helper whose body is known is judged by
+that body only, never by its name. Code that may not run is no event.
+
+**The receipt is static.** The gate checks that the spec asserts the answer of the
+event, waits for its traffic, or, after a user action, asserts a visible reaction right
+after it. That reaction must be a declared outcome item whose role is not `unchanged`. A
+check that is always true (`not.toBe(undefined)`, `toBeGreaterThan(-1)`) is no receipt.
+The proof that the event arrived is then the passing run of that spec.
+
+**A repair keeps the contract.** The checks of a repair proposal run the source gate on
+the patched spec, in `validate_output` and again in the engine. Any finding stops it.
+
+### The deletion gate
+
+`v2/orchestrator/stimulus-deletion.ts` runs the spec without its event, for
+`state-change` and `filter-combination`. A refusal leaves everything as it was, so
+deleting it would prove nothing.
+
+- It starts after a job's specs pass every other check, and only for specs that the
+  job reports as `verified`.
+- It replaces the one statement in a copy of the workspace in the temp folder, keeps
+  every line number and assertion, and removes the copy afterwards. A symbolic link in
+  the workspace is refused.
+- The run goes through the runner jail like every other run. The engine does this by
+  itself under `test_design.enforce: true`; a run with an injected suite executor needs
+  an explicit `stimulusDeletionRunner`.
+
+| Result | When | Effect |
+| --- | --- | --- |
+| `sensitive` | an assertion fails that names an outcome item (or whose stack leads to one), and the unchanged spec passes in the same place | none |
+| `blind` | the spec still passes | blocking `error:stimulus-deletion-blind` |
+| `inconclusive` | a crash, a timeout, an infrastructure error, a failure the runner classes as `driver`, `env`, `selector` or `test`, an assertion without an item, another item, files that change during the check, or an unchanged spec that fails too | a warning; never counted as sensitive |
+| anything else | the check returned an unknown status | blocking `error:stimulus-deletion-invalid` |
+
+The counts stand in `work/mapping/<area>.md` and the run report. A result belongs to
+the exact text of the spec, every helper it loads and the contract: when one of them
+changes, for example after a repair, it reads `not run`.
+
+### Verification
+
+`v2/test/stimulus-gate-step2.test.ts` holds five blind specs of a small library desk: a
+source value that never changes, the same read twice, a mode without an event, one click
+instead of two, and one filter. All five are refused. It also runs real Playwright
+against a local server for all three deletion results.
+`v2/test/clearledger-fake-e2e.test.ts` runs the deletion through the engine and the
+runner jail.
+
+### Limits
+
+- The source gate cannot judge data. An update that writes the stored value is an event
+  for it; only the deletion finds that. For `concurrency` and `refusal-receipt` nothing
+  runs without the event.
+- `sensitive` means that some outcome depends on the event, not that every outcome does.
+  When a value must stay the same, the case also has to check that the source changed.
+- Cues are words. Wording without a cue asks for no contract, and a cue can ask for one
+  that a case does not need.
+- An event in a condition, after a conditional `return` or in a loop of unknown length is no
+  event for the source gate, also
+  when it happens in every run. Write it out.
+- Each deletion costs up to two runs of a spec, and no model turn unless the spec is
+  blind.
+- The effect on the kill rate is `[not measured: pending owner approval]`.
 
 ## Step 3: a bounded audit loop (real, decided)
 
@@ -175,5 +264,7 @@ protocol version, and its results are never pooled with those of December 2026.
   the December 2026 pipeline, and its numbers are never pooled with that series.
   `v2/EVAL-PROTOCOL.md` needs a dated amendment that says so before the next live
   series. It is not written yet.
-- A run can cost one more model turn per analyst and automation job.
+- A run can cost one more model turn per analyst and automation job. Under
+  `test_design.enforce: true` the contract is one more thing a gate can refuse, so it can
+  also use up a retry.
 - No live run was made for this record.

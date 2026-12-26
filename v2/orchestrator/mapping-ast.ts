@@ -6,7 +6,7 @@ import { extractCaseAssertions } from './mapping.ts';
 import type { CaseCheckItem } from '../schemas.ts';
 
 const ITEM_ID_RE = /\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/g;
-const ASYNC_MATCHERS = new Set([
+export const ASYNC_MATCHERS = new Set([
   'toBeVisible', 'toBeHidden', 'toBeEnabled', 'toBeDisabled', 'toBeEditable',
   'toBeEmpty', 'toBeFocused', 'toBeChecked', 'toBeAttached', 'toBeInViewport',
   'toContainText', 'toHaveText', 'toHaveValue', 'toHaveValues', 'toHaveAttribute',
@@ -21,11 +21,11 @@ const LOOP_METHODS = new Set(['forEach', 'map', 'every']);
 const CHAIN_MODIFIERS = new Set(['not', 'resolves', 'rejects']);
 // These ignore the promise a callback returns, so an assertion inside an
 // async callback never reaches the test.
-const DROPPING_METHODS = new Set(['forEach', 'every', 'some', 'filter', 'find', 'findIndex']);
+export const DROPPING_METHODS = new Set(['forEach', 'every', 'some', 'filter', 'find', 'findIndex']);
 const COLLECTION_READS = new Set(['all', 'allTextContents', 'allInnerTexts']);
-const HOOK_NAMES = new Set(['beforeEach', 'afterEach', 'beforeAll', 'afterAll']);
+export const HOOK_NAMES = new Set(['beforeEach', 'afterEach', 'beforeAll', 'afterAll']);
 const FORBIDDEN_MODIFIERS = new Set(['skip', 'fixme', 'only']);
-const STATIC_OUTCOME_MATCHERS = new Set(['toBeTruthy', 'toBeFalsy', 'toBeDefined', 'toBeUndefined', 'toBeNull', 'toBeNaN']);
+export const STATIC_OUTCOME_MATCHERS = new Set(['toBeTruthy', 'toBeFalsy', 'toBeDefined', 'toBeUndefined', 'toBeNull', 'toBeNaN']);
 const SELF_TAUTOLOGY_MATCHERS = new Set(['toBe', 'toEqual', 'toStrictEqual', 'toContain', 'toBeGreaterThanOrEqual', 'toBeLessThanOrEqual', 'toMatchObject', 'toBeCloseTo']);
 const TRUE_STATE_MATCHERS = new Set(['toBeTruthy', 'toBeVisible', 'toBeEnabled', 'toBeChecked', 'toBeAttached', 'toBeEditable', 'toBeFocused', 'toBeInViewport', 'toBeOK']);
 const FALSE_STATE_MATCHERS = new Set(['toBeFalsy', 'toBeHidden', 'toBeDisabled']);
@@ -76,7 +76,7 @@ export type AstAssertion = {
   helperName?: string;
 };
 
-type SourceInfo = {
+export type SourceInfo = {
   absPath: string;
   relPath: string;
   raw: string;
@@ -88,7 +88,7 @@ type SourceInfo = {
   testRoots: Set<string>;
 };
 
-type HelperInfo = {
+export type HelperInfo = {
   name: string;
   declaration: ts.Node;
   body: ts.Block | ts.Expression;
@@ -99,7 +99,7 @@ type HelperInfo = {
   isAsync: boolean;
 };
 
-type AssertionRef = {
+export type AssertionRef = {
   assertion: AstAssertion;
   helper?: HelperInfo;
   call?: ts.CallExpression;
@@ -115,9 +115,13 @@ export type AstAnalysis = {
   helperItemIds: Array<{ file: string; id: string }>;
   expectedValueFound: Map<string, boolean | null>;
   loadedHelpers: Set<string>;
+  /** The parsed spec, the files it imports, and every helper they declare, for checks that build on this analysis. */
+  spec: SourceInfo;
+  sources: SourceInfo[];
+  helpers: Map<string, HelperInfo>;
 };
 
-function lineAt(sf: ts.SourceFile, pos: number): number {
+export function lineAt(sf: ts.SourceFile, pos: number): number {
   return sf.getLineAndCharacterOfPosition(pos).line + 1;
 }
 
@@ -130,7 +134,7 @@ function contextAt(lines: string[], line: number, max = 6): string[] {
   return out;
 }
 
-function oneLine(value: string): string {
+export function oneLine(value: string): string {
   return value.replace(/\s+/g, ' ').trim();
 }
 
@@ -138,7 +142,7 @@ function nodeText(node: ts.Node, sf: ts.SourceFile): string {
   return sf.text.slice(node.getStart(sf), node.getEnd());
 }
 
-function expressionKey(node: ts.Node, sf: ts.SourceFile): string {
+export function expressionKey(node: ts.Node, sf: ts.SourceFile): string {
   return nodeText(node, sf).replace(/\s+/g, '');
 }
 
@@ -155,7 +159,7 @@ export function isExpectFactory(node: ts.LeftHandSideExpression): { soft: boolea
 // The matcher is the call made directly on `expect(...)`, through `.not`,
 // `.resolves` or `.rejects` only. A wrapper such as `.catch(() => {})` or
 // `.then(...)` on the matcher's promise is not the matcher.
-function rootExpectFromExpression(node: ts.Expression): {
+export function rootExpectFromExpression(node: ts.Expression): {
   expectCall: ts.CallExpression;
   soft: boolean;
   poll: boolean;
@@ -429,7 +433,7 @@ function helperDeclarations(info: SourceInfo): Map<string, HelperInfo> {
 
 // Names that refer to the Playwright test object in this file: `test`, `it`,
 // `describe`, aliases imported from @playwright/test, and `x.extend(...)`.
-function testRootsOf(sf: ts.SourceFile): Set<string> {
+export function testRootsOf(sf: ts.SourceFile): Set<string> {
   const roots = new Set(['test', 'it', 'describe']);
   for (const statement of sf.statements) {
     if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
@@ -455,7 +459,7 @@ function testRootsOf(sf: ts.SourceFile): Set<string> {
   return roots;
 }
 
-function chainRoot(expr: ts.Expression): ts.Expression {
+export function chainRoot(expr: ts.Expression): ts.Expression {
   let current = expr;
   while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current) || ts.isCallExpression(current)) {
     current = current.expression;
@@ -499,23 +503,23 @@ function collectSources(entry: string, workspaceDir: string): { spec: SourceInfo
   return { spec, helpers };
 }
 
-function ancestors(node: ts.Node): ts.Node[] {
+export function ancestors(node: ts.Node): ts.Node[] {
   const out: ts.Node[] = [];
   for (let current: ts.Node | undefined = node.parent; current; current = current.parent) out.push(current);
   return out;
 }
 
-function enclosingFunction(node: ts.Node): ts.Node | null {
+export function enclosingFunction(node: ts.Node): ts.Node | null {
   return ancestors(node).find((parent) => ts.isFunctionLike(parent)) ?? null;
 }
 
-function outerExpression(expr: ts.Node): ts.Node {
+export function outerExpression(expr: ts.Node): ts.Node {
   let current: ts.Node = expr;
   while (current.parent && ts.isParenthesizedExpression(current.parent)) current = current.parent;
   return current;
 }
 
-function isPromiseCombinator(node: ts.Node): node is ts.CallExpression {
+export function isPromiseCombinator(node: ts.Node): node is ts.CallExpression {
   return ts.isCallExpression(node) &&
     ts.isPropertyAccessExpression(node.expression) &&
     ts.isIdentifier(node.expression.expression) &&
@@ -539,7 +543,7 @@ function isExpressionAwaitedOrReturned(expr: ts.Node): boolean {
 }
 
 // The call that receives `fn` as a callback argument, if any.
-function callbackCall(fn: ts.Node): ts.CallExpression | null {
+export function callbackCall(fn: ts.Node): ts.CallExpression | null {
   if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return null;
   const current = outerExpression(fn);
   const parent = current.parent;
@@ -571,7 +575,7 @@ function isDiscarded(expr: ts.Node): boolean {
 // async helper call). Outer async callbacks are followed too: an awaited
 // matcher inside `rows.forEach(async ...)`, an event handler, or an
 // unawaited `test.step` still never fails the test.
-function droppedReason(start: ts.Node, mustConsume: boolean, roots: Set<string>): string | null {
+export function droppedReason(start: ts.Node, mustConsume: boolean, roots: Set<string>): string | null {
   if (mustConsume && !isExpressionAwaitedOrReturned(start)) {
     const parent = outerExpression(start).parent;
     if (parent && ts.isPropertyAccessExpression(parent) && ['catch', 'then', 'finally'].includes(parent.name.text)) {
@@ -611,7 +615,7 @@ function containsInScope(root: ts.Node, predicate: (node: ts.Node) => boolean): 
   return found;
 }
 
-function conditionalReason(node: ts.Node): string | null {
+export function conditionalReason(node: ts.Node): string | null {
   let child: ts.Node = node;
   for (let parent = node.parent; parent; child = parent, parent = parent.parent) {
     if (ts.isIfStatement(parent) || ts.isConditionalExpression(parent) || ts.isCatchClause(parent) || ts.isSwitchStatement(parent)) {
@@ -682,7 +686,7 @@ const PAGE_FUNCTION_METHODS = new Set(['addInitScript', 'evaluate', 'evaluateHan
 const NETWORK_PATCH_TEXT = /\b(?:window|globalThis|self)\s*(?:\.\s*fetch|\[\s*['"]fetch['"]\s*\])\s*=(?!=)|\bXMLHttpRequest\s*\.\s*prototype\s*\.\s*open\s*=(?!=)/;
 
 /** The expression without its parentheses, type assertions and `!`. */
-function unwrapped(expr: ts.Expression): ts.Expression {
+export function unwrapped(expr: ts.Expression): ts.Expression {
   let current = expr;
   while (
     ts.isParenthesizedExpression(current) || ts.isAsExpression(current) || ts.isSatisfiesExpression(current) ||
@@ -691,7 +695,7 @@ function unwrapped(expr: ts.Expression): ts.Expression {
   return current;
 }
 
-function containsNode(root: ts.Node, predicate: (node: ts.Node) => boolean): boolean {
+export function containsNode(root: ts.Node, predicate: (node: ts.Node) => boolean): boolean {
   let found = false;
   const visit = (node: ts.Node) => {
     found ||= predicate(node);
@@ -702,7 +706,7 @@ function containsNode(root: ts.Node, predicate: (node: ts.Node) => boolean): boo
 }
 
 /** The object and the key of `a.b` and `a['b']`. */
-function memberOf(expr: ts.Expression): { object: ts.Expression; key: string } | null {
+export function memberOf(expr: ts.Expression): { object: ts.Expression; key: string } | null {
   const node = unwrapped(expr);
   if (ts.isPropertyAccessExpression(node)) return { object: unwrapped(node.expression), key: node.name.text };
   if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
@@ -711,13 +715,13 @@ function memberOf(expr: ts.Expression): { object: ts.Expression; key: string } |
   return null;
 }
 
-function propertyKey(name: ts.PropertyName): string | undefined {
+export function propertyKey(name: ts.PropertyName): string | undefined {
   if (!ts.isComputedPropertyName(name)) return name.text;
   return ts.isStringLiteralLike(name.expression) ? name.expression.text : undefined;
 }
 
 /** What a local name was last given before `at`, or undefined. */
-function boundValue(name: ts.Identifier, at: ts.Node): ts.Expression | undefined {
+export function boundValue(name: ts.Identifier, at: ts.Node): ts.Expression | undefined {
   const sf = name.getSourceFile();
   return variableBindings(sf, at.getStart(sf), enclosingFunction(at)).get(name.text);
 }
@@ -815,7 +819,7 @@ function isRouteObject(expr: ts.Expression, scope: NetworkScope): boolean {
 }
 
 /** Playwright's own HTTP client: `request`, `page.request`, `context.request`, a new context, or a local name for one. */
-function isHttpClient(expr: ts.Expression, at: ts.Node, seen = new Set<ts.Node>()): boolean {
+export function isHttpClient(expr: ts.Expression, at: ts.Node, seen = new Set<ts.Node>()): boolean {
   let node = unwrapped(expr);
   if (ts.isAwaitExpression(node)) node = unwrapped(node.expression);
   if (seen.has(node)) return false;
@@ -973,7 +977,7 @@ function isPageExpression(node: ts.Node | undefined, sf: ts.SourceFile, env?: Ma
   return false;
 }
 
-function isNegativeMatcher(assertion: AstAssertion, sf: ts.SourceFile): boolean {
+export function isNegativeMatcher(assertion: AstAssertion, sf: ts.SourceFile): boolean {
   if (assertion.not && EMPTY_MATCHERS.has(assertion.matcher)) return true;
   if (!assertion.not && assertion.matcher === 'toBeHidden') return true;
   if (!assertion.not && assertion.matcher === 'toHaveCount' && assertion.matcherArgs[0] && literalNumber(assertion.matcherArgs[0], sf) === 0) return true;
@@ -989,7 +993,7 @@ function literalString(node: ts.Expression | undefined, sf: ts.SourceFile): stri
   return undefined;
 }
 
-function literalNumber(node: ts.Expression | undefined, sf: ts.SourceFile, env?: Map<string, ts.Expression>, seen = new Set<string>()): number | undefined {
+export function literalNumber(node: ts.Expression | undefined, sf: ts.SourceFile, env?: Map<string, ts.Expression>, seen = new Set<string>()): number | undefined {
   if (!node) return undefined;
   if (ts.isNumericLiteral(node)) return Number(node.text);
   if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(node.operand)) return -Number(node.operand.text);
@@ -1009,7 +1013,7 @@ function isPositiveUi(assertion: AstAssertion, sf: ts.SourceFile): boolean {
   return false;
 }
 
-function testCallFor(node: ts.Node, roots: Set<string>): ts.CallExpression | null {
+export function testCallFor(node: ts.Node, roots: Set<string>): ts.CallExpression | null {
   for (const parent of ancestors(node)) {
     if (!ts.isCallExpression(parent) || !ts.isIdentifier(parent.expression) || !roots.has(parent.expression.text)) continue;
     const callback = parent.arguments.find((arg) => ts.isFunctionLike(arg));
@@ -1246,7 +1250,7 @@ function isConstDeclaration(node: ts.VariableDeclaration): boolean {
 // Declarations visible before `before` from inside `fn`: its own and those of
 // every enclosing function and the module. Inner declarations come later in
 // source order and so win.
-function variableBindings(sf: ts.SourceFile, before: number, fn: ts.Node | null, constOnly = false): Map<string, ts.Expression> {
+export function variableBindings(sf: ts.SourceFile, before: number, fn: ts.Node | null, constOnly = false): Map<string, ts.Expression> {
   const scopes = new Set<ts.Node | null>([null]);
   for (let current = fn; current; current = enclosingFunction(current)) scopes.add(current);
   const out = new Map<string, ts.Expression>();
@@ -2032,6 +2036,9 @@ export function analyzeSpecFile(
     helperItemIds: helpers.flatMap((source) => source.assertions.flatMap((a) => a.itemIds.map((id) => ({ file: source.relPath, id })))),
     expectedValueFound,
     loadedHelpers,
+    spec,
+    sources: allSources,
+    helpers: allHelpers,
   };
 }
 

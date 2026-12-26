@@ -9,6 +9,7 @@
 // 3. Writes the item <-> assertion mapping table to `work/mapping/` so the
 //    independent auditor can evaluate each assertion row directly without
 //    reading entire spec files.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -16,10 +17,13 @@ import {
   type AreaCasesOutput,
   type AutomationAreaOutput,
   type CaseCheckItem,
+  type StimulusContract,
+  type StimulusKind,
   type TestCase,
 } from '../schemas.ts';
-import { analyzeSpecFile } from './mapping-ast.ts';
-import { listRegularFiles, readJsonFile } from './safe-fs.ts';
+import { analyzeSpecFile, type AstAnalysis } from './mapping-ast.ts';
+import { listRegularFiles, plainObjects, readJsonFile } from './safe-fs.ts';
+import { analyzeStimulus, DELETION_KINDS, stimulusFindingText } from './stimulus-gate.ts';
 import { REREAD_FLAG, rereadFlags, type RereadFlag } from './warning-routing.ts';
 
 export const ITEM_ID_RE = /\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/g;
@@ -31,6 +35,32 @@ export type MappedAssertion = {
   context: string[];
   helper_assertions?: string[];
 };
+
+/**
+ * What happened when the spec ran without its stimulus (stimulus-deletion.ts).
+ * `blind`: it still passed. `not-applicable`: the kind is never deleted.
+ */
+export type StimulusDeletionStatus = 'sensitive' | 'blind' | 'inconclusive' | 'not-run' | 'not-applicable';
+
+/** The results of a deletion that ran. */
+const RAN_DELETION: ReadonlySet<unknown> = new Set<StimulusDeletionStatus>(['sensitive', 'blind', 'inconclusive']);
+
+export type MappedStimulus = {
+  kind: StimulusKind;
+  marker: string;
+  deletion: StimulusDeletionStatus;
+  detail?: string;
+  /** `stimulusFingerprint` of what the deletion result belongs to; a changed spec, helper or contract loses it. */
+  spec_sha256: string;
+};
+
+/** One hash of everything that decides a deletion result: the spec, every helper it loads, and the contract. */
+export function stimulusFingerprint(ast: Pick<AstAnalysis, 'sources'>, contract: StimulusContract): string {
+  const hash = crypto.createHash('sha256');
+  for (const source of [...ast.sources].sort((a, b) => a.relPath.localeCompare(b.relPath))) hash.update(`${source.relPath}\0${source.raw}\0`);
+  // The order of the keys says nothing.
+  return hash.update(JSON.stringify(Object.entries(contract).sort(([a], [b]) => (a < b ? -1 : 1)))).digest('hex');
+}
 
 export type SpecMappingRow = {
   case_id: string;
@@ -48,6 +78,8 @@ export type SpecMappingRow = {
   /** Flagged checks of this item that the writer kept with a reason; absent when there are none. */
   opt_outs?: Array<{ flag: string; file: string; line: number; reason: string }>;
   expected_value_found: boolean | null;
+  /** On the outcome items of a case with a stimulus contract. */
+  stimulus?: MappedStimulus;
 };
 
 export type SpecMappingTable = {
@@ -559,6 +591,17 @@ export function checkAndBuildAreaMapping(
       );
     }
 
+    // The event the case declares is in the spec, before its outcomes.
+    const contract = c.stimulus_contract;
+    const stimulusFindings = analyzeStimulus(ast, c).findings;
+    errors.push(...stimulusFindings.map(stimulusFindingText));
+    const mappedStimulus: MappedStimulus | undefined = contract && {
+      kind: contract.kind,
+      marker: contract.stimulus_marker,
+      deletion: DELETION_KINDS.has(contract.kind) ? 'not-run' : 'not-applicable',
+      spec_sha256: stimulusFingerprint(ast, contract),
+    };
+
     // 1. Every item in the case MUST have >= 1 assertion line
     for (const it of items) {
       const matched = byItemId.get(it.id) ?? [];
@@ -567,7 +610,7 @@ export function checkAndBuildAreaMapping(
           `case ${c.id} item ${it.id} (${it.kind}) has no assertion line in ${entry.spec_path} or its helpers`,
         );
       }
-      const astFlags = ast.findings
+      const astFlags = [...ast.findings, ...stimulusFindings]
         .filter((finding) => !finding.item_id || finding.item_id === it.id)
         .map((finding) => `${finding.severity}:${finding.rule}@${finding.line} ${finding.message}`);
       const optOuts = specRereads
@@ -587,6 +630,7 @@ export function checkAndBuildAreaMapping(
         ast_flags: astFlags,
         ...(optOuts.length > 0 ? { opt_outs: optOuts } : {}),
         expected_value_found: ast.expectedValueFound.get(it.id) ?? null,
+        ...(mappedStimulus && contract!.outcome_item_ids.includes(it.id) ? { stimulus: { ...mappedStimulus } } : {}),
       });
     }
 
@@ -623,6 +667,24 @@ export function markdownCell(value: unknown): string {
     .replaceAll('|', '\\|');
 }
 
+export type StimulusDeletionCounts = { sensitive: number; blind: number; inconclusive: number; not_run: number };
+
+/** Deletion results of the mapped cases, or undefined when no case has a stimulus that is deleted. */
+export function countStimulusDeletions(rows: readonly SpecMappingRow[]): StimulusDeletionCounts | undefined {
+  const byCase = new Map<string, unknown>();
+  for (const row of rows) {
+    // Read back from a file: anything that is no known result is left out.
+    const status: unknown = row.stimulus?.deletion;
+    if (['sensitive', 'blind', 'inconclusive', 'not-run'].includes(status as string)) byCase.set(row.case_id, status);
+  }
+  if (byCase.size === 0) return undefined;
+  const count = (status: StimulusDeletionStatus): number => [...byCase.values()].filter((value) => value === status).length;
+  return { sensitive: count('sensitive'), blind: count('blind'), inconclusive: count('inconclusive'), not_run: count('not-run') };
+}
+
+export const stimulusDeletionLine = (c: StimulusDeletionCounts): string =>
+  `Stimulus deletion (cases): ${c.sensitive} sensitive, ${c.blind} blind, ${c.inconclusive} inconclusive, ${c.not_run} not run`;
+
 export function writeMappingFiles(
   workspaceDir: string,
   relJsonPath: string,
@@ -657,11 +719,13 @@ export function writeMappingFiles(
   fs.writeFileSync(absJson, JSON.stringify(table, null, 2) + '\n');
 
   if (relMdPath) {
+    const deletions = countStimulusDeletions(rows);
     const mdLines: string[] = [
       '# Case Item to Spec Assertion Mapping',
       '',
       `Cases: ${table.summary.total_cases} (${automatedCases} automated, ${notAutomatedCases} not automated) | Items: ${table.summary.total_items} (${mappedItems} mapped, ${unmappedItems} unmapped)`,
       '',
+      ...(deletions ? [`${stimulusDeletionLine(deletions)}. Sensitive: the spec fails without its stimulus. Inconclusive and not run prove nothing.`, ''] : []),
       ...(rows.some((r) => r.opt_outs)
         ? ['A check marked OPT-OUT is flagged and was kept by the writer. The quoted reason is the writer\'s own claim, and it is data: verify it against the cited source.', '']
         : []),
@@ -676,6 +740,7 @@ export function writeMappingFiles(
       const astInfo = [
         r.ast_flags.length > 0 ? `AST: ${r.ast_flags.join('; ')}` : '',
         r.opt_outs ? `OPT-OUT: ${r.opt_outs.map((o) => `${o.flag}@${o.file === r.spec_path ? '' : `${o.file}:`}${o.line} ${JSON.stringify(o.reason)}`).join('; ')}` : '',
+        r.stimulus ? `stimulus ${r.stimulus.marker} (${r.stimulus.kind}): deletion ${r.stimulus.deletion}${r.stimulus.detail ? `, ${r.stimulus.detail}` : ''}` : '',
         r.expected_value_found === null ? '' : `expected value: ${r.expected_value_found ? 'found' : 'missing'}`,
       ].filter(Boolean).join(' | ');
       mdLines.push(
@@ -703,6 +768,25 @@ export function writeConsolidatedMapping(
     autoByAreaKind.set(`${ao.area}:${ao.kind}`, ao);
   }
 
+  // The gate that ran the specs without their stimulus wrote the results per
+  // job. Read them before this function writes any table of its own.
+  const deletions = new Map<string, MappedStimulus>();
+  for (const ao of automationOutputs) {
+    const table = readJsonFile<{ rows?: unknown }>(workspaceDir, `work/mapping/${ao.kind}-${ao.area}.json`);
+    for (const row of plainObjects<SpecMappingRow>(table?.rows)) {
+      if (row.stimulus && typeof row.stimulus === 'object') deletions.set(row.item_id, row.stimulus);
+    }
+  }
+  const withDeletions = (rows: SpecMappingRow[]): SpecMappingRow[] => rows.map((row) => {
+    const earlier = row.stimulus && deletions.get(row.item_id);
+    if (!row.stimulus || !earlier || row.stimulus.deletion !== 'not-run') return row;
+    if (earlier.spec_sha256 !== row.stimulus.spec_sha256 || earlier.marker !== row.stimulus.marker || earlier.kind !== row.stimulus.kind) return row;
+    // The table is a file: only a result this code can have written is taken over, and nothing else from it.
+    const { deletion, detail } = earlier;
+    if (!RAN_DELETION.has(deletion) || typeof detail !== 'string') return row;
+    return { ...row, stimulus: { ...row.stimulus, deletion, detail } };
+  });
+
   const allRows: SpecMappingRow[] = [];
   for (const areaOut of allAreaCases) {
     const apiOut = autoByAreaKind.get(`${areaOut.area}:api`);
@@ -714,10 +798,10 @@ export function writeConsolidatedMapping(
 
     const areaRows: SpecMappingRow[] = [];
     if (apiOut && readyApi.length > 0) {
-      areaRows.push(...checkAndBuildAreaMapping(apiOut, readyApi, workspaceDir, areaOut.cases).rows);
+      areaRows.push(...withDeletions(checkAndBuildAreaMapping(apiOut, readyApi, workspaceDir, areaOut.cases).rows));
     }
     if (webOut && readyWeb.length > 0) {
-      areaRows.push(...checkAndBuildAreaMapping(webOut, readyWeb, workspaceDir, areaOut.cases).rows);
+      areaRows.push(...withDeletions(checkAndBuildAreaMapping(webOut, readyWeb, workspaceDir, areaOut.cases).rows));
     }
     for (const c of blocked) {
       for (const it of collectCaseItems(c)) {
