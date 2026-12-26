@@ -22,7 +22,7 @@ import {
   type TestCase,
 } from '../schemas.ts';
 import { analyzeSpecFile, type AstAnalysis } from './mapping-ast.ts';
-import { listRegularFiles, plainObjects, readJsonFile } from './safe-fs.ts';
+import { listRegularFiles, plainObjects, readJsonFile, resolveRegularFile } from './safe-fs.ts';
 import { analyzeStimulus, DELETION_KINDS, stimulusFindingText } from './stimulus-gate.ts';
 import { REREAD_FLAG, rereadFlags, type RereadFlag } from './warning-routing.ts';
 
@@ -43,7 +43,7 @@ export type MappedAssertion = {
 export type StimulusDeletionStatus = 'sensitive' | 'blind' | 'inconclusive' | 'not-run' | 'not-applicable';
 
 /** The results of a deletion that ran. */
-const RAN_DELETION: ReadonlySet<unknown> = new Set<StimulusDeletionStatus>(['sensitive', 'blind', 'inconclusive']);
+export const RAN_DELETION: ReadonlySet<unknown> = new Set<StimulusDeletionStatus>(['sensitive', 'blind', 'inconclusive']);
 
 export type MappedStimulus = {
   kind: StimulusKind;
@@ -577,7 +577,8 @@ export function checkAndBuildAreaMapping(
 
     const expectedItemMap = new Map(items.map((it) => [it.id, it]));
     const ast = analyzeSpecFile(absSpec, workspaceDir, items, c.id);
-    const { byItemId, specAllItemIds, helperItemIds } = ast;
+    const { byItemId, specAllItemIds } = ast;
+    const helperItemIds = [...ast.helperItemIds];
     const specRereads = rereadFlags(ast.findings, workspaceDir, entry.spec_path, out.warning_opt_outs);
     rereads.push(...specRereads);
     const seenAstErrors = new Set<string>();
@@ -638,6 +639,34 @@ export function checkAndBuildAreaMapping(
     for (const foundId of specAllItemIds) {
       if (!expectedItemMap.has(foundId)) {
         errors.push(`spec ${entry.spec_path} references unknown item id "${foundId}" not in case ${c.id}`);
+      }
+    }
+
+    // Specs an accepted audit rework added to the case: their assertions stand
+    // beside the first spec's, so whoever reads the table sees every file.
+    for (const extra of entry.extra_spec_paths ?? []) {
+      if (!resolveRegularFile(workspaceDir, extra)) {
+        errors.push(`case ${c.id}: added spec ${extra} is missing or not a regular file`);
+        continue;
+      }
+      const absExtra = path.join(workspaceDir, extra);
+      if (!fs.realpathSync(absExtra).startsWith(`${fs.realpathSync(path.join(workspaceDir, 'e2e', 'web'))}${path.sep}`)) {
+        errors.push(`case ${c.id}: added spec ${extra} lies outside e2e/web`);
+        continue;
+      }
+      const extraAst = analyzeSpecFile(absExtra, workspaceDir, items, c.id);
+      for (const foundId of extraAst.specAllItemIds) {
+        if (!expectedItemMap.has(foundId)) errors.push(`spec ${extra} references unknown item id "${foundId}" not in case ${c.id}`);
+      }
+      helperItemIds.push(...extraAst.helperItemIds);
+      const findings = [...extraAst.findings, ...analyzeStimulus(extraAst, c).findings];
+      for (const finding of findings) if (finding.severity === 'error') errors.push(`${finding.rule} in ${finding.file}:${finding.line}: ${finding.message}`);
+      for (const row of rows) {
+        if (row.case_id !== c.id) continue;
+        row.assertions = [...row.assertions, ...(extraAst.byItemId.get(row.item_id) ?? [])];
+        row.ast_flags = [...row.ast_flags, ...findings
+          .filter((finding) => !finding.item_id || finding.item_id === row.item_id)
+          .map((finding) => `${finding.severity}:${finding.rule}@${finding.file}:${finding.line} ${finding.message}`)];
       }
     }
 

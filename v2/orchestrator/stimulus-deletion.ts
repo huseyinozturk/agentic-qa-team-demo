@@ -20,6 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
+import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
 import { withWorkspaceBrokerMutex } from '../broker/tools.ts';
 import { STIMULUS_MARKER_RE, type TestCase } from '../schemas.ts';
@@ -27,7 +28,7 @@ import { escapeRegExp } from './cue-packs.ts';
 import { collectCaseItems, type StimulusDeletionStatus } from './mapping.ts';
 import { analyzeSpecFile, containsNode, lineAt, type AstAnalysis } from './mapping-ast.ts';
 import type { CaseRerunExecutor, RunRecord } from './runner.ts';
-import { readRegularFile } from './safe-fs.ts';
+import { readRegularFile, walkRegularFiles } from './safe-fs.ts';
 import { analyzeStimulus, DELETION_KINDS, stimulusFindingText, type StimulusSpan } from './stimulus-gate.ts';
 import { helperOf, scopeOf } from './stimulus-trace.ts';
 
@@ -182,6 +183,13 @@ function copyWorkspace(workspaceDir: string, target: string): void {
   });
 }
 
+/** Takes the other specs of the case out of a copy: the runner starts a case by its id, so they would run and answer, too. */
+function removeOtherSpecs(copy: string, specPath: string, caseId: string): void {
+  for (const file of walkRegularFiles(copy, 'e2e/web', (name) => name.endsWith('.spec.ts'))) {
+    if (path.resolve(file.abs) !== path.resolve(copy, specPath) && parseSpecHeader(fs.readFileSync(file.abs, 'utf8')).caseId === caseId) fs.rmSync(file.abs);
+  }
+}
+
 /** The files among `sources` whose text in `root` is not the text that was judged. */
 function changedSources(root: string, sources: AstAnalysis['sources']): string[] {
   return sources.filter((source) => readRegularFile(root, source.relPath) !== source.raw).map((source) => source.relPath);
@@ -228,6 +236,7 @@ export async function runStimulusDeletionCheck(opts: StimulusDeletionOptions): P
         copyWorkspace(workspaceDir, copy);
         unchanged(copy);
         unchanged(workspaceDir);
+        removeOtherSpecs(copy, specPath, testCase.id);
         fs.writeFileSync(path.join(copy, specPath), text);
         return specRun(copy, testCase.id);
       };

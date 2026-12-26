@@ -527,7 +527,7 @@ export function isPromiseCombinator(node: ts.Node): node is ts.CallExpression {
     ['all', 'allSettled', 'race', 'any'].includes(node.expression.name.text);
 }
 
-function isExpressionAwaitedOrReturned(expr: ts.Node): boolean {
+export function isExpressionAwaitedOrReturned(expr: ts.Node): boolean {
   const current = outerExpression(expr);
   const parent = current.parent;
   if (!parent) return false;
@@ -615,6 +615,55 @@ function containsInScope(root: ts.Node, predicate: (node: ts.Node) => boolean): 
   return found;
 }
 
+/** A `break` or `continue` in `root` that jumps out of it. One that ends a loop or a labeled block inside `root` does not. */
+function jumpsOutOf(root: ts.Node): boolean {
+  return containsInScope(root, (node) => {
+    if (!ts.isBreakOrContinueStatement(node)) return false;
+    for (let target: ts.Node = node; target !== root.parent; target = target.parent) {
+      if (node.label ? ts.isLabeledStatement(target) && target.label.text === node.label.text
+        : ts.isIterationStatement(target, false) || (ts.isBreakStatement(node) && ts.isSwitchStatement(target))) return false;
+    }
+    return true;
+  });
+}
+
+/** A `throw` that is a statement of the block itself, with nothing before it that may leave the block. */
+function alwaysThrows(block: ts.Block): boolean {
+  const at = block.statements.findIndex((statement) => ts.isThrowStatement(statement));
+  return at >= 0 && !block.statements.slice(0, at).some((prior) => containsInScope(prior, ts.isReturnStatement) || jumpsOutOf(prior));
+}
+
+/**
+ * Whether the body of a counting loop surely runs. `for (let i = 0; i < rows.length; i++)`
+ * is left to `loopFinding`, which asks for a guard that `rows` is not empty.
+ */
+function countingLoopRuns(loop: ts.ForStatement): boolean {
+  if (!loop.condition) return true;
+  const condition = unwrapped(loop.condition);
+  if (!ts.isBinaryExpression(condition) || !ts.isIdentifier(condition.left) || !loop.initializer || !ts.isVariableDeclarationList(loop.initializer)) return false;
+  const counter = condition.left.text;
+  const sf = loop.getSourceFile();
+  const constants = variableBindings(sf, loop.getStart(sf), enclosingFunction(loop), true);
+  const start = literalNumber(loop.initializer.declarations.find((d) => ts.isIdentifier(d.name) && d.name.text === counter)?.initializer, sf, constants);
+  if (start === undefined) return false;
+  const right = unwrapped(condition.right);
+  const limit = literalNumber(right, sf, constants);
+  const operator = condition.operatorToken.kind;
+  if (limit === undefined) {
+    const counted = ts.isIdentifier(right) || (ts.isPropertyAccessExpression(right) && right.name.text === 'length');
+    return counted && ((operator === ts.SyntaxKind.LessThanToken && start <= 0) || (operator === ts.SyntaxKind.LessThanEqualsToken && start <= 1));
+  }
+  switch (operator) {
+    case ts.SyntaxKind.LessThanToken: return start < limit;
+    case ts.SyntaxKind.LessThanEqualsToken: return start <= limit;
+    case ts.SyntaxKind.GreaterThanToken: return start > limit;
+    case ts.SyntaxKind.GreaterThanEqualsToken: return start >= limit;
+    case ts.SyntaxKind.ExclamationEqualsToken:
+    case ts.SyntaxKind.ExclamationEqualsEqualsToken: return start !== limit;
+    default: return false;
+  }
+}
+
 export function conditionalReason(node: ts.Node): string | null {
   let child: ts.Node = node;
   for (let parent = node.parent; parent; child = parent, parent = parent.parent) {
@@ -624,16 +673,30 @@ export function conditionalReason(node: ts.Node): string | null {
     if (ts.isBinaryExpression(parent) && SHORT_CIRCUIT_OPERATORS.has(parent.operatorToken.kind) && parent.right === child) {
       return `runs only when the left side of ${parent.operatorToken.getText()} allows it`;
     }
-    if (ts.isTryStatement(parent) && parent.tryBlock === child && parent.catchClause && !containsInScope(parent.catchClause.block, ts.isThrowStatement)) {
-      return 'is inside a try whose catch does not rethrow, so its failure is swallowed';
+    if ((ts.isWhileStatement(parent) || ts.isDoStatement(parent)) && parent.statement === child) {
+      return 'runs in a while or do loop, which does not show that it runs';
+    }
+    if (ts.isForStatement(parent) && (parent.statement === child || parent.incrementor === child) && !countingLoopRuns(parent)) {
+      return 'runs in a for loop that is not shown to run at least once';
+    }
+    if (ts.isTryStatement(parent) && parent.tryBlock === child) {
+      if (parent.catchClause && !alwaysThrows(parent.catchClause.block)) {
+        return 'is inside a try whose catch does not always rethrow, so its failure is swallowed';
+      }
+      const last = parent.finallyBlock;
+      if (last && (containsInScope(last, (n) => ts.isReturnStatement(n) || ts.isThrowStatement(n)) || jumpsOutOf(last))) {
+        return 'is inside a try whose finally leaves on its own, so its failure is swallowed';
+      }
     }
     if (ts.isBlock(parent)) {
       for (const prior of parent.statements) {
         if (prior === child) break;
         if (ts.isReturnStatement(prior) || ts.isThrowStatement(prior)) return 'is unreachable after return or throw';
+        if (ts.isBreakOrContinueStatement(prior)) return 'is unreachable after break or continue';
         // `if (!ready) return;` skips everything after it. A guard that
         // throws instead fails the test, so only return counts here.
         if (containsInScope(prior, ts.isReturnStatement)) return 'is skipped when an earlier return runs';
+        if (jumpsOutOf(prior)) return 'is skipped when an earlier break or continue runs';
       }
     }
   }

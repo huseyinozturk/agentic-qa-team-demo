@@ -821,6 +821,8 @@ export type AutomationGateOptions = {
   profile?: TargetProfile;
   /** Send flagged checks without an opt-out back. The engine sets it until a job's one warning round is used. */
   routeWarnings?: boolean;
+  /** Test ids that only the flow verification of a case has shown, per case id. */
+  flowVerifiedTestIds?: ReadonlyMap<string, ReadonlySet<string>>;
 };
 
 /** Runs one verified spec without its stimulus; see stimulus-deletion.ts. */
@@ -885,7 +887,7 @@ export function checkAutomationAreaGate(
 }
 
 /** Every check of the automation gate that runs nothing. Writes nothing. */
-function judgeAutomationArea(
+export function judgeAutomationArea(
   raw: unknown,
   expectedCases: TestCase[],
   workspaceDir: string,
@@ -903,6 +905,8 @@ function judgeAutomationArea(
   const rejectedSpecPaths = new Set<string>();
   const seenSpecPaths = new Map<string, string>();
   for (const entry of out.specs) {
+    // Asked of every entry, also one for a case that nobody expects.
+    if (entry.extra_spec_paths !== undefined) errors.push(`case ${entry.case_id}: extra_spec_paths is written by the orchestrator only`);
     if (!entry.spec_path) continue;
     const previousCase = seenSpecPaths.get(entry.spec_path);
     if (previousCase && previousCase !== entry.case_id) {
@@ -988,6 +992,7 @@ function judgeAutomationArea(
     lintedSpecPaths.add(entry.spec_path);
     const lint = lintSpecFile(workspaceDir, entry.spec_path, allAreaCases ?? expectedCases, expectedIds, {
       ...(opts.profile === undefined ? {} : { profile: opts.profile }),
+      ...(opts.flowVerifiedTestIds === undefined ? {} : { flowVerifiedTestIds: opts.flowVerifiedTestIds.get(entry.case_id) ?? new Set<string>() }),
     });
     for (const problem of lint.problems) {
       if (problem.rule === 'mapping') continue;

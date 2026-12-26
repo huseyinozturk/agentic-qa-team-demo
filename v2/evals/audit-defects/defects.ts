@@ -45,7 +45,7 @@ export type PlantedDefectCategory =
   | 'wrong-element'
   | 'self-referential-filter'
   | 'refusal-without-unchanged-state'
-  | 'misclassified-triage';
+  | 'misclassified-triage' | 'missing-stimulus';
 
 export type PlantedAuditDefect = {
   id: string;

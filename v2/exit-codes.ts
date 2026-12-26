@@ -419,12 +419,15 @@ function collectSmokeMetadata(workspaceDir: string, items: DecisionItem[]): Smok
 
   for (const output of automation.values) {
     for (const entry of output.specs) {
-      if (typeof entry.spec_path !== 'string' || entry.spec_path.trim() === '') continue;
-      const key = normalizeSpecPath(entry.spec_path);
-      if (key === null) continue;
-      const specCases = meta.specCases.get(key) ?? [];
-      if (!specCases.includes(entry.case_id)) specCases.push(entry.case_id);
-      meta.specCases.set(key, specCases);
+      // An accepted audit rework can give a case more specs than its first one.
+      for (const specPath of [entry.spec_path, ...(Array.isArray(entry.extra_spec_paths) ? entry.extra_spec_paths : [])]) {
+        if (typeof specPath !== 'string' || specPath.trim() === '') continue;
+        const key = normalizeSpecPath(specPath);
+        if (key === null) continue;
+        const specCases = meta.specCases.get(key) ?? [];
+        if (!specCases.includes(entry.case_id)) specCases.push(entry.case_id);
+        meta.specCases.set(key, specCases);
+      }
     }
   }
 

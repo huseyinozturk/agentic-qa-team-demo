@@ -172,13 +172,14 @@ function readWorkspaceEvidenceText(workspaceDir: string, recordPath: string): st
   }
 }
 
-function latestRunForCaseSince(resultsDir: string, caseId: string, startIndex: number): RunRecord | null {
+/** The latest record of a case; when the case has several specs, a failing one stands for all of them. */
+export function latestRunForCaseSince(resultsDir: string, caseId: string, startIndex: number): RunRecord | null {
   const lines = readRunsLines(resultsDir).slice(startIndex);
   let match: RunRecord | null = null;
   for (const line of lines) {
     try {
       const record = JSON.parse(line) as RunRecord;
-      if (record.caseId === caseId) match = record;
+      if (record.caseId === caseId && (record.ok !== true || match === null || match.ok)) match = record;
     } catch { /* ignore malformed trailing line */ }
   }
   return match;

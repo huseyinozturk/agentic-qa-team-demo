@@ -55,9 +55,72 @@ export type JobRecord = {
   sourceContextFiles?: string[];
   /** SHA-256 of `outputPath` when the job last completed, for skipped-stage tamper checks. */
   outputHash?: string;
+  /** Final audit job whose output is the area's first rework audit, taken over because nothing changed after it. */
+  promotedFrom?: string;
   /** Analyst jobs: SHA-256 of every owner answer the area's rules and cases cite, as the Analyst read it. */
   ownerAnswerHashes?: Record<string, string>;
 };
+
+/** One grounded disagreement the automation writer may act on: exactly what its prompt shows, plus the case it names. */
+export type AuditReworkDisagreement = {
+  id: string;
+  severity: 'high' | 'medium';
+  category: 'spec-fidelity' | 'coverage-gap';
+  target_ref: string;
+  reason: string;
+  suggested_fix: string;
+  case_id: string;
+};
+
+/** What happened to the specs of one flagged case in one rework round. */
+export type AuditReworkSpecRecord = {
+  case_id: string;
+  spec_path: string;
+  status: 'accepted' | 'rolled-back' | 'unchanged';
+  /** Why a spec was rolled back or left as it was. */
+  reasons: string[];
+  /** New sibling specs accepted for the case. */
+  added_specs?: string[];
+  /** Assertions the case has more than before. */
+  added_assertions?: number;
+};
+
+export type AuditReworkUnit = { kind: 'api' | 'web'; specs: AuditReworkSpecRecord[] };
+
+export type AuditReworkRound = {
+  round: number;
+  /** Every disagreement of the round's audit; only `actionable` ones went to the writer. */
+  disagreements: number;
+  actionable: AuditReworkDisagreement[];
+  /** High or medium spec disagreements that no writer may act on, with the reason. */
+  set_aside: Array<{ id: string; target_ref: string; reason: string }>;
+  units: AuditReworkUnit[];
+  settled: boolean;
+};
+
+export type AuditReworkArea = {
+  /** Fingerprint of the analyst and automation jobs this rework belongs to; new specs start a new cycle. */
+  cycle: string;
+  rounds: AuditReworkRound[];
+  /** Why no further round runs. */
+  stopped?: string;
+  /** How the final audit of the area came about. */
+  final_audit?: 'fresh' | 'promoted';
+  /** A writer job whose edits are not judged yet; `snapshot` (in the control folder) undoes them. */
+  pending?: { round: number; kind: 'api' | 'web'; job_id: string; snapshot: string };
+};
+
+/** The bounded audit rework before the final audit (audit-rework.ts). */
+export type AuditReworkState = {
+  max_rounds: number;
+  clean_repeats: number;
+  areas: Record<string, AuditReworkArea>;
+};
+
+const AUDIT_REWORK_JOB_RE = /^(?:auditor|automation-api|automation-web)-rework-r\d+:/;
+
+/** A job of the rework stage; its output is never the run's audit or an area's automation output. */
+export const isAuditReworkJob = (jobId: string): boolean => AUDIT_REWORK_JOB_RE.test(jobId);
 
 export type PipelineStage =
   | 'init'
@@ -146,6 +209,8 @@ export type RunState = {
    * gets one proposal per run; a later failure of the same case is a finding.
    */
   repairProposals?: Record<string, { patch_id: string; area: string; execution_id: string; decision: string }>;
+  /** Audit rework of the current specs; absent when the profile does not enable it. */
+  auditRework?: AuditReworkState;
   /** SHA-256 of merged `work/audit.json` recorded when Stage 8 completed, for skipped-audit verification. */
   auditOutputHash?: string;
   verifyStampPath?: string;

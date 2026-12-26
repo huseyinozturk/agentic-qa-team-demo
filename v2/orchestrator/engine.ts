@@ -31,6 +31,7 @@ import {
   buildTriagePrompt,
   buildAuditorPrompt,
   buildRepairProposalPrompt,
+  buildAuditReworkPrompt,
 } from '../prompts.ts';
 import { decideItem, getApprovedStrategy, loadInbox, supersedeStaleFindings, upsertDecision } from '../inbox.ts';
 import type {
@@ -95,6 +96,20 @@ import {
   type SuiteSelectionContext,
 } from './runner.ts';
 import { runStimulusDeletionCheck } from './stimulus-deletion.ts';
+import {
+  assertFinalAuditIsolation,
+  AUDIT_REWORK_DIR,
+  recoverPendingRework,
+  removeStaleSiblings,
+  resolveAuditReworkConfig,
+  reworkAuditJobId,
+  reworkAuditPath,
+  reworkCycle,
+  reworkWriterJobId,
+  reworkWriterPath,
+  runAuditReworkStage,
+  type AuditReworkOptions,
+} from './audit-rework.ts';
 import {
   selectSuiteCases,
   validateSuiteSelectionInput,
@@ -185,6 +200,17 @@ export type EngineOptions = {
    * suiteExecutor is injected (that run has no live target).
    */
   stimulusDeletionRunner?: CaseRerunExecutor;
+  /**
+   * The bounded audit rework before the final audit (audit-rework.ts). Wins over
+   * the profile's `audit_rework`; without either it follows `test_design.enforce`.
+   */
+  auditRework?: AuditReworkOptions;
+  /**
+   * Runs a reworked case against the clean application. Default: an isolated
+   * broker run of the case. A run with an injected suiteExecutor has no live
+   * target: rework is then off by default, and asking for it needs this runner.
+   */
+  auditReworkRunner?: CaseRerunExecutor;
   maxReruns?: number;
   pageTextCollector?: PageTextCollector;
   requireSchemaV2?: boolean;
@@ -761,14 +787,18 @@ function inputHash(
   return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
-/** Every spec and local helper under e2e/web/: what a suite run executes. */
+/**
+ * Every spec and local helper under e2e/web/: what a suite run executes. Also a
+ * `node_modules` folder there, since an import finds it before the workspace's
+ * own; only the runner's output folder is left out.
+ */
 export function hashSpecInputs(workspaceDir: string): string {
   const dir = path.join(workspaceDir, 'e2e', 'web');
   const entries: Array<{ name: string; sha: string }> = [];
   const walk = (current: string): void => {
     if (!fs.existsSync(current)) return;
     for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.name === 'node_modules' || entry.name === '.mock-state') continue;
+      if (current === dir && entry.name === '.mock-state' && entry.isDirectory()) continue;
       const abs = path.join(current, entry.name);
       if (entry.isSymbolicLink()) {
         entries.push({ name: path.relative(dir, abs).replaceAll(path.sep, '/'), sha: 'symlink' });
@@ -784,7 +814,7 @@ export function hashSpecInputs(workspaceDir: string): string {
 
 /**
  * Case ids of the specs under the workspace's `e2e/web/` (their `// case:`
- * header), walked like `hashSpecInputs`: `node_modules`, `.mock-state` and
+ * header), walked like the runner does: `node_modules`, `.mock-state` and
  * symlinks are skipped. A subset suite runs only these ids, because the runner
  * rejects a `--cases` id that no spec carries.
  */
@@ -1123,6 +1153,7 @@ async function runJobWithGate(params: {
   };
   state.jobs[jobId] = rec;
   rec.inputHash = currentInputHash;
+  delete rec.promotedFrom;
   if (executionId) rec.executionId = executionId;
 
   // An output rejected for warnings alone was acceptable, so the retries stay
@@ -1413,6 +1444,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   const liveCaseRun: CaseRerunExecutor = (workspaceDir, caseId) =>
     executeIsolatedWebCase(workspaceDir, caseId, { controlDir: meta.controlDir, profile, allowRemoteTarget: opts.allowRemoteTarget });
   const stimulusDeletionRunner = enforceDesign ? opts.stimulusDeletionRunner ?? (opts.suiteExecutor ? undefined : liveCaseRun) : undefined;
+  const reworkRunner = opts.auditReworkRunner ?? (opts.suiteExecutor ? undefined : liveCaseRun);
+  const reworkConfig = resolveAuditReworkConfig(profile, opts.auditRework);
+  const reworkRequested = reworkConfig.enabled && (opts.auditRework?.enabled ?? profile.audit_rework?.enabled) === true;
+  if (reworkRequested && !reworkRunner) throw new Error('auditRework needs auditReworkRunner when a suiteExecutor is injected');
   const designSkillHash = enforceDesign ? skillVersionHash() : undefined;
   if (enforceDesign) {
     // Pin the method guide in the workspace before any agent can read it.
@@ -1432,6 +1467,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     throw new Error(`invalid profile models:\n- ${mergedModels.errors.join('\n- ')}`);
   }
   const manifest = mergedModels.manifest;
+  if (reworkRequested && manifest.roles['auditor'].sharded !== 'area') throw new Error('auditRework needs an auditor that is sharded by area');
+  const reworkActive = reworkConfig.enabled && reworkRunner !== undefined && manifest.roles['auditor'].sharded === 'area';
   const providers = mergedModels.providers;
   const prices = mergedModels.prices;
   const auditorWaiver = mergedModels.auditorWaiver;
@@ -1452,8 +1489,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   let preflight: PreflightResult | null = null;
   if (preflightRunner !== false) {
     // Stages that reach the live target. Triage, repair, audit and verify only
-    // read what an execution left behind, so they run offline.
+    // read what an execution left behind, so they run offline, except that an
+    // audit with rework runs the changed specs.
     const touchesTarget =
+      (reworkActive && inRange('audit')) ||
       inRange('automation') ||
       inRange('execution') ||
       (inRange('testability') &&
@@ -1471,6 +1510,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   }
   const effectiveBudget = resolveEffectiveBudget(manifest, meta.controlDir, opts.budgetOverride);
   const state = loadRunState(meta.controlDir);
+  // Edits of a rework that a crash left unjudged are undone before anything hashes or runs a spec.
+  if (recoverPendingRework(meta.workspaceDir, meta.controlDir, state).length > 0) saveRunState(meta.controlDir, state);
   state.effectiveBudget = effectiveBudget;
   if (preflight) state.preflight = preflight;
   else delete state.preflight;
@@ -2365,6 +2406,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       return { status: 'failed', stage: state.stage, message: msg, state, stageRange };
     }
 
+    for (const { shard, outcome } of autoOutcomes) {
+      removeStaleSiblings(meta.workspaceDir, state.auditRework?.areas[shard.area], (outcome as { kind: 'done'; value: AutomationAreaOutput }).value);
+    }
+
     if (stageRange.to === 'automation') {
       writeStageReport();
       return {
@@ -2411,16 +2456,16 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
           `saved automation output ${relative} names ${loaded.value.kind}/${loaded.value.area}, expected ${shard.kind}/${shard.area}`,
         );
       }
-      for (const specEntry of loaded.value.specs) {
-        if (typeof specEntry.spec_path !== 'string' || specEntry.spec_path.trim() === '') continue;
-        const normalizedSpec = specEntry.spec_path.trim().replaceAll('\\', '/').replace(/^\.\/+/, '');
+      for (const specPath of loaded.value.specs.flatMap((entry) => [entry.spec_path, ...(entry.extra_spec_paths ?? [])])) {
+        if (typeof specPath !== 'string' || specPath.trim() === '') continue;
+        const normalizedSpec = specPath.trim().replaceAll('\\', '/').replace(/^\.\/+/, '');
         if (!normalizedSpec.startsWith('e2e/web/') || !resolveRegularFile(meta.workspaceDir, normalizedSpec)) {
           pushStale({
             stage: 'automation',
             jobId,
             outputPath: relative,
-            reason: `automated spec is missing or not a regular file under e2e/web/: ${specEntry.spec_path}`,
-            changedSources: [specEntry.spec_path],
+            reason: `automated spec is missing or not a regular file under e2e/web/: ${specPath}`,
+            changedSources: [specPath],
           });
         }
       }
@@ -2447,26 +2492,25 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       .map((c) => c.id),
   );
   const filterByEnabledSurfaces = enabledSurfaceKinds.length < 2;
-  const rawSpecCaseOrder = workspaceSpecCaseOrder(meta.workspaceDir);
-  const specCaseOrder = filterByEnabledSurfaces
-    ? rawSpecCaseOrder.filter((id) => enabledCaseIds.has(id))
-    : rawSpecCaseOrder;
+  const currentSpecOrder = (order: { suite?: 'regression' } = {}): string[] => {
+    const ids = workspaceSpecCaseOrder(meta.workspaceDir, order);
+    return filterByEnabledSurfaces ? ids.filter((id) => enabledCaseIds.has(id)) : ids;
+  };
+  const specCaseOrder = currentSpecOrder();
   const suiteSelection: SuiteSelectionResult = selectSuiteCases(allCases, validatedSuite, {
     runnableCaseIds: [...new Set(specCaseOrder)].sort(),
     knownTicketKeys: allTicketKeys,
   });
   const suiteSelectionEmpty =
     suiteSelection.selectedCaseIds !== null && suiteSelection.selectedCaseIds.length === 0;
-  const rawFullSuiteOrder = suiteSelection.selectedCaseIds === null
-    ? workspaceSpecCaseOrder(meta.workspaceDir, { suite: 'regression' })
-    : specCaseOrder;
-  const fullSuiteOrder = filterByEnabledSurfaces
-    ? rawFullSuiteOrder.filter((id) => enabledCaseIds.has(id))
-    : rawFullSuiteOrder;
-  const orderedCaseIds = predictedSpecSequence(fullSuiteOrder, suiteSelection.selectedCaseIds);
-  const testDataPlan = resolveWorkspaceTestDataPlan(meta.workspaceDir, orderedCaseIds, allCases, {
-    resetPolicy: explicitResetPolicy,
-  });
+  /** The reset plan of the specs as they are now; an accepted rework can add one. */
+  const planTestData = (): WorkspaceTestDataPlan => resolveWorkspaceTestDataPlan(
+    meta.workspaceDir,
+    predictedSpecSequence(currentSpecOrder(suiteSelection.selectedCaseIds === null ? { suite: 'regression' } : {}), suiteSelection.selectedCaseIds),
+    allCases,
+    { resetPolicy: explicitResetPolicy },
+  );
+  const testDataPlan = planTestData();
   const resetPlanMatches = (summary: RunState['executionSummary'] | undefined): boolean => {
     const hash = summary?.resetPlanHash;
     if (typeof hash === 'string' && hash.length > 0) return hash === testDataPlan.resetPlanHash;
@@ -3376,13 +3420,131 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       fs.rmSync(path.join(meta.workspaceDir, 'work', 'audit', 'triage.json'), { force: true });
       saveRunState(meta.controlDir, state);
     }
-    snapshotPreAudit(meta.workspaceDir, meta.controlDir);
 
     const auditorRole = manifest.roles['auditor'];
+    const jobEnvironment = {
+      meta, state, adapters: opts.adapters, allowFallback, defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+      manifest, providers, prices, effectiveBudget, allowRemoteTarget: opts.allowRemoteTarget,
+    };
+    if (reworkActive && reworkRunner) {
+      await assertNoBundleDrift('audit');
+      const pause = await runAuditReworkStage({
+        workspaceDir: meta.workspaceDir,
+        controlDir: meta.controlDir,
+        state,
+        config: reworkConfig,
+        areas: allAreaCases,
+        outputs: allAutomationOutputs,
+        caseOutcomes: state.executionSummary?.caseOutcomes ?? {},
+        profile,
+        flowVerifiedTestIds: new Map(Object.entries(flowVerification).map(([caseId, ids]) => [caseId, new Set(ids)])),
+        specRun: reworkRunner,
+        ...(stimulusDeletionRunner ? { deletionRun: stimulusDeletionRunner } : {}),
+        // The same cold prompt as the final audit; only the output path differs.
+        runAudit: (area, round) => {
+          const outputPath = reworkAuditPath(area, round);
+          const role: RoleSpec = { ...auditorRole, writes: [outputPath] };
+          return runJobWithGate({
+            ...jobEnvironment,
+            jobId: reworkAuditJobId(area, round),
+            role,
+            area,
+            outputPath,
+            contextFiles: declaredContextFiles(meta.workspaceDir, role, { area, scope: 'area' }),
+            buildPrompt: (errs) => buildAuditorPrompt(role, outputPath, errs, area),
+            gate: (v, res) => checkAuditGate(v, { scope: 'area', expectedFindings: 0, workspaceDir: meta.workspaceDir, area, toolTrace: res?.toolTrace }),
+            gateContext: { scope: 'area', area, expected_findings: 0 },
+          });
+        },
+        runWriter: ({ kind, area, round, flagged, disagreements, feedback }) => {
+          const base = manifest.roles[`automation-${kind}`];
+          const outputPath = reworkWriterPath(kind, area, round);
+          const role: RoleSpec = { ...base, writes: ['e2e/web/', outputPath] };
+          const jobId = reworkWriterJobId(kind, area, round);
+          const targets = flagged.map((f) => ({ testCase: caseById.get(f.caseId)!, specPaths: f.specPaths }));
+          return runJobWithGate({
+            ...jobEnvironment,
+            jobId,
+            role,
+            area,
+            outputPath,
+            contextFiles: [...declaredContextFiles(meta.workspaceDir, role, { area }), ...flagged.flatMap((f) => f.specPaths)],
+            buildPrompt: (errs) => buildAuditReworkPrompt(role, kind, area, targets, disagreements, outputPath, errs, profile),
+            // What the writer says it did decides nothing. Its last attempt is judged by verifyAuditRework.
+            gate: (v) => {
+              const schema = validateAutomationAreaOutput(v);
+              const errors = [...schema.errors];
+              if (schema.ok && ((v as AutomationAreaOutput).kind !== kind || (v as AutomationAreaOutput).area !== area)) errors.push(`output must have kind "${kind}" and area "${area}"`);
+              if (schema.ok && (v as AutomationAreaOutput).specs.some((entry) => entry.extra_spec_paths !== undefined)) errors.push('extra_spec_paths is written by the orchestrator only; leave it out');
+              if (errors.length === 0 && state.jobs[jobId].attempts <= role.max_retries) errors.push(...feedback());
+              return { ok: errors.length === 0, errors };
+            },
+          });
+        },
+        pool: (items, worker) => runPool(items, concurrency, worker),
+        onAccepted: () => {
+          writeConsolidatedMapping(meta.workspaceDir, allAreaCases, allAutomationOutputs);
+          // The accepted specs passed: the execution stands for them, and a resume does not run the suite again.
+          specHash = hashSpecInputs(meta.workspaceDir);
+          Object.assign(state.executionSummary!, { specHash, resetPlanHash: planTestData().resetPlanHash });
+          fs.rmSync(path.join(meta.controlDir, 'snapshots', 'pre-audit'), { recursive: true, force: true });
+          invalidateVerifyStamp(meta.controlDir, state);
+        },
+        save: () => saveRunState(meta.controlDir, state),
+      });
+      if (pause) {
+        state.pausedReason = pause.reason;
+        saveRunState(meta.controlDir, state);
+        return {
+          status: pause.kind,
+          stage: state.stage,
+          message: pause.reason,
+          state,
+          ...(pause.kind === 'pending_external' ? { pendingExternalJobs: pause.jobIds } : {}),
+          stageRange,
+        };
+      }
+      await assertNoBundleDrift('audit');
+    } else if (state.auditRework) {
+      // Rework is off now: keep the record only of specs that are still there.
+      for (const area of Object.keys(state.auditRework.areas)) {
+        if (state.auditRework.areas[area].cycle !== reworkCycle(state, area)) delete state.auditRework.areas[area];
+      }
+    }
+    snapshotPreAudit(meta.workspaceDir, meta.controlDir);
+    const hasRework = (): boolean => state.auditRework !== undefined || fs.existsSync(path.join(meta.workspaceDir, AUDIT_REWORK_DIR));
 
     if (auditorRole.sharded === 'area') {
     const auditShards: string[] = [...areas];
     if (needsTriage) auditShards.push('triage');
+
+    // An area whose first audit left nothing to rework was audited cold on
+    // exactly these files a moment ago: its answer is the final one. An area
+    // that had a writer is always audited again.
+    const promoteCleanAudit = (area: string, contextFiles: string[]): void => {
+      const record = state.auditRework?.areas[area];
+      const first = state.jobs[reworkAuditJobId(area, 1)];
+      const jobId = `auditor:${area}`;
+      const outputPath = `work/audit/${area}.json`;
+      if (record?.rounds.length !== 1 || record.rounds[0].actionable.length > 0 || first?.status !== 'done') return;
+      // Another auditor is asked now: the answer of the earlier one, or of a fallback, is not its answer.
+      if (first.provider !== auditorRole.provider || first.model !== auditorRole.model) return;
+      if (!first.sourceHashes || !first.sourceContextFiles || diffSourceHashes(meta.workspaceDir, first.sourceContextFiles, first.sourceHashes).length > 0) return;
+      const inputs = inputHash(meta.workspaceDir, contextFiles, buildAuditorPrompt(auditorRole, outputPath, [], area), undefined, { provider: auditorRole.provider, model: auditorRole.model });
+      const existing = state.jobs[jobId];
+      if (existing?.status === 'done' && existing.inputHash === inputs && resolveRegularFile(meta.workspaceDir, outputPath)) return;
+      const bytes = readOptionalRegularFileBytes(meta.workspaceDir, first.outputPath);
+      if (bytes === null || crypto.createHash('sha256').update(bytes).digest('hex') !== first.outputHash) return;
+      if (!checkAuditGate(JSON.parse(bytes.toString('utf8')), { scope: 'area', expectedFindings: 0, workspaceDir: meta.workspaceDir, area }).ok) return;
+      writeRegularFileAtomic(meta.workspaceDir, outputPath, bytes);
+      state.jobs[jobId] = {
+        ...(existing ?? { usage: EMPTY_USAGE('api-equivalent'), attempts: 0 }),
+        jobId, role: auditorRole.id, area, status: 'done', provider: first.provider, model: first.model, outputPath,
+        inputHash: inputs, gateErrors: [], gateWarnings: first.gateWarnings, lastError: undefined,
+        finishedAt: first.finishedAt, promotedFrom: first.jobId,
+      };
+      invalidateVerifyStamp(meta.controlDir, state);
+    };
 
     const auditOutcomes = await runPool(auditShards, concurrency, async (shard) => {
       const isTriage = shard === 'triage';
@@ -3392,6 +3554,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         area: shard,
         scope: isTriage ? 'triage' : 'area',
       });
+      if (hasRework()) assertFinalAuditIsolation(meta.workspaceDir, auditorRole, shard, { contextFiles, prompt: buildAuditorPrompt(auditorRole, outputPath, [], shard) });
+      if (reworkActive && !isTriage) promoteCleanAudit(shard, contextFiles);
       const r = await runJobWithGate({
         jobId,
         role: auditorRole,
@@ -3463,6 +3627,11 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       return { status: 'failed', stage: state.stage, message: msg, state, stageRange };
     }
 
+    for (const [area, record] of Object.entries(state.auditRework?.areas ?? {})) {
+      const job = state.jobs[`auditor:${area}`];
+      if (job) record.final_audit = job.promotedFrom ? 'promoted' : 'fresh';
+    }
+
     // Deterministically merge sharded audit outputs into canonical `work/audit.json`
     const seenIds = new Set<string>();
     const mergedDisagreements: AuditOutput['disagreements'] = [];
@@ -3506,11 +3675,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     state.auditOutputHash = fileSha256(meta.workspaceDir, 'work/audit.json') ?? undefined;
     saveRunState(meta.controlDir, state);
   } else {
+    const contextFiles = declaredContextFiles(meta.workspaceDir, auditorRole);
+    if (hasRework()) assertFinalAuditIsolation(meta.workspaceDir, auditorRole, null, { contextFiles, prompt: buildAuditorPrompt(auditorRole, 'work/audit.json', []) });
     const audRes = await runJobWithGate({
       jobId: 'auditor',
       role: auditorRole,
       outputPath: 'work/audit.json',
-      contextFiles: declaredContextFiles(meta.workspaceDir, auditorRole),
+      contextFiles,
       buildPrompt: (errs) => buildAuditorPrompt(auditorRole, 'work/audit.json', errs),
       gate: (v, res) => checkAuditGate(v, { scope: 'all', workspaceDir: meta.workspaceDir, toolTrace: res?.toolTrace }),
       meta,

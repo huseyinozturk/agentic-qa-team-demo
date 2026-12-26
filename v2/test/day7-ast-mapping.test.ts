@@ -364,6 +364,31 @@ test('review: swallowed, short-circuit, early-return and dropped assertions reje
   assert.deepEqual(errorRules(`${helper}test('t', async () => { ready && check(row, 'c-001.1.a'); });`), ['conditional-or-unreachable-assertion']);
 });
 
+test('review: loops, jumps, catch and finally blocks that can skip or swallow an assertion reject; those that cannot pass', () => {
+  const check = `expect(v, 'c-001.1.a').toBe(1);`;
+  const verdict = (body: string): string[] => errorRules(`test('t', async () => { ${body} });`);
+  for (const body of [
+    `while (false) { ${check} }`, `while (more()) ${check}`, `do { ${check} } while (false);`,
+    `for (let i = 0; i < 0; i++) { ${check} }`, `for (let i = 3; i < 3; i++) { ${check} }`, `for (let i = 1; i > 1; i--) { ${check} }`,
+    `const N = 0; for (let i = 0; i < N; i += 1) { ${check} }`, `for (let i = rows.length; i > 0; i--) { ${check} }`, `for (; ready();) { ${check} }`,
+    `expect(rows.length).toBeGreaterThan(0); for (let i = 0; i < 0 && rows.length; i++) { ${check} }`,
+    `expect(rows.length).toBeGreaterThan(0); for (let i = 5; i < rows.length; i++) { ${check} }`,
+    `out: { break out; ${check} }`, `out: { if (ready) break out; ${check} }`, `out: { { break out; } ${check} }`,
+    `for (const x of [1]) { continue; ${check} }`, `for (const x of [1]) { if (x) break; ${check} }`,
+    `try { ${check} } catch (e) { if (false) throw e; }`, `try { ${check} } catch (e) { return; throw e; }`, `out: { try { ${check} } catch (e) { if (e) break out; throw e; } }`,
+    `try { ${check} } finally { return; }`, `try { ${check} } finally { throw new Error('x'); }`,
+    `out: { try { ${check} } finally { break out; } }`, `for (const x of [1]) { try { ${check} } finally { continue; } }`,
+  ]) assert.ok(verdict(body).some((rule) => rule === 'conditional-or-unreachable-assertion' || rule === 'unguarded-collection-loop'), body);
+  for (const body of [
+    `for (let i = 0; i < 3; i++) { ${check} }`, `for (let i = 2; i >= 0; i--) { ${check} }`, `const N = 2; const M = 1; for (let i = M; i <= 2; i++) { ${check} }`,
+    `expect(rows.length).toBeGreaterThan(0); for (let i = 0; i < rows.length; i++) { ${check} }`,
+    `for (const x of [1, 2]) { if (x) break; } ${check}`, `out: { break out; } ${check}`, `while (more()) { if (done()) break; else continue; } ${check}`,
+    `switch (mode) { case 1: go(); break; } ${check}`,
+    `try { ${check} } catch (e) { note(e); throw e; }`, `try { ${check} } finally { for (const x of [1]) { if (x) continue; close(x); } }`,
+    `rows.on('x', () => { return; }); ${check}`,
+  ]) assert.deepEqual(verdict(body), [], body);
+});
+
 test('review: constant tautologies, aliased modifiers and negative URL checks reject; reversed and changed-value checks pass', () => {
   assert.deepEqual(errorRules(`test('t', async () => { expect(true, 'c-001.1.a').toBeTruthy(); });`), ['tautology-assertion']);
   assert.deepEqual(errorRules(`test('t', async () => { const v = 10; expect(v, 'c-001.1.a').toBe(10); });`), ['tautology-assertion']);

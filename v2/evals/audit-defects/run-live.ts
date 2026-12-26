@@ -29,11 +29,10 @@ import type { AuditOutput } from '../../schemas.ts';
 import { DEFAULT_EXPLORATORY_PAID_AUDIT_USD_CAP } from '../judge.ts';
 import { ensureRealOutputDir, pathResolvesInside } from '../calibrate.ts';
 import {
-  createSyntheticAuditEvalWorkspace,
   DEFAULT_AUDIT_EVAL_SHARDS,
-  PLANTED_AUDIT_DEFECTS,
   type AuditEvalShard,
 } from './defects.ts';
+import { createAuditEvalWorkspace, loadAuditDefects } from './missing-stimulus.ts';
 import {
   DEFAULT_AUDIT_EVAL_RUNS,
   DEFAULT_AUDIT_EVAL_USD_CAP,
@@ -219,7 +218,7 @@ function isEmptyDirectory(dir: string): boolean {
 }
 
 /** Build the synthetic workspace once, in an empty folder, and never delete a non-empty one. */
-export function prepareSyntheticAuditWorkspace(workDir: string): string {
+export function prepareSyntheticAuditWorkspace(workDir: string, options: { includeMissingStimulus?: boolean } = {}): string {
   const resolved = assertOutsideRepository(workDir, '--work-dir');
   let stat: fs.Stats | null = null;
   try {
@@ -235,7 +234,7 @@ export function prepareSyntheticAuditWorkspace(workDir: string): string {
       throw new Error(`--work-dir must be empty; refusing to write into an existing run (${resolved})`);
     }
   }
-  return createSyntheticAuditEvalWorkspace(resolved);
+  return createAuditEvalWorkspace(resolved, options);
 }
 
 // ------------------------------------------------------------------ spend log
@@ -286,6 +285,8 @@ export async function runAuditEvalWithSpendLog(options: {
   outDir: string;
   runs: number;
   runner: OpenCodeAuditorRunner;
+  /** Adds the opt-in missing-stimulus defects; the workspace must be built with the same option. */
+  includeMissingStimulus?: boolean;
   onProgress?: (message: string) => void;
 }): Promise<{ report: AuditEvalReport; spend: AuditEvalSpendSummary }> {
   let failure: unknown = null;
@@ -293,7 +294,7 @@ export async function runAuditEvalWithSpendLog(options: {
     const report = await evaluateAuditorOnPlantedDefects({
       workspaceDir: options.workspaceDir,
       shards: DEFAULT_AUDIT_EVAL_SHARDS,
-      defects: PLANTED_AUDIT_DEFECTS,
+      defects: loadAuditDefects(options),
       runs: options.runs,
       usdCap: options.runner.usdCap,
       auditorRunner: options.runner,
@@ -326,6 +327,8 @@ export type AuditEvalCliOptions = {
   runs: number;
   dryRun: boolean;
   approvedExternalProvider: boolean;
+  /** Present only when asked for: the default set stays the frozen twelve. */
+  includeMissingStimulus?: true;
 };
 
 export function parseAuditEvalArgs(args: string[]): AuditEvalCliOptions {
@@ -339,6 +342,7 @@ export function parseAuditEvalArgs(args: string[]): AuditEvalCliOptions {
       'out-dir': { type: 'string' },
       runs: { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
+      'include-missing-stimulus': { type: 'boolean', default: false },
       'approved-external-provider': { type: 'boolean', default: false },
     },
   });
@@ -356,6 +360,7 @@ export function parseAuditEvalArgs(args: string[]): AuditEvalCliOptions {
     runs: values.runs === undefined ? DEFAULT_AUDIT_EVAL_RUNS : Number(values.runs),
     dryRun: values['dry-run'] === true,
     approvedExternalProvider: values['approved-external-provider'] === true,
+    ...(values['include-missing-stimulus'] === true ? { includeMissingStimulus: true as const } : {}),
   };
 }
 
@@ -377,7 +382,7 @@ async function main(): Promise<void> {
           usd_cap: usdCap,
           shards: DEFAULT_AUDIT_EVAL_SHARDS,
           runs: cli.runs,
-          planted_defects: PLANTED_AUDIT_DEFECTS.length,
+          planted_defects: loadAuditDefects(cli).length,
           planned_calls: DEFAULT_AUDIT_EVAL_SHARDS.length * cli.runs,
           note: 'no model call is made; a live arm waits for --approved-external-provider',
         },
@@ -388,19 +393,20 @@ async function main(): Promise<void> {
     return;
   }
   if (!cli.workDir || !cli.outDir) {
-    throw new Error('usage: run-live.ts --arm primary|exploratory-paid --work-dir <dir> --out-dir <dir> [--runs 3] [--dry-run] [--approved-external-provider]');
+    throw new Error('usage: run-live.ts --arm primary|exploratory-paid --work-dir <dir> --out-dir <dir> [--runs 3] [--include-missing-stimulus] [--dry-run] [--approved-external-provider]');
   }
   const outDir = assertOutsideRepository(cli.outDir, '--out-dir');
   if (!cli.approvedExternalProvider) {
     throw new Error('refusing a live auditor evaluation without --approved-external-provider (owner approval #178/#179)');
   }
-  const workspaceDir = prepareSyntheticAuditWorkspace(cli.workDir);
+  const workspaceDir = prepareSyntheticAuditWorkspace(cli.workDir, cli);
   const runner = createOpenCodeAuditorRunner({ arm: cli.arm, manifest, usdCap });
   const { report, spend } = await runAuditEvalWithSpendLog({
     workspaceDir,
     outDir,
     runs: cli.runs,
     runner,
+    ...(cli.includeMissingStimulus ? { includeMissingStimulus: true } : {}),
     onProgress: (message) => console.error(`[audit-eval] ${message}`),
   });
   const nominalApiEquivalentUsd = spend.nominal_api_equivalent_usd;

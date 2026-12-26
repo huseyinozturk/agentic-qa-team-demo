@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadRolesManifest, mergeProfileModels, type RolesManifest } from './roles.ts';
 import { controlDirFor, type StatementEntry } from './orchestrator/workspace.ts';
-import { jobHasRun, type JobRecord, type RunState } from './orchestrator/state.ts';
+import { isAuditReworkJob, jobHasRun, type JobRecord, type RunState } from './orchestrator/state.ts';
 import type { AreaCasesOutput, RepairProposalsOutput, TestCase, TriageOutput } from './schemas.ts';
 import { isDeferredPart } from './schemas-v3.ts';
 import { countStimulusDeletions, markdownCell as cell, readMappingRows, stimulusDeletionLine, type SpecMappingRow, type StimulusDeletionCounts } from './orchestrator/mapping.ts';
@@ -142,6 +142,27 @@ export type RunReportWarningRouting = {
   blocked_only: BlockedOnlyRule[];
 };
 
+/** What the bounded audit rework before the final audit did. */
+export type RunReportAuditRework = {
+  max_rounds: number;
+  clean_repeats: number;
+  /** Rework audits that finished, over all areas. */
+  rounds_run: number;
+  /** Areas in which a writer was asked to change specs. */
+  areas_reworked: string[];
+  specs_accepted: number;
+  specs_rolled_back: number;
+  specs_unchanged: number;
+  /** Assertions the accepted specs gained. */
+  assertions_added: number;
+  final_audits: { fresh: number; promoted: number };
+  specs: Array<{ area: string; round: number; case_id: string; spec_path: string; status: 'accepted' | 'rolled-back' | 'unchanged'; added_specs: string[]; reasons: string[] }>;
+  /** Disagreements that would have gone to the writer, but may not. */
+  set_aside: Array<{ area: string; round: number; id: string; target_ref: string; reason: string }>;
+  /** Areas whose rework audit gave no usable answer. */
+  failed_audits: Array<{ area: string; reason: string }>;
+};
+
 export type RunReport = {
   jobs: RunReportJobRow[];
   /** Whether Stage 8 audit ran for this workspace; a run stopped before audit says so explicitly. */
@@ -170,6 +191,8 @@ export type RunReport = {
   warningRouting?: RunReportWarningRouting;
   /** Present only when a mapped case has a stimulus that is deleted to see whether its spec notices. */
   stimulusDeletion?: StimulusDeletionCounts;
+  /** Present only when the audit rework ran for the current specs. */
+  auditRework?: RunReportAuditRework;
   totals: RunReportTotals;
   verifiedCases: number;
   /** Bug drafts the owner approved (or approved with edits) in the Decision Inbox. */
@@ -458,15 +481,18 @@ function usageTokens(value: unknown): number {
   return asNumber(usage.inputTokens) + asNumber(usage.outputTokens) + asNumber(usage.cacheReadTokens) + asNumber(usage.cacheCreationTokens);
 }
 
+/** An area shard of the auditor, in the final audit or in a rework audit. */
+const AUDITOR_SHARD_RE = /^auditor(?:-rework-r\d+)?:/;
+
 function auditorPeak(state: RunState, attempts: AttemptEntry[]): RunReport['auditorPeakShardTokens'] {
   const largestAttempt = new Map<string, number>();
   for (const entry of attempts) {
-    if (!entry.jobId.startsWith('auditor:') || !entry.meta || !entry.meta.usage) continue;
+    if (!AUDITOR_SHARD_RE.test(entry.jobId) || !entry.meta || !entry.meta.usage) continue;
     largestAttempt.set(entry.jobId, Math.max(largestAttempt.get(entry.jobId) ?? 0, usageTokens(entry.meta.usage)));
   }
   let best: NonNullable<RunReport['auditorPeakShardTokens']> | null = null;
   for (const job of jobsOf(state)) {
-    if (typeof job.jobId !== 'string' || !job.jobId.startsWith('auditor:')) continue;
+    if (typeof job.jobId !== 'string' || !AUDITOR_SHARD_RE.test(job.jobId)) continue;
     if (!job.usage || !jobHasRun(job)) continue;
     const fromAttempt = largestAttempt.get(job.jobId);
     const tokens = fromAttempt ?? usageTokens(job.usage);
@@ -475,7 +501,7 @@ function auditorPeak(state: RunState, attempts: AttemptEntry[]): RunReport['audi
     if (!best || tokens > best.tokens) {
       best = {
         tokens,
-        shard: job.area ?? job.jobId.slice('auditor:'.length),
+        shard: job.area ?? job.jobId.replace(AUDITOR_SHARD_RE, ''),
         jobId: job.jobId,
         basis: fromAttempt !== undefined ? 'largest-attempt' : 'job-total',
       };
@@ -781,6 +807,81 @@ export function blockedOnlyLines(rules: readonly BlockedOnlyRule[]): string[] {
   ];
 }
 
+/** Read from the saved state, so every field may have any shape: what is not as expected is left out, never thrown on. */
+function auditReworkSummary(state: RunState): RunReportAuditRework | undefined {
+  const saved: unknown = state.auditRework;
+  const object = (value: unknown): Record<string, unknown> => plainObjects<Record<string, unknown>>([value])[0] ?? {};
+  const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+  const texts = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []);
+  const areas = Object.entries(object(object(saved).areas)).sort(([a], [b]) => a.localeCompare(b));
+  if (areas.length === 0) return undefined;
+  const out: RunReportAuditRework = {
+    max_rounds: asNumber(object(saved).max_rounds), clean_repeats: asNumber(object(saved).clean_repeats),
+    rounds_run: 0, areas_reworked: [], specs_accepted: 0, specs_rolled_back: 0, specs_unchanged: 0, assertions_added: 0,
+    final_audits: { fresh: 0, promoted: 0 }, specs: [], set_aside: [], failed_audits: [],
+  };
+  for (const [area, value] of areas) {
+    const record = object(value);
+    const rounds = plainObjects<Record<string, unknown>>(record.rounds);
+    out.rounds_run += rounds.length;
+    if (record.final_audit === 'fresh' || record.final_audit === 'promoted') out.final_audits[record.final_audit] += 1;
+    if (rounds.some((round) => plainObjects(round.units).length > 0)) out.areas_reworked.push(area);
+    if (text(record.stopped).startsWith('the rework audit failed')) out.failed_audits.push({ area, reason: text(record.stopped) });
+    for (const round of rounds) {
+      const number = asNumber(round.round);
+      for (const entry of plainObjects<Record<string, unknown>>(round.set_aside)) {
+        out.set_aside.push({ area, round: number, id: text(entry.id), target_ref: text(entry.target_ref), reason: text(entry.reason) });
+      }
+      for (const spec of plainObjects<Record<string, unknown>>(round.units).flatMap((unit) => plainObjects<Record<string, unknown>>(unit.specs))) {
+        const { status } = spec;
+        if (status !== 'accepted' && status !== 'rolled-back' && status !== 'unchanged') continue;
+        if (status === 'accepted') out.assertions_added += asNumber(spec.added_assertions);
+        out[status === 'accepted' ? 'specs_accepted' : status === 'unchanged' ? 'specs_unchanged' : 'specs_rolled_back'] += 1;
+        out.specs.push({ area, round: number, case_id: text(spec.case_id), spec_path: text(spec.spec_path), status, added_specs: texts(spec.added_specs), reasons: texts(spec.reasons) });
+      }
+    }
+  }
+  return out;
+}
+
+function auditReworkLines(rework: RunReportAuditRework): string[] {
+  return [
+    '## Audit rework',
+    '',
+    `Before the final audit, a first audit may send weak specs back to the writer (at most ${plural(rework.max_rounds, 'round', 'rounds')} per area). The writer may only add. A changed spec stays only if it keeps every assertion, passes the static gates and passes ${plural(rework.clean_repeats, 'clean run', 'clean runs')} in a row; otherwise the old file is put back.`,
+    '',
+    '| Count | Value |',
+    '| --- | --- |',
+    `| Rework audits run | ${rework.rounds_run} |`,
+    `| Areas reworked | ${rework.areas_reworked.length}${rework.areas_reworked.length > 0 ? `: ${cell(rework.areas_reworked.join(', '))}` : ''} |`,
+    `| Specs accepted | ${rework.specs_accepted} (assertions added: ${rework.assertions_added}) |`,
+    `| Specs rolled back | ${rework.specs_rolled_back} |`,
+    `| Specs left unchanged | ${rework.specs_unchanged} |`,
+    `| Fresh final audits | ${rework.final_audits.fresh} |`,
+    `| First audits kept as final (nothing to rework, same files) | ${rework.final_audits.promoted} |`,
+    '',
+    ...(rework.specs.length > 0
+      ? [
+          '| Area | Round | Case | Spec | Result | Why |',
+          '| --- | --- | --- | --- | --- | --- |',
+          ...rework.specs.map((spec) => `| ${cell(spec.area)} | ${spec.round} | ${cell(spec.case_id)} | ${cell([spec.spec_path, ...spec.added_specs.map((file) => `new: ${file}`)].join(', '))} | ${spec.status} | ${cell(spec.reasons.join('; ') || '-')} |`),
+          '',
+        ]
+      : []),
+    ...(rework.set_aside.length > 0
+      ? [
+          'Not sent to the writer:',
+          '',
+          '| Area | Round | Disagreement | Target | Why |',
+          '| --- | --- | --- | --- | --- |',
+          ...rework.set_aside.map((entry) => `| ${cell(entry.area)} | ${entry.round} | ${cell(entry.id)} | ${cell(entry.target_ref)} | ${cell(entry.reason)} |`),
+          '',
+        ]
+      : []),
+    ...rework.failed_audits.flatMap((entry) => [`Area ${cell(entry.area)} had no rework: ${cell(entry.reason)}.`, '']),
+  ];
+}
+
 function warningRoutingLines(routing: RunReportWarningRouting): string[] {
   return [
     '## Untested rules and kept warnings',
@@ -951,12 +1052,13 @@ export function buildRunReport(
   const stimulusDeletion = countStimulusDeletions(mappingRows);
   const discovery = inspectDiscoveryLedger(workspaceDir);
   const performance = inspectPerfProfiles(workspaceDir);
+  const auditRework = auditReworkSummary(state);
   const auditCompleted =
     opts.audit === undefined
       ? Boolean(
           state.auditOutputHash ||
             Object.values(state.jobs ?? {}).some(
-              (job) => job.role === 'auditor' && (job.status === 'done' || job.status === 'skipped'),
+              (job) => job.role === 'auditor' && !isAuditReworkJob(job.jobId) && (job.status === 'done' || job.status === 'skipped'),
             ),
         )
       : opts.audit === 'completed';
@@ -976,6 +1078,7 @@ export function buildRunReport(
     ...(debt === undefined ? {} : { testabilityDebt: debt }),
     ...(routing === undefined ? {} : { warningRouting: routing }),
     ...(stimulusDeletion === undefined ? {} : { stimulusDeletion }),
+    ...(auditRework === undefined ? {} : { auditRework }),
     totals,
     verifiedCases,
     confirmedBugs,
@@ -1267,6 +1370,7 @@ export function renderRunReportMarkdown(report: RunReport): string {
   if (report.stimulusDeletion) {
     lines.push('## Stimulus deletion', '', `${stimulusDeletionLine(report.stimulusDeletion)}. A sensitive spec fails without the event it tests. Inconclusive and not run prove nothing; the reason is in \`work/mapping/\`.`, '');
   }
+  if (report.auditRework) lines.push(...auditReworkLines(report.auditRework));
   if (report.testabilityDebt) lines.push('## Testability debt (not blocking)', '', ...testabilityDebtLines(report.testabilityDebt));
   return lines.join('\n');
 }

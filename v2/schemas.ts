@@ -787,6 +787,8 @@ export type AutomationSpecEntry = {
   evidence: string;
   missing_need?: string;
   checked_rules: string[];
+  /** More specs of the same case, added by an accepted audit rework. Only the orchestrator writes this. */
+  extra_spec_paths?: string[];
 };
 
 /** Why a flagged check stays as it is. The gate judges the reason; the mapping and the run report show it. */
@@ -854,6 +856,13 @@ export function validateAutomationAreaOutput(v: unknown): ValidationResult {
     }
     if (!isNonEmptyStr(s.evidence)) errors.push(`specs[${i}].evidence is required`);
     if (!isStrArr(s.checked_rules)) errors.push(`specs[${i}].checked_rules must be string array`);
+    if (s.extra_spec_paths !== undefined) {
+      const extra: unknown = s.extra_spec_paths;
+      if ((s.state !== 'verified' && s.state !== 'failed') || !Array.isArray(extra) || extra.length === 0 || new Set(extra).size !== extra.length ||
+        extra.some((p) => typeof p !== 'string' || !/^e2e\/web\/[a-z0-9-]+\.spec\.ts$/.test(p) || p === s.spec_path || !p.startsWith(`e2e/web/${String(s.case_id)}-`))) {
+        errors.push(`specs[${i}].extra_spec_paths needs state verified or failed, and must list other spec files of the case directly in e2e/web`);
+      }
+    }
   }
   errors.push(...warningOptOutProblems(v.warning_opt_outs));
   return errors.length ? fail(errors) : ok();

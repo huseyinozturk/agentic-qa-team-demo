@@ -1529,6 +1529,7 @@ export function planSpecPublication(workspaceDir: string, opts: SpecPublishOptio
         const key = specEntry.spec_path.trim().replaceAll('\\', '/').replace(/^\.\/+/, '');
         entriesBySpec.set(key, [...(entriesBySpec.get(key) ?? []), label]);
       }
+      for (const extra of specEntry.extra_spec_paths ?? []) entriesBySpec.set(extra, [...(entriesBySpec.get(extra) ?? []), label]);
     }
   }
 
@@ -1538,7 +1539,10 @@ export function planSpecPublication(workspaceDir: string, opts: SpecPublishOptio
     const verifiedEntries = areaOutput.specs.filter((specEntry) => specEntry.state === 'verified');
     if (verifiedEntries.length === 0) continue;
     requireAcceptedAutomationOutput(wsAbs, state, file);
-    for (const specEntry of verifiedEntries) {
+    // A case may have more specs, which an accepted audit rework added; each is checked like the first.
+    const publishable = verifiedEntries.flatMap((entry) =>
+      [entry.spec_path, ...(entry.extra_spec_paths ?? [])].map((specPath) => ({ ...entry, spec_path: specPath })));
+    for (const specEntry of publishable) {
       const context = `automation area ${areaOutput.area} case ${specEntry.case_id}`;
       if (approvedAreas !== null && !approvedAreas.has(areaOutput.area)) {
         throw new Error(`${context}: area ${areaOutput.area} is not in the approved strategy`);

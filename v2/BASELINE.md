@@ -298,6 +298,21 @@ unchanged:
   `v2/orchestrator/stimulus-trace.ts`,
   `v2/orchestrator/stimulus-deletion.ts`, `v2/test/stimulus-gate-step2.test.ts`,
   `docs/adr/95pct-detection-loop-and-stimulus-gates.md`).
+- **Real:** before the final audit, a first cross-family audit can send weak specs back to
+  the writer, for one round per area, or two at most. It is on under
+  `test_design.enforce: true` and off for `v2/profiles/tokenmart.yaml`; the profile
+  section `audit_rework` or the engine option `auditRework` changes that. The writer may
+  only add. Code compares every file below `e2e/` with a record made before, repeats the
+  static and stimulus gates and runs a changed spec three times. A missing or weaker
+  assertion, a file outside the flagged specs, one red run or a blind spec puts the old
+  bytes back. The final auditor never sees the first audit or the rework. When there was
+  nothing to rework, the first audit is kept as the final one and not paid for twice. The
+  effect is `[not measured: pending owner approval]` (`v2/orchestrator/audit-rework.ts`,
+  `v2/test/audit-rework-step3.test.ts`,
+  `docs/adr/95pct-detection-loop-and-stimulus-gates.md`).
+- **Bench-only:** three more planted audit defects leave out the event a spec should test.
+  They are opt-in (`v2/evals/audit-defects/missing-stimulus.ts`); the default stays the
+  twelve of December 2026. Not run against a live auditor yet.
 - **Bench-only:** a finished TokenMart kill matrix can be audited, at `$0`.
   `v2/evals/variance-funnel.ts` judges whether the credited kills hold up and places
   every missed bug in one stage, from no rule to a spec that passed with the bug on.
@@ -357,10 +372,10 @@ unchanged:
 
 - **The 95% bar (owner decision of 26 December 2026).** A bug-kill rate below 95% is a
   failure of the product. The auditor comparison (bench-only), the single warning
-  round (real) and the Stimulus–Outcome Contract with its gates (real) are implemented.
-  Decided and not implemented: a bounded audit loop with additive-only rework and a
-  fresh final audit, Schema v3 trigger fixes, and ClearLedger as the primary ground for
-  the bar (`docs/adr/95pct-detection-loop-and-stimulus-gates.md`). Before the next live
+  round (real), the Stimulus–Outcome Contract with its gates (real) and the bounded audit
+  loop with additive-only rework and a fresh final audit (real) are implemented.
+  Decided and not implemented: Schema v3 trigger fixes, and ClearLedger as the primary
+  ground for the bar (`docs/adr/95pct-detection-loop-and-stimulus-gates.md`). Before the next live
   series `v2/EVAL-PROTOCOL.md` needs an amendment for the changed feedback loop.
 - **The rest of the held-out series.** The primary held-out series ran on the
   frozen commit `e6ab0b0` (6 of 6 runs, 10 and 11 Dec 2026), together with the

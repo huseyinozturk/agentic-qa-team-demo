@@ -1,6 +1,6 @@
 # A 95% bug-kill bar, a bounded feedback loop and stimulus gates
 
-*Owner decision of 26 December 2026. Steps 0b, 1 and 2 are implemented. Steps 3 to 5
+*Owner decision of 26 December 2026. Steps 0b, 1, 2 and 3 are implemented. Steps 4 and 5
 are decided and not implemented.*
 
 ## Context
@@ -52,8 +52,8 @@ bar of 95% can therefore not be met honestly on this TokenMart mix.
 | 0b | Compare every missed bug with the auditor's reports | **bench-only** | implemented |
 | 1 | Send two existing warnings back to the writer once | **real** | implemented |
 | 2 | Stimulus–Outcome Contract, with stimulus deletion and stimulus receipt gates | **real** | implemented |
-| 3 | Bounded cross-family audit, additive-only rework, fresh final audit | **real** | decided |
-| 3 | Planted defects with a missing stimulus in `v2/evals/audit-defects/` | **bench-only** | decided |
+| 3 | Bounded cross-family audit, additive-only rework, fresh final audit | **real** | implemented |
+| 3 | Planted defects with a missing stimulus in `v2/evals/audit-defects/` | **bench-only** | implemented |
 | 4 | Schema v3 (`test_design`) trigger fixes | **real** | decided |
 | 5 | ClearLedger as the primary ground for the 95% bar | **bench-only** | decided |
 
@@ -222,26 +222,121 @@ runner jail.
   blind.
 - The effect on the kill rate is `[not measured: pending owner approval]`.
 
-## Step 3: a bounded audit loop (real, decided)
+## Step 3: a bounded audit loop (real, implemented)
 
-Until now an auditor finding goes to a person and never back to the writer. That
-protects the independence of the audit, and it also leaves known gaps open. The
-owner approved this change:
+Before, an auditor finding went to a person and never back to the writer. That
+protected the independence of the audit, and it also left known gaps open. The owner
+approved this change. The logic is in
+[`v2/orchestrator/audit-rework.ts`](../../v2/orchestrator/audit-rework.ts), wired into
+the audit stage of [`v2/orchestrator/engine.ts`](../../v2/orchestrator/engine.ts).
 
-1. **Bounded cross-family audit.** The findings of the auditor go back to the writer,
-   for one round, or two at most.
-2. **Additive-only rework.** The writer may add checks, cases and stimuli. Every
-   earlier `expect()` must still be there, and a deterministic subset check refuses
-   the rework otherwise. The specs are linted again and must pass three clean runs.
-3. **Fresh final audit.** A new auditor that has seen neither the critique nor the
-   rework notes writes the independent report, and that report goes to a person.
+| Setting | Profile `audit_rework` | Engine option `auditRework` | Default |
+| --- | --- | --- | --- |
+| On or off | `enabled` | `enabled` | the value of `test_design.enforce` |
+| Rounds per area | `max_rounds` | `maxRounds` | 1; 0 to 2, anything else is refused |
+| Clean runs in a row | `clean_repeats` | `cleanRepeats` | 3; 1 to 10, anything else is refused |
 
-Kill-matrix results, seeded bug ids and probe data never enter the loop. A loop that
-sees the answers measures nothing. Application failures still go to development, and
-no test is changed to make a failure pass.
+The engine option wins. `v2/profiles/tokenmart.yaml` has neither, so nothing changes
+there.
 
-**Bench-only part:** `v2/evals/audit-defects/` gets planted defects with a missing
-stimulus, so we can measure whether an auditor finds them before we rely on it.
+### The flow
+
+1. **Rework audit.** The cross-family auditor reads each area with the same prompt as
+   the final audit and writes `work/audit-rework/round-<r>/<area>.json`. The audit gate
+   judges it as usual: a typed target and a verbatim quote.
+2. **Filter.** The writer gets a disagreement only when it is `spec-fidelity` or
+   `coverage-gap`, `high` or `medium`, and points at a case, a check item or a spec of
+   the area whose case passed in this execution. `source-fidelity` never goes to the
+   writer, because acting on it could invent a requirement. A failing case belongs to
+   triage. What is set aside is listed in the run report. With nothing left, the area
+   is finished.
+3. **Additive rework.** The automation role of the surface gets the flagged cases and
+   the remarks. It sees no kill-matrix result, no other area and not the rest of the
+   audit.
+4. **Verification.** `verifyAuditRework` decides, not the writer's answer. See below.
+5. **Final audit.** It writes `work/audit/<area>.json`, which feeds the Decision Inbox
+   and the report. An area that had a writer is always audited by a new call, also when
+   everything was rolled back.
+
+### What a rework has to pass
+
+Before the writer starts, all of `e2e/` is recorded in the control folder, which no
+agent can read. Afterwards every changed file is compared with that record.
+
+| Check | Refused |
+| --- | --- |
+| Scope | any changed, new or deleted file that is not a spec of a flagged case or a new `e2e/web/<case-id>-*.spec.ts` for one, also in a `node_modules` folder; every link; a script in the `.mock-state` folder below `e2e/web/`, where the runner writes. The whole job is undone |
+| Additive only | a missing or changed `expect(...)` (each counted), a missing item id, a changed or missing call of a helper that carries an item id or of a local function that asserts, a kept assertion or such a call that moved into a condition, a loop, a `try`, another function or a `test.step` nobody awaits, a new meaning of `expect` or `test`, `test.fail` and its like in any spelling or through `testInfo`, a changed header |
+| Static gates | whatever the automation gate refuses for a first spec: lint, syntax tree, mapping, stimulus contract |
+| Clean runs | one failure in `clean_repeats` runs, also a crash or an infrastructure error |
+| Stimulus deletion | a spec that is `blind`, or one that was `sensitive` and is not shown to be so any more |
+| Silence | a new comment, string or spec name that talks about the audit or the review, or repeats a remark: the final auditor would read it. Words of the case itself are allowed |
+
+A failure in one case puts back the files of that case, byte for byte, and names the
+reasons. Accepted specs keep their changes. The mapping, the spec hash and the reset
+plan of the execution follow, so a resumed run does not run the suite again. An
+accepted new spec is listed in `extra_spec_paths` of its automation output, which only
+the orchestrator may write.
+
+### The final auditor stays cold
+
+The reads of the final auditor never include `work/audit-rework/`. The engine checks
+its jail, its context files and its prompt before every final audit of a workspace that
+has a rework, and stops the run otherwise. Kill-matrix results, seeded bug ids and probe
+data never enter the loop. A loop that sees the answers measures nothing.
+
+**One audit is not paid for twice.** When the first audit leaves nothing for the writer
+and no file it read has changed, its answer becomes the final audit. It was made cold, on
+exactly these files. The job record says so in `promotedFrom`, and
+`auditRework.areas.<area>.final_audit` in the run state reads `promoted` instead of
+`fresh`.
+
+### Resume and budget
+
+Every audit and every judged writer job is in the run state, so a resumed run repeats
+none of them. New analyst or automation output starts the area over. The budget caps
+pause the run before the next job. A writer that is cut off has its edits undone and
+starts again later; one that finished on the cap is judged first, which costs nothing.
+After a crash the next run first puts the old files back, the mapping tables included, and
+the writer job starts again with all its attempts. When the record of them is
+damaged, it stops and says so.
+
+### Bench-only part
+
+[`v2/evals/audit-defects/missing-stimulus.ts`](../../v2/evals/audit-defects/missing-stimulus.ts)
+adds three planted defects: a source value that never changes, a state that is read
+without the event that causes it, and one submission instead of two at the same time.
+They pass every static check. They are opt-in (`loadAuditDefects({ includeMissingStimulus: true })`,
+`run-live.ts --include-missing-stimulus`). The twelve defects of December 2026 stay the
+default, and results with fifteen are never pooled with theirs. Whether the auditor finds
+the new three is `[not measured: pending owner approval]`.
+
+### Verification
+
+[`v2/test/audit-rework-step3.test.ts`](../../v2/test/audit-rework-step3.test.ts) covers
+each check with a rollback, the whole pipeline with a fake adapter, the pauses, a crash,
+and the three defects. No model was called.
+
+### Limits
+
+- The rule protects assertions, not everything they depend on. A writer can keep an
+  assertion and change the data it reads. The static gates and the clean runs catch part
+  of that; the final audit is the check for the rest.
+- An added assertion that fails every time may have found a real application bug. It is
+  rolled back all the same, because no person has judged it. The reason stands in the run
+  report.
+- The rule reads one spec file at a time. A dropped call of an imported helper that
+  carries no item id is not noticed there.
+- Whether a text repeats a remark is a word count. A paraphrase passes, and a comment
+  that says the same as the remark in the same words is refused although it is true.
+- With rework on, the audit stage runs specs, so it needs the application, also in
+  `--only audit`.
+- Undoing after a crash also undoes edits that a person made to `e2e/` in between.
+- A writer that answers through an external bridge cannot rework specs: its edits would
+  arrive after the check.
+- A later repair of a case with an added spec looks at one of its files only, the first
+  by name.
+- The effect on the kill rate is `[not measured: pending owner approval]`.
 
 ## Step 4: Schema v3 triggers (real, decided)
 
@@ -267,4 +362,6 @@ protocol version, and its results are never pooled with those of December 2026.
 - A run can cost one more model turn per analyst and automation job. Under
   `test_design.enforce: true` the contract is one more thing a gate can refuse, so it can
   also use up a retry.
+- With step 3 an area can cost one more audit, one writer job per surface and three runs
+  of each changed spec, or twice that with two rounds.
 - No live run was made for this record.

@@ -156,6 +156,7 @@ work; the ADR is
 | Deterministic gates | Watch, strategy, area cases, testability, automation, triage, audit and verify | [v2/orchestrator/gates.ts](../v2/orchestrator/gates.ts) |
 | AST mapping and cross-check | Assertion-to-item mapping and unfailable-assertion rules | [v2/orchestrator/mapping-ast.ts](../v2/orchestrator/mapping-ast.ts), [v2/orchestrator/mapping.ts](../v2/orchestrator/mapping.ts) |
 | Repair proposals | Packet building, D3 checks, trial run, kill-guard and approved apply | [v2/orchestrator/repair.ts](../v2/orchestrator/repair.ts) |
+| Audit rework | At most two bounded rounds before the final audit: a first audit, additions by the writer, a check that restores every file it refuses | [v2/orchestrator/audit-rework.ts](../v2/orchestrator/audit-rework.ts) |
 | Execution broker | Token-scoped MCP server, typed tools and audit log | [v2/broker/server.ts](../v2/broker/server.ts), [v2/broker/tools.ts](../v2/broker/tools.ts) |
 | Egress control | Provider-host allowlist and JSONL audit | [v2/broker/egress-proxy.ts](../v2/broker/egress-proxy.ts) |
 | Surface snapshot | `runAriaWorker` launches the Playwright aria snapshot worker in the runner jail for a declared route | [v2/broker/aria.ts](../v2/broker/aria.ts), [v2/broker/aria-worker.ts](../v2/broker/aria-worker.ts) |
@@ -172,7 +173,7 @@ work; the ADR is
 | Schemas | Versioned role outputs and decision records | [v2/schemas.ts](../v2/schemas.ts) |
 | Judges and calibration | G-Eval rubrics, fake caller, Cohen's kappa gate | [v2/evals/judge.ts](../v2/evals/judge.ts), [v2/evals/calibrate.ts](../v2/evals/calibrate.ts) |
 | Kill matrix | Seeded-bug kill rate with clean reruns and flaky exclusion | [v2/evals/kill-matrix.ts](../v2/evals/kill-matrix.ts) |
-| Planted audit defects | Twelve synthetic defects for auditor recall and precision | [v2/evals/audit-defects/defects.ts](../v2/evals/audit-defects/defects.ts), [v2/evals/audit-defects/eval.ts](../v2/evals/audit-defects/eval.ts) |
+| Planted audit defects | Twelve synthetic defects for auditor recall and precision, and an opt-in extension of three with a missing stimulus | [v2/evals/audit-defects/defects.ts](../v2/evals/audit-defects/defects.ts), [v2/evals/audit-defects/eval.ts](../v2/evals/audit-defects/eval.ts), [v2/evals/audit-defects/missing-stimulus.ts](../v2/evals/audit-defects/missing-stimulus.ts) |
 | Pre-registered evaluation | Held-out split, metrics, thresholds, stopping rules and limits | [v2/EVAL-PROTOCOL.md](../v2/EVAL-PROTOCOL.md) |
 | Current Playwright execution surface | Runner, AST assertion mapper, aria snapshot provider, target facts, and the repair proposal's spec path and locator patterns (the Phase 2 adapter boundary) | [v2/broker/tools.ts](../v2/broker/tools.ts), [v2/orchestrator/mapping-ast.ts](../v2/orchestrator/mapping-ast.ts), [v2/broker/aria.ts](../v2/broker/aria.ts), [v2/broker/aria-worker.ts](../v2/broker/aria-worker.ts), [v2/prompts.ts](../v2/prompts.ts), [v2/schemas.ts](../v2/schemas.ts), [runner/src/cli.ts](../runner/src/cli.ts) |
 | Target profile contract | Prompt facts in `TargetProfile.harness.prompt_facts`, built-in TokenMart values, profile-driven prompt/gate patterns; remaining surface adapters are Phase 2 | [v2/profile.ts](../v2/profile.ts), [v2/profiles/tokenmart.yaml](../v2/profiles/tokenmart.yaml) |

@@ -465,6 +465,32 @@ test('smoke-only blocks smoke-tied decisions of every kind with exit code 2', ()
   }
 });
 
+test('smoke-only knows the specs an accepted audit rework added to a case', () => {
+  const ws = setupSmokeWorkspace();
+  try {
+    const file = path.join(ws, 'work', 'automation', 'web-cart.json');
+    const output = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const add = (caseId: string): string => {
+      const extra = `e2e/web/${caseId}-more.spec.ts`;
+      output.specs.find((entry: { case_id: string }) => entry.case_id === caseId).extra_spec_paths = [extra];
+      return extra;
+    };
+    const smoke = add('cart-001');
+    const regression = add('cart-002');
+    writeJson(file, output);
+    const outcome = makeOutcome('awaiting_decision', 'awaiting_findings_decision');
+    const judge = (spec: string) => {
+      writeDecisions(ws, [decisionItem('dec-flag', 'audit-flag', { id: 'A1', target_ref: `spec:${spec}:9` })]);
+      return resolvePipelineExitCode(outcome, { workspaceDir: ws, policy: 'smoke-only' });
+    };
+    assert.equal(judge(smoke).reason, 'awaiting_smoke_decision');
+    assert.deepEqual(judge(regression).blockingDecisions, []);
+    assert.equal(judge('e2e/web/cart-001-unknown.spec.ts').reason, 'awaiting_unresolved_decision');
+  } finally {
+    cleanupWorkspace(ws);
+  }
+});
+
 test('smoke-only does not block regression-only decisions and reports them as non-blocking', () => {
   const ws = setupSmokeWorkspace();
   try {

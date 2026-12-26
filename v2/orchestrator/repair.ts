@@ -904,7 +904,7 @@ const CLOSING_TOKENS = new Set([')', ']', '}']);
  * spaces inside it stay. A trailing comma before a closing bracket is
  * formatting only and drops out too.
  */
-function tokenText(node: ts.Node, sf: ts.SourceFile): string {
+export function tokenText(node: ts.Node, sf: ts.SourceFile): string {
   const tokens: string[] = [];
   const collect = (current: ts.Node): void => {
     const children = current.getChildren(sf);
@@ -919,29 +919,31 @@ function tokenText(node: ts.Node, sf: ts.SourceFile): string {
   return tokens.filter((token, i) => !(token === ',' && CLOSING_TOKENS.has(tokens[i + 1] ?? ''))).join(' ');
 }
 
-/**
- * Every assertion call: `expect(...)`, `expect.soft(...)` or `expect.poll(...)`
- * with its matcher (through `.not`, `.resolves`, `.rejects`), as tokens.
- */
-export function normalizedExpectCalls(source: string): string[] {
-  const sf = ts.createSourceFile('repair.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  const calls: string[] = [];
+/** Every assertion call: `expect(...)`, `expect.soft(...)` or `expect.poll(...)` with its matcher (through `.not`, `.resolves`, `.rejects`). */
+export function expectCallNodes(sf: ts.SourceFile): ts.CallExpression[] {
+  const calls: ts.CallExpression[] = [];
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
       let root: ts.Expression = node.expression.expression;
       while (ts.isPropertyAccessExpression(root) && ['not', 'resolves', 'rejects'].includes(root.name.text)) root = root.expression;
       if (ts.isCallExpression(root) && (isExpectFactory(root.expression) ||
         (ts.isPropertyAccessExpression(root.expression) && root.expression.name.text === 'expect'))) {
-        calls.push(tokenText(node, sf));
+        calls.push(node);
       }
     }
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return calls.sort();
+  return calls;
 }
 
-function parseErrors(source: string): string[] {
+/** The assertion calls of a source as tokens, sorted. */
+export function normalizedExpectCalls(source: string): string[] {
+  const sf = ts.createSourceFile('repair.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  return expectCallNodes(sf).map((node) => tokenText(node, sf)).sort();
+}
+
+export function parseErrors(source: string): string[] {
   const sf = ts.createSourceFile('repair.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const diagnostics = (sf as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics ?? [];
   return diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, ' '));

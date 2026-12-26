@@ -19,6 +19,7 @@ import YAML from 'yaml';
 import { redact } from '../scripts/redact.ts';
 import { readOptionalRegularFileBytes } from './orchestrator/safe-fs.ts';
 import { nonRoutableProviderHostReason } from './broker/egress-proxy.ts';
+import { auditReworkLimitProblems } from './orchestrator/audit-rework-limits.ts';
 import { isLanguagePackId, LANGUAGE_PACK_IDS, type LanguagePackId } from './orchestrator/cue-packs.ts';
 
 export const MAX_TARGET_PROFILE_BYTES = 512 * 1024;
@@ -139,6 +140,7 @@ const TOP_LEVEL_KEYS = new Set([
   'locators',
   'harness',
   'test_design',
+  'audit_rework',
   'models',
 ]);
 const SOURCES_KEYS = new Set(['docs', 'tickets', 'intake_mode', 'hierarchy']);
@@ -155,6 +157,7 @@ const DOMAIN_KEYS = new Set(['money_minor_units', 'timezone', 'state_sets']);
 const LOCATORS_KEYS = new Set(['strategy', 'testids', 'forbid']);
 const HARNESS_KEYS = new Set(['support_module', 'prompt_facts']);
 const TEST_DESIGN_KEYS = new Set(['method', 'enforce', 'languages']);
+const AUDIT_REWORK_KEYS = new Set(['enabled', 'max_rounds', 'clean_repeats']);
 const MODELS_KEYS = new Set(['providers', 'roles', 'prices', 'policy']);
 const PROVIDER_CONFIG_KEYS = new Set(['driver', 'base_url', 'api_key_env', 'billing', 'headers']);
 const MODEL_FALLBACK_KEYS = new Set(['provider', 'model', 'model_family', 'family', 'options']);
@@ -359,6 +362,18 @@ export type TargetProfileTestDesign = {
   languages?: LanguagePackId[];
 };
 
+/**
+ * The bounded audit rework before the final audit. Left out, rework follows
+ * `test_design.enforce`, and the field stays out of the pinned profile.
+ */
+export type TargetProfileAuditRework = {
+  enabled?: boolean;
+  /** 0 to 2, default 1. */
+  max_rounds?: number;
+  /** Clean runs in a row a changed spec must pass, 1 to 10, default 3. */
+  clean_repeats?: number;
+};
+
 export type TargetProfile = {
   version: 1;
   project: string;
@@ -371,6 +386,7 @@ export type TargetProfile = {
   locators: TargetProfileLocators;
   harness: TargetProfileHarness;
   test_design: TargetProfileTestDesign;
+  audit_rework?: TargetProfileAuditRework;
   models?: TargetProfileModels;
 };
 
@@ -1372,6 +1388,28 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
     testDesign = out;
   }
 
+  // ----------------------------------------------------------- audit_rework
+  let auditRework: TargetProfileAuditRework | undefined;
+  if (raw.audit_rework !== undefined) {
+    if (!isPlainObject(raw.audit_rework)) {
+      add('audit_rework', 'must be an object');
+    } else {
+      const { enabled, max_rounds: maxRounds, clean_repeats: cleanRepeats } = raw.audit_rework;
+      for (const key of Object.keys(raw.audit_rework)) {
+        if (!AUDIT_REWORK_KEYS.has(key)) add('audit_rework', `unknown field "${key}"`);
+      }
+      if (enabled !== undefined && typeof enabled !== 'boolean') add('audit_rework.enabled', 'must be a boolean');
+      for (const problem of auditReworkLimitProblems(maxRounds, cleanRepeats)) {
+        add(`audit_rework.${problem.field === 'maxRounds' ? 'max_rounds' : 'clean_repeats'}`, problem.message);
+      }
+      auditRework = {
+        ...(enabled === undefined ? {} : { enabled: enabled as boolean }),
+        ...(maxRounds === undefined ? {} : { max_rounds: maxRounds as number }),
+        ...(cleanRepeats === undefined ? {} : { clean_repeats: cleanRepeats as number }),
+      };
+    }
+  }
+
   // ----------------------------------------------------------------- models
   const cloneSafeJson = (
     value: unknown,
@@ -1746,6 +1784,7 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
       locators,
       harness,
       test_design: testDesign,
+      ...(auditRework === undefined ? {} : { audit_rework: auditRework }),
       ...(models === undefined ? {} : { models }),
     },
   };
