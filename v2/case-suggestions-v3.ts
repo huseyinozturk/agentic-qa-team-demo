@@ -11,6 +11,7 @@ import type { TargetProfile } from './profile.ts';
 import {
   type AreaCasesOutput,
   type AtomicRule,
+  type BlockedOnlyAcknowledgement,
   type Clarification,
   type ClosureOption,
   type StatementDecomposition,
@@ -88,6 +89,15 @@ export function knownAreaRules(
   return { rules: [...rules.values()].sort(byId), questions: questions.sort(byId) };
 }
 
+/** Why a rule had no ready case is a note on its coverage, not part of what a rule or a question says. */
+export function withoutAcknowledgement<T extends BlockedOnlyAcknowledgement>(entry: T): T {
+  const copy = cloneJson(entry);
+  delete copy.blocked_only_acknowledged;
+  delete copy.blocked_only_reason;
+  delete copy.unblock_attempted;
+  return copy;
+}
+
 /**
  * The same rule, whatever id its owner question has: an area renumbers a
  * question whose id is taken, and the rule still says the same. A rule that
@@ -97,7 +107,7 @@ export function knownAreaRules(
 export function sameRuleDefinition(a: AtomicRule, b: AtomicRule, questionA?: Clarification, questionB?: Clarification): boolean {
   if (questionA && questionB && !sameQuestion({ ...questionA, id: questionB.id }, questionB)) return false;
   const comparable = (rule: AtomicRule): AtomicRule => {
-    const copy = cloneJson(rule);
+    const copy = withoutAcknowledgement(rule);
     if (askedClarification(copy) !== undefined) (copy.design as ClosureOption).clarification_id = 'asked';
     return copy;
   };
@@ -179,7 +189,7 @@ export function deferredStatementIds(parts: readonly StatementDecomposition[] | 
 
 /** `blocks_cases` may differ: it names cases, not the question. */
 function sameQuestion(a: Clarification, b: Clarification): boolean {
-  return isDeepStrictEqual({ ...cloneJson(a), blocks_cases: null }, { ...cloneJson(b), blocks_cases: null });
+  return isDeepStrictEqual({ ...withoutAcknowledgement(a), blocks_cases: null }, { ...withoutAcknowledgement(b), blocks_cases: null });
 }
 
 export type SuggestionV3Parts = {

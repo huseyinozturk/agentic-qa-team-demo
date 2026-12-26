@@ -42,6 +42,7 @@ import {
   suggestionV3TaskLines,
   SUGGESTION_V3_CONTEXT_KEYS,
   v3AreaProblems,
+  withoutAcknowledgement,
   withoutDesignEnforcement,
   type RuleQuestion,
   type SuggestionV3Context,
@@ -141,6 +142,11 @@ function canonicalize(value: unknown): unknown {
 
 function canonicalString(value: unknown): string {
   return JSON.stringify(canonicalize(value)) ?? 'null';
+}
+
+/** The same Schema v2 rule; the note why it had no ready case does not make it another one. */
+function sameRuleText(a: AtomicRule, b: AtomicRule): boolean {
+  return canonicalString(withoutAcknowledgement(a)) === canonicalString(withoutAcknowledgement(b));
 }
 
 /** Canonical SHA-256 over the proposed TestCase, its covered AtomicRules and, for Schema v3, their context. */
@@ -932,7 +938,7 @@ export function checkCaseSuggestionsGate(raw: unknown, opts: CaseSuggestionGateO
     const isSame = (before: AtomicRule): boolean =>
       v3Mode
         ? sameRuleDefinition(before, rule, questionOf.get(rule.rule_id), ruleQuestion(rule, out.clarifications))
-        : canonicalString(before) === canonicalString(rule);
+        : sameRuleText(before, rule);
     if (prior && !isSame(prior)) {
       errors.push(
         `rule ${rule.rule_id} redefines a rule already defined for area ${opts.area}; reuse its exact definition or choose a new rule_id`,
@@ -1841,7 +1847,7 @@ export function decideCaseSuggestion(workspaceDir: string, opts: DecideCaseSugge
       for (const rule of newRules) {
         const prior = byRuleId.get(rule.rule_id);
         if (prior) {
-          if (canonicalString(prior) !== canonicalString(rule)) {
+          if (!sameRuleText(prior, rule)) {
             throw new Error(
               `rule_id ${rule.rule_id} already exists in work/cases/${item.area}.json with a different definition`,
             );

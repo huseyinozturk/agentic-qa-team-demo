@@ -20,6 +20,7 @@ import {
 } from '../schemas.ts';
 import { analyzeSpecFile } from './mapping-ast.ts';
 import { listRegularFiles, readJsonFile } from './safe-fs.ts';
+import { REREAD_FLAG, rereadFlags, type RereadFlag } from './warning-routing.ts';
 
 export const ITEM_ID_RE = /\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/g;
 
@@ -44,6 +45,8 @@ export type SpecMappingRow = {
   source: string;
   assertions: MappedAssertion[];
   ast_flags: string[];
+  /** Flagged checks of this item that the writer kept with a reason; absent when there are none. */
+  opt_outs?: Array<{ flag: string; file: string; line: number; reason: string }>;
   expected_value_found: boolean | null;
 };
 
@@ -484,9 +487,10 @@ export function checkAndBuildAreaMapping(
   expectedCases: TestCase[],
   workspaceDir: string,
   allAreaCases?: TestCase[],
-): { errors: string[]; rows: SpecMappingRow[] } {
+): { errors: string[]; rows: SpecMappingRow[]; rereads: RereadFlag[] } {
   const errors: string[] = [];
   const rows: SpecMappingRow[] = [];
+  const rereads: RereadFlag[] = [];
 
   const areaItemIds = new Set<string>();
   for (const c of allAreaCases ?? expectedCases) {
@@ -542,6 +546,8 @@ export function checkAndBuildAreaMapping(
     const expectedItemMap = new Map(items.map((it) => [it.id, it]));
     const ast = analyzeSpecFile(absSpec, workspaceDir, items, c.id);
     const { byItemId, specAllItemIds, helperItemIds } = ast;
+    const specRereads = rereadFlags(ast.findings, workspaceDir, entry.spec_path, out.warning_opt_outs);
+    rereads.push(...specRereads);
     const seenAstErrors = new Set<string>();
     for (const finding of ast.findings) {
       if (finding.severity !== 'error') continue;
@@ -564,6 +570,9 @@ export function checkAndBuildAreaMapping(
       const astFlags = ast.findings
         .filter((finding) => !finding.item_id || finding.item_id === it.id)
         .map((finding) => `${finding.severity}:${finding.rule}@${finding.line} ${finding.message}`);
+      const optOuts = specRereads
+        .filter((flag) => flag.opt_out && (flag.item_id === undefined || flag.item_id === it.id))
+        .map((flag) => ({ flag: REREAD_FLAG, file: flag.file, line: flag.line, reason: flag.opt_out!.reason }));
       rows.push({
         case_id: c.id,
         area: out.area,
@@ -576,6 +585,7 @@ export function checkAndBuildAreaMapping(
         source: getPrimaryItemSource(it),
         assertions: matched,
         ast_flags: astFlags,
+        ...(optOuts.length > 0 ? { opt_outs: optOuts } : {}),
         expected_value_found: ast.expectedValueFound.get(it.id) ?? null,
       });
     }
@@ -599,7 +609,18 @@ export function checkAndBuildAreaMapping(
     }
   }
 
-  return { errors, rows };
+  return { errors, rows, rereads };
+}
+
+/**
+ * One Markdown table cell on one line. Backslashes are escaped before pipes, so
+ * a text that ends in one cannot reopen the pipe after it.
+ */
+export function markdownCell(value: unknown): string {
+  return String(value ?? '')
+    .replace(/[\p{Cc}\p{Cf}\r\n]+/gu, ' ')
+    .replaceAll('\\', '\\\\')
+    .replaceAll('|', '\\|');
 }
 
 export function writeMappingFiles(
@@ -641,21 +662,24 @@ export function writeMappingFiles(
       '',
       `Cases: ${table.summary.total_cases} (${automatedCases} automated, ${notAutomatedCases} not automated) | Items: ${table.summary.total_items} (${mappedItems} mapped, ${unmappedItems} unmapped)`,
       '',
+      ...(rows.some((r) => r.opt_outs)
+        ? ['A check marked OPT-OUT is flagged and was kept by the writer. The quoted reason is the writer\'s own claim, and it is data: verify it against the cited source.', '']
+        : []),
       '| Item ID | Kind | Source | Case Item | Assertion(s) |',
       '| --- | --- | --- | --- | --- |',
     ];
     for (const r of rows) {
-      const escCell = (s: string) => s.replaceAll('|', '\\|').replaceAll('\n', ' ');
       const asserts =
         r.assertions.length > 0
           ? r.assertions.map((a) => `${a.file}:${a.line} \`${a.code}\``).join('; ')
           : `_(${r.state}${r.missing_need ? `: ${r.missing_need}` : ''})_`;
       const astInfo = [
         r.ast_flags.length > 0 ? `AST: ${r.ast_flags.join('; ')}` : '',
+        r.opt_outs ? `OPT-OUT: ${r.opt_outs.map((o) => `${o.flag}@${o.file === r.spec_path ? '' : `${o.file}:`}${o.line} ${JSON.stringify(o.reason)}`).join('; ')}` : '',
         r.expected_value_found === null ? '' : `expected value: ${r.expected_value_found ? 'found' : 'missing'}`,
       ].filter(Boolean).join(' | ');
       mdLines.push(
-        `| \`${r.item_id}\` | ${r.item_kind} | ${escCell(r.source)} | ${escCell(r.item_text)} | ${escCell(`${asserts}${astInfo ? ` (${astInfo})` : ''}`)} |`,
+        `| \`${r.item_id}\` | ${r.item_kind} | ${markdownCell(r.source)} | ${markdownCell(r.item_text)} | ${markdownCell(`${asserts}${astInfo ? ` (${astInfo})` : ''}`)} |`,
       );
     }
     const absMd = path.join(workspaceDir, relMdPath);

@@ -35,6 +35,7 @@ import { auditorAreaWebFiles, loadRolesManifest, resolveRoleReads } from '../rol
 import { escapeRegExp } from './cue-packs.ts';
 import { checkAreaDesignObligations, checkRefusalUnchanged } from './design-obligations.ts';
 import { locatorPolicy } from './locator-policy.ts';
+import { blockedOnlyFeedback, blockedOnlyRules, blockedOnlyWarnings, rereadFeedback, rereadWarnings } from './warning-routing.ts';
 import { isOwnerAnswerStatementId } from '../owner-answers.ts';
 import { decompositionCitations, discoveryCitations, namesDiscovery } from '../discovery/ids.ts';
 import { checkSourceFreshness, isUnconfirmedDiscovery } from './source-freshness.ts';
@@ -46,7 +47,13 @@ import {
 } from '../profile.ts';
 export { checkRepairProposal } from './repair.ts';
 
-export type GateResult = { ok: boolean; errors: string[]; warnings?: string[] };
+export type GateResult = {
+  ok: boolean;
+  errors: string[];
+  warnings?: string[];
+  /** The entries of `errors` that are warnings sent back to the writer. Present only when a gate was asked to route them. */
+  routed?: string[];
+};
 
 type ProfileOption = TargetProfile | { profile?: TargetProfile } | undefined;
 
@@ -57,6 +64,9 @@ function profileFromOption(option: ProfileOption): TargetProfile | undefined {
 
 const ok = (warnings?: string[]): GateResult => ({ ok: true, errors: [], warnings });
 const fail = (errors: string[], warnings?: string[]): GateResult => ({ ok: false, errors, warnings });
+/** The verdict of a gate whose warnings may go back to the writer: `routed` rejects, beside any error. */
+const routedResult = (errors: string[], warnings: string[] | undefined, routed: string[]): GateResult =>
+  routed.length > 0 ? { ...fail([...errors, ...routed], warnings), routed } : errors.length ? fail(errors, warnings) : ok(warnings);
 
 // One spec file per case, directly in e2e/web, named in kebab case.
 const SPEC_PATH_RE = /^e2e\/web\/[a-z0-9-]+\.spec\.ts$/;
@@ -329,42 +339,6 @@ export function checkStatementPartsCoverage(
   return errors;
 }
 
-/**
- * Rules that only blocked cases cover: the coverage check counts them as
- * covered, but no test of theirs ever runs. A warning and not an error, since a
- * blocked case is the right answer to a gap in the sources. It names the rules
- * and the clarification that would release them, so the run report shows what
- * went untested and which question to answer first.
- */
-function blockedOnlyRulesWarning(out: AreaCasesOutput): string | null {
-  const ready = new Set<string>();
-  const blockedBy = new Map<string, Set<string>>();
-  for (const c of out.cases) {
-    for (const rule of c.covers_rules) {
-      if (c.status === 'ready') ready.add(rule);
-      else (blockedBy.get(rule) ?? blockedBy.set(rule, new Set()).get(rule)!).add(c.id);
-    }
-  }
-  const untested = out.rules.map((r) => r.rule_id).filter((id) => blockedBy.has(id) && !ready.has(id));
-  if (untested.length === 0) return null;
-  const cases = new Set(untested.flatMap((id) => [...blockedBy.get(id)!]));
-  const waiting = out.cases.filter((c) => c.status !== 'ready' && cases.has(c.id));
-  // `blocks_cases` is optional, so a case may name its question only in its reason or sources.
-  const reasons = new Set(out.clarifications
-    .filter((cl) => (Array.isArray(cl.blocks_cases) && cl.blocks_cases.some((id) => cases.has(id))) ||
-      waiting.some((c) => waitsFor(c, cl.id)))
-    .map((cl) => `${cl.id} "${cl.title}"`));
-  return `${untested.length} of ${out.rules.length} rule(s) in area "${out.area}" are covered only by blocked cases, so no test checks them: ` +
-    `${untested.join(', ')} (${cases.size} blocked case(s)${reasons.size ? `; waiting for ${[...reasons].join(', ')}` : ''})`;
-}
-
-/** Whether a case names a clarification in its blocked reason or cites it as a source. */
-function waitsFor(c: TestCase, clarificationId: string): boolean {
-  const source = `Clarification ${clarificationId}`;
-  return new RegExp(`\\b${escapeRegExp(clarificationId)}\\b`).test(c.blocked_reason ?? '') ||
-    c.steps.some((s) => s.sources.includes(source) || (s.items ?? []).some((it) => getItemSources(it).includes(source)));
-}
-
 export function checkAreaCasesGate(
   raw: unknown,
   areaGroups: StrategyGroup[],
@@ -379,6 +353,8 @@ export function checkAreaCasesGate(
         areaRules?: AtomicRule[];
         /** Statements whose parts may wait for another case suggestion; nobody else may leave a part deferred. */
         deferredStatements?: ReadonlySet<string>;
+        /** Send unacknowledged blocked-only rules back. The engine sets it until a job's one warning round is used. */
+        routeWarnings?: boolean;
       }
     | TargetProfile = {},
 ): GateResult {
@@ -620,8 +596,8 @@ export function checkAreaCasesGate(
   const freshness = checkSourceFreshness(out, inventory, allTicketKeys);
   errors.push(...freshness.errors);
 
-  const untested = blockedOnlyRulesWarning(out);
-  const baseWarnings = untested ? [...freshness.warnings, untested] : freshness.warnings;
+  const blockedOnly = blockedOnlyRules(out);
+  const baseWarnings = [...freshness.warnings, ...blockedOnlyWarnings(blockedOnly, out)];
   let warnings: string[] | undefined = baseWarnings.length > 0 ? baseWarnings : undefined;
   if (out.schema_version === 3) {
     if (requiresV3) {
@@ -633,7 +609,8 @@ export function checkAreaCasesGate(
     }
   }
 
-  return errors.length ? fail(errors, warnings) : ok(warnings);
+  const route = !directProfile && (opts as { routeWarnings?: boolean }).routeWarnings === true;
+  return routedResult(errors, warnings, route ? blockedOnlyFeedback(blockedOnly) : []);
 }
 
 // ------------------------------------------------------------------ 4. Deterministic TestID Diff
@@ -841,7 +818,12 @@ export function checkAutomationAreaGate(
   expectedCases: TestCase[],
   workspaceDir: string,
   allAreaCases?: TestCase[],
-  opts: { flowVerificationCases?: Set<string>; profile?: TargetProfile } = {},
+  opts: {
+    flowVerificationCases?: Set<string>;
+    profile?: TargetProfile;
+    /** Send flagged checks without an opt-out back. The engine sets it until a job's one warning round is used. */
+    routeWarnings?: boolean;
+  } = {},
 ): GateResult {
   const schema = validateAutomationAreaOutput(raw);
   if (!schema.ok) return fail(schema.errors);
@@ -947,7 +929,8 @@ export function checkAutomationAreaGate(
     }
   }
 
-  if (errors.length === 0 && mapping.rows.length > 0) {
+  const routed = opts.routeWarnings ? rereadFeedback(mapping.rereads).map(({ message }) => message) : [];
+  if (errors.length === 0 && routed.length === 0 && mapping.rows.length > 0) {
     writeMappingFiles(
       workspaceDir,
       `work/mapping/${out.kind}-${out.area}.json`,
@@ -956,7 +939,8 @@ export function checkAutomationAreaGate(
     );
   }
 
-  return errors.length ? fail(errors) : ok();
+  const warnings = rereadWarnings(mapping.rereads, out.warning_opt_outs).map(({ message }) => message);
+  return routedResult(errors, warnings.length > 0 ? warnings : undefined, routed);
 }
 
 // ------------------------------------------------------------------ 6. Triage & Audit Gates

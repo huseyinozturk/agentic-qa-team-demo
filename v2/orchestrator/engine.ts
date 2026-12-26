@@ -108,7 +108,7 @@ import {
 } from './test-data.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
-import { appendRegularFile, readJsonFile, readOptionalRegularFileBytes, resolveRegularFile, unlinkRegularFile, walkRegularFiles, writeRegularFile, writeRegularFileAtomic } from './safe-fs.ts';
+import { appendRegularFile, readJsonFile, readOptionalRegularFileBytes, removeRegularFileIfPresent, resolveRegularFile, unlinkRegularFile, walkRegularFiles, writeRegularFile, writeRegularFileAtomic } from './safe-fs.ts';
 import {
   diffSourceHashes,
   resolveStageRange,
@@ -975,6 +975,8 @@ function markJobSkipped(
     reopenCount: existing?.reopenCount,
     lastReopenReason: existing?.lastReopenReason,
     priorRetries: existing?.priorRetries,
+    warningRoundUsed: existing?.warningRoundUsed,
+    warningAttempts: existing?.warningAttempts,
     gateWarnings: [],
   };
 }
@@ -986,7 +988,9 @@ async function runJobWithGate(params: {
   outputPath: string;
   contextFiles: string[];
   buildPrompt: (priorErrors: string[]) => string;
-  gate: (value: unknown, res?: AdapterResult) => GateResult;
+  gate: (value: unknown, res: AdapterResult, opts: { routeWarnings: boolean }) => GateResult;
+  /** The gate can send warnings back to the writer once (warning-routing.ts). */
+  routesWarnings?: boolean;
   meta: WorkspaceMeta;
   state: RunState;
   adapters: AdapterRegistry;
@@ -1012,6 +1016,7 @@ async function runJobWithGate(params: {
     contextFiles,
     buildPrompt,
     gate,
+    routesWarnings,
     meta,
     state,
     adapters,
@@ -1052,18 +1057,21 @@ async function runJobWithGate(params: {
     saveRunState(meta.controlDir, state);
     return { kind: 'done', value: readJson(absOut), reused: true };
   }
-  // Reopen a finished or skipped job (or a failed one whose inputs or execution
-  // changed) with a fresh attempt budget; usage stays accumulated for the budget caps.
+  // Reopen a finished or skipped job, or any other one whose inputs or execution
+  // changed since it last ran (failed, paused or interrupted), with a fresh
+  // attempt budget; usage stays accumulated for the budget caps.
   const inputChanged = existing !== undefined && existing.inputHash !== currentInputHash;
   const executionChanged = existing !== undefined && executionId !== undefined && existing.executionId !== executionId;
-  if (existing && (existing.status === 'done' || existing.status === 'skipped' || (existing.status === 'failed' && (inputChanged || executionChanged)))) {
+  const changed = inputChanged || executionChanged;
+  const ranBefore = existing !== undefined && (existing.status === 'failed' || existing.inputHash !== undefined);
+  if (existing && (existing.status === 'done' || existing.status === 'skipped' || (ranBefore && changed))) {
     // D6 counts a finished job that reopens because its inputs or its
     // execution changed. A job skipped from the start never finished; one that
     // ran and was later skipped keeps its input hash and counts. A failed job
     // never finished, and a finished one rerun only because its output file
     // is gone saw no new input: neither is a reopen.
     const finished = existing.status === 'done' || (existing.status === 'skipped' && existing.inputHash !== undefined);
-    if (finished && (inputChanged || executionChanged)) {
+    if (finished && changed) {
       existing.reopenCount = (existing.reopenCount ?? 0) + 1;
       existing.lastReopenReason = inputChanged ? 'input-hash' : 'execution-id';
     }
@@ -1073,12 +1081,19 @@ async function runJobWithGate(params: {
     existing.attempts = 0;
     existing.gateErrors = [];
     existing.gateWarnings = [];
+    // One round per input: a rerun of the same input (its output file is gone) gets no second one.
+    if (changed) existing.warningRoundUsed = undefined;
+    existing.warningAttempts = undefined;
     existing.lastError = undefined;
     existing.startedAt = undefined;
     existing.finishedAt = undefined;
     existing.sourceHashes = undefined;
     existing.sourceContextFiles = undefined;
     existing.outputHash = undefined;
+    existing.externalRequestPath = undefined;
+    // spec_lint and validate_output read this file while the job runs, so an
+    // answer to the earlier input must not speak for the new one.
+    removeRegularFileIfPresent(meta.workspaceDir, outputPath);
   }
 
   let provider: ProviderId = role.provider;
@@ -1102,7 +1117,9 @@ async function runJobWithGate(params: {
   rec.inputHash = currentInputHash;
   if (executionId) rec.executionId = executionId;
 
-  const maxAttempts = 1 + role.max_retries;
+  // An output rejected for warnings alone was acceptable, so the retries stay
+  // available for errors: that round adds one attempt, and happens once.
+  const maxAttempts = (): number => 1 + role.max_retries + (rec.warningAttempts ?? 0);
   let priorErrors = [...(rec.gateErrors ?? [])];
 
   // For automation roles, ensure temporary node_modules link exists while running
@@ -1110,7 +1127,7 @@ async function runJobWithGate(params: {
   const nodeModulesLease = needsNodeModules ? acquireNodeModules(meta.workspaceDir) : null;
 
   try {
-    while (rec.attempts < maxAttempts) {
+    while (rec.attempts < maxAttempts()) {
       const beforeAttemptReason = budgetReason(state, manifest, effectiveBudget, role, jobId);
       if (beforeAttemptReason) {
         rec.status = 'paused_budget';
@@ -1130,6 +1147,10 @@ async function runJobWithGate(params: {
       const providerConfig = providers[provider];
       const modelPrice = priceForModel(prices, model);
       const remaining = remainingJobBudget(state, manifest, effectiveBudget, role, jobId);
+      // Until the round is used: an attempt that fails before the gate can judge its warnings does not spend it.
+      const routeWarnings = routesWarnings === true && rec.warningRoundUsed !== true;
+      // validate_output and spec_lint answer as the gate of this attempt will.
+      const pinnedContext = routeWarnings ? { ...gateContext, route_warnings: true } : gateContext;
       const req: JobRequest = {
         jobId,
         role,
@@ -1141,7 +1162,7 @@ async function runJobWithGate(params: {
         outputPath,
         prompt: buildPrompt(priorErrors),
         contextFiles,
-        ...(gateContext === undefined ? {} : { gateContext }),
+        ...(pinnedContext === undefined ? {} : { gateContext: pinnedContext }),
         ...(allowRemoteTarget === undefined ? {} : { allowRemoteTarget }),
         provider,
         model,
@@ -1268,7 +1289,8 @@ async function runJobWithGate(params: {
         continue;
       }
 
-      const g = gate(res.parsed, res);
+      // With a cap reached there is no turn left to answer a warning.
+      const g = gate(res.parsed, res, { routeWarnings: routeWarnings && !afterUsageReason });
       // Only the latest attempt's warnings describe the output the job keeps.
       rec.gateWarnings = g.warnings ? [...g.warnings] : [];
       if (g.ok) {
@@ -1312,6 +1334,10 @@ async function runJobWithGate(params: {
       });
       rec.gateErrors = g.errors;
       rec.lastError = g.errors[0];
+      if (g.routed) {
+        rec.warningRoundUsed = true;
+        if (g.routed.length === g.errors.length) rec.warningAttempts = 1;
+      }
       if (afterUsageReason) {
         rec.attempts -= 1; // preserve retry budget for a resume after raising the cap
         rec.status = 'paused_budget';
@@ -1772,8 +1798,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         outputPath,
         contextFiles: declaredContextFiles(meta.workspaceDir, analystRole, { area }),
         buildPrompt: (errs) => buildAnalystPrompt(analystRole, area, areaGroups, outputPath, errs, profile, analystNotes),
-        gate: (v) =>
+        routesWarnings: true,
+        gate: (v, _res, { routeWarnings }) =>
           checkAreaCasesGate(v, areaGroups, inventory, allTicketKeys, {
+            routeWarnings,
             requireV2,
             ...(enforceDesign ? { minSchemaVersion: 3 as const } : {}),
             profile,
@@ -2267,7 +2295,9 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         outputPath,
         contextFiles: declaredContextFiles(meta.workspaceDir, role, { area: shard.area }),
         buildPrompt: (errs) => buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, outputPath, errs, shardFlow, profile),
-        gate: (v) => checkAutomationAreaGate(v, shard.cases, meta.workspaceDir, shard.allAreaCases, {
+        routesWarnings: true,
+        gate: (v, _res, { routeWarnings }) => checkAutomationAreaGate(v, shard.cases, meta.workspaceDir, shard.allAreaCases, {
+          routeWarnings,
           flowVerificationCases: new Set(Object.keys(shardFlow)),
           profile,
         }),

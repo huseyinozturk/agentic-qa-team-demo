@@ -150,6 +150,11 @@ export function readJsonFile<T>(root: string, relative: string): T | null {
   }
 }
 
+/** The plain objects of a list in a file an agent can write; anything else in it, a nested list included, is left out. */
+export function plainObjects<T extends object>(value: unknown): T[] {
+  return Array.isArray(value) ? value.filter((entry): entry is T => typeof entry === 'object' && entry !== null && !Array.isArray(entry)) : [];
+}
+
 /** A directory directly named by `relativeDir`, with no symlink in its path. */
 function safeDirectory(root: string, relativeDir: string): { dir: string; canonicalRoot: string } | null {
   const lexicalRoot = path.resolve(root);

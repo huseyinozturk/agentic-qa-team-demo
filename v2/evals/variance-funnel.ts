@@ -10,6 +10,12 @@
 // never opens a scenario's expected file or an answer key, and writes only to
 // --out-dir. The report holds ids, stages, codes and counts: no path, no error
 // text, no case title and no pattern of variance-probes.ts.
+//
+// Each miss is also compared with the per-area reports of the cross-family
+// auditor (work/audit/): did it point at a case, item or spec of that bug, only
+// at something else in the area, or at nothing? That shows whether a missed bug
+// could have been caught by listening to the auditor. A pointer is no proof that
+// the auditor named the defect itself.
 import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
@@ -20,8 +26,9 @@ import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { PROTECTED_WEB_HARNESS_FILES } from '../adapters/sandbox.ts';
 import { escapeRegExp } from '../orchestrator/cue-packs.ts';
 import { analyzeSpecFile, appNetworkRewrites, relativeImportCandidates, extractRelativeModuleSpecifiersAst } from '../orchestrator/mapping-ast.ts';
-import { listDirectories, listRegularFiles, readJsonFile, readJsonLines, readRegularFile, resolveRegularFile } from '../orchestrator/safe-fs.ts';
+import { listDirectories, listRegularFiles, plainObjects as objects, readJsonFile, readJsonLines, readRegularFile, resolveRegularFile } from '../orchestrator/safe-fs.ts';
 import type { AtomicRule, TestCase } from '../schemas.ts';
+import { parseAuditTarget } from '../orchestrator/gates.ts';
 import { cell, isInside, prepareOutDir, toJson, writeOutput } from './clearledger/outputs.ts';
 import { allowedPath, assertRunName, refuseLinksInside, refuseProtectedName } from './held-out-guard.ts';
 import type { KillMatrixReport } from './kill-matrix.ts';
@@ -51,6 +58,18 @@ export type MissCause =
 
 export type CandidateState = 'blocked' | 'not_automated' | 'excluded' | 'stable';
 
+/**
+ * `direct`: a disagreement targets a case, item or spec of the bug.
+ * `area-only`: the auditor flagged something else in an area of the bug.
+ * `none`: the area was audited and nothing there was flagged. For a bug without
+ *   a rule or a case, every area that has cases was audited.
+ * `no-audit`: no audit report covers the bug, or the probe table does not know the bug.
+ */
+export type AuditorStatus = 'direct' | 'area-only' | 'none' | 'no-audit';
+
+/** Ids and codes only. An id is unique within its area's report. */
+export type AuditorPointer = { area: string; id: string; category: string; severity: string };
+
 export type MissRow = {
   run: string;
   bug_id: string;
@@ -62,6 +81,8 @@ export type MissRow = {
   candidates: Record<CandidateState, number>;
   /** The candidates that got furthest. */
   case_ids: string[];
+  auditor_status: AuditorStatus;
+  auditor_direct_ids: AuditorPointer[];
 };
 
 export type KillAudit = {
@@ -121,6 +142,11 @@ export type FunnelReport = {
     misses: number;
     by_stage: Record<FunnelStage, Record<string, number>>;
     by_cause: Record<string, number>;
+    /** Misses by auditor status; the four add up to `misses`. */
+    auditor_flagged_direct: number;
+    auditor_flagged_area: number;
+    auditor_missed: number;
+    auditor_missing: number;
   };
   bundle: {
     /** Foreign ports found in every diagnosed run. */
@@ -164,10 +190,17 @@ type SpecFacts = {
   ports: Set<number>;
 };
 
-type CaseEntry = { testCase: TestCase; /** The rules this case says it covers. */ rules: AtomicRule[] };
+type CaseEntry = { testCase: TestCase; /** The rules this case says it covers. */ rules: AtomicRule[]; area?: string };
+
+type AuditEntry = AuditorPointer & { /** The case a typed target belongs to; null for a shared helper or an unreadable target. */ caseId: string | null };
 
 type Workspace = {
   rules: AtomicRule[];
+  ruleAreas: Map<AtomicRule, string>;
+  /** Disagreements by audited area; an area without a readable report is absent. */
+  audits: Map<string, AuditEntry[]>;
+  /** Every area with a readable case file. */
+  caseAreas: Set<string>;
   cases: Map<string, CaseEntry>;
   specs: Map<string, SpecFacts>;
   records: Array<{ caseId: string; ok: boolean; startedAt: string; modesOff: boolean }>;
@@ -262,18 +295,64 @@ const mergeFacts = (a: SpecFacts, b: SpecFacts): SpecFacts => ({
   ports: new Set([...a.ports, ...b.ports]),
 });
 
-/** The objects of a list in a file an agent wrote; anything else has none. */
-const objects = <T extends object>(value: unknown): T[] =>
-  (Array.isArray(value) ? value.filter((entry): entry is T => typeof entry === 'object' && entry !== null) : []);
+const AREA_RE = /^[a-z0-9][a-z0-9-]*$/;
+const AUDIT_CATEGORIES = new Set(['source-fidelity', 'spec-fidelity', 'triage-consistency', 'coverage-gap']);
+const AUDIT_SEVERITIES = new Set(['high', 'medium', 'low']);
+
+/** The per-area audit reports. The triage shard judges findings of a run, not the specs, so it is left out. */
+function readAudits(workspaceDir: string, caseOfSpec: ReadonlyMap<string, string>): Map<string, AuditEntry[]> {
+  const audits = new Map<string, AuditEntry[]>();
+  // The auditor writes these values, so they are quoted only when they are known codes.
+  const code = (value: unknown, known: ReadonlySet<string>): string => (typeof value === 'string' && known.has(value) ? value : 'unknown');
+  for (const { name } of listRegularFiles(workspaceDir, 'work/audit', '.json')) {
+    const area = name.replace(/\.json$/, '');
+    if (area === 'triage' || !AREA_RE.test(area)) continue;
+    const report = readJsonFile<{ disagreements?: unknown }>(workspaceDir, `work/audit/${name}`);
+    if (!Array.isArray(report?.disagreements)) continue;
+    audits.set(area, objects<Record<string, unknown>>(report.disagreements).map((d, i) => {
+      const target = typeof d.target_ref === 'string' ? parseAuditTarget(d.target_ref) : null;
+      return {
+        area,
+        id: typeof d.id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$/.test(d.id) ? d.id : `#${i + 1}`,
+        category: code(d.category, AUDIT_CATEGORIES),
+        severity: code(d.severity, AUDIT_SEVERITIES),
+        caseId: target?.kind === 'case' || target?.kind === 'item' ? target.caseId
+          : target?.kind === 'spec' ? caseOfSpec.get(target.file) ?? null
+          : null,
+      };
+    }));
+  }
+  return audits;
+}
+
+function auditorOf(caseIds: ReadonlySet<string>, areas: ReadonlySet<string>, { audits, caseAreas }: Workspace): Pick<MissRow, 'auditor_status' | 'auditor_direct_ids'> {
+  const direct = [...audits.values()].flat().filter((entry) => entry.caseId !== null && caseIds.has(entry.caseId));
+  const audited = [...areas].filter((area) => audits.has(area));
+  // A bug without a rule or a case has no area, so any area's auditor could
+  // have reported the gap: only with all of them in did the auditor miss it.
+  const covered = areas.size > 0 ? audited.length > 0 : audits.size > 0 && [...caseAreas].every((area) => audits.has(area));
+  return {
+    auditor_status: direct.length > 0 ? 'direct'
+      : !covered ? 'no-audit'
+      : audited.some((area) => audits.get(area)!.length > 0) ? 'area-only'
+      : 'none',
+    auditor_direct_ids: direct.map(({ area, id, category, severity }) => ({ area, id, category, severity })),
+  };
+}
 
 function readWorkspace(workspaceDir: string): Workspace {
   const rules: AtomicRule[] = [];
+  const ruleAreas = new Map<AtomicRule, string>();
   const cases = new Map<string, CaseEntry>();
+  const caseAreas = new Set<string>();
   for (const { name } of listRegularFiles(workspaceDir, 'work/cases', '.json')) {
-    const area = readJsonFile<{ rules?: unknown; cases?: unknown }>(workspaceDir, `work/cases/${name}`);
+    const area = readJsonFile<{ area?: unknown; rules?: unknown; cases?: unknown }>(workspaceDir, `work/cases/${name}`);
     if (!area || !Array.isArray(area.rules) || !Array.isArray(area.cases)) continue;
     const areaRules = objects<AtomicRule>(area.rules);
+    const areaName = typeof area.area === 'string' && AREA_RE.test(area.area) ? area.area : name.replace(/\.json$/, '');
+    caseAreas.add(areaName);
     rules.push(...areaRules);
+    for (const rule of areaRules) ruleAreas.set(rule, areaName);
     // A rule id is unique within its area only.
     const byId = new Map(areaRules.map((rule) => [rule.rule_id, rule]));
     for (const raw of objects<TestCase>(area.cases)) {
@@ -283,13 +362,15 @@ function readWorkspace(workspaceDir: string): Workspace {
         covers_rules: Array.isArray(raw.covers_rules) ? raw.covers_rules : [],
         steps: objects<TestCase['steps'][number]>(raw.steps).map((step) => ({ ...step, items: objects(step.items) })),
       };
-      cases.set(testCase.id, { testCase, rules: testCase.covers_rules.flatMap((id) => byId.get(id) ?? []) });
+      cases.set(testCase.id, { testCase, rules: testCase.covers_rules.flatMap((id) => byId.get(id) ?? []), area: areaName });
     }
   }
   const specs = new Map<string, SpecFacts>();
+  const caseOfSpec = new Map<string, string>();
   for (const { abs } of listRegularFiles(workspaceDir, 'e2e/web', '.spec.ts')) {
     const facts = specFacts(workspaceDir, abs);
     if (!facts) continue;
+    caseOfSpec.set(path.relative(workspaceDir, abs).split(path.sep).join('/'), facts.caseId);
     const known = specs.get(facts.caseId);
     specs.set(facts.caseId, known ? mergeFacts(known, facts) : facts);
   }
@@ -306,7 +387,7 @@ function readWorkspace(workspaceDir: string): Workspace {
       modesOff: modes.length > 0 && modes.every((mode) => mode === 'none'),
     }];
   });
-  return { rules, cases, specs, records, recordPorts };
+  return { rules, ruleAreas, audits: readAudits(workspaceDir, caseOfSpec), caseAreas, cases, specs, records, recordPorts };
 }
 
 const matchesAll = (patterns: readonly RegExp[], text: string): boolean => patterns.every((pattern) => pattern.test(text));
@@ -366,8 +447,11 @@ function missFunnel(run: string, matrix: KillMatrixReport, ws: Workspace, reach:
     const probe = probes[row.bug_id];
     const counts: Record<CandidateState, number> = { blocked: 0, not_automated: 0, excluded: 0, stable: 0 };
     const base = { run, bug_id: row.bug_id, surface: row.surface, candidates: counts };
-    if (!probe || ws.cases.size === 0) return { ...base, stage: 'undetermined', causes: [], rules: 0, case_ids: [] };
-    const rules = ws.rules.filter((rule) => isRuleOf(probe, rule)).length;
+    if (!probe || ws.cases.size === 0) {
+      return { ...base, stage: 'undetermined', causes: [], rules: 0, case_ids: [], auditor_status: 'no-audit', auditor_direct_ids: [] };
+    }
+    const bugRules = ws.rules.filter((rule) => isRuleOf(probe, rule));
+    const rules = bugRules.length;
     const candidates = [...ws.cases].filter(([, entry]) => isCandidate(probe, entry)).map(([id, entry]) => ({ id, entry, state: candidateState(id, entry, matrix, stable) }));
     for (const candidate of candidates) counts[candidate.state] += 1;
     // The furthest any candidate got names the stage: one that ran to the end
@@ -391,6 +475,11 @@ function missFunnel(run: string, matrix: KillMatrixReport, ws: Workspace, reach:
       causes: [...byCause].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([cause]) => cause),
       rules,
       case_ids: reached.map(({ id }) => id).sort(),
+      ...auditorOf(
+        new Set(candidates.map(({ id }) => id)),
+        new Set([...bugRules.map((rule) => ws.ruleAreas.get(rule)), ...candidates.map(({ entry }) => entry.area)].filter((area) => area !== undefined)),
+        ws,
+      ),
     };
   });
 }
@@ -576,6 +665,7 @@ export function diagnoseSeries(inputs: readonly RunInput[], opts: { registry?: R
     const cause = miss.causes[0] ?? 'none';
     byCause[cause] = (byCause[cause] ?? 0) + 1;
   }
+  const withStatus = (status: AuditorStatus): number => misses.filter((miss) => miss.auditor_status === status).length;
   const foreignSets = runs.map((run) => new Set(run.bundle.foreign_ports.map((p) => p.port)));
   const everywhere = [...foreignSets[0]].filter((port) => foreignSets.every((set) => set.has(port)));
   const pids = inputs.map((input) => (input.stackStatus?.pids ? JSON.stringify(input.stackStatus.pids) : null));
@@ -593,6 +683,10 @@ export function diagnoseSeries(inputs: readonly RunInput[], opts: { registry?: R
       misses: misses.length,
       by_stage: byStage,
       by_cause: byCause,
+      auditor_flagged_direct: withStatus('direct'),
+      auditor_flagged_area: withStatus('area-only'),
+      auditor_missed: withStatus('none'),
+      auditor_missing: withStatus('no-audit'),
     },
     bundle: {
       ports_in_every_run: everywhere,
@@ -652,6 +746,17 @@ export function funnelMarkdown(report: FunnelReport): string {
     '| --- | --- | --- | --- | --- | --- | --- |',
     ...report.runs.flatMap((run) => run.misses).map((m) => row(m.run, m.bug_id, m.stage, m.causes.join(', ') || '-', m.rules,
       `${m.candidates.blocked} / ${m.candidates.not_automated} / ${m.candidates.excluded} / ${m.candidates.stable}`, m.case_ids.join(', ') || '-')),
+    '',
+    '## Did the auditor point at it?',
+    '',
+    'Direct: a disagreement targets a case, item or spec of the missed bug. It does not prove that the auditor named the defect. Ids only; the reason stands in the audit report of the run.',
+    '',
+    row('Run', 'Bug', 'Auditor', 'Direct disagreements: area/id (category, severity)'),
+    '| --- | --- | --- | --- |',
+    ...report.runs.flatMap((run) => run.misses).map((m) => row(m.run, m.bug_id, m.auditor_status,
+      m.auditor_direct_ids.map((d) => `${d.area}/${d.id} (${d.category}, ${d.severity})`).join('; ') || '-')),
+    '',
+    `Of ${report.totals.misses} missed bug(s): direct ${report.totals.auditor_flagged_direct}, same area only ${report.totals.auditor_flagged_area}, not flagged ${report.totals.auditor_missed}, no audit ${report.totals.auditor_missing}.`,
     '',
     '## Totals',
     '',

@@ -43,6 +43,10 @@ export type JobRecord = {
   priorRetries?: number;
   /** Warnings the gate returned on the job's latest attempt (pass or fail), for the run report. */
   gateWarnings?: string[];
+  /** Set once the gate has sent warnings back to the writer: a job gets one such round per input. */
+  warningRoundUsed?: boolean;
+  /** 1 when the round rejected an output without any error: that attempt does not count against `max_retries`. */
+  warningAttempts?: number;
   /** Why a job was skipped (e.g. surface-out-of-scope for Stage 4 testability). */
   skipReason?: string;
   /** SHA-256 of every workspace source file the job read when it last completed. */

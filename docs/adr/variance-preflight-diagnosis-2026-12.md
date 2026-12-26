@@ -163,8 +163,8 @@ fact of TokenMart, and no prompt changed.
 | --- | --- | --- | --- |
 | A test run replaces the build of a running stack; a dead backend address goes unnoticed | Own web build per stack, preflight, drift check during the matrix (commit `14d24fa`) | **real** (preflight) and **bench-only** (stack, matrix) | `control/test/stack.test.ts`, `v2/test/preflight.test.ts` |
 | Specs repair the application's wiring, which hides an environment fault | `error:app-network-rewrite`: `spec_lint` and the automation gate refuse a spec that sends the page's requests to another address or replaces its `fetch`. Delaying, stubbing, aborting and watching requests stay allowed | **real** | `app-network-rewrite: …` tests |
-| A check that cannot fail because nothing happens between two equal reads | `flag:unstimulated-reread`: a warning in the mapping, the run report and the auditor's input | **real** | `unstimulated-reread: …` tests |
-| Rules covered only by blocked cases count as covered | The case gate warns with the rule ids and the question that would release them; the run report prints it | **real** | `cases gate: a rule covered only by blocked cases …` |
+| A check that cannot fail because nothing happens between two equal reads | `flag:unstimulated-reread`: a warning in the mapping, the run report and the auditor's input. Since 26 December 2026 it goes back to the writer once (`docs/adr/95pct-detection-loop-and-stimulus-gates.md`) | **real** | `unstimulated-reread: …` tests |
+| Rules covered only by blocked cases count as covered | The case gate warns with the rule ids and the question that would release them; the run report prints it. Since 26 December 2026 it goes back to the analyst once | **real** | `cases gate: a rule covered only by blocked cases …` |
 | An intermittent case is credited with bugs it did not find | `kill-matrix.ts` stores the first error of each kill, and `--confirm-kills <n>` repeats every killer with the bug on and off. Shown beside the kill rate, never part of it | **bench-only** | `kill matrix: an intermittent case …` |
 | Nobody could say where a bug was lost | `variance-funnel.ts` audits a matrix and places every miss in one stage | **bench-only** | `funnel: …`, `audit: …`, `report: …` |
 
@@ -247,17 +247,35 @@ Three empirical conclusions from (b):
    measured **14/17** (14/14 confirmed), missing the exact three unsupported
    bugs predicted by `variance-funnel.ts` (`BE-campaign-expired-applied`,
    `BE-stale-price`, `WEB-campaign-error-sticky`).
-3. **Backend unchanged, and one benchmark-spec gap noted:** backend kills
-   (**51/60**) match the 51 supported backend kills of December exactly (as
-   expected: (b) cannot measure the new pipeline fixes). Of the 6 remaining web
-   misses across all 6 runs, **4 are `WEB-campaign-error-sticky`**, a behavior
-   not stated in TokenMart's official requirement documents (`PRD`, `API`,
-   `DESIGN`, or tickets — it appears only as a one-line flow title in the
-   bench-generated `inputs/flows.md`). The frozen denominator stays 17 for
-   TokenMart comparability, and this document gap is noted transparently; by
-   contrast, all 15 seeded bugs in ClearLedger (`v2/evals/clearledger/`) were
-   audited 15/15 traceable to explicit sections of `demo-app/docs/PRD.md` and
-   `demo-app/docs/DESIGN.md`.
+3. **Backend unchanged, and one overlay gap in the benchmark (corrected
+   26 December 2026):** backend kills (**51/60**) match the 51 supported backend
+   kills of December exactly (as expected: (b) cannot measure the new pipeline
+   fixes). Of the 6 remaining web misses across all 6 runs, **4 are
+   `WEB-campaign-error-sticky`**, and they have two different causes. An earlier
+   version of this item said that no official requirement document states the
+   behavior. That was wrong:
+   - The base design `mock-tools/designs/cart.md` states it as D3: "The campaign
+     error is cleared on every new apply attempt." `flaky-environment` has no
+     overlay and keeps that file. `flaky-environment-r1` and `-r2` caught the bug,
+     so **1 miss (`flaky-environment-r3`) is a genuine miss of the pipeline**.
+   - `conflicting-specs` replaces `cart.md` with an overlay that holds neither
+     that statement nor D8, the example codes `SAVE10`, `SAVE25` and `OLD20` that
+     `BE-campaign-expired-applied` needs. So **3 misses (all
+     `conflicting-specs` runs) are a gap of the overlay**.
+   - The bugs without a documented basis are therefore 2 in each of the 3
+     `conflicting-specs` runs, 6 of 102. An honest score that uses only documented
+     requirements is capped at **96/102 = 94.1%** on this scenario mix.
+     One of the six is among the 87 kills all the same:
+     `conflicting-specs-r1` caught `BE-campaign-expired-applied`. Its campaign job
+     had seen seeded bug ids, so an influence cannot be excluded.
+   - The other two web misses, `WEB-pay-double-submit` and
+     `WEB-search-ignores-category` in `flaky-environment-r2`, are not affected.
+
+   The scenario files and the frozen denominator of 17 stay as they are, so that
+   the numbers remain comparable. By contrast, all 15 seeded bugs in ClearLedger
+   (`v2/evals/clearledger/`) were audited 15/15 traceable to explicit sections of
+   `demo-app/docs/PRD.md` and `demo-app/docs/DESIGN.md`, a ceiling of 100%. What
+   follows from this is decided in `docs/adr/95pct-detection-loop-and-stimulus-gates.md`.
 
 (b) is reproducible with one command, `remeasure-heldout.ts` (bench-only). It works on copies,
 calls no model and takes hours. Without `--confirm` it only prints the plan. The

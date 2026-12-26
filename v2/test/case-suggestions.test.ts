@@ -664,6 +664,14 @@ test('decideCaseSuggestion accepted creates a new area file, merges into an exis
   assert.deepEqual(mergedFile.cases.map((c) => c.id), ['shop-001', 'shop-002']);
   assert.equal(validateAreaCasesOutput(mergedFile).ok, true);
 
+  // An acknowledged rule of the area is still the same rule, and it keeps its note.
+  const { ws: notedWs } = makeWorkspace();
+  const notedRule = { ...existingRule1, blocked_only_acknowledged: true, blocked_only_reason: 'No document names the limit' };
+  writeJson(path.join(notedWs, 'work', 'cases', 'shop.json'), makeOutput('shop', [existingCase], [notedRule, existingRule2]));
+  writeLedger(notedWs, [mergeItem]);
+  const notedFile = readJson<AreaCasesOutput>(decideCaseSuggestion(notedWs, { id: mergeItem.id, status: 'accepted' }).casesPath!);
+  assert.deepEqual(notedFile.rules, [notedRule, existingRule2, newRule3]);
+
   // A conflicting definition for an existing rule_id fails closed and leaves the ledger pending.
   const { ws: conflictWs } = makeWorkspace();
   const conflictingRule = makeRule('PRD §1.1-R1', 'PRD §1.1', { expected: 'a different expectation' });
@@ -1700,6 +1708,12 @@ test('regression: checkCaseSuggestionsGate applies the pipeline analyst checks p
   assert.match(redefinedResult.errors.join('; '), /rule PRD §1\.1-R1 redefines a rule already defined for area shop/);
   const reused = makeOutput('shop', [makeCase('shop-002')], [existingRule]);
   assert.equal(checkCaseSuggestionsGate(reused, { ...opts, existingRules: [existingRule] }).ok, true);
+
+  // The note why a rule had no ready case is no part of the rule, on either side.
+  const noted = { ...existingRule, blocked_only_acknowledged: true, blocked_only_reason: 'No document names the limit', unblock_attempted: 'Searched every design note' };
+  assert.deepEqual(checkCaseSuggestionsGate(reused, { ...opts, existingRules: [noted] }).errors, []);
+  assert.deepEqual(checkCaseSuggestionsGate(makeOutput('shop', [makeCase('shop-002')], [noted]), { ...opts, existingRules: [existingRule] }).errors, []);
+  assert.match(checkCaseSuggestionsGate(redefined, { ...opts, existingRules: [noted] }).errors.join('; '), /redefines a rule already defined/);
 });
 
 test('regression: suggestCases retries (not crashes) on an unstorable blocked case and on a redefined rule, and pins the exact gate for validate_output', async () => {

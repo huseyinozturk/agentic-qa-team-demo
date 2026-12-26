@@ -62,15 +62,15 @@ Three places still carry the Playwright surface inside these files, and they
 belong to the Phase 2 adapter extraction rather than to the core:
 
 - the repair proposal schema, `validateRepairProposalsOutput` in
-  `v2/schemas.ts`: the `spec_file` pattern `e2e/web/<name>.spec.ts` (line 1060)
-  and the `locator_after` check (line 1087). It accepts the Playwright calls in
+  `v2/schemas.ts`: the `spec_file` pattern `e2e/web/<name>.spec.ts` (line 1124)
+  and the `locator_after` check (line 1151). It accepts the Playwright calls in
   `locatorMethods` when the caller passes them, as `validate_output` does with
   the target profile's policy (`v2/orchestrator/locator-policy.ts`); without
   that option, also through `validateBySchema`, it accepts every supported
   Playwright locator call, and the repair checks apply the policy;
-- the `spec_lint` input schema in `v2/broker/tools.ts` (line 69), whose files
+- the `spec_lint` input schema in `v2/broker/tools.ts` (line 70), whose files
   must match `e2e/web/<name>.spec.ts`;
-- the `aria_snapshot` input schema in `v2/broker/tools.ts` (line 85), which
+- the `aria_snapshot` input schema in `v2/broker/tools.ts` (line 86), which
   takes a hash route of the web app under test.
 
 ## Decision

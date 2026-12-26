@@ -15,9 +15,10 @@ import {
 } from './schemas.ts';
 import { isDeferredPart } from './schemas-v3.ts';
 import { controlDirFor, type StatementEntry } from './orchestrator/workspace.ts';
-import { readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
+import { markdownCell as cell, readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
 import type { RunState } from './orchestrator/state.ts';
-import { latestCaseOutcomes, onboardingCountRows, onboardingSummary, type RunReportOnboarding } from './report.ts';
+import { blockedOnlyLines, blockedOnlyRulesOf, latestCaseOutcomes, onboardingCountRows, onboardingSummary, type RunReportOnboarding } from './report.ts';
+import type { BlockedOnlyRule } from './orchestrator/warning-routing.ts';
 import { loadEffectiveProfile, type TargetProfile } from './profile.ts';
 import { checkAreaDesignObligations } from './orchestrator/design-obligations.ts';
 import { skillVersionHash } from './skills/test-case-design/render.ts';
@@ -27,6 +28,7 @@ import {
   listRegularFiles,
   readJsonFile,
   writeRegularFile,
+  plainObjects,
 } from './orchestrator/safe-fs.ts';
 
 export type PrdLastResult = 'passed' | 'failed' | 'blocked' | 'not run';
@@ -48,6 +50,8 @@ export type PrdAnalysisRule = {
   source: string;
   condition: string;
   expected: string;
+  /** Set when only blocked cases cover the rule: it counts as covered, and no test checks it. */
+  untested?: 'blocked-only';
 };
 
 export type PrdAnalysisAssertion = {
@@ -147,6 +151,8 @@ export type PrdAnalysis = {
     /** Semantic-first only: suggestions this execution proved, which block nothing. */
     testability_debt?: number;
   };
+  /** Rules that only blocked cases cover, so no test checks them; absent when there are none. */
+  blocked_only?: BlockedOnlyRule[];
   /** Present only when the pinned test design skill is active in this workspace. */
   design?: PrdDesignSummary;
 };
@@ -214,7 +220,7 @@ function partHasRulesInArea(part: StatementPart, areaRules: Map<string, unknown>
 }
 
 export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
-  const inventory = arr<StatementEntry>(readJsonFile<{ statements?: StatementEntry[] }>(workspaceDir, 'inputs/statement-inventory.json')?.statements);
+  const inventory = plainObjects<StatementEntry>(readJsonFile<{ statements?: StatementEntry[] }>(workspaceDir, 'inputs/statement-inventory.json')?.statements);
   const statementIds = new Set(inventory.map((statement) => statement.id));
   const bundles = areaBundles(workspaceDir);
   const testability = readJsonFile<TestabilityOutput>(workspaceDir, 'work/testability.json') ?? { decisions: [] };
@@ -241,18 +247,20 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
   // A semantic-first case runs without the test id, so a request blocks nothing.
   const testIdsBlock = locatorPolicy(effectiveProfile).missingTestId === 'blocking';
   const blockedByTestability = new Map<string, string>();
-  for (const decision of arr<TestabilityOutput['decisions'][number]>(testability.decisions)) {
+  for (const decision of plainObjects<TestabilityOutput['decisions'][number]>(testability.decisions)) {
     if (decision.verdict !== 'testid-request' && decision.verdict !== 'missing-feature-bug') continue;
     if (decision.verdict === 'testid-request' && !testIdsBlock) continue;
     for (const caseId of arr<string>(decision.blocks_cases)) blockedByTestability.set(caseId, decision.verdict);
   }
 
+  const blockedOnly = blockedOnlyRulesOf(workspaceDir);
+  const blockedOnlyKeys = new Set(blockedOnly.map((rule) => `${rule.area}\u0000${rule.rule_id}`));
   const rules: PrdAnalysisRule[] = [];
   const caseArea = new Map<string, string>();
   const caseRuleIds = new Map<string, string[]>();
   const caseById = new Map<string, TestCase>();
   for (const bundle of bundles) {
-    for (const rule of arr<AreaCasesOutput['rules'][number]>(bundle.output.rules)) {
+    for (const rule of plainObjects<AreaCasesOutput['rules'][number]>(bundle.output.rules)) {
       rules.push({
         rule_id: rule.rule_id,
         description: `${rule.condition} => ${rule.expected}`,
@@ -260,9 +268,10 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
         source: rule.source,
         condition: rule.condition,
         expected: rule.expected,
+        ...(blockedOnlyKeys.has(`${bundle.area}\u0000${rule.rule_id}`) ? { untested: 'blocked-only' as const } : {}),
       });
     }
-    for (const caseDef of arr<TestCase>(bundle.output.cases)) {
+    for (const caseDef of plainObjects<TestCase>(bundle.output.cases)) {
       caseArea.set(caseDef.id, bundle.area);
       caseById.set(caseDef.id, caseDef);
       caseRuleIds.set(caseDef.id, arr<string>(caseDef.covers_rules));
@@ -279,12 +288,12 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
     const statementRuleKeys = new Set(statementRules.map((rule) => `${rule.area}\u0000${rule.rule_id}`));
     const coveringCaseIds = new Set<string>();
     for (const bundle of bundles) {
-      for (const caseDef of arr<TestCase>(bundle.output.cases)) {
+      for (const caseDef of plainObjects<TestCase>(bundle.output.cases)) {
         const cited = arr<string>(caseDef.covers_rules).some((id) => statementRuleKeys.has(`${bundle.area}\u0000${id}`));
-        const citesStatement = arr<TestCase['steps'][number]>(caseDef.steps).some(
+        const citesStatement = plainObjects<TestCase['steps'][number]>(caseDef.steps).some(
           (step) =>
             arr<string>(step.sources).includes(statement.id) ||
-            arr<CaseCheckItem>(step.items).some((item) => item && getItemSources(item).includes(statement.id)),
+            plainObjects<CaseCheckItem>(step.items).some((item) => item && getItemSources(item).includes(statement.id)),
         );
         if (cited || citesStatement) coveringCaseIds.add(caseDef.id);
       }
@@ -294,9 +303,9 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
     // covered through its rules and cases alone.
     const parts: PrdAnalysisPart[] = [];
     for (const bundle of bundles) {
-      for (const decomposition of arr<AreaCasesOutput['statement_parts'][number]>(bundle.output.statement_parts)) {
+      for (const decomposition of plainObjects<AreaCasesOutput['statement_parts'][number]>(bundle.output.statement_parts)) {
         if (decomposition.statement_id !== statement.id) continue;
-        for (const part of arr<StatementPart>(decomposition.parts)) {
+        for (const part of plainObjects<StatementPart>(decomposition.parts)) {
           parts.push({
             part_id: part.part_id,
             kind: part.kind,
@@ -313,7 +322,7 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
     const uncoveredParts: string[] = [];
     if (parts.length > 0) {
       for (const bundle of bundles) {
-        const areaRules = new Map(arr<AreaCasesOutput['rules'][number]>(bundle.output.rules).map((rule) => [rule.rule_id, rule]));
+        const areaRules = new Map(plainObjects<AreaCasesOutput['rules'][number]>(bundle.output.rules).map((rule) => [rule.rule_id, rule]));
         for (const part of parts.filter((candidate) => candidate.area === bundle.area)) {
           if (part.kind !== 'testable' && !isDeferredPart(part)) continue;
           if (!partHasRulesInArea(part, areaRules)) {
@@ -346,12 +355,12 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
       cases.push(caseRow);
       uniqueCases.set(caseId, caseRow);
 
-      for (const [stepIndex, step] of arr<TestCase['steps'][number]>(caseDef.steps).entries()) {
-        for (const item of arr<CaseCheckItem>(step.items)) {
+      for (const [stepIndex, step] of plainObjects<TestCase['steps'][number]>(caseDef.steps).entries()) {
+        for (const item of plainObjects<CaseCheckItem>(step.items)) {
           if (!item || typeof item.id !== 'string') continue;
           if (!itemStatements(item, step).includes(statement.id)) continue;
           const mappingRow = mappingByItem.get(`${caseId}\u0000${item.id}`);
-          const assertions = arr<SpecMappingRow['assertions'][number]>(mappingRow?.assertions).map((assertion) => ({
+          const assertions = plainObjects<SpecMappingRow['assertions'][number]>(mappingRow?.assertions).map((assertion) => ({
             file: assertion.file,
             line: assertion.line,
             code: assertion.code,
@@ -449,7 +458,7 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
     design = summaryDesign;
   }
 
-  const decisions = arr<TestabilityOutput['decisions'][number]>(testability.decisions);
+  const decisions = plainObjects<TestabilityOutput['decisions'][number]>(testability.decisions);
   return {
     statements,
     summary,
@@ -461,14 +470,9 @@ export function buildPrdAnalysis(workspaceDir: string): PrdAnalysis {
       blocked_cases: blockedByTestability.size,
       ...(testIdsBlock ? {} : { testability_debt: readTestabilityDebt(workspaceDir, state.executionSummary?.executionId).length }),
     },
+    ...(blockedOnly.length === 0 ? {} : { blocked_only: blockedOnly }),
     ...(design === undefined ? {} : { design }),
   };
-}
-
-function cell(value: unknown): string {
-  return String(value ?? '')
-    .replace(/[\r\n]+/g, ' ')
-    .replaceAll('|', '\\|');
 }
 
 function expectedText(item: PrdAnalysisItem): string {
@@ -522,6 +526,7 @@ export function renderPrdAnalysisMarkdown(analysis: PrdAnalysis): string {
   if (analysis.testability.testability_debt !== undefined) lines.push(`| Testability debt (not blocking) | ${analysis.testability.testability_debt} |`);
   for (const row of onboardingCountRows(analysis.onboarding)) lines.push(`| ${row.label} | ${row.count} |`);
   lines.push('');
+  if (analysis.blocked_only) lines.push('## Untested rules (blocked-only)', '', ...blockedOnlyLines(analysis.blocked_only));
 
   for (const statement of analysis.statements) {
     lines.push(`## ${cell(statement.id)}`);
@@ -568,7 +573,7 @@ export function renderPrdAnalysisMarkdown(analysis: PrdAnalysis): string {
       lines.push('| Rule | Area | Description |');
       lines.push('| --- | --- | --- |');
       for (const rule of statement.rules) {
-        lines.push(`| ${cell(rule.rule_id)} | ${cell(rule.area)} | ${cell(rule.description)} |`);
+        lines.push(`| ${cell(rule.rule_id)} | ${cell(rule.area)} | ${cell(rule.description)}${rule.untested ? ' **[untested: blocked-only]**' : ''} |`);
       }
     }
     lines.push('');

@@ -575,6 +575,115 @@ test('funnel: a sound stack is not blamed, and a bug or a workspace it cannot ju
   assert.throws(() => diagnoseSeries([{ ...clean, matrix: matrixOf([['BE-not-in-registry', []]], []) }]), /registry does not know/);
 });
 
+const disagreement = (id: string, target_ref: unknown, over: Record<string, unknown> = {}) => ({
+  id, target_ref, target: 'QUOTED-TARGET-TEXT', category: 'spec-fidelity', severity: 'high', source: 'QUOTED-SOURCE-TEXT', reason: 'QUOTED-REASON-TEXT', ...over,
+});
+const auditReport = (...disagreements: unknown[]) => ({ auditor_model: 'other-family', verdict: 'disagree', disagreements, summary: 'QUOTED-SUMMARY-TEXT' });
+const auditorBy = (report: FunnelReport) =>
+  Object.fromEntries(report.runs[0].misses.map((m) => [m.bug_id, [m.auditor_status, m.auditor_direct_ids.map((d) => `${d.area}/${d.id}`)]]));
+
+test('auditor: a disagreement on a case, an item or a spec of the missed bug is a direct hit', () => {
+  const run = syntheticRun('direct');
+  write(run.workspaceDir, 'work/audit/a.json', auditReport(
+    disagreement('A1', 'case:a-001'),
+    disagreement('A2', 'item:a-002.1.a', { severity: 'medium' }),
+    disagreement('A3', 'spec:e2e/web/a-004-x.spec.ts:7', { category: 'coverage-gap', severity: 'low' }),
+    disagreement('A4', 'case:a-001', { category: 'source-fidelity' }),
+    disagreement('A5', 'case:a-008'),
+  ));
+  const report = diagnoseSeries([run]);
+  assert.deepEqual(auditorBy(report), {
+    'BE-pagination-off-by-one': ['direct', ['a/A1', 'a/A4']],
+    'BE-tracking-accepts-regression': ['direct', ['a/A2']],
+    'BE-campaign-expired-applied': ['area-only', []],
+    // No rule and no case names this bug, so it has no area to compare.
+    'BE-duplicate-webhook-double-credit': ['none', []],
+    'WEB-search-ignores-category': ['direct', ['a/A3']],
+    'WEB-filter-resets-on-back': ['area-only', []],
+    'WEB-pay-double-submit': ['area-only', []],
+    'WEB-cart-badge-stale': ['area-only', []],
+  });
+  assert.deepEqual(report.runs[0].misses.find((m) => m.bug_id === 'WEB-search-ignores-category')?.auditor_direct_ids,
+    [{ area: 'a', id: 'A3', category: 'coverage-gap', severity: 'low' }], 'ids and codes only');
+  const { misses, auditor_flagged_direct, auditor_flagged_area, auditor_missed, auditor_missing } = report.totals;
+  assert.deepEqual([misses, auditor_flagged_direct, auditor_flagged_area, auditor_missed, auditor_missing], [8, 3, 4, 1, 0]);
+});
+
+test('auditor: a clean report, another area and no report are told apart', () => {
+  const run = syntheticRun('apart');
+  const statuses = () => {
+    const { auditor_flagged_direct, auditor_flagged_area, auditor_missed, auditor_missing } = diagnoseSeries([run]).totals;
+    return [auditor_flagged_direct, auditor_flagged_area, auditor_missed, auditor_missing];
+  };
+  assert.deepEqual(statuses(), [0, 0, 0, 8], 'no audit folder');
+  write(run.workspaceDir, 'work/audit/triage.json', auditReport(disagreement('T1', 'case:a-001')));
+  assert.deepEqual(statuses(), [0, 0, 0, 8], 'the triage audit judges findings of a run, not specs');
+  for (const broken of ['{', '[]', { disagreements: 'x' }]) {
+    write(run.workspaceDir, 'work/audit/a.json', broken);
+    assert.deepEqual(statuses(), [0, 0, 0, 8], `an unreadable report is no audit: ${JSON.stringify(broken)}`);
+  }
+  write(run.workspaceDir, 'work/audit/a.json', auditReport());
+  assert.deepEqual(statuses(), [0, 0, 8, 0], 'audited, nothing flagged');
+
+  fs.rmSync(path.join(run.workspaceDir, 'work/audit/a.json'));
+  write(run.workspaceDir, 'work/audit/b.json', auditReport(disagreement('B1', 'case:b-001')));
+  assert.deepEqual(statuses(), [0, 0, 0, 8], 'a report of another area covers no bug of this one, and the bug without an area waits for every area');
+  assert.equal(diagnoseSeries([run], { probes: {} }).totals.auditor_missing, 8, 'an unknown bug is not blamed on the auditor');
+});
+
+test('auditor: a bug without a rule counts as missed only when every area was audited', () => {
+  const run = syntheticRun('partial');
+  write(run.workspaceDir, 'work/cases/b.json', { schema_version: 2, area: 'b', clarifications: [], rules: [], cases: [] });
+  const noRule = () => diagnoseSeries([run]).runs[0].misses.find((m) => m.stage === 'no_rule')!.auditor_status;
+  assert.equal(noRule(), 'no-audit');
+  write(run.workspaceDir, 'work/audit/a.json', auditReport(disagreement('A1', 'case:a-001')));
+  assert.equal(noRule(), 'no-audit', 'area b is not audited yet');
+  write(run.workspaceDir, 'work/audit/b.json', auditReport());
+  assert.equal(noRule(), 'none');
+});
+
+test('auditor: a nested list is no disagreement, and an unusable area name falls back to the file name', () => {
+  const run = syntheticRun('odd-shapes');
+  write(run.workspaceDir, 'work/audit/a.json', { disagreements: [[]] });
+  const statuses = () => {
+    const { auditor_flagged_area, auditor_missed, auditor_missing } = diagnoseSeries([run]).totals;
+    return [auditor_flagged_area, auditor_missed, auditor_missing];
+  };
+  assert.deepEqual(statuses(), [0, 8, 0]);
+  const area = JSON.parse(fs.readFileSync(path.join(run.workspaceDir, 'work/cases/a.json'), 'utf8'));
+  for (const name of ['', 'A b', '../a', 7]) {
+    write(run.workspaceDir, 'work/cases/a.json', { ...area, area: name });
+    assert.deepEqual(statuses(), [0, 8, 0], JSON.stringify(name));
+  }
+});
+
+test('auditor: a shared helper or an unreadable target is an area hit, never a direct one', () => {
+  const run = syntheticRun('targets');
+  write(run.workspaceDir, 'work/audit/a.json', auditReport(
+    disagreement('H1', 'spec:e2e/web/support.ts:3'), disagreement('H2', 'spec:e2e/web/missing-x.spec.ts:1'), disagreement('H3', 'a-001 looks wrong'), disagreement('H4', 7), null, 'text'));
+  const { totals } = diagnoseSeries([run]);
+  assert.deepEqual([totals.auditor_flagged_direct, totals.auditor_flagged_area], [0, 7]);
+});
+
+test('auditor: the report shows the attribution and none of the auditor\'s own words', () => {
+  const run = syntheticRun('words');
+  write(run.workspaceDir, 'work/audit/a.json', auditReport(
+    disagreement('A1', 'case:a-001'),
+    disagreement('LEAKED ID | <b>', 'case:a-002', { category: 'LEAKED-CATEGORY', severity: { x: 'LEAKED-SEVERITY' } }),
+  ));
+  const without = syntheticRun('silent');
+  const report = diagnoseSeries([run, without]);
+  const markdown = funnelMarkdown(report);
+  assert.ok(markdown.includes('## Did the auditor point at it?'));
+  assert.ok(markdown.includes('| words | BE-pagination-off-by-one | direct | a/A1 (spec-fidelity, high) |'), markdown);
+  assert.ok(markdown.includes('| words | BE-tracking-accepts-regression | direct | a/#2 (unknown, unknown) |'));
+  assert.ok(markdown.includes('| silent | BE-pagination-off-by-one | no-audit | - |'));
+  assert.ok(markdown.includes('Of 16 missed bug(s): direct 2, same area only 5, not flagged 1, no audit 8.'));
+  for (const text of [JSON.stringify(report), markdown]) {
+    for (const leak of ['QUOTED-', 'LEAKED', '<b>']) assert.ok(!text.includes(leak), leak);
+  }
+});
+
 test('audit: one intermittent case credited with many bugs makes the matrix invalid, and only with proof', () => {
   const bugs = ['BE-rounding-error', 'BE-stale-price', 'BE-oversell-race', 'BE-pagination-off-by-one', 'WEB-cart-badge-stale'];
   const cases = new Map([
@@ -698,6 +807,7 @@ test('probes: one for every seeded bug of the frozen matrix, and nothing an agen
 test('CLI: reads a series folder, writes outside it, and never touches it', () => {
   const series = newFolder('series');
   const input = syntheticRun('run-1');
+  write(input.workspaceDir, 'work/audit/a.json', auditReport(disagreement('A1', 'case:a-001')));
   fs.cpSync(input.workspaceDir, path.join(series, 'run-1'), { recursive: true });
   write(series, 'measured/run-1/kill-matrix.json', input.matrix);
   write(series, 'measured/run-1/stack-status.json', STACK);
@@ -715,6 +825,8 @@ test('CLI: reads a series folder, writes outside it, and never touches it', () =
   const report = JSON.parse(fs.readFileSync(path.join(out, 'variance-funnel.json'), 'utf8')) as FunnelReport;
   assert.equal(report.runs[0].timeline.ledger_entry, '2026-01-01T12:00:00Z');
   assert.deepEqual(report.runs[0].catalog_exposure, [{ job: 'automation-api:a', bug_ids: 1 }]);
+  assert.equal(report.totals.auditor_flagged_direct, 1);
+  assert.match(fs.readFileSync(path.join(out, 'variance-funnel.md'), 'utf8'), /## Did the auditor point at it\?/);
   assert.match(cli(path.join(series, 'out')).stderr, /outside the series folder/);
   assert.match(cli(path.join(ROOT, 'out')).stderr, /outside the repository/);
   assert.deepEqual(snapshot(), before);

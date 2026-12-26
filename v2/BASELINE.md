@@ -264,13 +264,31 @@ unchanged:
   `fetch`; delaying, stubbing, aborting and watching requests stay allowed.
   `flag:unstimulated-reread` warns about a value that is checked twice with nothing
   done in between. The case gate warns with the rules that only blocked cases cover
-  and the question that would release them. No prompt changed, and the effect on a
-  live run is `[not measured: pending owner approval]`
+  and the question that would release them. The effect on a live run is
+  `[not measured: pending owner approval]`
   (`v2/orchestrator/mapping-ast.ts`, `v2/orchestrator/gates.ts`,
   `v2/test/variance-funnel.test.ts`).
+- **Real:** those last two warnings go back to the writer once per job and input, on
+  the first output of an analyst or automation job that has one, for every profile. An
+  attempt that fails its schema does not spend that round, and new inputs start a new
+  one, also for a paused job. The writer fixes the finding or
+  gives a reason: an opt-out comment or `warning_opt_outs[]` for a flagged check,
+  `blocked_only_acknowledged` with a reason for a blocked-only rule. A reason needs at
+  least 15 characters and must not be generic, repeat the flag or hold invisible
+  characters. After the round the finding is a warning again, so it never fails a job
+  by itself, and the round does not use up a retry.
+  `spec_lint` and `validate_output` answer as the gate does. Kept checks stand in
+  `work/mapping/` and the run report, untested rules in the run report and
+  `work/prd-analysis.md`. The first prompt of a job is unchanged, but a later run has a
+  feedback loop that the December 2026 runs did not have, so the two are never pooled.
+  The effect is `[not measured: pending owner approval]`
+  (`v2/orchestrator/warning-routing.ts`, `v2/test/warning-routing-step1.test.ts`,
+  `docs/adr/95pct-detection-loop-and-stimulus-gates.md`).
 - **Bench-only:** a finished TokenMart kill matrix can be audited, at `$0`.
   `v2/evals/variance-funnel.ts` judges whether the credited kills hold up and places
   every missed bug in one stage, from no rule to a spec that passed with the bug on.
+  It also says for each miss whether the cross-family auditor had pointed at a case,
+  item or spec of that bug, only at something else in the area, or at nothing.
   `kill-matrix.ts` stores the first error of each kill, and `--confirm-kills <n>`
   repeats every killer with the bug on and off; that number stands beside the kill
   rate and is never part of it. `v2/evals/remeasure-heldout.ts` repeats the matrix of
@@ -306,10 +324,15 @@ unchanged:
   (`--confirm-kills 2`, `bd02a58` + `fcbe04f`) yielded **87/102** (51/60 BE,
   36/42 Web; 87/87 confirmed, 6/6 valid): `flaky-environment` **16, 15, 15 of 17**
   and `conflicting-specs` **15, 12, 14 of 17** (`conflicting-specs-r3` matched the
-  exact 14/17 predicted by `variance-funnel.ts`, and 4 of the 6 remaining web
-  misses are `WEB-campaign-error-sticky`, which is absent from TokenMart's official
-  requirement docs; full breakdown in
+  exact 14/17 predicted by `variance-funnel.ts`, full breakdown in
   `docs/adr/variance-preflight-diagnosis-2026-12.md`).
+  4 of the 6 remaining web misses are `WEB-campaign-error-sticky`. The base design
+  documents it (`mock-tools/designs/cart.md` D3), so the miss in
+  `flaky-environment-r3` is a genuine one. The other 3 are a gap of the
+  `conflicting-specs` overlay, which replaces that file and drops both D3 and the
+  example codes of D8 that `BE-campaign-expired-applied` needs. That caps an honest
+  score on this scenario mix at **96/102 = 94.1%**. ClearLedger has no such gap: 15 of
+  15 seeded bugs trace to its documents.
   **Still open (Contribution (c)):** a new live series against the target in
   `v2/EVAL-PROTOCOL.md` section 7.6 (`[not measured: pending owner approval]`).
   `flaky-environment` and `conflicting-specs` are no longer held out;
@@ -318,6 +341,13 @@ unchanged:
   7.7; `init --scenario <name> --profile v2/profiles/tokenmart-v3.yaml`), while
   `v2/profiles/tokenmart.yaml` stays frozen for December 2026 parity.
 
+- **The 95% bar (owner decision of 26 December 2026).** A bug-kill rate below 95% is a
+  failure of the product. The auditor comparison (bench-only) and the single warning
+  round (real) are implemented. Decided and not implemented: a Stimulus–Outcome
+  Contract with stimulus gates, a bounded audit loop with additive-only rework and a
+  fresh final audit, Schema v3 trigger fixes, and ClearLedger as the primary ground for
+  the bar (`docs/adr/95pct-detection-loop-and-stimulus-gates.md`). Before the next live
+  series `v2/EVAL-PROTOCOL.md` needs an amendment for the changed feedback loop.
 - **The rest of the held-out series.** The primary held-out series ran on the
   frozen commit `e6ab0b0` (6 of 6 runs, 10 and 11 Dec 2026), together with the
   Day 13 judge calibration and planted audit defects; every measured value and

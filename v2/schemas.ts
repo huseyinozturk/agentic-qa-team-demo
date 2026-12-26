@@ -186,7 +186,35 @@ export function validateStrategyOutput(v: unknown): ValidationResult {
 
 // ------------------------------------------------------------------ Area Cases (Analyst)
 
-export type AtomicRule = {
+/**
+ * The analyst's answer when only blocked cases cover a rule: no ready case can be
+ * written without inventing an expectation. On the rule, or on every
+ * clarification that blocks it. Reports list the rule as untested.
+ */
+export type BlockedOnlyAcknowledgement = {
+  blocked_only_acknowledged?: boolean;
+  blocked_only_reason?: string;
+  unblock_attempted?: string;
+};
+
+const MAX_WRITER_REASON_CHARS = 1000;
+
+/** The shape of a reason an agent writes. Whether it explains anything is for the gate to judge. */
+function writerReasonProblems(value: unknown, where: string): string[] {
+  if (typeof value !== 'string') return [`${where} must be a string`];
+  return value.length > MAX_WRITER_REASON_CHARS ? [`${where} must be at most ${MAX_WRITER_REASON_CHARS} characters`] : [];
+}
+
+function checkAcknowledgementShape(value: Record<string, unknown>, where: string, errors: string[]): void {
+  if (value.blocked_only_acknowledged !== undefined && typeof value.blocked_only_acknowledged !== 'boolean') {
+    errors.push(`${where}.blocked_only_acknowledged must be boolean`);
+  }
+  for (const key of ['blocked_only_reason', 'unblock_attempted']) {
+    if (value[key] !== undefined) errors.push(...writerReasonProblems(value[key], `${where}.${key}`));
+  }
+}
+
+export type AtomicRule = BlockedOnlyAcknowledgement & {
   rule_id: string;
   source: string;
   condition: string;
@@ -263,7 +291,7 @@ export type TestCase = {
   steps: CaseStep[];
 };
 
-export type Clarification = {
+export type Clarification = BlockedOnlyAcknowledgement & {
   id: string;
   title: string;
   kind: 'conflict' | 'gap';
@@ -311,6 +339,7 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
       if (r.values_or_states !== undefined && !isStrArr(r.values_or_states)) {
         errors.push(`rules[${i}].values_or_states must be string array`);
       }
+      checkAcknowledgementShape(r, `rules[${i}]`, errors);
       if (isStructured && isNonEmptyStr(r.source) && isNonEmptyStr(r.rule_id)) {
         const anchored = /^(.+)-R([1-9]\d*)$/.exec(r.rule_id);
         if (!anchored || anchored[1] !== r.source) {
@@ -504,6 +533,7 @@ export function validateAreaCasesOutput(v: unknown): ValidationResult {
         clarificationIds.add(cl.id);
       }
       if (!isNonEmptyStr(cl.title)) errors.push(`clarifications[${i}].title is required`);
+      checkAcknowledgementShape(cl, `clarifications[${i}]`, errors);
       if (cl.kind !== 'conflict' && cl.kind !== 'gap') errors.push(`clarifications[${i}].kind must be conflict or gap`);
       if (cl.kind === 'conflict') {
         if (!isNonEmptyStrArr(cl.sources) || cl.sources.length < 2) {
@@ -678,11 +708,44 @@ export type AutomationSpecEntry = {
   checked_rules: string[];
 };
 
+/** Why a flagged check stays as it is. The gate judges the reason; the mapping and the run report show it. */
+export type WarningOptOut = {
+  spec_path: string;
+  item_id: string;
+  flag: 'unstimulated-reread';
+  reason: string;
+};
+
 export type AutomationAreaOutput = {
   kind: 'api' | 'web';
   area: string;
   specs: AutomationSpecEntry[];
+  warning_opt_outs?: WarningOptOut[];
 };
+
+const WARNING_OPT_OUT_KEYS = new Set(['spec_path', 'item_id', 'flag', 'reason']);
+
+/**
+ * Shape only: a reason that explains nothing is no schema error, it just does
+ * not count as an opt-out. spec_lint asks the same question, so it never counts
+ * an entry that the gate refuses.
+ */
+export function warningOptOutProblems(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return ['warning_opt_outs must be an array'];
+  return value.flatMap((entry, i) => {
+    const where = `warning_opt_outs[${i}]`;
+    if (!isObj(entry)) return [`${where} must be an object`];
+    const errors = Object.keys(entry).filter((key) => !WARNING_OPT_OUT_KEYS.has(key)).map((key) => `${where} has unknown key ${JSON.stringify(key.slice(0, 80))}`);
+    if (!isNonEmptyStr(entry.spec_path)) errors.push(`${where}.spec_path is required`);
+    else if (!/^e2e\/web\/[a-z0-9-]+\.spec\.ts$/.test(entry.spec_path)) errors.push(`${where}.spec_path must be a spec file directly in e2e/web`);
+    if (!isNonEmptyStr(entry.item_id)) errors.push(`${where}.item_id is required`);
+    else if (!ITEM_ID_RE.test(entry.item_id)) errors.push(`${where}.item_id must be a check item id`);
+    if (entry.flag !== 'unstimulated-reread') errors.push(`${where}.flag must be unstimulated-reread`);
+    errors.push(...writerReasonProblems(entry.reason, `${where}.reason`));
+    return errors;
+  });
+}
 
 const AUTO_STATES = new Set(['verified', 'failed', 'not-in-app', 'not-automated']);
 
@@ -711,6 +774,7 @@ export function validateAutomationAreaOutput(v: unknown): ValidationResult {
     if (!isNonEmptyStr(s.evidence)) errors.push(`specs[${i}].evidence is required`);
     if (!isStrArr(s.checked_rules)) errors.push(`specs[${i}].checked_rules must be string array`);
   }
+  errors.push(...warningOptOutProblems(v.warning_opt_outs));
   return errors.length ? fail(errors) : ok();
 }
 

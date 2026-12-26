@@ -207,6 +207,7 @@ async function validateAnalyst(
       requireV2: gateContext.require_v2 !== false,
       ...(minSchemaVersion === undefined ? {} : { minSchemaVersion }),
       ...(profile === undefined ? {} : { profile }),
+      routeWarnings: gateContext.route_warnings === true,
     }),
   );
 }

@@ -9,7 +9,8 @@ import { controlDirFor, type StatementEntry } from './orchestrator/workspace.ts'
 import { jobHasRun, type JobRecord, type RunState } from './orchestrator/state.ts';
 import type { AreaCasesOutput, RepairProposalsOutput, TestCase, TriageOutput } from './schemas.ts';
 import { isDeferredPart } from './schemas-v3.ts';
-import { readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
+import { markdownCell as cell, readMappingRows, type SpecMappingRow } from './orchestrator/mapping.ts';
+import { blockedOnlyRules, type BlockedOnlyRule } from './orchestrator/warning-routing.ts';
 import { isKnownTool } from './broker/tools.ts';
 import { loadEffectiveProfile, type TargetProfile } from './profile.ts';
 import { checkAreaDesignObligations } from './orchestrator/design-obligations.ts';
@@ -28,6 +29,7 @@ import {
   readJsonFile,
   readJsonLines,
   writeRegularFile,
+  plainObjects,
 } from './orchestrator/safe-fs.ts';
 
 export type RunReportJobRow = {
@@ -130,6 +132,16 @@ export type RunReportTestabilityDebt = { count: number; items: TestabilityDebtIt
 /** What discovery runs found, apart from every other number. `problem`: the ledger exists and cannot be trusted. */
 export type RunReportDiscovery = { summary: DiscoverySummary } | { problem: string };
 
+/** Findings that are right to keep only with a reason: nothing here failed a gate, and nothing here is verified. */
+export type RunReportWarningRouting = {
+  /** Jobs whose gate sent warnings back to the writer; at most one round per job and input. */
+  rounds: string[];
+  /** Flagged checks the writer kept, with the writer's own reason. */
+  opt_outs: Array<{ flag: string; file: string; line: number; item_ids: string[]; reason: string }>;
+  /** Rules that no test checks, because only blocked cases cover them. */
+  blocked_only: BlockedOnlyRule[];
+};
+
 export type RunReport = {
   jobs: RunReportJobRow[];
   /** Whether Stage 8 audit ran for this workspace; a run stopped before audit says so explicitly. */
@@ -154,6 +166,8 @@ export type RunReport = {
   design?: RunReportDesign;
   /** Present only when the run recorded non-blocking testability debt. */
   testabilityDebt?: RunReportTestabilityDebt;
+  /** Present only when a warning went back, a flagged check was kept or a rule has blocked cases only. */
+  warningRouting?: RunReportWarningRouting;
   totals: RunReportTotals;
   verifiedCases: number;
   /** Bug drafts the owner approved (or approved with edits) in the Decision Inbox. */
@@ -719,6 +733,74 @@ function gateWarnings(state: RunState): RunReport['security']['gateWarnings'] {
   return { total: jobs.reduce((sum, job) => sum + job.warnings.length, 0), jobs };
 }
 
+type KeptWarning = NonNullable<SpecMappingRow['opt_outs']>[number];
+
+/** The kept warnings of a mapping row, which an agent can have written: an entry of another shape is left out. */
+const keptWarnings = (row: SpecMappingRow): KeptWarning[] =>
+  plainObjects<KeptWarning>(row.opt_outs).filter((kept) =>
+    [kept.flag, kept.file, kept.reason].every((value) => typeof value === 'string') && Number.isInteger(kept.line));
+
+function warningRouting(workspaceDir: string, state: RunState, rows: SpecMappingRow[]): RunReportWarningRouting | undefined {
+  const optOuts = new Map<string, RunReportWarningRouting['opt_outs'][number]>();
+  for (const row of rows) {
+    for (const kept of keptWarnings(row)) {
+      const key = [kept.flag, kept.file, kept.line, kept.reason].join('\u0000');
+      const known = optOuts.get(key);
+      if (known) known.item_ids.push(row.item_id);
+      else optOuts.set(key, { flag: kept.flag, file: kept.file, line: kept.line, item_ids: [row.item_id], reason: kept.reason });
+    }
+  }
+  const out: RunReportWarningRouting = {
+    rounds: jobsOf(state).filter((job) => job.warningRoundUsed === true).map((job) => job.jobId).sort(),
+    opt_outs: [...optOuts.values()].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line),
+    blocked_only: blockedOnlyRulesOf(workspaceDir),
+  };
+  return out.rounds.length + out.opt_outs.length + out.blocked_only.length > 0 ? out : undefined;
+}
+
+/** The blocked-only rules of every saved area, shared with work/prd-analysis.md. */
+export function blockedOnlyRulesOf(workspaceDir: string): BlockedOnlyRule[] {
+  return listRegularFiles(workspaceDir, 'work/cases', '.json').flatMap((file) => {
+    const area = readJsonFile<AreaCasesOutput>(workspaceDir, `work/cases/${file.name}`);
+    return area && typeof area === 'object' ? blockedOnlyRules({ ...area, area: typeof area.area === 'string' && area.area ? area.area : file.name.replace(/\.json$/, '') }) : [];
+  });
+}
+
+/** One Markdown table of rules that no test checks, shared with work/prd-analysis.md. */
+export function blockedOnlyLines(rules: readonly BlockedOnlyRule[]): string[] {
+  return [
+    `${rules.length} rule(s) are **untested**: only blocked cases cover them, so no test ran for them. Coverage counts still list them as covered.`,
+    '',
+    '| Area | Rule | Blocked cases | Waiting for | Acknowledged by the analyst |',
+    '| --- | --- | --- | --- | --- |',
+    ...rules.map((rule) => `| ${cell(rule.area)} | ${cell(rule.rule_id)} | ${cell(rule.blocked_cases.join(', '))} | ${cell(
+      rule.clarifications.map((cl) => `${cl.id} "${cl.title}"`).join(', ') || '-')} | ${cell(rule.acknowledged ? `yes: ${rule.reason}` : `**no**${rule.refused ? ` (${rule.refused})` : ''}`)} |`),
+    '',
+  ];
+}
+
+function warningRoutingLines(routing: RunReportWarningRouting): string[] {
+  return [
+    '## Untested rules and kept warnings',
+    '',
+    `Jobs whose gate sent warnings back to the writer (at most once): ${cell(routing.rounds.join(', ')) || 'none'}.`,
+    '',
+    ...(routing.blocked_only.length > 0 ? ['### Rules covered only by blocked cases', '', ...blockedOnlyLines(routing.blocked_only)] : []),
+    ...(routing.opt_outs.length > 0
+      ? [
+          '### Flagged checks the writer kept',
+          '',
+          'The reason is the writer\'s own claim. The auditor sees it in `work/mapping/`.',
+          '',
+          '| Flag | Place | Items | Reason |',
+          '| --- | --- | --- | --- |',
+          ...routing.opt_outs.map((kept) => `| ${cell(kept.flag)} | ${cell(`${kept.file}:${kept.line}`)} | ${cell(kept.item_ids.join(', '))} | ${cell(kept.reason)} |`),
+          '',
+        ]
+      : []),
+  ];
+}
+
 function jobRows(state: RunState, manifest: RolesManifest): RunReportJobRow[] {
   const rows: RunReportJobRow[] = [];
   for (const job of jobsOf(state)) {
@@ -863,6 +945,7 @@ export function buildRunReport(
   const approvedRepairs = approvedRepairCount(state, workspaceDir);
   const design = designSummary(workspaceDir);
   const debt = testabilityDebt(workspaceDir, state);
+  const routing = warningRouting(workspaceDir, state, mappingRows);
   const discovery = inspectDiscoveryLedger(workspaceDir);
   const performance = inspectPerfProfiles(workspaceDir);
   const auditCompleted =
@@ -888,6 +971,7 @@ export function buildRunReport(
     ...(performance === undefined ? {} : { performance }),
     ...(design === undefined ? {} : { design }),
     ...(debt === undefined ? {} : { testabilityDebt: debt }),
+    ...(routing === undefined ? {} : { warningRouting: routing }),
     totals,
     verifiedCases,
     confirmedBugs,
@@ -945,12 +1029,6 @@ export function buildRunReport(
       gateWarnings: gateWarnings(state),
     },
   };
-}
-
-function cell(value: unknown): string {
-  return String(value ?? '')
-    .replace(/[\r\n]+/g, ' ')
-    .replaceAll('|', '\\|');
 }
 
 function usd(value: number | null): string {
@@ -1181,6 +1259,7 @@ export function renderRunReportMarkdown(report: RunReport): string {
     lines.push(`| Auditor family waiver | ${cell(report.auditorWaiver.reason)} |`);
   }
   lines.push('');
+  if (report.warningRouting) lines.push(...warningRoutingLines(report.warningRouting));
   if (report.testabilityDebt) lines.push('## Testability debt (not blocking)', '', ...testabilityDebtLines(report.testabilityDebt));
   return lines.join('\n');
 }

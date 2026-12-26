@@ -8,7 +8,7 @@ import { runSandboxedCommand, selectSandboxBackend, type JailSpec } from '../ada
 import { collectCaseItems, hasStepBeforeTestId } from '../orchestrator/mapping.ts';
 import { analyzeSpecFile, extractRelativeModuleSpecifiersWithLines, relativeImportCandidates } from '../orchestrator/mapping-ast.ts';
 import { listRegularFiles, readJsonFile, readRegularFile, resolveRegularFile, walkRegularFiles } from '../orchestrator/safe-fs.ts';
-import type { TestCase } from '../schemas.ts';
+import { warningOptOutProblems, type TestCase, type WarningOptOut } from '../schemas.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { PAYMENT_MODES, SHIPPING_MODES, SELLERS_MODES, webIdMatches } from '../../runner/src/weblint.ts';
 import { CONNECTOR_TOOL_DEFINITIONS } from './connectors.ts';
@@ -18,6 +18,7 @@ import { createSessionDir } from '../orchestrator/capture-session.ts';
 import { locatorPolicy, policyAllowsTestId } from '../orchestrator/locator-policy.ts';
 import { startTargetProxy } from '../orchestrator/target-egress.ts';
 import { runProjectSpecs } from '../orchestrator/project-runner.ts';
+import { REREAD_FLAG, rereadFeedback, rereadFlags, rereadWarnings } from '../orchestrator/warning-routing.ts';
 import { specCredentialAccessFindings, specLocatorPolicyFindings } from './spec-policy.ts';
 
 export { assertNoWorkspaceSymlinkEscape };
@@ -65,9 +66,9 @@ const BASE_TOOL_DEFINITIONS = [
   {
     name: 'spec_lint',
     title: 'Check specs without running them',
-    description: 'Parses the given spec files without running them and checks them against the job\'s cases: every check item needs an assertion that carries its id. Returns the problems per file with line numbers.',
+    description: 'Parses the given spec files without running them and checks them against the job\'s cases: every check item needs an assertion that carries its id. Returns the problems per file with line numbers, and warnings that do not fail the check.',
     inputSchema: { type: 'object', required: ['files'], additionalProperties: false, properties: { files: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', pattern: '^e2e/web/[a-z0-9-]+\\.spec\\.ts$' } } } },
-    outputSchema: { type: 'object', required: ['results'], properties: { results: { type: 'array', items: { type: 'object', required: ['file', 'ok', 'problems'], properties: { file: { type: 'string' }, ok: { type: 'boolean' }, problems: { type: 'array', items: { type: 'object', required: ['line', 'rule', 'message'], properties: { line: { type: 'integer' }, rule: { type: 'string' }, message: { type: 'string' } } } } } } } } },
+    outputSchema: { type: 'object', required: ['results'], properties: { results: { type: 'array', items: { type: 'object', required: ['file', 'ok', 'problems'], properties: { file: { type: 'string' }, ok: { type: 'boolean' }, problems: { type: 'array', items: { type: 'object', required: ['line', 'rule', 'message'], properties: { line: { type: 'integer' }, rule: { type: 'string' }, message: { type: 'string' } } } }, warnings: { type: 'array', items: { type: 'object', required: ['line', 'rule', 'message'], properties: { line: { type: 'integer' }, rule: { type: 'string' }, message: { type: 'string' } } } } } } } } },
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
   {
@@ -713,14 +714,22 @@ function loadWebTestIds(workspaceDir: string): { static: string[]; dynamic: stri
   return ids;
 }
 
+type LintEntry = { line: number; rule: string; message: string };
+
 export function lintSpecFile(
   workspaceDir: string,
   relative: string,
   allCases: TestCase[],
   allowedCaseIds: Set<string> | null = null,
-  opts?: { flowVerifiedTestIds?: ReadonlySet<string>; profile?: TargetProfile } | TargetProfile,
+  opts?: {
+    flowVerifiedTestIds?: ReadonlySet<string>;
+    profile?: TargetProfile;
+    warningOptOuts?: readonly WarningOptOut[];
+    /** Report flagged checks without an opt-out as problems, as the automation gate does until a job's one warning round is used. */
+    routeWarnings?: boolean;
+  } | TargetProfile,
   profileArg?: TargetProfile,
-): { file: string; ok: boolean; problems: Array<{ line: number; rule: string; message: string }> } {
+): { file: string; ok: boolean; problems: LintEntry[]; warnings?: LintEntry[] } {
   const problems: Array<{ line: number; rule: string; message: string }> = [];
   const add = (line: number, rule: string, message: string) => problems.push({ line, rule, message });
   const directProfile =
@@ -999,14 +1008,34 @@ export function lintSpecFile(
       add(idx < 0 ? 1 : lineAt(text, idx), 'mapping', `unknown check item id ${id}`);
     }
   }
-  return { file: relative, ok: problems.length === 0, problems };
+  const lintOpts = directProfile ? undefined : (opts as { warningOptOuts?: readonly WarningOptOut[]; routeWarnings?: boolean } | undefined);
+  const routed = lintOpts?.routeWarnings === true;
+  const optOuts = (lintOpts?.warningOptOuts ?? []).filter((entry) => entry.spec_path === relative);
+  const flags = ast ? rereadFlags(ast.findings, workspaceDir, relative, optOuts) : [];
+  if (routed) for (const { line, message } of rereadFeedback(flags)) add(line, REREAD_FLAG, message);
+  // A flagged check that is a problem already is not said again as a warning.
+  const warnings = (ast ? rereadWarnings(flags, optOuts, { open: !routed }) : []).map(({ line, message }) => ({ line, rule: REREAD_FLAG, message }));
+  return { file: relative, ok: problems.length === 0, problems, ...(warnings.length > 0 ? { warnings } : {}) };
+}
+
+/**
+ * The opt-outs already in the job's pinned output file. A file that is not
+ * written yet has none, and neither has one with a malformed entry: the gate
+ * refuses that output as a whole.
+ */
+function outputOptOuts(ctx: ToolCallContext): WarningOptOut[] {
+  if (!ctx.outputPath) return [];
+  const output = readJsonFile<{ warning_opt_outs?: unknown }>(ctx.workspaceDir, ctx.outputPath);
+  const entries = output?.warning_opt_outs;
+  return Array.isArray(entries) && warningOptOutProblems(entries).length === 0 ? entries as WarningOptOut[] : [];
 }
 
 export function runSpecLint(ctx: ToolCallContext, files: string[]): unknown {
   const allCases = casesFor(ctx);
   const allowedIds = areaCaseIds(ctx);
   const profile = loadBrokerProfile(ctx);
-  return { results: files.map((file) => lintSpecFile(ctx.workspaceDir, file, allCases, allowedIds, { profile })) };
+  const lintOpts = { profile, warningOptOuts: outputOptOuts(ctx), routeWarnings: ctx.gateContext?.route_warnings === true };
+  return { results: files.map((file) => lintSpecFile(ctx.workspaceDir, file, allCases, allowedIds, lintOpts)) };
 }
 
 /**
