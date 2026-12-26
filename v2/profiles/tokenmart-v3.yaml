@@ -2,7 +2,10 @@
 #
 # Identical to the frozen December 2026 baseline profile
 # (v2/profiles/tokenmart.yaml) except that `test_design.enforce` is enabled
-# with the pinned test-case-design skill (Schema v3 obligations).
+# with the pinned test-case-design skill (Schema v3 obligations), and that
+# `domain.state_sets` lists the payment and shipment statuses the public API
+# spec and PRD document, earlier ones first. The documents name no status for
+# returns or campaigns, so none is declared here.
 #
 # Use with:
 #   node v2/cli.ts init --scenario <name> --profile v2/profiles/tokenmart-v3.yaml --workspace <dir>
@@ -66,6 +69,9 @@ actors:
 domain:
   money_minor_units: 2
   timezone: UTC
+  state_sets:
+    payment_status: [pending, payment_declined, payment_timeout, requires_action, paid]
+    shipment_status: [created, in_transit, delivered, lost]
 locators:
   strategy: testid-only
   testids: all

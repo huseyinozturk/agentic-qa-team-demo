@@ -536,6 +536,7 @@ export function buildAuditorPrompt(
   ].join('\n');
 }
 
+import { REFUSAL_CONTRACT_TEXT } from './orchestrator/cue-packs.ts';
 import {
   WORKSPACE_SKILL_GUIDE_PATH,
   renderAnalystSkillPromptBlock,
@@ -559,8 +560,8 @@ function analystFirstTaskLine(profile: TargetProfile): string {
 
 // Only for profiles that enforce test design. orchestrator/stimulus-gate.ts checks what these lines ask for.
 const ANALYST_STIMULUS_LINES = [
-  '- cases[]: a ready case that covers a state_transition rule, or whose rule or steps declare a change of state, a value after an update, concurrent submissions, combined filters or ignored input, adds stimulus_contract:{"kind":"state-change|concurrency|filter-combination|refusal-receipt","baseline_item_id":"<optional check item asserted before the event>","stimulus_marker":"<kebab-case name of the event>","stimulus_action":"<the concrete event that causes the outcome>","outcome_item_ids":["<expectation item asserted after the event>"],"discriminating_data":"<why this input fails when the application ignores the rule>"}.',
-  '  * Kinds: state-change (something is updated, then checked), concurrency (two or more actions at the same time), filter-combination (two or more filters together), refusal-receipt (input that is refused or ignored).',
+  '- cases[]: a ready case that covers a state_transition rule, or whose rule or steps declare a change of state, a value or total after an update, an error that a later attempt clears or keeps, concurrent submissions, combined filters, or rejected, ignored or repeated input, adds stimulus_contract:{"kind":"state-change|concurrency|filter-combination|refusal-receipt","baseline_item_id":"<optional check item asserted before the event>","stimulus_marker":"<kebab-case name of the event>","stimulus_action":"<the concrete event that causes the outcome>","outcome_item_ids":["<expectation item asserted after the event>"],"discriminating_data":"<why this input fails when the application ignores the rule>"}.',
+  `  * Kinds: state-change (something is updated, then checked), concurrency (two or more actions at the same time), filter-combination (two or more filters together), refusal-receipt (input that is refused, ignored or sent again). A statement that rejects, ignores or de-duplicates input needs at least one ready refusal case with ${REFUSAL_CONTRACT_TEXT}. A case whose every check is a refusal uses only ${REFUSAL_CONTRACT_TEXT}: nothing changes there that state-change or filter-combination could show.`,
   '  * Setting a mock or fault mode is setup, not the event. The event is what the user or client then does.',
   '  * Choose data that makes a wrong application fail: the new value differs from the old one, and each filter alone returns something the combination must not.',
   '  * When the rule says that a value stays the same after a change, also make "the changed source shows its new value" an outcome item. Otherwise the test passes without the change.',

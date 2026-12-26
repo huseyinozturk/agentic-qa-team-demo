@@ -4,7 +4,7 @@
 
 - id: `test-case-design`
 - version: `1`
-- skill_version_hash: `1fe105506903cc96d4adb3fb6347087b433db1a000851997bee547c5cfbc20ad`
+- skill_version_hash: `c3c21f994061c9f20b990b95ff6bcbc51a57fa3c2715c6c0ec2966ed8559dad0`
 
 Black-box test design techniques whose obligations are computed deterministically and enforced mechanically on Schema v3 Analyst output.
 
@@ -55,8 +55,8 @@ cases:
 
 ### 2. `equivalence` — Equivalence partitioning
 
-- **Trigger:** A statement groups inputs or outputs into classes that share one behavior (for example valid ranges, invalid ranges, enumerated categories or representative values).
-- **Obligation formula:** Every declared partition must be represented by at least one ready case. A partition with valid false is an invalid partition; when any invalid partition exists, the rule must also have at least one refusal or negative case.
+- **Trigger:** A statement groups inputs or outputs into classes that share one behavior (for example valid ranges, invalid ranges, enumerated categories, representative values or a filter that keeps some records and drops the others).
+- **Obligation formula:** Every declared partition must be represented by at least one ready case. A partition with valid false is an invalid partition; when any invalid partition exists, the rule must also have at least one refusal or negative case. A filter rule declares at least two partitions, one for each filter value it tries.
 - **Required case shape:** Each partition needs a ready case with design_targets naming {rule_id, point: partition.id} whose items carry the partition's representative text or value as a whole word or number. A valid partition is covered by a positive case and an invalid partition by a refusal case.
 - **Gate error template:** `rule {rule_id} missing equivalence partition {point}`
 
@@ -96,8 +96,8 @@ cases:
 
 ### 3. `state_transition` — State transition analysis
 
-- **Trigger:** A statement names lifecycle states or state-changing events, or the target profile declares domain state sets whose words appear in the statement.
-- **Obligation formula:** Every state must appear in a cited statement (inflected forms count) or in the target profile's domain state sets. Every event must appear in a cited statement: a state set lists states, not what may happen. Compute every declared valid transition (from, event, to) and the complement (from, event) in (states x events) minus transitions. A complement pair is forbidden only when a cited statement refuses it: a closing phrase such as "nothing else" or "no other event" refuses every pair, "a sent invoice cannot be edited" refuses the pair it names, and "only draft invoices can be edited" refuses that event in the other states. When the number of forbidden pairs is at most six, every forbidden pair must be covered as a refusal case; when it is greater than six, every from-state with forbidden pairs needs at least one refused forbidden event. A pair no cited statement decides gets no refusal case: design.clarification_id names a gap clarification that cites the rule source and asks the owner. Valid transitions must always be covered.
+- **Trigger:** A statement names lifecycle states or state-changing events, describes an order that only moves forward, or uses words of the target profile's domain state sets.
+- **Obligation formula:** Every state must appear in a cited statement (inflected forms count) or in the target profile's domain state sets. Every event must appear in a cited statement: a state set lists states, not what may happen. Compute every declared valid transition (from, event, to) and the complement (from, event) in (states x events) minus transitions. A complement pair is forbidden only when a cited statement refuses it: a closing phrase such as "nothing else" or "no other event" refuses every pair, "a sent invoice cannot be edited" refuses the pair it names, and "only draft invoices can be edited" refuses that event in the other states. When the number of forbidden pairs is at most six, every forbidden pair must be covered as a refusal case; when it is greater than six, every from-state with forbidden pairs needs at least one refused forbidden event (for a terminal state, one that would leave it), and among all refused pairs there is at least one backward transition and one that skips a step, when the lifecycle has such pairs. One case may serve several of these. A pair no cited statement decides gets no refusal case: design.clarification_id names a gap clarification that cites the rule source and asks the owner. Valid transitions must always be covered.
 - **Required case shape:** A valid transition uses design_targets point "<from>-><event>-><to>" on a ready positive case. A forbidden pair uses design_targets point "<from>-><event>" on a ready refusal case whose step has is_refusal true and an expectation item with role unchanged. When the lifecycle is spread over several statements, design.sources lists the others, including the one that holds the closing phrase.
 - **Gate error template:** `rule {rule_id} missing forbidden transition {point} as a refusal case`
 
@@ -193,7 +193,7 @@ cases:
 
 - **Trigger:** A statement names an action that only some actors may perform, or names an actor from the target profile.
 - **Obligation formula:** Derive the full actor universe deterministically from the target profile's actors plus anonymous; an allowed actor outside it must be named in a cited statement. Every allowed actor must have a positive case. Another actor is denied only when a cited statement refuses it: "only", "nobody else" or a permission table with a cell for every actor refuses all others, while "viewers cannot" refuses the actor it names. Every denied actor must have a refusal case carrying a literal 401 or 403 status code (or the declared denied_status) in its refusal step. "Admins can delete invoices" alone refuses nobody: the actors it leaves out get no refusal case, and design.clarification_id names a gap clarification that cites the rule source and asks the owner whether they are refused.
-- **Required case shape:** Each actor uses design_targets naming {rule_id, point: actor}. A positive case has a non-refusal expectation; a denied case has is_refusal true on a step, and that refusal step carries the literal status code in its expected text or in one of its expectation items. When a refusing phrase does not clearly belong to the rule, design.closure_quote copies the words that close it, or design.closure is open and the owner is asked.
+- **Required case shape:** Each actor uses design_targets naming {rule_id, point: actor}. A positive case has a non-refusal expectation; a denied case has is_refusal true on a step, and that refusal step carries the literal status code in its expected text or in one of its expectation items. When a statement hides a control from an actor, one ready case on the screen (type other than api) acts as a denied role that signs in, when there is one, and its refusal step expects the control to be absent. When a refusing phrase does not clearly belong to the rule, design.closure_quote copies the words that close it, or design.closure is open and the owner is asked.
 - **Gate error template:** `rule {rule_id} missing denied actor {point} refusal case with literal status code`
 
 #### Worked example
@@ -233,7 +233,7 @@ cases:
 
 ### 6. `refusal_unchanged` — Refusal leaves state unchanged
 
-- **Trigger:** Any Schema v3 step with is_refusal true (for example invalid boundary input, forbidden transition, denied actor or invalid partition).
+- **Trigger:** Any Schema v3 step with is_refusal true (for example invalid boundary input, forbidden transition, denied actor or invalid partition), and any statement that ignores, de-duplicates or rejects input: it needs a ready case with such a step and a stimulus_contract of kind refusal-receipt or concurrency. Neither an open question about other actors nor design_exempt lifts that.
 - **Obligation formula:** A refusal step must include at least one expectation item with kind expectation and role unchanged. The item has its own <case id>.<step>.<letter> id, so assertion mapping forces every spec to assert the unchanged state explicitly.
 - **Required case shape:** A refusal step has is_refusal true, unchanged_checks[] and an expectation item such as <case id>.<step>.<letter> with role unchanged, expected_kind literal and an expected_value describing the unchanged state.
 - **Gate error template:** `case {rule_id} step {point} is a refusal and requires an expectation item with role "unchanged"`
@@ -259,8 +259,8 @@ case:
 
 ### 7. `independent_oracle` — Independent oracle
 
-- **Trigger:** A statement's expected value must be computed from runtime data or a declared calculation rather than copied from the response or screen under test (for example totals, counts, balances or derived status).
-- **Obligation formula:** A rule declared rule_kind independent_oracle, or whose design declares oracle independent (the only accepted oracle value), requires every expectation item in cases covering the rule to have expected_kind derived and a non-empty derived_from_items[] naming valid setup item ids from the same case. Any derived_from_items[] in Schema v3 may only name setup items of its own case.
+- **Trigger:** A statement's expected value must be computed from runtime data or a declared calculation rather than copied from the response or screen under test (for example totals, counts, balances or derived status, above all after the data changes).
+- **Obligation formula:** A rule declared rule_kind independent_oracle, or whose design declares oracle independent (the only accepted oracle value), requires every expectation item in cases covering the rule to have expected_kind derived and a non-empty derived_from_items[] naming valid setup item ids from the same case. Any derived_from_items[] in Schema v3 may only name setup items of its own case. A derived expectation carries no expected_value, so its figures stand in its text and in the text or input_values of the setup items it names; at least one of them is not zero.
 - **Required case shape:** Setup items that supply the independent inputs carry kind setup and their own item ids; each derived expectation item names those setup item ids in derived_from_items and records the calculation in derived_from. In persistent non-reset environments (no administrative reset endpoint), read the pre-test baseline in a setup item and assert exact delta expectations (after minus before equals the expected delta, or remaining headroom before approving) rather than hard-coded absolute totals that collide across repeated runs.
 - **Gate error template:** `rule {rule_id} independent oracle expectation item {point} requires expected_kind "derived" and derived_from_items[] naming setup items in the same case`
 

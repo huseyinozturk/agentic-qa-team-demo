@@ -414,6 +414,7 @@ function buildClearLedgerArea(inventory: StatementEntry[], opts: { includeWebCas
       text: 'date 91 days ago is rejected',
       statusCode: 400,
       input: 91,
+      event: 'create',
     }),
     positiveCase('policy-010', 'Finance may reimburse an approved expense', rbacRule, 'finance', st.rbac.id, {
       expected: 200,
@@ -852,7 +853,11 @@ function lifecycleSpec(c: TestCase, contract: StimulusContract): string {
   const event = contract.stimulus_marker.replace(/-expense$/, '');
   const [check] = c.steps[0].items;
   const refused = contract.kind === 'refusal-receipt';
-  const submittedFirst = (event === 'submit') === refused;
+  const submittedFirst = event !== 'create' && (event === 'submit') === refused;
+  // The date refusal happens when the expense is created, so there is no draft to act on.
+  const setup = event === 'create'
+    ? ["  body.expenseDate = new Date(Date.now() - 91 * 86_400_000).toISOString().slice(0, 10);", "  const route = '/api/expenses';"]
+    : ["  const draft = await apiCall('POST', '/api/expenses', { token, body });", '  const route = `/api/expenses/${draft.body.id}`;'];
   return [
     `// case: ${c.id}`, '// tickets: [none]', `// name: ${c.id}-clearledger`, '// tags: [regression]',
     "import { test, expect } from '@playwright/test';",
@@ -860,12 +865,11 @@ function lifecycleSpec(c: TestCase, contract: StimulusContract): string {
     `test('${c.id}', async () => {`,
     "  const token = await apiSignInAs('employee');",
     "  const body = { title: 'Train ticket', merchant: 'Rail', amountCents: 1200, category: 'travel', expenseDate: new Date().toISOString().slice(0, 10) };",
-    "  const draft = await apiCall('POST', '/api/expenses', { token, body });",
-    '  const route = `/api/expenses/${draft.body.id}`;',
+    ...setup,
     ...(submittedFirst ? ["  await apiCall('POST', `${route}/submit`, { token });"] : []),
     ...(refused ? ['  let answer = { status: 0, body: null as any };'] : []),
     `  await test.step('stimulus: ${contract.stimulus_marker}', async () => {`,
-    `    ${refused ? 'answer = ' : ''}await apiCall('POST', \`\${route}/${event}\`, { token });`,
+    `    ${refused ? 'answer = ' : ''}await apiCall('POST', ${event === 'create' ? 'route, { token, body }' : `\`\${route}/${event}\`, { token }`});`,
     '  });',
     ...(refused
       ? [`  expect(\`\${answer.status} \${answer.body.error}\`, '${check.id}').toBe('${check.expected_value}');`]

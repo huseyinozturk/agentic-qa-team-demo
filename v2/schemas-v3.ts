@@ -451,6 +451,9 @@ export function validateAreaCasesV3Fields(raw: PlainObject, errors: string[]): v
         errors.push(`rules[${i}].design_exempt must be an object`);
       } else {
         checkUnknownKeys(r.design_exempt, ['reason'], `rules[${i}].design_exempt`, errors);
+        // The waiver answers "this wording triggers a technique, yet the rule is plain". A typed rule has nothing to waive.
+        if (kind !== 'plain') errors.push(`rules[${i}].design_exempt is only allowed with rule_kind "plain"`);
+        if (typeof r.design_exempt.reason === 'string') checkNoteText(r.design_exempt.reason, `rules[${i}].design_exempt.reason`, errors);
         if (!isNonEmptyStr(r.design_exempt.reason)) {
           errors.push(`rules[${i}].design_exempt.reason is required`);
         } else if (!isMeaningfulExemptReason(r.design_exempt.reason)) {

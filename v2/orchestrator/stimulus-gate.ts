@@ -14,6 +14,7 @@
 // What surely runs, and what it does, is worked out in stimulus-trace.ts.
 import ts from 'typescript';
 import type { AtomicRule, TestCase } from '../schemas.ts';
+import { cuePack, LANGUAGE_PACK_IDS, REFUSAL_CONTRACT_KINDS, refusalCues, type RefusalCueKind } from './cue-packs.ts';
 import {
   ancestors, ASYNC_MATCHERS, callbackCall, conditionalReason, containsNode, droppedReason, DROPPING_METHODS, enclosingFunction, expressionKey,
   HOOK_NAMES, isHttpClient, isNegativeMatcher, isPromiseCombinator, lineAt, memberOf, oneLine, outerExpression, propertyKey,
@@ -834,10 +835,12 @@ export const stimulusFindingText = (f: StimulusFinding): string => `error:${f.ru
 
 // ---------------------------------------------------------------- which cases need a contract
 
-type Cue = { kinds: readonly string[]; label: string; pattern: RegExp; not?: RegExp };
+type Cue = { kinds: readonly string[]; label: string; pattern: RegExp };
 
 const CHANGED = '(?:chang|updat|edit|modif|renam|replac|delet|remov|cancel|rais|lower|increas|decreas|deactivat|activat)\\w*';
 // Turkish text is matched with a dotless "ı" written as "i"; see `cueText`.
+const FIGURE = '(?:totals?|subtotals?|balances?|sums?|counts?|averages?|remaining\\s+\\w+)';
+const NOTICE = '(?:errors?|banners?|warnings?|alerts?|notices?|(?:error|validation|failure|warning)\\s+(?:message|state)s?)';
 const TR_CHANGED = '(?:değiş|güncelle|düzenle|sil|iptal|kaldir|yenile|arttir|azalt)\\p{L}*';
 const CUES: readonly Cue[] = [
   {
@@ -852,7 +855,17 @@ const CUES: readonly Cue[] = [
       `|(?<!\\p{L})${TR_CHANGED}(?:dikten|diktan|tikten|tiktan|duktan|dükten|tuktan|tükten)\\s+sonra(?!\\p{L})` +
       `|(?<!\\p{L})(?:sonraki|sonradan(?:\\s+yapilan)?)\\s+(?:\\p{L}+\\s+){0,2}(?:değişiklik|güncelleme|düzenleme)\\p{L}*` +
       `|(?<!\\p{L})(?:güncelleme|değişiklik|düzenleme)\\p{L}*\\s+sonra(?:si)?\\p{L}*` +
-      `|(?<!\\p{L})durum\\p{L}*\\s+[^.;\\n]{0,40}(?:geçer|geçiş|değişir)`, 'u'),
+      `|(?<!\\p{L})durum\\p{L}*\\s+[^.;\\n]{0,40}(?:geçer|geçiş|değişir)` +
+      // A figure that must follow the data, and a failure that must go away or stay when somebody tries again.
+      `|\\bre-?(?:calculat|comput)\\w*` +
+      `|\\b${FIGURE}\\b[^.;\\n]{0,40}\\b(?:updates?|updated|refresh(?:es|ed)?|changes?|increases?|decreases?|drops?|grows?)\\b[^.;\\n]{0,40}\\b(?:after|when|whenever|once|as soon as|immediately)\\b` +
+      `|\\b(?:after|when|whenever|once|as soon as)\\b[^.;\\n]{0,80}\\b${FIGURE}\\b[^.;\\n]{0,40}\\b(?:updates?|updated|refresh(?:es|ed)?|changes?|increases?|decreases?|drops?|grows?|includes?|excludes?|reflects?)\\b` +
+      `|\\b${NOTICE}\\b[^.;\\n]{0,40}\\b(?:clears?|cleared|disappears?|goes away|removed|persists?|remains?|stays?|reset)\\b[^.;\\n]{0,60}\\b(?:next|new|another|later|subsequent|successful|retry|retries|again|until|once|when|after)\\b` +
+      `|\\b(?:next|new|another|later|subsequent|successful|retry|retries|again|once|when|after)\\b[^.;\\n]{0,60}\\b(?:clears?|removes?|resets?|dismisses)\\b[^.;\\n]{0,40}\\b${NOTICE}\\b` +
+      `|(?<!\\p{L})yeniden\\s+hesapla\\p{L}*` +
+      `|(?<!\\p{L})(?:toplam|bakiye|kalan)\\p{L}*,?\\s+[^.;\\n]{0,40}(?:sonra|hemen|aninda|anda)\\s+[^.;\\n]{0,30}(?:güncellen|değiş|azal|art|yansi)\\p{L}*` +
+      `|(?<!\\p{L})(?:hata|uyari)\\p{L}*,?\\s+[^.;\\n]{0,60}(?:sonraki|yeni|tekrar|yeniden|kadar|başarili)\\s+[^.;\\n]{0,60}(?:temizlen|kaybol|silin|kaldiril|kalir|kalkar|görün)\\p{L}*` +
+      `|(?<!\\p{L})(?:sonraki|yeni|tekrar|yeniden|başarili)\\s+[^.;\\n]{0,60}(?<!\\p{L})(?:hata|uyari)\\p{L}*,?\\s+[^.;\\n]{0,30}(?:temizle|kaybol|silin|kaldir|kalkar|kalmaz)\\p{L}*`, 'u'),
   },
   {
     kinds: ['concurrency'], label: 'concurrent submissions',
@@ -867,50 +880,94 @@ const CUES: readonly Cue[] = [
     kinds: ['filter-combination'], label: 'combined filters',
     pattern: new RegExp(
       '\\b(?:combin\\w*|multiple|several|two or more|more than one)\\b[^.;\\n]{0,40}\\bfilters?\\b|\\bfilters?\\b[^.;\\n]{0,60}\\b(?:combin\\w*|together|at the same time|at once)\\b' +
+      // "Status, category and region filters", "filtered by status and category"; sorting and paging are no filters.
+      '|\\b(?!(?:the|text)\\b)\\w+(?:,\\s*(?:and\\s+)?|\\s+and\\s+)(?!(?:the|its|all|any|no|active)\\b)\\w+(?:-\\w+)?(?:\\s+(?:exact-match|dropdown|select))?\\s+filters\\b' +
+      '|\\bfilter(?:s|ed|ing)?\\s+(?:\\w+\\s+){0,3}?by\\s+\\w+(?:,\\s*\\w+){0,8},?\\s+and\\s+(?!(?:sort|order|pag|group|limit|then)\\w*)\\w+(?:\\s+\\w+)?\\s*(?:$|[.,;:)])' +
       '|(?<!\\p{L})(?:birden (?:fazla|çok)|çoklu|iki)\\s+(?:\\p{L}+\\s+)?filtre\\p{L}*|(?<!\\p{L})filtre\\p{L}*[^.;\\n]{0,60}(?:birlikte|birleş|kombin|ayni anda)\\p{L}*', 'u'),
-  },
-  {
-    // "Later changes are ignored" is a refusal and a state change; either contract can test it.
-    kinds: ['refusal-receipt', 'state-change'], label: 'ignored input',
-    pattern: /\b(?:is|are|be|being|gets?|silently)\s+(?:\w+\s+)?ignored\b|\bignores\b|\b(?:has|have)\s+no\s+effect\b|(?<!\p{L})(?:yok\s?sayil|dikkate alinma|göz ardi edil|görmezden gelin)\p{L}*|(?<!\p{L})etkisi\s+(?:yok|olma)\p{L}*/u,
-    // Comparing text without regard to case or spaces ignores no input.
-    not: /\b(?:case|casing|whitespaces?|spaces?|spacing|capitali[sz]ation|punctuation|accents?|diacritics?)\b|(?<!\p{L})(?:büyük|küçük)[ /-](?:küçük\s+)?harf|(?<!\p{L})boşluk/u,
   },
 ];
 
-const cueText = (text: string): string => text.normalize('NFC').replace(/İ/g, 'i').toLowerCase().replace(/ı/g, 'i');
+const cueText = (text: string): string => text.normalize('NFC').replace(/[`*]/g, '').replace(/İ/g, 'i').toLowerCase().replace(/ı/g, 'i');
+
+/** Input that is ignored, comes twice or is rejected; the kinds that fit are those the design gate asks for. */
+const REFUSAL_LABELS: Readonly<Record<RefusalCueKind, string>> = {
+  ignored: 'ignored input',
+  repeated: 'repeated input',
+  rejected: 'rejected input',
+};
+const REFUSAL_KINDS = [...new Set(Object.values(REFUSAL_CONTRACT_KINDS).flat())];
+const ALL_PACKS = LANGUAGE_PACK_IDS.map(cuePack);
+
+export type StimulusCue = { kinds: readonly string[]; label: string; refusal?: RefusalCueKind };
 
 /** What a text declares that only an event can test. */
-export function stimulusCues(text: string): Array<{ kinds: readonly string[]; label: string }> {
-  const out: Array<{ kinds: readonly string[]; label: string }> = [];
+export function stimulusCues(text: string): StimulusCue[] {
+  const out: StimulusCue[] = [];
   const sentences = cueText(text).split(/(?<=[.;!?])\s+|\n+/);
-  for (const { kinds, label, pattern, not } of CUES) {
-    if (sentences.some((s) => pattern.test(s) && !not?.test(s))) out.push({ kinds, label });
+  for (const { kinds, label, pattern } of CUES) {
+    if (sentences.some((s) => pattern.test(s))) out.push({ kinds, label });
+  }
+  const refusals = new Set(refusalCues(text, ALL_PACKS).map((cue) => cue.kind));
+  for (const refusal of ['ignored', 'repeated', 'rejected'] as const) {
+    if (refusals.has(refusal)) out.push({ kinds: REFUSAL_CONTRACT_KINDS[refusal], label: REFUSAL_LABELS[refusal], refusal });
   }
   return out;
 }
 
-/** Ready cases that need a stimulus contract and have none, or one of another kind. Only for profiles that enforce test design. */
+/** Every check of the case is a refusal: nothing changes, with or without the event. */
+function onlyRefuses(testCase: TestCase): boolean {
+  const checks = testCase.steps.filter((step) => step.kind === 'check');
+  return checks.length > 0 && checks.every((step) => step.is_refusal === true);
+}
+
+/**
+ * The contract kinds one case may use for what its text declares.
+ *
+ * A case that refuses may always prove that its input arrived: the design gate
+ * asks for exactly that contract, whatever words the rule uses. When the case
+ * only refuses, a kind that is checked by taking the event out is no choice:
+ * the spec would pass without the event and be sent back every time. A case
+ * without a refusal may show ignored input by a change that still happens.
+ */
+function fittingKinds(testCase: TestCase, cues: readonly StimulusCue[]): string[] {
+  const kinds = new Set(cues.flatMap((cue) => cue.kinds));
+  if (testCase.steps.some((step) => step.is_refusal === true)) {
+    if (onlyRefuses(testCase)) for (const kind of DELETION_KINDS) kinds.delete(kind);
+    for (const kind of REFUSAL_KINDS) kinds.add(kind);
+  } else if (cues.some((cue) => cue.refusal !== undefined)) {
+    kinds.add('state-change');
+  }
+  return [...kinds];
+}
+
+/**
+ * Ready cases that need a stimulus contract and have none, or one of another
+ * kind. Only for profiles that enforce test design. `design_exempt` waives the
+ * typed design of a plain rule, never the event its text speaks of.
+ */
 export function stimulusContractObligations(cases: readonly TestCase[], rules: readonly AtomicRule[]): string[] {
   const errors: string[] = [];
   const byId = new Map(rules.map((rule) => [rule.rule_id, rule]));
+  const cuesOf = (texts: readonly unknown[]): StimulusCue[] => stimulusCues(texts.filter((text) => typeof text === 'string').join('\n'));
   for (const testCase of cases) {
     if (testCase.status !== 'ready') continue;
     const covered = testCase.covers_rules.map((id) => byId.get(id)).filter((rule) => rule !== undefined);
     const transition = covered.find((rule) => rule.rule_kind === 'state_transition');
-    const cued = covered.filter((rule) => !rule.design_exempt);
-    const texts = cued.flatMap((rule) => [rule.condition, rule.expected, ...(rule.values_or_states ?? [])]);
-    // A case whose rules are all exempt is not judged by its steps either.
-    if (cued.length) texts.push(...testCase.steps.flatMap((s) => [s.action, s.expected]));
-    const cues = stimulusCues(texts.filter((t) => typeof t === 'string').join('\n'));
+    const refuses = testCase.steps.some((step) => step.is_refusal === true);
+    const own = cuesOf(testCase.steps.flatMap((step) => [step.action, step.expected]));
+    // "Larger amounts are rejected" says nothing about the case that sends an accepted amount.
+    const ofRules = cuesOf(covered.flatMap((rule) => [rule.condition, rule.expected, ...(rule.values_or_states ?? [])]))
+      .filter((cue) => cue.refusal !== 'rejected' || refuses);
+    const cues = [...new Map([...ofRules, ...own].map((cue) => [cue.label, cue])).values()];
     if (!transition && cues.length === 0) continue;
     const reason = [...(transition ? [`rule ${transition.rule_id} is a state_transition`] : []), ...cues.map((c) => `its text declares ${c.label}`)].join(' and ');
     const contract = testCase.stimulus_contract;
-    const kinds = [...new Set(cues.flatMap((c) => c.kinds))];
+    const kinds = cues.length > 0 ? fittingKinds(testCase, cues) : [];
     if (!contract) {
       errors.push(`${testCase.id}: needs a stimulus_contract, because ${reason}${kinds.length ? ` (kind ${kinds.join(' or ')})` : ''}`);
-    } else if (!transition && !kinds.includes(contract.kind)) {
-      errors.push(`${testCase.id}: stimulus_contract.kind "${contract.kind}" does not fit, because ${reason}; use ${kinds.join(' or ')}`);
+    } else if (transition ? DELETION_KINDS.has(contract.kind) && onlyRefuses(testCase) : !kinds.includes(contract.kind)) {
+      const why = transition ? 'every check of the case is a refusal, which leaves everything as it was' : reason;
+      errors.push(`${testCase.id}: stimulus_contract.kind "${contract.kind}" does not fit, because ${why}; use ${(transition ? REFUSAL_KINDS : kinds).join(' or ')}`);
     }
   }
   return errors;

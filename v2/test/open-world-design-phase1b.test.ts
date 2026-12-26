@@ -188,7 +188,7 @@ function area(text: string, rule: AtomicRule, cases: TestCase[], clarifications:
     rules: [rule],
     // A case of a state transition names its event.
     cases: rule.rule_kind === 'state_transition' ? cases.map((c) => ({ ...c, stimulus_contract: {
-      kind: 'state-change', stimulus_marker: 'send-invoice', stimulus_action: 'The admin sends the invoice through the desk',
+      kind: c.steps.every((s) => s.is_refusal === true) ? 'refusal-receipt' : 'state-change', stimulus_marker: 'send-invoice', stimulus_action: 'The admin sends the invoice through the desk',
       outcome_item_ids: [c.steps[0].items[0].id], discriminating_data: 'An invoice that is still a draft before the event',
     } })) : cases,
     clarifications,

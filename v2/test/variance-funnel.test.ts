@@ -1241,7 +1241,10 @@ test('protocol v2 profile: tokenmart-v3.yaml enables test_design.enforce without
   assert.equal(frozen.test_design.enforce, false);
   assert.equal(v3.test_design.enforce, true);
   assert.equal(v3.test_design.method, 'pinned-test-case-design-skill');
-  assert.deepEqual({ ...v3, test_design: frozen.test_design }, frozen);
+  assert.deepEqual(Object.keys(v3.domain?.state_sets ?? {}), ['payment_status', 'shipment_status']);
+  assert.equal(frozen.domain?.state_sets, undefined);
+  assert.deepEqual({ ...v3, test_design: frozen.test_design, domain: frozen.domain }, frozen);
+  assert.deepEqual({ ...v3.domain, state_sets: undefined }, { ...frozen.domain, state_sets: undefined });
 
   const wsV3 = path.join(base, 'ws-tokenmart-v3');
   const metaV3 = initWorkspace('baseline-clean', wsV3, { profilePath: v3Path });

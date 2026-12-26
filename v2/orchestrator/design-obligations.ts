@@ -23,6 +23,10 @@ import {
   comparableText,
   escapeRegExp,
   normalizeSourceText,
+  REFUSAL_CONTRACT_KINDS,
+  REFUSAL_CONTRACT_TEXT,
+  refusalCues,
+  statesBoundary,
   textNames,
   textNamesActor,
   textStatesTerm,
@@ -36,10 +40,12 @@ import {
   type CitedText,
   type RuleClosure,
 } from './rule-closure.ts';
+import { classifyForbiddenTransitions, SAMPLE_LABEL, type TransitionSample } from './transition-sampling.ts';
 import { checkVagueStatements, partSpans, type PartSpan, type VagueStatementCheck } from './vagueness.ts';
 import { skillVersionHash } from '../skills/test-case-design/render.ts';
 
-export type TriggeredTechnique = 'boundary' | 'state_transition' | 'rbac';
+const TRIGGERED_TECHNIQUES = ['boundary', 'state_transition', 'rbac', 'equivalence', 'independent_oracle'] as const;
+export type TriggeredTechnique = (typeof TRIGGERED_TECHNIQUES)[number];
 
 export type ObligationPointKind =
   | 'valid'
@@ -66,6 +72,8 @@ export type ObligationPoint = {
   status_codes?: number[];
   requires_positive?: boolean;
   requires_refusal?: boolean;
+  /** state_transition: what refusing this forbidden pair would show. */
+  samples?: TransitionSample[];
 };
 
 export type ConditionFlipCheck = {
@@ -162,7 +170,7 @@ export function detectTriggeredTechniques(
   const found = new Set<TriggeredTechnique>();
   for (const pack of activeCuePacks(profile)) {
     const folded = pack.fold(text);
-    if (pack.boundary.test(folded)) found.add('boundary');
+    if (statesBoundary(text, pack)) found.add('boundary');
     if (
       states.some((word) => textNames(text, word, pack, { inflected: pack.profileWords.inflectedStates })) ||
       pack.stateTransition.some((cue) => cue.test(folded))
@@ -177,8 +185,10 @@ export function detectTriggeredTechniques(
         : [key, actor?.role ?? ''].some((word) => textNames(text, word, pack)),
     );
     if (namesActor || pack.rbac.some((cue) => cue.test(folded))) found.add('rbac');
+    if (pack.filter.test(folded)) found.add('equivalence');
+    if (pack.aggregate.test(folded)) found.add('independent_oracle');
   }
-  return (['boundary', 'state_transition', 'rbac'] as const).filter((technique) => found.has(technique));
+  return TRIGGERED_TECHNIQUES.filter((technique) => found.has(technique));
 }
 
 /** Techniques the wording hints at without proving it; reported as a warning only. */
@@ -658,6 +668,65 @@ function refusalStepCarriesStatusCode(caseDef: TestCase, codes: number[]): boole
   return false;
 }
 
+/** A cited text says that a screen does not show something to some actors. */
+function hidesFromActors(cited: readonly CitedText[], profile?: TargetProfile): boolean {
+  if (profile?.surfaces?.web?.enabled !== true) return false;
+  return activeCuePacks(profile).some((pack) =>
+    cited.some((statement) => pack.hidden.from.test(pack.fold(normalizeSourceText(statement.text)))),
+  );
+}
+
+/** A refusal step expects that something is not on the screen. */
+function refusalStepStatesAbsence(caseDef: TestCase, profile?: TargetProfile): boolean {
+  const packs = activeCuePacks(profile);
+  const states = (text: unknown): boolean =>
+    typeof text === 'string' && packs.some((pack) => pack.hidden.absent.test(pack.fold(normalizeSourceText(text))));
+  return caseDef.steps.some(
+    (step) =>
+      step.is_refusal === true &&
+      (states(step.expected) ||
+        (step.items ?? []).some(
+          (item) => item.kind === 'expectation' && item.role !== 'unchanged' && (states(item.text) || states(item.expected_value)),
+        )),
+  );
+}
+
+/** "1.250,50" and "0,00", written for the number scan as "1250.50" and "0.00". */
+const DECIMAL_COMMA_RE = /(?<![\d.,])(\d{1,3}(?:\.\d{3})+|\d+),(\d{1,2})(?![\d.,]*\d)/gu;
+
+/** Whether each figure a text states is zero; empty when it states none. */
+function figuresAreZero(text: string): boolean[] {
+  const plain = text.replace(DECIMAL_COMMA_RE, (_match, whole: string, fraction: string) => `${whole.replaceAll('.', '')}.${fraction}`);
+  return scanNumberTokens(plain).map((token) => token.integer === 0 && /^0*$/u.test(token.fraction));
+}
+
+/**
+ * Every figure the ready cases state for a computed value is zero. A derived
+ * expectation has no expected_value, so its figures stand in its own text and
+ * in the setup items it is computed from: "0.00 USD" out of two loans without
+ * a fee. One figure other than zero is enough, also in the setup, which is
+ * where "after minus before equals the fee added" keeps its number. Wording
+ * without any figure proves nothing either way.
+ */
+function onlyEmptyFigures(cases: readonly TestCase[]): boolean {
+  const zeros: boolean[] = [];
+  for (const caseDef of cases) {
+    if (caseDef.status !== 'ready') continue;
+    const items = caseDef.steps.flatMap((step) => step.items ?? []);
+    const setup = new Map(items.filter((item) => item.kind === 'setup').map((item) => [item.id, item]));
+    for (const item of items) {
+      if (item.kind !== 'expectation' || item.role === 'unchanged' || item.expected_kind !== 'derived') continue;
+      zeros.push(...figuresAreZero(item.expected_value === undefined ? item.text : String(item.expected_value)));
+      for (const id of item.derived_from_items ?? []) {
+        const from = setup.get(id);
+        if (!from) continue;
+        zeros.push(...figuresAreZero(from.text), ...(from.input_values ?? []).flatMap((value) => figuresAreZero(String(value))));
+      }
+    }
+  }
+  return zeros.length > 0 && zeros.every(Boolean);
+}
+
 /**
  * Independent single-condition flips: a condition passes only when two rows
  * take different values for it while every other declared condition keeps the
@@ -698,8 +767,9 @@ function independentFlipChecks(conditions: string[], rows: DecisionTableDesign['
 export function computeRuleObligations(rule: AtomicRule, profile?: TargetProfile, closure?: RuleClosure | null): RuleObligation {
   const ruleKind = (rule.rule_kind ?? 'plain') as RuleKind;
   const design = rule.design as Record<string, unknown> | undefined;
+  // The schema refuses a waiver on a typed rule; here it waives nothing.
   const exemptReason =
-    rule.design_exempt && isMeaningfulExemptReason(rule.design_exempt.reason)
+    ruleKind === 'plain' && rule.design_exempt && isMeaningfulExemptReason(rule.design_exempt.reason)
       ? rule.design_exempt.reason.trim()
       : undefined;
   const exempt = exemptReason !== undefined;
@@ -821,7 +891,7 @@ export function computeRuleObligations(rule: AtomicRule, profile?: TargetProfile
         valid: true,
       });
     }
-    const forbidden: ObligationPoint[] = [];
+    const forbidden: Array<ObligationPoint & { from: string; event: string }> = [];
     for (const state of states) {
       for (const event of events) {
         if (transitionKeys.has(`${state}\u0000${event}`)) continue;
@@ -837,6 +907,18 @@ export function computeRuleObligations(rule: AtomicRule, profile?: TargetProfile
           requires_refusal: true,
         });
       }
+    }
+    const samples = classifyForbiddenTransitions(
+      { states, events, transitions },
+      forbidden,
+      profile?.domain?.state_sets ?? {},
+      activeCuePacks(profile),
+    );
+    for (const point of forbidden) {
+      const found = samples.get(point.point);
+      if (!found) continue;
+      point.samples = found;
+      point.label = `${point.label}: ${found.map((sample) => SAMPLE_LABEL[sample]).join(', ')}`;
     }
     obligation.points.push(...forbidden);
     obligation.state_transition_forbidden_mode =
@@ -1004,12 +1086,22 @@ function closureProblems(rule: AtomicRule, closure: RuleClosure, out: AreaCasesO
 /**
  * Refusal cases that no source backs: a ready case that refuses an actor or a
  * transition the rule leaves open. A blocked case may wait for the answer.
+ * "Librarians can create loans; unknown fields are ignored" leaves the other
+ * actors open and still backs a refusal step about the unknown field.
  */
 function ungroundedRefusals(
   out: AreaCasesOutput,
   closures: ReadonlyMap<string, RuleClosure>,
+  texts: ReadonlyMap<string, string>,
+  profile?: TargetProfile,
 ): Array<{ rule_id: string; message: string }> {
   const found: Array<{ rule_id: string; message: string }> = [];
+  const packs = activeCuePacks(profile);
+  const statesRefusal = (step: TestCase['steps'][number], owners: readonly AtomicRule[]): boolean => {
+    const ids = [...(step.sources ?? []), ...(step.items ?? []).flatMap((item) => [...(item.sources ?? []), ...(item.source ? [item.source] : [])])];
+    const cited = [...ids.map((id) => texts.get(id) ?? ''), ...owners.flatMap((rule) => citedTexts(rule, texts).cited.map(({ text }) => text))];
+    return [...new Set(cited)].some((text) => refusalCues(text, packs).length > 0);
+  };
   const ruleById = new Map(out.rules.map((rule) => [rule.rule_id, rule]));
   for (const caseDef of out.cases) {
     if (caseDef.status !== 'ready') continue;
@@ -1035,7 +1127,7 @@ function ungroundedRefusals(
         if (!closure || closure.unstated.length === 0) return true;
         return targets.some((target) => target.rule_id === rule.rule_id && closure.refused.includes(target.point));
       });
-      if (owners.length === 0 || backed || owners.some((rule) => reported.has(rule.rule_id))) continue;
+      if (owners.length === 0 || backed || owners.some((rule) => reported.has(rule.rule_id)) || statesRefusal(step, owners)) continue;
       found.push({
         rule_id: owners[0].rule_id,
         message: `case ${caseDef.id} step ${index + 1} is a refusal, but rule ${owners[0].rule_id} cites no source that states it; ask the owner instead`,
@@ -1046,12 +1138,15 @@ function ungroundedRefusals(
 }
 
 /**
- * The statement text a plain rule answers for. A clause of its own that waits
- * for the owner is not the rule's business; a part cut out of the middle of a
- * clause ("Invoices" + "are limited to 500 dollars") still is, or the split
- * would hide the limit.
+ * The statement text a plain rule answers for: the testable parts that name
+ * it. A clause of its own that waits for the owner, says no requirement or
+ * belongs to another rule is not the rule's business; a part cut out of the
+ * middle of a clause ("Invoices" + "are limited to 500 dollars") still is, or
+ * the split would hide the limit. When the parts do not line up with the
+ * statement, or none names the rule, the rule answers for all of it.
  */
-function triggerText(out: AreaCasesOutput, statementId: string, statement: string, packs: readonly LanguageCuePack[]): string {
+function triggerText(out: AreaCasesOutput, rule: AtomicRule, statement: string, packs: readonly LanguageCuePack[]): string {
+  const statementId = rule.source;
   const parts = (out.statement_parts ?? []).find((entry) => entry.statement_id === statementId)?.parts ?? [];
   const spans = partSpans(statement, parts);
   if (!spans || !parts.some((part) => part.kind === 'testable')) return statement;
@@ -1071,6 +1166,24 @@ function triggerText(out: AreaCasesOutput, statementId: string, statement: strin
     return [before, after].every((side) => side.filter((word) => !isJoiner(word)).length >= 3);
   };
 
+  const isOwn = (span: PartSpan | undefined): boolean => span?.part.kind === 'testable' && (span.part.rule_ids ?? []).includes(rule.rule_id);
+  if (spans.some(isOwn)) {
+    const own: string[] = [];
+    for (let start = 0; start < spans.length; ) {
+      let end = start + 1;
+      if (isOwn(spans[start])) {
+        own.push(spans[start].part.text);
+      } else if (spans[start].part.kind !== 'testable') {
+        while (spans[end] && spans[end].part.kind !== 'testable') end += 1;
+        const [before, after] = [spans[start - 1], spans[end]];
+        const isAttached = (isOwn(before) && !isClauseEdge(before, spans[start])) || (isOwn(after) && !isClauseEdge(spans[end - 1], after));
+        if (isAttached) own.push(...spans.slice(start, end).map((span) => span.part.text));
+      }
+      start = end;
+    }
+    return own.join(' ');
+  }
+
   const kept: string[] = [];
   for (let start = 0; start < spans.length; ) {
     const waits = spans[start].part.kind === 'needs_clarification';
@@ -1083,10 +1196,85 @@ function triggerText(out: AreaCasesOutput, statementId: string, statement: strin
   return kept.join(' ');
 }
 
+/**
+ * Techniques another rule of the same statement already models, so the plain
+ * rule beside it has nothing to dodge. A boundary counts only when the text
+ * states that very limit: a second limit still needs its own rule.
+ */
+function modeledBySiblings(out: AreaCasesOutput, rule: AtomicRule, ruleText: string, digits: number, profile?: TargetProfile): Set<string> {
+  const modeled = new Set<string>();
+  for (const other of out.rules) {
+    if (other.rule_id === rule.rule_id || other.source !== rule.source || !other.design) continue;
+    if ((other.design as { oracle?: unknown }).oracle === 'independent') modeled.add('independent_oracle');
+    if (!other.rule_kind || other.rule_kind === 'plain') continue;
+    if (other.rule_kind === 'boundary' && !boundaryValueGrounded(ruleText, other.design as BoundaryDesign, digits, profile)) continue;
+    modeled.add(other.rule_kind);
+  }
+  return modeled;
+}
+
 /** The statement was read as holding no requirement at all, so no rule can come from it. */
 function hasNoTestablePart(out: AreaCasesOutput, statementId: string): boolean {
   const parts = (out.statement_parts ?? []).find((entry) => entry.statement_id === statementId)?.parts ?? [];
   return parts.length > 0 && !parts.some((part) => part.kind === 'testable');
+}
+
+const REFUSAL_WORDING = {
+  ignored: 'ignores input',
+  repeated: 'says what a repeated input does',
+  rejected: 'rejects input',
+} as const;
+
+/**
+ * A statement that ignores, de-duplicates or rejects input needs one ready case
+ * that sends such input: a refusal step, which also checks what stays
+ * unchanged, under a stimulus contract, which shows that the input arrived.
+ * Without the second half a test that sends nothing passes. Only a part that
+ * waits for the owner asks for nothing here. An open question about actors or
+ * transitions does not lift it, and neither does `design_exempt`, which waives
+ * the typed design of a rule and not what its statement refuses.
+ */
+function missingRefusals(
+  out: AreaCasesOutput,
+  texts: ReadonlyMap<string, string>,
+  profile?: TargetProfile,
+): Array<{ rule_id: string; message: string }> {
+  const found: Array<{ rule_id: string; message: string }> = [];
+  const packs = activeCuePacks(profile);
+  // Schema v3 is also checked without enforcement; nobody asks the writer for a contract there.
+  const needsContract = profile?.test_design?.enforce === true;
+  for (const source of new Set(out.rules.map((rule) => rule.source))) {
+    const text = texts.get(source) ?? '';
+    const parts = (out.statement_parts ?? []).find((entry) => entry.statement_id === source)?.parts ?? [];
+    const spans = partSpans(text, parts);
+    const reported = new Set<string>();
+    for (const cue of refusalCues(text, packs)) {
+      const touched = spans?.filter((span) => span.at < cue.end && span.end > cue.at).map((span) => span.part);
+      if (touched && touched.length > 0 && !touched.some((part) => part.kind === 'testable')) continue;
+      const named = new Set((touched ?? []).flatMap((part) => (part.kind === 'testable' ? (part.rule_ids ?? []) : [])));
+      const ofSource = out.rules.filter((rule) => rule.source === source);
+      const ofPart = ofSource.filter((rule) => named.has(rule.rule_id));
+      const rules = ofPart.length > 0 ? ofPart : ofSource;
+      const cases = new Set(rules.flatMap((rule) => ruleCoveringCases(out, rule.rule_id)).filter((caseDef) => caseDef.status === 'ready'));
+      if (cases.size === 0) continue;
+      const refusing = [...cases].filter(hasRefusalStep);
+      if (refusing.length > 0 && !needsContract) continue;
+      const fits = (caseDef: TestCase): boolean => REFUSAL_CONTRACT_KINDS[cue.kind].some((kind) => kind === caseDef.stimulus_contract?.kind);
+      if (refusing.some(fits)) continue;
+      const key = `${rules[0].rule_id} ${refusing.length > 0}`;
+      if (reported.has(key)) continue;
+      reported.add(key);
+      found.push({
+        rule_id: rules[0].rule_id,
+        message:
+          `rule ${rules[0].rule_id} cites statement ${source}, which ${REFUSAL_WORDING[cue.kind]} ("${cue.cue}"), but ` +
+          (refusing.length === 0
+            ? 'no ready case has a refusal step (is_refusal true, with an "unchanged" item) that sends it'
+            : `no refusal case (${refusing.map((caseDef) => caseDef.id).join(', ')}) has a stimulus_contract of kind ${REFUSAL_CONTRACT_TEXT} that shows the input arrived`),
+      });
+    }
+  }
+  return found;
 }
 
 /** Every Schema v3 refusal step needs an expectation item with role "unchanged". */
@@ -1176,8 +1364,9 @@ function checkAreaDesignObligationsInternal(
       flag(`rule ${rule.rule_id} cites statement ${rule.source}, which has no testable part; mark the part it comes from testable or drop the rule`);
     }
     if (obligation.rule_kind === 'plain' && !obligation.exempt) {
-      const ruleText = triggerText(out, rule.source, statementText, activeCuePacks(profile));
-      const triggered = detectTriggeredTechniques(ruleText, profile);
+      const ruleText = triggerText(out, rule, statementText, activeCuePacks(profile));
+      const modeled = modeledBySiblings(out, rule, ruleText, digits, profile);
+      const triggered = detectTriggeredTechniques(ruleText, profile).filter((technique) => !modeled.has(technique));
       if (triggered.length > 0) {
         flag(
           `rule ${rule.rule_id} cites statement ${rule.source} that triggers ${triggered.join(', ')} but declares rule_kind "plain" without design_exempt.reason`,
@@ -1293,6 +1482,9 @@ function checkAreaDesignObligationsInternal(
       }
     } else if (obligation.rule_kind === 'equivalence' && !obligation.design_problem) {
       const equivalence = design as unknown as EquivalenceDesign;
+      if (pointsOut.length < 2 && activeCuePacks(profile).some((pack) => pack.filter.test(pack.fold(normalizeSourceText(statementText))))) {
+        flag(`rule ${rule.rule_id} describes a filter with one partition; a filter that does nothing can pass it, so give each filter value its own partition`);
+      }
       for (const [index, point] of pointsOut.entries()) {
         const target = findReadyTargetCases(out, rule.rule_id, point.point);
         const literalSpec: TextValueSpec = {
@@ -1342,14 +1534,20 @@ function checkAreaDesignObligationsInternal(
         }
       }
       if (obligation.state_transition_forbidden_mode === 'per_from') {
+        const needsOne = (what: string, points: readonly DesignCoveragePoint[]): void => {
+          if (points.length === 0 || points.some((point) => point.covered)) return;
+          flag(`rule ${rule.rule_id} missing ${what} (candidates: ${points.map((point) => point.point).join(', ')})`);
+        };
         for (const [fromState, points] of forbiddenByFrom.entries()) {
-          if (!points.some((point) => point.covered)) {
-            const candidates = points.map((point) => point.point).join(', ');
-            flag(
-              `rule ${rule.rule_id} missing a refused forbidden event for state ${fromState} (candidates: ${candidates})`,
-            );
-          }
+          // Repeating the event that led into a terminal state does not try to leave it.
+          const exits = points.filter((point) => point.samples?.includes('terminal_exit'));
+          if (exits.length > 0) needsOne(`a refused event that would leave terminal state ${fromState}`, exits);
+          else needsOne(`a refused forbidden event for state ${fromState}`, points);
         }
+        const sampled = (sample: TransitionSample): DesignCoveragePoint[] =>
+          pointsOut.filter((point) => point.samples?.includes(sample));
+        needsOne('a refused backward transition', sampled('regression'));
+        needsOne('a refused transition that skips a step', sampled('skip'));
       }
       if (obligation.requires_negative_case) {
         const hasNegative = ruleCoveringCases(out, rule.rule_id).some(
@@ -1391,6 +1589,10 @@ function checkAreaDesignObligationsInternal(
       }
       const baseCodes = [401, 403, ...(typeof rbac.denied_status === 'number' ? [rbac.denied_status] : [])];
       const acceptedCodes = Array.from(new Set(baseCodes));
+      // A control that a screen hides is refused by not being there, and no status code shows that.
+      const hides = hidesFromActors(cited, profile);
+      // Only a case that opens the screen can see that; an API answer without the control shows nothing.
+      const absenceCases = new Set(hides ? out.cases.filter((caseDef) => caseDef.type !== 'api' && refusalStepStatesAbsence(caseDef, profile)) : []);
       for (const [index, point] of pointsOut.entries()) {
         if (point.kind === 'allowed') {
           const target = findReadyTargetCases(out, rule.rule_id, point.point).filter(hasPositiveExpectation);
@@ -1400,15 +1602,22 @@ function checkAreaDesignObligationsInternal(
           }
         } else if (point.kind === 'denied') {
           const target = findReadyTargetCases(out, rule.rule_id, point.point).filter(
-            (caseDef) => refusalStepCarriesStatusCode(caseDef, acceptedCodes),
+            (caseDef) => refusalStepCarriesStatusCode(caseDef, acceptedCodes) || absenceCases.has(caseDef),
           );
           for (const caseDef of target) markCovered(index, caseDef.id);
           if (target.length === 0) {
             flag(
-              `rule ${rule.rule_id} missing denied actor ${point.point} refusal case with literal status code ${acceptedCodes.join(' or ')}`,
+              `rule ${rule.rule_id} missing denied actor ${point.point} refusal case with literal status code ${acceptedCodes.join(' or ')}${hides ? ', or one that expects the control to be absent' : ''}`,
             );
           }
         }
+      }
+      const denied = pointsOut.filter((point) => point.kind === 'denied');
+      // A signed-out visitor often sees no page at all, so a denied role that signs in is the real check.
+      const signedIn = denied.filter((point) => point.point !== 'anonymous');
+      const viewers = signedIn.length > 0 ? signedIn : denied;
+      if (hides && viewers.length > 0 && !viewers.some((point) => findReadyTargetCases(out, rule.rule_id, point.point).some((caseDef) => absenceCases.has(caseDef)))) {
+        flag(`rule ${rule.rule_id} hides something from an actor, but no refusal case on the screen (type other than "api") acts as ${viewers.map((point) => point.point).join(' or ')} and expects it to be absent`);
       }
       if (obligation.requires_negative_case) {
         const hasNegative = ruleCoveringCases(out, rule.rule_id).some(
@@ -1421,6 +1630,9 @@ function checkAreaDesignObligationsInternal(
     let oracleCases: string[] | undefined;
     if (obligation.oracle_required) {
       const covering = ruleCoveringCases(out, rule.rule_id);
+      if (onlyEmptyFigures(covering)) {
+        flag(`rule ${rule.rule_id} independent oracle expects only zero or empty figures; an application that computes nothing passes, so set up data with a figure other than zero`);
+      }
       oracleCases = covering.map((caseDef) => caseDef.id);
       for (const caseDef of covering) {
         const allItems: Array<{ item: CaseCheckItem; stepKind: string }> = [];
@@ -1470,7 +1682,10 @@ function checkAreaDesignObligationsInternal(
     });
   }
 
-  for (const { rule_id, message } of ungroundedRefusals(out, closures)) {
+  for (const { rule_id, message } of [
+    ...ungroundedRefusals(out, closures, statementTexts, profile),
+    ...missingRefusals(out, statementTexts, profile),
+  ]) {
     errors.push(message);
     rulesOut.find((entry) => entry.rule_id === rule_id)?.errors.push(message);
   }
@@ -1577,7 +1792,7 @@ export function renderDesignCoverageMarkdown(
     const decidedText =
       rule.points.length > 0
         ? rule.points
-            .map((point) => `${point.point}${point.kind === 'valid' || point.kind === 'transition' || point.kind === 'row' || point.kind === 'allowed' ? '' : `[${point.kind}]`}`)
+            .map((point) => `${point.point}${point.kind === 'valid' || point.kind === 'transition' || point.kind === 'row' || point.kind === 'allowed' ? '' : `[${[point.kind, ...(point.samples ?? []).map((sample) => SAMPLE_LABEL[sample])].join(': ')}]`}`)
             .join(', ')
         : rule.oracle_required
           ? `derived_from_items (${rule.oracle_cases?.join(', ') || 'no covering case'})`

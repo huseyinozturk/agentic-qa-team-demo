@@ -1,7 +1,7 @@
 # A 95% bug-kill bar, a bounded feedback loop and stimulus gates
 
-*Owner decision of 26 December 2026. Steps 0b, 1, 2 and 3 are implemented. Steps 4 and 5
-are decided and not implemented.*
+*Owner decision of 26 December 2026. Steps 0b, 1, 2, 3 and 4 are implemented. Step 5 is
+decided and not implemented.*
 
 ## Context
 
@@ -54,7 +54,7 @@ bar of 95% can therefore not be met honestly on this TokenMart mix.
 | 2 | Stimulus–Outcome Contract, with stimulus deletion and stimulus receipt gates | **real** | implemented |
 | 3 | Bounded cross-family audit, additive-only rework, fresh final audit | **real** | implemented |
 | 3 | Planted defects with a missing stimulus in `v2/evals/audit-defects/` | **bench-only** | implemented |
-| 4 | Schema v3 (`test_design`) trigger fixes | **real** | decided |
+| 4 | Schema v3 (`test_design`) triggers, refusals for ignored input, stronger transition sample | **real** | implemented |
 | 5 | ClearLedger as the primary ground for the 95% bar | **bench-only** | decided |
 
 ## Step 0b: did the auditor see it? (bench-only, implemented)
@@ -137,7 +137,7 @@ ids of another case are refused. The word check is the one of step 1
 
 | Profile | Contract |
 | --- | --- |
-| `test_design.enforce: true` | required on a ready case that covers a `state_transition` rule, or whose rule or steps speak of a change and its effect, concurrent submissions, combined filters or ignored input (English and Turkish cues). `design_exempt` on a rule waives the wording cues, never a `state_transition` |
+| `test_design.enforce: true` | required on a ready case that covers a `state_transition` rule, or whose rule or steps speak of a change and its effect, concurrent submissions, combined filters, or ignored, repeated or rejected input (English and Turkish cues). A rule text that rejects input asks this of the cases that refuse, not of the accepted input beside them. `design_exempt` waives none of it |
 | any other | optional; a declared contract is checked all the same. The prompts do not mention it |
 
 ### The source gate
@@ -338,12 +338,84 @@ and the three defects. No model was called.
   by name.
 - The effect on the kill rate is `[not measured: pending owner approval]`.
 
-## Step 4: Schema v3 triggers (real, decided)
+## Step 4: Schema v3 triggers (real, implemented)
 
-The `test_design` obligations do not fire where they should, or fire where they
-should not. The work covers `state_sets`, the `stateTransition` cues in English and
-Turkish, "ignored" as a cue for a refusal, false boundary cues, and a stronger sample
-of forbidden transitions.
+The `test_design` obligations did not fire where they should, or fired where they
+should not. All of this applies under `test_design.enforce: true`; a Schema v3 case
+suggestion is checked the same way, and needs no contract without enforcement. Every cue is
+general wording in English and Turkish; no name of an application is in it.
+
+| Part | Before | Now |
+| --- | --- | --- |
+| Lifecycle wording | English had no cue: only a state word of the profile triggered | "cannot move back", "only moves forward", "once lent, … cannot", "from draft to sent", "yaşam döngüsü", "geri alınamaz" and the like trigger too |
+| Ignored, repeated or rejected input | nothing asked for a test | the statement needs one ready case with a refusal step, its `unchanged` item, and a `stimulus_contract` that shows the input arrived |
+| False limits | "a second attempt" and `<id>` counted as a limit | a second is a time only as a quantity, and `<` compares only with something to compare |
+| Forbidden transitions, more than six | one refusal per state | also one backward transition and one that skips a step; for a terminal state, an event that would leave it |
+
+**The sample stays small.** One case may serve several of these, so a well-chosen
+refusal per state already holds the backward and the skipping one. At most two cases
+are added. The order of the states comes from a declared state set when one holds every
+state of the rule and agrees with its transitions, else from the transitions. Without
+such a pair nothing is asked for. An event that leaves an object where it is counts as
+neither, and two lifecycles without a transition between them have no common order. The
+labels ("backward", "skipped step", "terminal
+exit") stand in the design coverage report.
+
+**Five kinds of bugs that nothing forced a test for:**
+
+| Kind | Now asked for |
+| --- | --- |
+| A figure after the data changed | `independent_oracle`, and a `state-change` contract |
+| A filter that is not wired | at least two partitions, and a `filter-combination` contract when the text lists several filters |
+| Data that computes to nothing | an independent oracle states at least one figure that is not zero, in the text of a derived item or in the setup it names |
+| A failure that a later attempt clears or keeps | a `state-change` contract |
+| A control that a role must not see | `rbac`, with one denied case on the screen (not `type: api`), as a role that signs in when one is denied, that expects the control to be absent |
+
+**One contract for a refusal.** A refusal is shown by `refusal-receipt` or `concurrency`.
+The design gate, the stimulus gate, the prompt and the method guide read the kinds from
+one table (`REFUSAL_CONTRACT_KINDS`). A case that only refuses may not declare
+`state-change` or `filter-combination`: nothing changes in it, so its spec would pass
+without the event and be sent back every time.
+
+**Open rules and waivers.** "Librarians can create loans; unknown fields are ignored"
+leaves the other actors open and still states a refusal. The gate asks for that refusal
+case and accepts it, next to the question about the actors. A plain rule answers only for
+the testable parts that name it, and not for a technique that another rule of the same
+statement models. `design_exempt` is refused on a typed rule and waives only the typed
+design, never the refusal case or the contract.
+
+The enforced bench profile
+[`v2/profiles/tokenmart-v3.yaml`](../../v2/profiles/tokenmart-v3.yaml) declares the
+payment and shipment statuses of the public documents as `domain.state_sets`. The
+documents name no status for returns or campaigns, so none is declared.
+
+Code: [`v2/orchestrator/cue-packs.ts`](../../v2/orchestrator/cue-packs.ts),
+[`v2/orchestrator/design-obligations.ts`](../../v2/orchestrator/design-obligations.ts),
+[`v2/orchestrator/transition-sampling.ts`](../../v2/orchestrator/transition-sampling.ts),
+[`v2/orchestrator/stimulus-gate.ts`](../../v2/orchestrator/stimulus-gate.ts). The method
+text is in [`v2/skills/test-case-design/skill.yaml`](../../v2/skills/test-case-design/skill.yaml).
+
+### Verification
+
+[`v2/test/v3-triggers-step4.test.ts`](../../v2/test/v3-triggers-step4.test.ts) covers the
+cues in both languages with look-alikes, the refusal obligation, the sample on a
+lifecycle of six states, the five kinds on neutral statements, and the time every
+pattern takes on hostile text. The triggers were also compared before and after on the
+628 statements of the demo application's documents: on balance 13 fewer read as a limit
+and 6 more as a lifecycle. No model was called.
+
+### Limits
+
+- Cues are word patterns. A rule in words that no pattern knows triggers nothing, and a
+  false trigger costs the analyst one `design_exempt` reason.
+- A declared state such as `created` or `paid` is also an everyday word, so more
+  statements of the bench application now read as a lifecycle.
+- An independent oracle passes when any number in its setup is not zero, also one that is
+  no figure of the calculation ("2 loans without a fee").
+- A limit in a clause that is marked informational no longer triggers through a plain rule
+  about another clause. The marked part still needs its reason.
+- One refusal case per statement is asked for, not one per ignored field.
+- The effect on the kill rate is `[not measured: pending owner approval]`.
 
 ## Step 5: where 95% is measured (bench-only, decided)
 
@@ -357,8 +429,7 @@ protocol version, and its results are never pooled with those of December 2026.
 - `v2/profiles/tokenmart.yaml` and the first prompt of every job are unchanged, and
   the parity tests guard that. The feedback loop is new, though: a later run is not
   the December 2026 pipeline, and its numbers are never pooled with that series.
-  `v2/EVAL-PROTOCOL.md` needs a dated amendment that says so before the next live
-  series. It is not written yet.
+  `v2/EVAL-PROTOCOL.md` section 7.8 says so and records the bar.
 - A run can cost one more model turn per analyst and automation job. Under
   `test_design.enforce: true` the contract is one more thing a gate can refuse, so it can
   also use up a retry.

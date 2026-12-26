@@ -310,6 +310,15 @@ unchanged:
   effect is `[not measured: pending owner approval]` (`v2/orchestrator/audit-rework.ts`,
   `v2/test/audit-rework-step3.test.ts`,
   `docs/adr/95pct-detection-loop-and-stimulus-gates.md`).
+- **Real:** under `test_design.enforce: true` more wording calls for a test design, in
+  English and Turkish: lifecycles without a declared state word, ignored, repeated or
+  rejected input, filters, computed figures and controls hidden from a role. An ordinal
+  "second" and a placeholder such as `<id>` no longer read as a limit. A sampled lifecycle
+  must refuse one backward and one step-skipping transition, and leaving a terminal
+  state. The effect is `[not measured: pending owner approval]`
+  (`v2/orchestrator/cue-packs.ts`, `v2/orchestrator/transition-sampling.ts`,
+  `v2/orchestrator/design-obligations.ts`, `v2/test/v3-triggers-step4.test.ts`,
+  `docs/adr/95pct-detection-loop-and-stimulus-gates.md`).
 - **Bench-only:** three more planted audit defects leave out the event a spec should test.
   They are opt-in (`v2/evals/audit-defects/missing-stimulus.ts`); the default stays the
   twelve of December 2026. Not run against a live auditor yet.
@@ -373,10 +382,11 @@ unchanged:
 - **The 95% bar (owner decision of 26 December 2026).** A bug-kill rate below 95% is a
   failure of the product. The auditor comparison (bench-only), the single warning
   round (real), the Stimulus–Outcome Contract with its gates (real) and the bounded audit
-  loop with additive-only rework and a fresh final audit (real) are implemented.
-  Decided and not implemented: Schema v3 trigger fixes, and ClearLedger as the primary
-  ground for the bar (`docs/adr/95pct-detection-loop-and-stimulus-gates.md`). Before the next live
-  series `v2/EVAL-PROTOCOL.md` needs an amendment for the changed feedback loop.
+  loop with additive-only rework and a fresh final audit (real) and the Schema v3 trigger
+  fixes (real) are implemented. Decided and not implemented: ClearLedger as the primary
+  ground for the bar (`docs/adr/95pct-detection-loop-and-stimulus-gates.md`).
+  `v2/EVAL-PROTOCOL.md` section 7.8 records the bar, both ceilings, and that later runs
+  are never pooled with the December 2026 series.
 - **The rest of the held-out series.** The primary held-out series ran on the
   frozen commit `e6ab0b0` (6 of 6 runs, 10 and 11 Dec 2026), together with the
   Day 13 judge calibration and planted audit defects; every measured value and

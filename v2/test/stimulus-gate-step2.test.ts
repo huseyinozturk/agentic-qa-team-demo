@@ -602,7 +602,10 @@ test('obligation: ready cases of a state transition or a cued rule need a fittin
   assert.match(stimulusContractObligations([makeCase('concurrency')], [cued]).join(), /kind "concurrency" does not fit/);
   assert.deepEqual(stimulusContractObligations([makeCase('refusal-receipt')], [{ ...cued, rule_kind: 'state_transition' }]), [], 'any kind fits a transition');
   assert.deepEqual(stimulusContractObligations([{ ...makeCase(null), status: 'blocked' }], [cued]), []);
-  assert.deepEqual(stimulusContractObligations([makeCase(null)], [{ ...cued, design_exempt: { reason: 'the title is display text only' } }]), []);
+  // The waiver is about the typed design of the rule, not about the event its text speaks of.
+  const waived: AtomicRule = { ...cued, rule_kind: 'plain', design_exempt: { reason: 'the title is display text only' } };
+  assert.match(stimulusContractObligations([makeCase(null)], [waived]).join(), /declares a state change \(kind state-change\)/);
+  assert.deepEqual(stimulusContractObligations([makeCase('state-change')], [waived]), []);
   const byStep = makeCase(null);
   byStep.steps[1].action = 'send two requests concurrently';
   assert.match(stimulusContractObligations([byStep], [RULE]).join(), /concurrent submissions/);

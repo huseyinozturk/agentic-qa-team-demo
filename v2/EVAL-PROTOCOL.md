@@ -1033,6 +1033,42 @@ node v2/cli.ts init --scenario <name> --profile v2/profiles/tokenmart-v3.yaml --
   December 2026 protocol v1 numbers. The 17 frozen bugs, the kill definition of
   section 4, and the variance target of section 7.6 remain unchanged.
 
+### 7.8 Amendment of 26 December 2026: feedback loop, stimulus gates and the 95% bar
+
+The pipeline changed after the December 2026 series
+(`docs/adr/95pct-detection-loop-and-stimulus-gates.md`). A run made from now on
+measures the changed pipeline:
+
+| Step | What a run does now | Applies to |
+| --- | --- | --- |
+| 1 | two gate warnings (a rule with blocked cases only, a second read with no event before it) go back to the writer once | every profile |
+| 2 | a case names the event that causes its outcome; the spec must perform it, pass without failing and fail when the event is taken out, or show that a refused input arrived | `test_design.enforce: true` |
+| 3 | a first audit may send weak specs back; the writer may only add, and a fresh audit judges the result | `test_design.enforce: true` |
+| 4 | more wording calls for a test design (lifecycles, ignored, repeated or rejected input, filters, computed figures, hidden controls), placeholders and ordinals no longer do, and a sampled lifecycle holds a backward and a step-skipping refusal | `test_design.enforce: true` |
+
+- **Never pooled.** Runs under this amendment form a series of their own. They
+  are never pooled with December 2026 protocol v1 runs, whichever profile they
+  use, and never presented as an "After" result of that series.
+- **Profile.** `v2/profiles/tokenmart-v3.yaml` now also declares
+  `domain.state_sets` with the payment and shipment statuses that the
+  application's documents list. This replaces the word "identical" in section
+  7.7. `v2/profiles/tokenmart.yaml` is unchanged.
+- **Target bar (owner decision).** A series passes when at least 95% of its bug
+  chances are killed (`>= 95%`), with the kill definition of section 4. Below
+  that it fails. No honest run can pass the ceiling, so it belongs beside every
+  result. Printing it there is a planned reporting item of step 5:
+  `v2/report.ts` does not emit it yet:
+
+| Benchmark | Bug chances with a documented basis | Ceiling | Can meet the bar |
+| --- | --- | --- | --- |
+| TokenMart, `flaky-environment` and `conflicting-specs`, three runs each | 96 of 102 | 94.1% | no: the `conflicting-specs` overlay drops two documented rules |
+| ClearLedger | 15 of 15 | 100% | yes |
+
+- **Unchanged.** The 17 frozen bugs, the kill definition of section 4 and the
+  variance target of section 7.6.
+- **Not measured.** The effect of steps 1 to 4 on a live series is
+  `[not measured: pending owner approval]`.
+
 ## 8. Results status
 
 **No held-out run has been executed at pre-registration time.** Every planned
