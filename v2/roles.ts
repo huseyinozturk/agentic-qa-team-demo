@@ -818,10 +818,16 @@ function pathInside(root: string, target: string): boolean {
   return target === root || target.startsWith(`${root}${path.sep}`);
 }
 
-function safeWorkspaceTarget(workspaceDir: string, relative: string): string | null {
+function lexicalWorkspaceTarget(workspaceDir: string, relative: string): string | null {
   const root = fs.realpathSync(workspaceDir);
   const lexical = path.resolve(root, relative);
-  if (!pathInside(root, lexical)) return null;
+  return pathInside(root, lexical) ? lexical : null;
+}
+
+function safeWorkspaceTarget(workspaceDir: string, relative: string): string | null {
+  const root = fs.realpathSync(workspaceDir);
+  const lexical = lexicalWorkspaceTarget(workspaceDir, relative);
+  if (lexical === null) return null;
   try {
     const real = fs.realpathSync(lexical);
     return pathInside(root, real) ? real : null;
@@ -856,9 +862,15 @@ export function mappingSpecPaths(workspaceDir: string, area: string): string[] {
     });
 }
 
+/**
+ * The absolute paths of a scope. A file to write (`isWrite`) keeps the name it was given:
+ * if a link stands there, resolving it would grant the file behind it, which may belong to
+ * somebody else. With its own name `assertNoWorkspaceSymlinkEscape` refuses the job.
+ */
 function expandWorkspaceTargets(
   workspaceDir: string,
   values: string[],
+  isWrite = false,
 ): { subpaths: string[]; literals: string[] } {
   const subpaths = new Set<string>();
   const literals = new Set<string>();
@@ -871,7 +883,7 @@ function expandWorkspaceTargets(
     }
     const isDirectory = raw.endsWith('/');
     const relative = workspaceRelativePath(raw.replace(/\/$/, ''));
-    const target = safeWorkspaceTarget(workspaceDir, relative);
+    const target = isWrite && !isDirectory ? lexicalWorkspaceTarget(workspaceDir, relative) : safeWorkspaceTarget(workspaceDir, relative);
     if (!target) continue;
     if (isDirectory) subpaths.add(target);
     else literals.add(target);
@@ -894,7 +906,7 @@ export function resolveShardReadScope(
   const reads = resolveRoleReads(role, ctx);
   const regularReads = reads.filter((read) => read !== 'e2e/web/<specs-from-area-mapping>');
   const expanded = expandWorkspaceTargets(workspaceDir, regularReads);
-  const ownWrites = expandWorkspaceTargets(workspaceDir, resolveRoleWrites(role, ctx));
+  const ownWrites = expandWorkspaceTargets(workspaceDir, resolveRoleWrites(role, ctx), true);
   const mappedSpecs =
     role.id === 'auditor' && ctx.area && ctx.area !== 'triage'
       ? mappingSpecPaths(workspaceDir, ctx.area)
@@ -919,7 +931,7 @@ export function resolveShardWriteScope(
   role: RoleSpec,
   ctx: { area?: string; date?: string } = {},
 ): { writeSubpaths: string[]; writeLiterals: string[] } {
-  const expanded = expandWorkspaceTargets(workspaceDir, resolveRoleWrites(role, ctx));
+  const expanded = expandWorkspaceTargets(workspaceDir, resolveRoleWrites(role, ctx), true);
   return { writeSubpaths: expanded.subpaths, writeLiterals: expanded.literals };
 }
 

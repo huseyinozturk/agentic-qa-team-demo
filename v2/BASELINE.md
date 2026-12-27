@@ -327,6 +327,14 @@ unchanged:
   `[not measured: pending owner approval]` (`v2/orchestrator/aria-excerpt.ts`,
   `v2/orchestrator/loopback-origin.ts`, `v2/test/stage5-track-a.test.ts`, Track A of
   `docs/adr/stage5-packet-decomposition.md`).
+- **Real, opt-in (`automation.mode: packets`):** Stage 5 asks a model for a few specs at a
+  time and does the rest in code: plan, page atlas, two runs per case, classification,
+  assembly. A packet job writes only its pinned specs and its answer, cannot read the case
+  file and has `spec_lint` as its only tool. A draft that never passed may be fixed twice
+  within a syntax guard; a spec that passed once is never reopened. Results and drafts are
+  saved per case, so a run that stopped at a cap goes on at the case where it stopped
+  (`v2/orchestrator/stage5/driver.ts`, `v2/orchestrator/stage5/verify.ts`,
+  `v2/test/stage5-track-b2.test.ts`, Track B of `docs/adr/stage5-packet-decomposition.md`).
 - **Bench-only:** three more planted audit defects leave out the event a spec should test.
   They are opt-in (`v2/evals/audit-defects/missing-stimulus.ts`); the default stays the
   twelve of December 2026. Not run against a live auditor yet.
@@ -395,11 +403,15 @@ unchanged:
   ground for the bar (`docs/adr/95pct-detection-loop-and-stimulus-gates.md`).
   `v2/EVAL-PROTOCOL.md` section 7.8 records the bar, both ceilings, and that later runs
   are never pooled with the December 2026 series.
-- **Stage 5 in packets (owner decision of 27 December 2026).** The modules exist in
-  `v2/orchestrator/stage5/` (plan, atlas, ledger, classifier, draft guard, prompts,
-  assembly) and are tested without a model (`v2/test/stage5-track-b1.test.ts`). Open: the
-  engine does not call them, so `automation.mode: packets` is accepted in a profile and has
-  no effect yet. `area` stays the default. The state `unverified` already holds everywhere:
+- **Stage 5 in packets (owner decision of 27 December 2026).** The engine runs it when a
+  target profile sets `automation.mode: packets`; `area` stays the default, and no bench
+  profile sets the field. It is tested end to end without a model, partly with a real HTTP
+  server, browser and jail (`v2/test/stage5-track-b1.test.ts`,
+  `v2/test/stage5-track-b2.test.ts`). Open: no model has written a packet yet, so cost,
+  first-pass rate and kill rate are not measured, and while the generic
+  `EngineOptions.ephemeralTargetProvider` option is wired, the **bench-only**
+  implementations that start a fresh ClearLedger or TokenMart instance are not
+  written yet; without one an accepted case is `verified-shared`. The state `unverified` holds everywhere:
   a role may not write it, Stage 6 leaves the case out, and no policy ends such a run with
   exit code 0. An automation manifest that is unreadable or breaks its schema ends with 3
   (Track B of `docs/adr/stage5-packet-decomposition.md`).

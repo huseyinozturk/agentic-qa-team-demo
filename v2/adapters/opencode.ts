@@ -143,6 +143,7 @@ export class OpenCodeAdapter implements ModelAdapter {
           outputPath: req.outputPath,
           ...(req.allowRemoteTarget === undefined ? {} : { allowRemoteTarget: req.allowRemoteTarget }),
           ...(req.gateContext === undefined ? {} : { gateContext: req.gateContext }),
+          ...(req.specCases === undefined ? {} : { specCases: req.specCases }),
         });
       }
 

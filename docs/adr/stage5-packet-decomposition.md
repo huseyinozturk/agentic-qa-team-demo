@@ -1,11 +1,11 @@
 # Stage 5 in packets: small calls to the model, verification in code
 
-*Owner decision of 27 December 2026. Track A is implemented. Of Track B, the modules and the
-guard rails around `unverified` exist; the engine does not call the modules yet.*
+*Owner decision of 27 December 2026. Track A and Track B are implemented. Track B runs only
+when a target profile asks for it, and no packet has been written by a model yet.*
 
 ## Context
 
-Stage 5 writes the automated tests. Today one call to one role writes, runs and debugs
+Stage 5 writes the automated tests. By default one call to one role writes, runs and debugs
 every spec of an area. A ClearLedger run (`r1`) showed two separate problems.
 
 **The author could not see the UI.** The target profile had no `auth` section and named
@@ -45,14 +45,15 @@ depend on words of one language or on names of one application.
 | A.1 Routes and sign-in form in `demo-app/qa-project.yaml` | **bench-only** | implemented |
 | A.2 The page of a failed case in the answer of `spec_run` | **real** | implemented |
 | A.3 No loopback address with a port in cases and specs | **real** | implemented |
-| The profile section `automation` | **real** | implemented; `mode: packets` has no effect yet |
-| The code of 5.0, 5.1, 5.4a, 5.5, the ledger, and the prompts of 5.2 and 5.4b | **real** | implemented, not connected to the engine |
-| The runs of 5.3 and the calls to the model in 5.2 and 5.4b | **real** | decided |
+| The profile section `automation` | **real** | implemented |
+| Steps 5.0 to 5.5 behind `automation.mode: packets` | **real**, opt-in | implemented |
+| Packet jobs with literal writes, without the case file, with `spec_lint` only | **real** | implemented |
+| The archive of an attempt keeps the specs of its own job | **real** | implemented |
 | `unverified`: refused from a role, left out of Stage 6, never exit code 0 | **real** | implemented |
-| `verified-shared`: two runs on a target without a reset | **real** | ledger, manifest and report implemented; the runs decided |
-| An optional hook of the target that starts a fresh instance | **real** | decided |
+| `verified-shared`: two runs on a target without a reset | **real** | implemented |
+| `EphemeralTargetProvider`, an optional hook that starts a fresh instance | **real** | implemented |
 | The implementation of that hook for ClearLedger and TokenMart | **bench-only** | decided |
-| `accepted_once` and the guard of step 5.4b | **real** | implemented, not connected to the engine |
+| `accepted_once` and the guard of step 5.4b | **real** | implemented |
 | Separate measurement series, byte parity of the TokenMart prompts | **bench-only** | in force |
 
 ## Track A: eyes and honest addresses (implemented)
@@ -111,11 +112,11 @@ application itself. `inputs/env-capabilities.json`, `inputs/environment.json` an
 `app-facts/urls.json` say that their addresses belong to one run. The TokenMart bench keeps
 its rules.
 
-## Track B: packets (modules implemented, not connected)
+## Track B: packets (implemented, opt-in)
 
-The optional profile field `automation.mode` is `area` (the default, as today) or
-`packets`. It does not follow `test_design.enforce`. Until the second part of Track B the
-engine does not read it: a profile with `packets` is valid and still runs per area.
+The optional profile field `automation.mode` is `area` (the default, unchanged) or
+`packets`. It does not follow `test_design.enforce`. The engine calls the steps through
+`v2/orchestrator/stage5/driver.ts`; `v2/orchestrator/stage5/verify.ts` holds step 5.3.
 
 | Field of `automation` | Allowed | Default |
 | --- | --- | --- |
@@ -154,11 +155,13 @@ as one token, which is cautious for English and about right for other scripts.
   atlas or the drift is the finding, not each spec.
 - **Files are locked per packet.** The jail grants the author exactly its own spec files
   as `writeLiterals`, not the folder. `work/cases/<area>.json` leaves its reads. There is no
-  shared helper of an area that two packets could change.
-- **The archive keeps the packet's files.** Today every attempt copies all of `e2e/web/`
-  (`v2/orchestrator/archive.ts`), which would grow with the number of packets.
-- **Two caps.** Turns and tokens are limited per packet and per area, so many small calls
-  cannot add up unnoticed.
+  shared helper of an area that two packets could change. See "What a packet job can reach".
+- **The archive keeps the packet's files.** An attempt of a packet or of a draft fix copies
+  the specs it owns (`scopedFiles` in `v2/orchestrator/archive.ts`). In `area` mode every
+  attempt still copies all of `e2e/web/`; per packet that would grow with their number.
+- **Two caps.** `area_turn_cap` counts the turns of all packets and draft fixes of an area,
+  on top of the caps of one job, of the role and of the run. A cap that is reached ends the
+  run with `paused_budget` (exit code 3).
 - **`unverified` is a state of its own.** Only the orchestrator can write it, for a case
   whose rounds are used up. Such a case does not enter Stage 6, and the run ends with a
   non-zero exit code under every policy. It can never look like a pass. An automation
@@ -169,6 +172,51 @@ as one token, which is cautious for English and about right for other scripts.
 - **TokenMart stays byte for byte.** `buildAutomationPrompt` is not touched. Packets get
   prompts of their own, and `v2/test/profile-tokenmart-parity.test.ts` keeps guarding the
   old ones.
+
+### What a packet job can reach (real)
+
+The author of a packet and the fixer of a draft are runtime versions of `automation-api`
+and `automation-web`, made for one job as `audit-rework` makes its writer. Every jail
+(Seatbelt, bwrap, container) and the broker take their scope from the same role object.
+
+| | Author (5.2) | Draft fix (5.4b) |
+| --- | --- | --- |
+| Writes | the pinned specs of its cases, and `work/stage5/packets/<packet>.json` | the one spec, and `work/stage5/draft-fix/<case>-r<round>.json` |
+| Reads | what the automation role reads, without `work/cases/<area>.json` | the same |
+| Tools | `spec_lint` | `spec_lint` |
+| Attempts | `max_packet_attempts` | one per round |
+
+Two cases of any areas that would share a file stop the stage before the first call: with
+flat names, `002 list` of area `jobs` and `List` of area `jobs-001` can meet. A spec in
+`e2e/web/` that names a planned case under another file name stops it too, because a run
+picks specs by the case id in their header and would run both.
+
+The answer of a draft fix decides, not the file. The code puts the old text back in any case,
+compares the proposed text with it and with the first draft, and writes it only when the
+guard accepts both comparisons.
+
+### What is kept, and how a run goes on (real)
+
+| File in the control folder | Holds |
+| --- | --- |
+| `stage5-ledger.json` | the result of every case under the hashes of case, spec, helpers and build |
+| `stage5-drafts/<case>.json` | the draft as its author left it, the hash of what the author worked from, the state of a fix that is under way, and a finding that was reported |
+| `stage5-evidence/<case>.json` | what the last failed check showed, scrubbed and marked untrusted |
+| `stage5-atlas.json` | the pages per build and profile |
+
+- A resumed run asks no author for a draft it has, checks no case whose result is current,
+  and counts the rounds that were used. A crash inside a fix puts the text before it back.
+- The input hash of an author covers its case, its pages in the atlas and the helpers. It
+  covers no page a check has seen, so the order of the runs changes nothing.
+- A new build checks accepted specs again and writes none. When nothing names the build
+  (no `appBuild`, no provider value, no `inputs/app-build.json`, no web bundle), results are never taken over from the
+  ledger, but an area that is done is not repeated, as Stage 6 does it.
+- The job `automation-<kind>:<area>` in `state.json` is a roll-up. It carries the hash of the
+  manifest, the sum of the usage and, in `aggregates`, the jobs it sums up. The audit loop,
+  `spec-publish` and the stale check read it like the job of an area. Whoever adds up cost
+  leaves it out (`spendingJobs` in `v2/orchestrator/state.ts`).
+- Names that the pages show differently, clusters and findings of a fix reach triage in the
+  evidence packet (`stage5_notes`) and the run report. No expected value changes with them.
 
 ### Two runs, with or without a fresh instance (real)
 
@@ -181,6 +229,30 @@ A test that passes once may depend on what an earlier test left behind.
 
 `verified-shared` counts as accepted. It proves less, because data of other people may hide
 or cause a result, so reports show it under its own name. The core never requires the hook.
+
+The hook is `EngineOptions.ephemeralTargetProvider`:
+
+```ts
+type EphemeralTargetProvider = (request: {
+  case_id: string; area: string; kind: 'api' | 'web'; purpose: 'verify' | 'stimulus-deletion';
+}) => Promise<{ apiUrl?: string; webUrl?: string; stop: () => Promise<void> }>;
+```
+
+- **Who implements it.** A bench, a test, or a customer with a container of their own. The
+  core contains no implementation and knows no application. It is trusted code on the host,
+  and no profile and no model can name one. The command line has no option for it yet.
+- **What the engine asks for.** One instance per case for both runs, and another one for
+  every run of the stimulus deletion. An area checks one case at a time, so requests overlap only when
+  several areas are worked on.
+- **What the engine checks.** The egress rules of the profile, and that the instance serves
+  the web bundle of the pre-flight. An application that builds its API address into the bundle
+  therefore needs instances behind the same address.
+- **When it fails.** An instance that does not start, is refused or serves another build is an
+  infrastructure error: the stage stops, nothing is recorded about the case, and a later run
+  goes on there. An instance that does not stop is a warning.
+
+Two more options serve harnesses: `packetSpecRunner` replaces the run in the jail, and
+`atlasCapture` replaces the signed-in `aria_snapshot`.
 
 ## Boundary to owner-approved repair (amendment)
 
@@ -242,7 +314,7 @@ accepted test never changes without the owner.
   not, but the answer of `spec_run` did there too.
 - Runs with `automation.mode: packets` are a series of their own. They are never pooled
   with `area` runs, and neither is presented as the "After" of the December 2026 series
-  (`v2/EVAL-PROTOCOL.md` section 7.8).
+  (`v2/EVAL-PROTOCOL.md` sections 7.8 and 7.10).
 - A result from a target with the fresh-instance hook is not compared with a
   `verified-shared` result as if both were the same check.
 - The effect of both tracks on cost, first-pass rate and kill rate is
@@ -257,13 +329,20 @@ excerpt one character at a time, and repeats the assertion of `r1` on both sides
 `v2/test/cleanup-hardening.test.ts` checks the excerpt on the bench runner. No model was
 called.
 
-## Verification of the Track B modules
+## Verification of Track B
 
 `v2/test/stage5-track-b1.test.ts` uses an invented application, partly in Turkish and
 Japanese, and error texts as Playwright 1.65.1 writes them. It also runs the engine with fake
 roles over a manifest with an `unverified` case, and opens two pages of ClearLedger as a
-visitor through the real capture. No model was called, and no packet has been written by a
-model yet.
+visitor through the real capture.
+
+`v2/test/stage5-track-b2.test.ts` runs the whole engine on another invented application, with
+functions in place of the models: the stage up to the audit rework, pauses and crashes at every
+step, clusters, the draft fix and its limits, the scopes of a packet job in the real Seatbelt
+jail and in the arguments of bwrap, and `area` mode beside it. Three of its tests use a real
+HTTP server, a real browser and the default runner in its jail: fresh instances with a real
+strict mode error that a fix repairs, a shared target whose new build breaks an accepted spec,
+and the stimulus deletion. No model was called, and no packet has been written by a model yet.
 
 ## Limits
 
@@ -276,14 +355,23 @@ model yet.
 - The rule of A.3 reads the source. An address that a spec computes in another way passes.
 - Whether 5.4a can tell a script error from an application error often enough to be useful
   is open. When it cannot, more cases go to triage, which costs time and hides nothing.
+- A case that passes only on fresh data fails its second run at an assertion, so it goes to
+  triage as a possible fault of the application. Nothing tells the two apart yet.
+- The area cap stops new calls. Calls that are already running finish, so an area can pass its
+  cap by what up to `concurrency - 1` of them spend.
+- `accepted_once` belongs to the case id and stays when the text of the case changes. The new
+  draft is written and checked, but a failure of it goes to triage and not to 5.4b.
+- A model that answers outside the run (`pending_external`) can author packets. Its draft fix is
+  skipped, and the case becomes `unverified`.
+- The confinement on Linux is checked on the arguments of bwrap here, not in a running jail.
 
 ## Consequences
 
 - `target.routes` is stricter for paths than before: `//` and `.` or `..` segments are now
   refused there too.
-- Track B follows in two parts: first the modules for the plan, atlas, ledger, classifier
-  and guard, then their connection to the engine with end-to-end tests. Each part gets an
-  independent review.
-  The first part is done.
-- Until the second part Stage 5 works as before, one call per area and surface, with better
-  eyes.
+- Without `automation.mode: packets` Stage 5 works as before, one call per area and surface,
+  with better eyes.
+- A workspace can change its mode. The cost of the calls made in the other mode stays in the
+  state. Specs written per area are no drafts of the packets: the stage names them and stops.
+- Before a bench profile turns packets on, the bench needs its own `EphemeralTargetProvider`,
+  and the owner approves the runs (`v2/EVAL-PROTOCOL.md` section 7.10).

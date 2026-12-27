@@ -28,6 +28,8 @@ export type AssembleInput = {
   /** What the atlas found (`driftFindings`). It goes to triage as it is. */
   driftFindings?: readonly AutomationDriftFinding[];
   warningOptOuts?: readonly WarningOptOut[];
+  /** Specs that an accepted audit rework added to a case. They ran with it in its last check. */
+  extraSpecPaths?: ReadonlyMap<string, readonly string[]>;
 };
 
 export type AssembledArea = {
@@ -67,9 +69,11 @@ function entryFor(testCase: TestCase, result: LedgerEntry, input: AssembleInput)
   if (result.status === 'unverified') return { ...common, spec_path: bytes === null ? null : result.spec_path, state: 'unverified', unverified_reason: result.unverified_reason! };
   if (bytes === null) return `case ${testCase.id}: ${result.spec_path} is missing`;
   if (result.spec_sha256 !== sha256(bytes)) return `case ${testCase.id}: ${result.spec_path} changed after its last check`;
+  const extra = input.extraSpecPaths?.get(testCase.id) ?? [];
+  const specs = { spec_path: result.spec_path, ...(extra.length > 0 ? { extra_spec_paths: [...extra] } : {}) };
   return isAccepted(result.status)
-    ? { ...common, spec_path: result.spec_path, state: 'verified', verification_mode: result.verification_mode! }
-    : { ...common, spec_path: result.spec_path, state: 'failed' };
+    ? { ...common, ...specs, state: 'verified', verification_mode: result.verification_mode! }
+    : { ...common, ...specs, state: 'failed' };
 }
 
 /**

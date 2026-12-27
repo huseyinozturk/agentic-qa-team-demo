@@ -19,6 +19,7 @@ import {
   type PreflightResult,
   type PreflightRunner,
 } from '../orchestrator/preflight.ts';
+import { heldBackSpecs } from '../orchestrator/stage5/unverified.ts';
 import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from '../profile.ts';
 import { reportLine } from './clearledger/outputs.ts';
 
@@ -41,6 +42,8 @@ export type KillMatrixReport = {
   surfaces: string[];
   repeat_clean: number;
   total_cases: number;
+  /** Cases whose draft never passed its checks. They are no part of the suite and did not run. Only when there are some. */
+  unverified_excluded?: string[];
   stable_cases: string[];
   flaky_excluded: string[];
   clean_failures: Record<string, {
@@ -197,18 +200,22 @@ function defaultFlagController(apiUrl: string): FlagController {
   };
 }
 
-function discoverCases(workspaceDir: string, requested: string[] | undefined): string[] {
+/** The cases to run and the ones left out because their draft never passed its checks. Throws when nobody can say which those are. */
+function discoverCases(workspaceDir: string, requested: string[] | undefined): { cases: string[]; unverified: string[] } {
   const dir = path.join(workspaceDir, 'e2e', 'web');
   const requestedSet = requested ? new Set(requested) : null;
   if (!fs.existsSync(dir)) throw new Error(`no web specs found in ${dir}`);
+  const held = heldBackSpecs(workspaceDir);
   const cases = new Set<string>();
   for (const file of fs.readdirSync(dir).filter((entry) => /^[a-z0-9-]+\.spec\.ts$/.test(entry)).sort()) {
-    const header = parseSpecHeader(fs.readFileSync(path.join(dir, file), 'utf8'));
+    const source = fs.readFileSync(path.join(dir, file), 'utf8');
+    const header = parseSpecHeader(source);
+    if (held.holds(`e2e/web/${file}`, source)) continue;
     if (header.caseId && (!requestedSet || requestedSet.has(header.caseId))) cases.add(header.caseId);
   }
-  const result = [...cases].sort();
-  if (result.length === 0) throw new Error('no web specs found matching the requested cases');
-  return result;
+  const unverified = held.case_ids.filter((id) => !requestedSet || requestedSet.has(id));
+  if (cases.size === 0) throw new Error(`no web specs found matching the requested cases${unverified.length > 0 ? ` (left out as unverified: ${unverified.join(', ')})` : ''}`);
+  return { cases: [...cases].sort(), unverified };
 }
 
 function validateOptions(opts: KillMatrixOptions): { surfaces: string[]; repeatClean: number; confirmKills: number } {
@@ -237,6 +244,7 @@ function markdown(report: KillMatrixReport): string {
     '',
     `Generated: ${report.generated_at}`,
     `Cases: ${report.total_cases}; stable: ${report.stable_cases.length}; flaky excluded: ${report.flaky_excluded.length}`,
+    ...(report.unverified_excluded ? [`Unverified drafts, not part of the suite and not run: ${report.unverified_excluded.join(', ')}`] : []),
     `Overall kill rate: ${report.killed_bugs}/${report.total_bugs} (${report.kill_rate})`,
     ...(report.confirmation
       ? [`Confirmed kills (${report.confirmation.repeats} repeat(s) with the bug on and off): ${report.confirmation.confirmed_bugs}/${report.total_bugs}; unconfirmed: ${report.confirmation.unconfirmed_bugs.join(', ') || 'none'}`]
@@ -274,7 +282,6 @@ function markdown(report: KillMatrixReport): string {
 export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrixReport> {
   const { surfaces, repeatClean, confirmKills } = validateOptions(opts);
   const workspaceDir = path.resolve(opts.workspaceDir);
-  const caseList = discoverCases(workspaceDir, opts.caseIds);
   const requestedBugIds = opts.bugIds ? new Set(opts.bugIds) : null;
   const sourceRegistry = opts.registry ?? loadRegistry();
   const registry = sourceRegistry
@@ -294,6 +301,7 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
   };
   // A result of an earlier run must never be read as this run's.
   removeOutputs('kill-matrix.json', 'kill-matrix.md', 'kill-matrix.invalid.json');
+  const { cases: caseList, unverified } = discoverCases(workspaceDir, opts.caseIds);
   const invalidate = (record: InfraErrorRecord): void => {
     removeOutputs('kill-matrix.json', 'kill-matrix.md');
     const invalid: KillMatrixInvalid = {
@@ -479,6 +487,7 @@ export async function runKillMatrix(opts: KillMatrixOptions): Promise<KillMatrix
       surfaces,
       repeat_clean: repeatClean,
       total_cases: caseList.length,
+      ...(unverified.length > 0 ? { unverified_excluded: unverified } : {}),
       stable_cases: stableCases,
       flaky_excluded: [...flakyExcluded].sort(),
       clean_failures: cleanFailures,

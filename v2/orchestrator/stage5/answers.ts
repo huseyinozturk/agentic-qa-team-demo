@@ -66,7 +66,8 @@ export function parsePacketSidecar(raw: unknown, packet: Pick<Packet, 'packet_id
   return { value: { packet_id: packet.packet_id, specs, warning_opt_outs: optOuts as WarningOptOut[] }, problems: [] };
 }
 
-const MAX_SPEC_BYTES = 200_000;
+/** A longer spec is no test of one case. The record of a draft has to hold it twice (`MAX_DRAFT_BYTES`). */
+export const MAX_SPEC_BYTES = 200_000;
 
 /** The answer of a draft fix. A patch still has to pass `checkDraftFix`. */
 export function parseDraftFixAnswer(raw: unknown, caseId: string): Parsed<DraftFixAnswer> {

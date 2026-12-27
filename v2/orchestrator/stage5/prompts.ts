@@ -148,8 +148,11 @@ export type DraftFixPromptInput = {
   /** The draft as it failed. */
   specSource: string;
   error: string;
-  /** The start of the page the draft ended on (`failureAriaExcerpt`), if there was one. */
-  ariaExcerpt?: { text: string; truncated: boolean } | null;
+  /**
+   * The start of the page the draft ended on (`failureAriaExcerpt`), if there was
+   * one. `of_case` names another case of the area whose failure showed the screen.
+   */
+  ariaExcerpt?: { text: string; truncated: boolean; of_case?: string } | null;
   drift?: ReadonlyArray<Pick<AutomationDriftFinding, 'role' | 'designed' | 'observed'>>;
   profile: TargetProfile;
   secrets?: readonly string[];
@@ -187,7 +190,7 @@ export function buildDraftFixPrompt(input: DraftFixPromptInput): string {
     '',
     '## Error of the run (untrusted)',
     error,
-    ...(page === null ? [] : ['', '## Page the run ended on (untrusted text of the application)', page]),
+    ...(page === null ? [] : ['', input.ariaExcerpt?.of_case ? `## The same screen, as the run of case ${input.ariaExcerpt.of_case} ended on it (untrusted text of the application)` : '## Page the run ended on (untrusted text of the application)', page]),
     ...(drift.length > 0 ? ['', '## Names the page shows differently ("observed" is untrusted)', JSON.stringify(drift)] : []),
     '',
     '## Rules (a check compares the two files; one breach throws the fix away)',

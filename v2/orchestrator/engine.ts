@@ -57,7 +57,7 @@ import {
   validateTriageOutput,
 } from '../schemas.ts';
 import { loadWorkspaceMeta, type StatementEntry, type WorkspaceMeta } from './workspace.ts';
-import { loadRunState, saveRunState, type JobRecord, type RunState } from './state.ts';
+import { loadRunState, saveRunState, spendingJobs, type JobRecord, type RunState } from './state.ts';
 import {
   checkAreaCasesGate,
   checkAuditGate,
@@ -126,7 +126,7 @@ import {
 } from './test-data.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
-import { appendRegularFile, readJsonFile, readOptionalRegularFileBytes, removeRegularFileIfPresent, resolveRegularFile, unlinkRegularFile, walkRegularFiles, writeRegularFile, writeRegularFileAtomic } from './safe-fs.ts';
+import { appendRegularFile, readJsonFile, readOptionalRegularFileBytes, removeLinkIfPresent, removeRegularFileIfPresent, resolveRegularFile, unlinkRegularFile, walkRegularFiles, writeRegularFile, writeRegularFileAtomic } from './safe-fs.ts';
 import {
   diffSourceHashes,
   resolveStageRange,
@@ -137,6 +137,12 @@ import {
   type StaleInputReport,
 } from './stages.ts';
 import { inspectUnverifiedCases, misnamedDrafts, unverifiedEntries } from './stage5/unverified.ts';
+import type { AtlasCapture } from './stage5/atlas.ts';
+import { ariaSnapshotCapture } from './stage5/atlas-capture.ts';
+import { createPacketStage, PacketPlanError, stage5Notes, type PacketRunOptions } from './stage5/driver.ts';
+import { resolveAutomationConfig } from './stage5/limits.ts';
+import { CaseExceedsContextBudgetError } from './stage5/plan.ts';
+import { instanceAddressProblems, type EphemeralTargetProvider, type PacketSpecRunner } from './stage5/verify.ts';
 import { collectCaseItems, hasStepBeforeTestId, writeConsolidatedMapping } from './mapping.ts';
 import { buildWatchPacketViaMcp, writeWatchPacket } from './watch-mcp.ts';
 import { runnerCommand, acquireNodeModules, releaseNodeModules } from '../broker/tools.ts';
@@ -159,7 +165,8 @@ import {
   validateTargetProfile,
   type TargetProfile,
 } from '../profile.ts';
-import { assertTargetEgress } from './target-egress.ts';
+import { resolveActorEnv } from './actor-env.ts';
+import { assertTargetEgress, planTargetEgress } from './target-egress.ts';
 import {
   renderWorkspaceSkillGuide,
   skillVersionHash,
@@ -199,7 +206,8 @@ export type EngineOptions = {
   /**
    * Runs a spec copy without its stimulus (stimulus-deletion.ts) when the profile
    * enforces test design. Default: an isolated broker run of the case; off when a
-   * suiteExecutor is injected (that run has no live target).
+   * suiteExecutor is injected (that run has no live target). With an
+   * `ephemeralTargetProvider` its third argument names the instance to run on.
    */
   stimulusDeletionRunner?: CaseRerunExecutor;
   /**
@@ -214,6 +222,22 @@ export type EngineOptions = {
    */
   auditReworkRunner?: CaseRerunExecutor;
   maxReruns?: number;
+  /**
+   * Starts a fresh instance of the application for the checks of Stage 5 in
+   * packets (`automation.mode: packets`). With it an accepted spec passed on an
+   * instance nobody had used and is `verified`; without it the spec passed twice
+   * on the shared target and is `verified-shared`. The engine knows no
+   * application, so only a bench, a test or a customer can pass one.
+   */
+  ephemeralTargetProvider?: EphemeralTargetProvider;
+  /**
+   * Runs the specs of one case for the checks of Stage 5 in packets. Default: an
+   * isolated broker run. A run with an injected suiteExecutor has no live
+   * target, so there packets need this runner or an `ephemeralTargetProvider`.
+   */
+  packetSpecRunner?: PacketSpecRunner;
+  /** Opens the pages for the atlas of Stage 5 in packets. Default: `aria_snapshot`; none when a suiteExecutor is injected. */
+  atlasCapture?: AtlasCapture;
   pageTextCollector?: PageTextCollector;
   requireSchemaV2?: boolean;
   /** Trial run of a patched spec copy (D3 step 5); default: an isolated broker run of the case. */
@@ -280,11 +304,16 @@ export type EngineOutcome = {
   staleInputs?: StaleInputReport[];
 };
 
-// Bounded async worker pool
+/**
+ * Bounded async worker pool. A pause or an error starts no further item, and an
+ * error leaves the pool only after the items that already run: they write to the
+ * state of the run, which its caller must not see change afterwards.
+ */
 export async function runPool<T, R>(items: T[], concurrency: number, worker: (item: T) => Promise<R>): Promise<R[]> {
   const limit = Math.max(1, Math.floor(concurrency));
   const results: R[] = new Array(items.length);
   const settled = new Set<number>();
+  const errors: unknown[] = [];
   let cursor = 0;
   let stopped = false;
   async function next(): Promise<void> {
@@ -292,7 +321,14 @@ export async function runPool<T, R>(items: T[], concurrency: number, worker: (it
       if (stopped) return;
       const idx = cursor++;
       if (idx >= items.length) return;
-      const result = await worker(items[idx]);
+      let result: R;
+      try {
+        result = await worker(items[idx]);
+      } catch (error) {
+        stopped = true;
+        errors.push(error);
+        return;
+      }
       results[idx] = result;
       settled.add(idx);
       const resultRecord = result && typeof result === 'object' ? (result as { kind?: unknown; outcome?: { kind?: unknown } }) : {};
@@ -305,6 +341,7 @@ export async function runPool<T, R>(items: T[], concurrency: number, worker: (it
   }
   const runners = Array.from({ length: Math.min(limit, items.length) }, () => next());
   await Promise.all(runners);
+  if (errors.length > 0) throw errors[0];
   return results.filter((_result, index) => settled.has(index));
 }
 
@@ -550,7 +587,7 @@ type JobRunOutcome =
 function globalBudgetReason(state: RunState, manifest: RolesManifest, effectiveBudget: EffectiveBudget): string | null {
   // Every job's usage counts, a skipped one's too: a conditional job skipped
   // in this execution may have run (and spent) in an earlier one.
-  const apiCappedUsd = Object.values(state.jobs)
+  const apiCappedUsd = spendingJobs(state)
     .filter((job) => manifest.roles[job.role]?.billing === 'api-capped')
     .reduce((total, job) => total + job.usage.costUsd, 0);
   if (apiCappedUsd >= effectiveBudget.run_usd_cap) {
@@ -561,7 +598,7 @@ function globalBudgetReason(state: RunState, manifest: RolesManifest, effectiveB
     if (roleSpec.billing !== 'api-capped') continue;
     const roleUsdCap = effectiveBudget.role_usd_caps[roleId];
     if (roleUsdCap === undefined) continue;
-    const roleUsd = Object.values(state.jobs)
+    const roleUsd = spendingJobs(state)
       .filter((job) => job.role === roleId)
       .reduce((total, job) => total + job.usage.costUsd, 0);
     if (roleUsd >= roleUsdCap) {
@@ -570,7 +607,7 @@ function globalBudgetReason(state: RunState, manifest: RolesManifest, effectiveB
   }
 
   for (const [roleId] of Object.entries(manifest.roles)) {
-    const roleTokens = Object.values(state.jobs)
+    const roleTokens = spendingJobs(state)
       .filter((job) => job.role === roleId)
       .reduce(
         (total, job) =>
@@ -602,7 +639,7 @@ function remainingJobBudget(
   role: RoleSpec,
   jobId: string,
 ): { turns: number; tokens: number; usd?: number } {
-  const roleJobs = Object.values(state.jobs).filter((job) => job.role === role.id);
+  const roleJobs = spendingJobs(state).filter((job) => job.role === role.id);
   const roleTokens = roleJobs.reduce(
     (total, job) => total + job.usage.inputTokens + job.usage.outputTokens + job.usage.cacheCreationTokens,
     0,
@@ -613,7 +650,7 @@ function remainingJobBudget(
     tokens: Math.max(0, effectiveBudget.role_token_cap - roleTokens),
   };
   if (role.billing !== 'api-capped') return out;
-  const runUsd = Object.values(state.jobs)
+  const runUsd = spendingJobs(state)
     .filter((job) => manifest.roles[job.role]?.billing === 'api-capped')
     .reduce((total, job) => total + job.usage.costUsd, 0);
   let usd = effectiveBudget.run_usd_cap - runUsd;
@@ -637,7 +674,7 @@ function budgetReason(
 
   const roleUsdCap = effectiveBudget.role_usd_caps[role.id];
   if (role.billing === 'api-capped' && roleUsdCap !== undefined) {
-    const roleUsd = Object.values(state.jobs)
+    const roleUsd = spendingJobs(state)
       .filter((job) => job.role === role.id)
       .reduce((total, job) => total + job.usage.costUsd, 0);
     if (roleUsd >= roleUsdCap) {
@@ -645,7 +682,7 @@ function budgetReason(
     }
   }
 
-  const roleTokens = Object.values(state.jobs)
+  const roleTokens = spendingJobs(state)
     .filter((job) => job.role === role.id)
     .reduce(
       (total, job) =>
@@ -1047,6 +1084,12 @@ async function runJobWithGate(params: {
   inputHashExtra?: string;
   /** CLI `--allow-remote-target` forwarded to broker runner jobs. */
   allowRemoteTarget?: boolean;
+  /** What the input hash covers instead of the prompt, for a prompt that also carries text of a run (Stage 5 in packets). */
+  hashPrompt?: string;
+  /** The only specs the job may write, each with its case (Stage 5 in packets). Default: the whole of `e2e/web/` and the cases of the area. */
+  specCases?: Readonly<Record<string, TestCase>>;
+  /** A cap that several jobs share, on top of the caps of the job, the role and the run. */
+  areaBudget?: () => { turnsLeft: number; reason: string | null };
 }): Promise<JobRunOutcome> {
   const {
     jobId,
@@ -1070,14 +1113,21 @@ async function runJobWithGate(params: {
     gateContext,
     inputHashExtra,
     allowRemoteTarget,
+    hashPrompt,
+    specCases,
+    areaBudget,
   } = params;
+  const archive = (attempt: Parameters<typeof archiveAttempt>[0]): void =>
+    void archiveAttempt(specCases === undefined ? attempt : { ...attempt, scopedFiles: Object.keys(specCases) });
+  // A record that only sums up packets is no earlier run of this job, and what it names keeps its own cost.
+  if (state.jobs[jobId]?.aggregates !== undefined) delete state.jobs[jobId];
 
   // Checkpoint hit: skip a job completed cleanly for these exact inputs (and,
   // for execution-dependent jobs, for this execution). The hash uses the
   // retry-free prompt so a job that passed on a retry is still reusable.
   const existing = state.jobs[jobId];
   const absOut = path.join(meta.workspaceDir, outputPath);
-  const currentInputHash = inputHash(meta.workspaceDir, contextFiles, buildPrompt([]), inputHashExtra, {
+  const currentInputHash = inputHash(meta.workspaceDir, contextFiles, hashPrompt ?? buildPrompt([]), inputHashExtra, {
     provider: role.provider,
     model: role.model,
   });
@@ -1169,7 +1219,7 @@ async function runJobWithGate(params: {
 
   try {
     while (rec.attempts < maxAttempts()) {
-      const beforeAttemptReason = budgetReason(state, manifest, effectiveBudget, role, jobId);
+      const beforeAttemptReason = budgetReason(state, manifest, effectiveBudget, role, jobId) ?? areaBudget?.().reason;
       if (beforeAttemptReason) {
         rec.status = 'paused_budget';
         rec.lastError = beforeAttemptReason;
@@ -1177,6 +1227,9 @@ async function runJobWithGate(params: {
         saveRunState(meta.controlDir, state);
         return { kind: 'paused_budget', reason: beforeAttemptReason };
       }
+
+      // An earlier attempt may have left a link where this one writes. It would lead the job to a file of somebody else.
+      if (specCases !== undefined) for (const file of [...Object.keys(specCases), outputPath]) removeLinkIfPresent(meta.workspaceDir, file);
 
       rec.attempts += 1;
       rec.status = 'running';
@@ -1204,6 +1257,7 @@ async function runJobWithGate(params: {
         prompt: buildPrompt(priorErrors),
         contextFiles,
         ...(pinnedContext === undefined ? {} : { gateContext: pinnedContext }),
+        ...(specCases === undefined ? {} : { specCases }),
         ...(allowRemoteTarget === undefined ? {} : { allowRemoteTarget }),
         provider,
         model,
@@ -1211,7 +1265,7 @@ async function runJobWithGate(params: {
         ...(modelPrice === undefined ? {} : { modelPrice }),
         options,
         timeoutMs: (role.timeout_seconds ?? defaultTimeoutSeconds) * 1000,
-        jobTurnCap: remaining.turns,
+        jobTurnCap: areaBudget ? Math.min(remaining.turns, areaBudget().turnsLeft) : remaining.turns,
         roleTokenCap: remaining.tokens,
         ...(remaining.usd === undefined ? {} : { usdBudgetRemaining: remaining.usd }),
       };
@@ -1243,7 +1297,7 @@ async function runJobWithGate(params: {
         durationMs: rec.usage.durationMs + res.usage.durationMs,
       };
 
-      const afterUsageReason = budgetReason(state, manifest, effectiveBudget, role, jobId);
+      const afterUsageReason = budgetReason(state, manifest, effectiveBudget, role, jobId) ?? areaBudget?.().reason;
       if (res.status === 'pending_external') {
         if (afterUsageReason) {
           rec.attempts -= 1; // preserve attempt budget for a resume after raising the cap
@@ -1263,7 +1317,7 @@ async function runJobWithGate(params: {
 
       if (afterUsageReason && (res.status !== 'ok' || res.parsed === undefined)) {
         const adapterErrors = res.status === 'rate_limited' ? [] : [res.error ?? 'adapter returned error without output'];
-        archiveAttempt({
+        archive({
           req,
           res,
           gateErrors: adapterErrors,
@@ -1284,7 +1338,7 @@ async function runJobWithGate(params: {
       }
 
       if (res.status === 'rate_limited') {
-        archiveAttempt({
+        archive({
           req,
           res,
           gateErrors: [],
@@ -1309,7 +1363,7 @@ async function runJobWithGate(params: {
 
       if (res.status !== 'ok' || res.parsed === undefined) {
         priorErrors = [res.error ?? 'adapter returned error without output'];
-        archiveAttempt({
+        archive({
           req,
           res,
           gateErrors: priorErrors,
@@ -1335,7 +1389,7 @@ async function runJobWithGate(params: {
       // Only the latest attempt's warnings describe the output the job keeps.
       rec.gateWarnings = g.warnings ? [...g.warnings] : [];
       if (g.ok) {
-        archiveAttempt({
+        archive({
           req,
           res,
           gateErrors: [],
@@ -1365,7 +1419,7 @@ async function runJobWithGate(params: {
       }
 
       priorErrors = g.errors;
-      archiveAttempt({
+      archive({
         req,
         res,
         gateErrors: g.errors,
@@ -1443,13 +1497,17 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     writeRunReport(meta.workspaceDir, undefined, { audit });
   };
   const enforceDesign = profile.test_design.enforce === true;
-  const liveCaseRun: CaseRerunExecutor = (workspaceDir, caseId) =>
-    executeIsolatedWebCase(workspaceDir, caseId, { controlDir: meta.controlDir, profile, allowRemoteTarget: opts.allowRemoteTarget });
+  const liveCaseRun: CaseRerunExecutor = (workspaceDir, caseId, target) =>
+    executeIsolatedWebCase(workspaceDir, caseId, { controlDir: meta.controlDir, profile, allowRemoteTarget: opts.allowRemoteTarget, ...target });
   const stimulusDeletionRunner = enforceDesign ? opts.stimulusDeletionRunner ?? (opts.suiteExecutor ? undefined : liveCaseRun) : undefined;
   const reworkRunner = opts.auditReworkRunner ?? (opts.suiteExecutor ? undefined : liveCaseRun);
   const reworkConfig = resolveAuditReworkConfig(profile, opts.auditRework);
   const reworkRequested = reworkConfig.enabled && (opts.auditRework?.enabled ?? profile.audit_rework?.enabled) === true;
   if (reworkRequested && !reworkRunner) throw new Error('auditRework needs auditReworkRunner when a suiteExecutor is injected');
+  const automationConfig = resolveAutomationConfig(profile);
+  if (automationConfig.mode === 'packets' && inRange('automation') && opts.suiteExecutor && !opts.packetSpecRunner && !opts.ephemeralTargetProvider) {
+    throw new Error('automation.mode packets needs packetSpecRunner or ephemeralTargetProvider when a suiteExecutor is injected');
+  }
   const designSkillHash = enforceDesign ? skillVersionHash() : undefined;
   if (enforceDesign) {
     // Pin the method guide in the workspace before any agent can read it.
@@ -2305,6 +2363,119 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     : allAutoShards;
 
   let autoOutcomes: Array<{ shard: AutoShard; jobId: string; outcome: JobRunOutcome }> = [];
+  // Stage 5 in packets (docs/adr/stage5-packet-decomposition.md); null runs one call per area and surface.
+  const packetStage = automationConfig.mode !== 'packets' ? null : createPacketStage({
+    workspaceDir: meta.workspaceDir,
+    controlDir: meta.controlDir,
+    profile,
+    config: automationConfig,
+    roles: { api: manifest.roles['automation-api'], web: manifest.roles['automation-web'] },
+    state,
+    areas: allAreaCases,
+    kinds: enabledSurfaceKinds,
+    flowVerification,
+    contextFilesOf: (role, area) => declaredContextFiles(meta.workspaceDir, role, { area }),
+    hashInputs: (contextFiles, prompt, role) => inputHash(meta.workspaceDir, contextFiles, prompt, undefined, { provider: role.provider, model: role.model }),
+  });
+  /** An impossible plan: it stops the stage before any model is asked. */
+  const isPlanError = (error: unknown): error is Error => error instanceof PacketPlanError || error instanceof CaseExceedsContextBudgetError;
+  /** What the packets need beyond the plan: how to ask a model, run a spec and open a page. */
+  const packetRunOptions = async (): Promise<PacketRunOptions> => {
+    const provided = opts.appBuildProvider ? await opts.appBuildProvider() : undefined;
+    const bundleHash = preflight?.bundle_hash ?? undefined;
+    const buildFingerprint = hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild, bundleHash ? { provided: provided ?? null, bundleHash } : provided);
+    // That hash exists even when nothing names the build. Then no result may pass for one of this build.
+    const buildIsKnown = normalizedAppBuild !== undefined || (provided ?? null) !== null || bundleHash !== undefined
+      || resolveRegularFile(meta.workspaceDir, 'inputs/app-build.json') !== null;
+    const live = { controlDir: meta.controlDir, profile, allowRemoteTarget: opts.allowRemoteTarget };
+    const caseRunner = (failureDetails: boolean): PacketSpecRunner => ({ workspaceDir, caseId, apiUrl, webUrl }) =>
+      executeIsolatedWebCase(workspaceDir, caseId, {
+        ...live,
+        ...(apiUrl === undefined ? {} : { apiUrl }),
+        ...(webUrl === undefined ? {} : { webUrl }),
+        ...(failureDetails ? { failureDetails } : {}),
+      });
+    const webUrl = preflight?.web_url ?? process.env.WEB_URL;
+    const apiUrl = preflight?.api_url ?? process.env.API_URL;
+    const injectedDeletion = opts.stimulusDeletionRunner;
+    const servesOtherBuild = async (url: string | null | undefined): Promise<InfraErrorRecord | null> =>
+      bundleHash && url ? checkBundleDrift(bundleHash, url, { stage: 'automation' }) : null;
+    return {
+      concurrency,
+      appBuildSha256: buildIsKnown ? buildFingerprint : null,
+      buildFingerprint,
+      verify: {
+        enforceDesign,
+        runSpec: opts.packetSpecRunner ?? caseRunner(true),
+        runDeletion: injectedDeletion ? ({ workspaceDir, caseId, ...target }) => injectedDeletion(workspaceDir, caseId, target) : opts.packetSpecRunner ?? caseRunner(false),
+        ...(opts.ephemeralTargetProvider ? { freshInstance: opts.ephemeralTargetProvider } : {}),
+        checkInstance: async (target, request) => {
+          const problems = instanceAddressProblems(target, request.kind);
+          if (problems.length > 0) return { code: 'preflight_failed', message: `the fresh instance cannot be used: ${problems.join('; ')}` };
+          const egress = planTargetEgress(profile, { allowRemoteTarget: opts.allowRemoteTarget, apiUrl: target.apiUrl, webUrl: target.webUrl });
+          if ('errors' in egress) return { code: 'preflight_failed', message: `the fresh instance is no allowed target: ${egress.errors.join('; ')}` };
+          return servesOtherBuild(target.webUrl);
+        },
+      },
+      confirmBuild: () => servesOtherBuild(preflight?.web_url),
+      capture: opts.atlasCapture ?? (opts.suiteExecutor ? null : ariaSnapshotCapture(profile, {
+        workspaceDir: meta.workspaceDir,
+        controlDir: meta.controlDir,
+        allowRemoteTarget: opts.allowRemoteTarget,
+        ...(webUrl ? { webUrl } : {}),
+        ...(apiUrl ? { apiUrl } : {}),
+      })),
+      ...(webUrl ? { webUrl } : {}),
+      secrets: resolveActorEnv(profile).secrets,
+      runJob: ({ gate, ...request }) => runJobWithGate({
+        ...request,
+        gate: (value, _res, gateOptions) => gate(value, gateOptions),
+        meta,
+        state,
+        adapters: opts.adapters,
+        allowFallback,
+        defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+        manifest,
+        providers,
+        prices,
+        effectiveBudget,
+        allowRemoteTarget: opts.allowRemoteTarget,
+      }),
+      pool: (items, worker) => runPool(items, concurrency, worker),
+      save: () => saveRunState(meta.controlDir, state),
+      onNewOutput: () => invalidateVerifyStamp(meta.controlDir, state),
+    };
+  };
+  /**
+   * Runs Stage 5 in packets and reports it as if every area and surface had been one
+   * job. It returns the error of an impossible plan: the plan covers the whole
+   * workspace, so it can also fail when this range has no area to report it for.
+   */
+  const runPacketStage = async (stage: NonNullable<typeof packetStage>): Promise<typeof autoOutcomes | Error> => {
+    let results: Awaited<ReturnType<typeof stage.run>>;
+    try {
+      results = await stage.run(autoShards, await packetRunOptions());
+    } catch (error) {
+      if (!isPlanError(error)) throw error;
+      return error;
+    }
+    for (const { outcome } of results) {
+      if (outcome.kind !== 'infra_error') continue;
+      recordPreflight({ status: 'failed', checked_at: new Date().toISOString(), error: outcome.record });
+      state.pausedReason = outcome.record.message;
+      saveRunState(meta.controlDir, state);
+      throw new InfraError(outcome.record);
+    }
+    return results.flatMap(({ shard, jobId, outcome }): typeof autoOutcomes => {
+      const planned = autoShards.find((entry) => entry.kind === shard.kind && entry.area === shard.area)!;
+      if (outcome.kind === 'pending_external') {
+        return outcome.jobIds.map((id) => ({ shard: planned, jobId: id, outcome: { kind: 'pending_external', requestPath: state.jobs[id]?.externalRequestPath ?? '' } }));
+      }
+      // It stopped because of another area, and that one says why.
+      if (outcome.kind === 'stopped' || outcome.kind === 'infra_error') return [];
+      return [{ shard: planned, jobId, outcome }];
+    });
+  };
   const shardFlowFor = (shard: AutoShard): Record<string, string[]> =>
     Object.fromEntries(shard.cases.filter((c) => flowVerification[c.id]).map((c) => [c.id, flowVerification[c.id]]));
   if (inRange('automation')) {
@@ -2336,7 +2507,19 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     }
     saveRunState(meta.controlDir, state);
 
-    autoOutcomes = await runPool(autoShards, concurrency, async (shard) => {
+    const packetOutcomes = packetStage ? await runPacketStage(packetStage) : null;
+    if (packetOutcomes instanceof Error) {
+      const { message } = packetOutcomes;
+      // An area that was done belongs to cases that could be planned. Nobody may take it for the answer to these.
+      for (const { kind, area } of autoShards) {
+        const rollUp = state.jobs[`automation-${kind}:${area}`];
+        if (rollUp?.aggregates !== undefined) Object.assign(rollUp, { status: 'failed', lastError: message });
+      }
+      state.pausedReason = message;
+      saveRunState(meta.controlDir, state);
+      return { status: 'failed', stage: state.stage, message, state, stageRange };
+    }
+    autoOutcomes = packetOutcomes ?? await runPool(autoShards, concurrency, async (shard) => {
       const roleId = shard.kind === 'api' ? 'automation-api' : 'automation-web';
       const role = manifest.roles[roleId];
       const jobId = `${roleId}:${shard.area}`;
@@ -2434,7 +2617,15 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         stage: 'automation',
         jobId,
         outputPath: relative,
-        inputHash: () => inputHash(
+        inputHash: packetStage ? () => {
+          try {
+            return packetStage.rollUpInputHash(shard.kind, shard.area);
+          } catch (error) {
+            // Cases that cannot be planned are not the cases this output answers.
+            if (isPlanError(error)) return '';
+            throw error;
+          }
+        } : () => inputHash(
           meta.workspaceDir,
           declaredContextFiles(meta.workspaceDir, role, { area: shard.area }),
           buildAutomationPrompt(role, shard.kind, shard.area, shard.cases, relative, [], shardFlowFor(shard), profile),
@@ -2678,7 +2869,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     }
     // Results of a suite that ran against a changed bundle are not evidence.
     await assertNoBundleDrift('execution');
-    execRes = buildEvidencePackets(meta.workspaceDir, records, allCases, inventory, rerunsByCase, { executionId: newExecutionId });
+    execRes = buildEvidencePackets(meta.workspaceDir, records, allCases, inventory, rerunsByCase, {
+      executionId: newExecutionId,
+      ...(packetStage ? { notes: stage5Notes(meta.controlDir, autoOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AutomationAreaOutput }).value)) } : {}),
+    });
     caseExecutions = Object.fromEntries(records.map((record) => [record.caseId, newExecutionId]));
   }
   const aggregatedCaseOutcomes: Record<string, 'passed' | 'failed'> = {};

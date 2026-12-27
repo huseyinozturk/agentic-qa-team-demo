@@ -24,6 +24,7 @@ import { checkApiAlive, preflightError, runPreflight } from '../../orchestrator/
 import { listProjectSpecs, runProjectSpecs } from '../../orchestrator/project-runner.ts';
 import { firstErrorLine, type RunRecord } from '../../orchestrator/runner.ts';
 import { readJsonFile, readRegularFile, walkRegularFiles } from '../../orchestrator/safe-fs.ts';
+import { heldBackSpecs } from '../../orchestrator/stage5/unverified.ts';
 import { controlDirFor } from '../../orchestrator/workspace.ts';
 import { loadEffectiveProfile, loadTargetProfile, type TargetProfile } from '../../profile.ts';
 import { startAppServer } from './app-server.ts';
@@ -85,6 +86,8 @@ export type ClearLedgerKillMatrix = Provenance & {
   partial: boolean;
   repeat_clean: number;
   total_cases: number;
+  /** Cases whose draft never passed its checks. They are no part of the suite and did not run. Only when there are some. */
+  unverified_excluded?: string[];
   stable_cases: string[];
   flaky_excluded: FlakyCase[];
   /** Specs without a `// case:` header cannot be selected and did not run. */
@@ -344,6 +347,7 @@ export function killMatrixMarkdown(report: ClearLedgerKillMatrix): string {
     `- Profile SHA-256: ${report.profile_sha256}`,
     `- Application SHA-256: ${report.app_sha256}`,
     `- Cases: ${report.total_cases}, stable over ${report.repeat_clean} clean run(s): ${report.stable_cases.length}, excluded: ${report.flaky_excluded.length}`,
+    ...(report.unverified_excluded ? [`- Unverified drafts, not part of the suite and not run: ${cell(report.unverified_excluded.join(', '))}`] : []),
     ...(report.specs_without_case.length > 0 ? [`- Specs without a case id, not run: ${cell(report.specs_without_case.join(', '))}`] : []),
     '',
     '## Killed bugs',
@@ -400,9 +404,13 @@ export async function runClearLedgerKillMatrix(opts: KillMatrixOptions): Promise
     const registry = opts.registry ?? loadSeededBugs();
     const profile = loadTargetProfile(PROFILE_FILE);
     assertOwnWorkspace(workspaceDir, controlDir, profile.project);
-    const specs = listProjectSpecs(workspaceDir);
+    const { case_ids: unverified, holds } = heldBackSpecs(workspaceDir);
+    const specs = listProjectSpecs(workspaceDir).filter((spec) => !holds(spec.relative, readRegularFile(workspaceDir, spec.relative) ?? ''));
     const allCases = [...new Set(specs.map((spec) => spec.caseId).filter(Boolean))].sort();
-    if (allCases.length === 0) throw new Error('the workspace has no spec with a case id in e2e/web');
+    const leftOut = unverified.length > 0 ? ` (left out as unverified: ${unverified.join(', ')})` : '';
+    if (allCases.length === 0) throw new Error(`the workspace has no spec with a case id in e2e/web${leftOut}`);
+    const asked = unverified.filter((id) => opts.caseIds?.includes(id));
+    if (asked.length > 0) throw new Error(`these cases are unverified, so their drafts are not measured: ${asked.join(', ')}`);
     const cases = select(allCases, (id) => id, opts.caseIds, 'case');
     const bugs = select(registry.bugs, (bug) => bug.id, opts.bugIds, 'bug');
     if (cases.length === 0 || bugs.length === 0) throw new Error('at least one case and one bug must be selected');
@@ -433,6 +441,7 @@ export async function runClearLedgerKillMatrix(opts: KillMatrixOptions): Promise
       partial: cases.length < allCases.length || bugs.length < registry.bugs.length,
       repeat_clean: repeatClean,
       total_cases: cases.length,
+      ...(unverified.length > 0 ? { unverified_excluded: unverified } : {}),
       stable_cases: measured.stable_cases,
       flaky_excluded: measured.flaky_excluded,
       specs_without_case: specs.filter((spec) => !spec.caseId).map((spec) => spec.relative),

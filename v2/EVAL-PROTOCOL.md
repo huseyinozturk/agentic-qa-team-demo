@@ -1090,6 +1090,32 @@ changed three pre-packet mechanisms:
 - **Not measured.** Live benchmark series under Track A are
   `[not measured: pending owner approval]`.
 
+### 7.10 Amendment of 27 December 2026: Stage 5 Track B (opt-in `automation.mode: packets`)
+
+Track B of the same record connects a second way to run Stage 5: small calls to
+the model, and planning, running, classifying and assembling in code.
+
+- **Opt-in.** Only `automation.mode: packets` in the target profile turns it on.
+  No bench profile sets it, so every planned series still runs in `area` mode.
+- **Never pooled.** Runs with packets are a series of their own. They are not
+  pooled with `area` runs of any section above, and neither series is presented
+  as the "After" of the other or of the December 2026 series.
+- **Two kinds of acceptance.** A spec checked on a fresh instance (`verified`)
+  and one checked twice on a shared target (`verified-shared`) went through
+  different checks. A series states which one it used and never mixes them. The
+  hook that starts a fresh instance for a benchmark is **bench-only** and is not
+  written yet.
+- **`unverified` cases.** Such a case is ready and has no result: it stays in the
+  denominator of metric 7, and its draft can kill nothing (metric 5).
+- **Unchanged.** The 9 roles (§2.3): a packet author and a draft fixer are
+  runtime versions of `automation-api` and `automation-web`, keeping their
+  model, billing, token and USD caps while replacing per-job retry caps with
+  `max_packet_attempts` / draft-fix rounds and adding `area_turn_cap`. Also the
+  pinned prompts of `v2/profiles/tokenmart.yaml`, the 17 frozen bugs, the kill
+  definition (§4) and the variance target (§7.6).
+- **Not measured.** Cost, first-pass rate and kill rate with packets are
+  `[not measured: pending owner approval]`.
+
 ## 8. Results status
 
 **No held-out run has been executed at pre-registration time.** Every planned

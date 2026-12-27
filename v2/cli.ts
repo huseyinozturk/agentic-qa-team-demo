@@ -95,7 +95,7 @@ import { createDefaultAdapters, type AdapterRegistry } from './adapters/index.ts
 import { initWorkspace, loadWorkspaceMeta, controlDirFor } from './orchestrator/workspace.ts';
 import { initProjectWorkspace } from './orchestrator/project-init.ts';
 import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from './profile.ts';
-import { loadRunState, summarizeCosts } from './orchestrator/state.ts';
+import { loadRunState, spendingJobs, summarizeCosts } from './orchestrator/state.ts';
 import { runPipeline, type EngineOptions, type EngineOutcome } from './orchestrator/engine.ts';
 import { resolveStageRange } from './orchestrator/stages.ts';
 import {
@@ -1517,7 +1517,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     const billingOf = (roleId: string): string | undefined =>
       state.modelAssignments?.[roleId]?.billing ?? effectiveRoles[roleId]?.billing;
     // A skipped job's usage counts too: it may have run in an earlier execution.
-    const apiCappedUsd = Object.values(state.jobs)
+    const apiCappedUsd = spendingJobs(state)
       .filter((job) => billingOf(job.role) === 'api-capped')
       .reduce((total, job) => total + job.usage.costUsd, 0);
     if (f.has('json')) {
@@ -1544,7 +1544,8 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       );
     }
     for (const j of Object.values(state.jobs)) {
-      console.log(`  - ${j.jobId.padEnd(24)} ${j.status.padEnd(18)} ${j.provider}:${j.model} attempts=${j.attempts} $${j.usage.costUsd.toFixed(3)}`);
+      const sum = j.aggregates === undefined ? '' : ` (sum of ${j.aggregates.length} job(s) of this list)`;
+      console.log(`  - ${j.jobId.padEnd(24)} ${j.status.padEnd(18)} ${j.provider}:${j.model} attempts=${j.attempts} $${j.usage.costUsd.toFixed(3)}${sum}`);
     }
     console.log(
       `total: $${costs.totalUsd.toFixed(4)} (api-equivalent; api-capped $${apiCappedUsd.toFixed(4)}), ${costs.totalTurns} turns`,

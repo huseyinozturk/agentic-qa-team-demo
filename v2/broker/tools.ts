@@ -8,6 +8,7 @@ import { runSandboxedCommand, selectSandboxBackend, type JailSpec } from '../ada
 import { collectCaseItems, hasStepBeforeTestId } from '../orchestrator/mapping.ts';
 import { analyzeSpecFile, extractRelativeModuleSpecifiersWithLines, relativeImportCandidates } from '../orchestrator/mapping-ast.ts';
 import { listRegularFiles, readJsonFile, readOptionalRegularFileBytes, readRegularFile, resolveRegularFile, walkRegularFiles } from '../orchestrator/safe-fs.ts';
+import { mappingHelperPaths } from '../roles.ts';
 import { warningOptOutProblems, type TestCase, type WarningOptOut } from '../schemas.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { PAYMENT_MODES, SHIPPING_MODES, SELLERS_MODES, webIdMatches } from '../../runner/src/weblint.ts';
@@ -49,10 +50,18 @@ export type BrokerJob = {
    * the agent cannot change what its own validation gate checks.
    */
   gateContext?: Record<string, unknown>;
+  /**
+   * The specs of a job that writes only a few files (Stage 5 in packets), each
+   * with the one case it belongs to. It lives in broker memory like the gate
+   * inputs: `spec_lint` then opens no other spec and no case file.
+   */
+  specCases?: Readonly<Record<string, TestCase>>;
   /** The target profile for this job; when absent the broker loads the workspace's effective profile. */
   profile?: TargetProfile;
   /** CLI `--allow-remote-target`: required before a non-loopback https target may run. */
   allowRemoteTarget?: boolean;
+  /** Set by the orchestrator for its own runs: the run record then keeps every error, not only the first. */
+  failureDetails?: boolean;
 };
 
 export type ToolCallContext = BrokerJob;
@@ -1043,11 +1052,43 @@ function outputOptOuts(ctx: ToolCallContext): WarningOptOut[] {
   return Array.isArray(entries) && warningOptOutProblems(entries).length === 0 ? entries as WarningOptOut[] : [];
 }
 
+/** Specs that a spec imports, directly or through a helper. Named from the import text alone, so the answer does not say whether they exist. */
+function importedSpecs(workspaceDir: string, relative: string): string[] {
+  return [relative, ...mappingHelperPaths(workspaceDir, [relative])].flatMap((file) => {
+    const source = readRegularFile(workspaceDir, file);
+    if (source === null) return [];
+    const abs = path.join(workspaceDir, file);
+    return extractRelativeModuleSpecifiersWithLines(source, abs)
+      .filter(({ specifier }) => relativeImportCandidates(abs, specifier).some((candidate) => /\.spec\.[cm]?[jt]sx?$/.test(candidate)))
+      .map(({ specifier }) => specifier);
+  });
+}
+
+/**
+ * Lints one file for a job that is pinned to its own specs. The broker reads the
+ * whole workspace and the job may not, so an answer tells nothing about a spec or
+ * a case of somebody else: such a file is refused unread, and the cases come from
+ * broker memory and never from `work/cases/`.
+ */
+function lintPinnedSpec(workspaceDir: string, file: string, specCases: Readonly<Record<string, TestCase>>, lintOpts: { profile?: TargetProfile; warningOptOuts?: readonly WarningOptOut[]; routeWarnings?: boolean }): ReturnType<typeof lintSpecFile> {
+  const refused = (message: string): ReturnType<typeof lintSpecFile> => ({ file, ok: false, problems: [{ line: 1, rule: 'job-scope', message }] });
+  if (!Object.hasOwn(specCases, file)) return refused(`this job writes and checks only ${Object.keys(specCases).join(', ')}`);
+  const pinned = specCases[file];
+  const source = readRegularFile(workspaceDir, file);
+  if (source !== null && parseSpecHeader(source).caseId !== pinned.id) return refused(`the first line must be "// case: ${pinned.id}", the case of this file`);
+  // The linter reads what a spec imports and quotes from it.
+  const foreign = importedSpecs(workspaceDir, file);
+  if (foreign.length > 0) return refused(`a spec must not import another spec: ${foreign.join(', ')}`);
+  return lintSpecFile(workspaceDir, file, [pinned], new Set([pinned.id]), lintOpts);
+}
+
 export function runSpecLint(ctx: ToolCallContext, files: string[]): unknown {
-  const allCases = casesFor(ctx);
-  const allowedIds = areaCaseIds(ctx);
   const profile = loadBrokerProfile(ctx);
   const lintOpts = { profile, warningOptOuts: outputOptOuts(ctx), routeWarnings: ctx.gateContext?.route_warnings === true };
+  const { specCases } = ctx;
+  if (specCases !== undefined) return { results: files.map((file) => lintPinnedSpec(ctx.workspaceDir, file, specCases, lintOpts)) };
+  const allCases = casesFor(ctx);
+  const allowedIds = areaCaseIds(ctx);
   return { results: files.map((file) => lintSpecFile(ctx.workspaceDir, file, allCases, allowedIds, lintOpts)) };
 }
 
@@ -1162,6 +1203,7 @@ async function runSpecFlowUnlocked(ctx: ToolCallContext, flow: string): Promise<
         apiUrl: ctx.apiUrl,
         webUrl: ctx.webUrl,
         allowRemoteTarget: ctx.allowRemoteTarget,
+        failureDetails: ctx.failureDetails,
         label: `broker-${flow}`,
         artifactsDir: results,
         runsFile: path.join(results, 'runs.jsonl'),

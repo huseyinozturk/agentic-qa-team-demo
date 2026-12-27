@@ -13,8 +13,10 @@ import { loadScenario } from '../control/scenario.ts';
 import { loadRegistry } from '../control/registry.ts';
 import { getApprovedStrategy } from './inbox.ts';
 import { loadWorkspaceMeta } from './orchestrator/workspace.ts';
-import { jobHasRun, loadRunState, summarizeCosts } from './orchestrator/state.ts';
+import { jobHasRun, loadRunState, spendingJobs, summarizeCosts } from './orchestrator/state.ts';
 import { runVerifyGate } from './orchestrator/gates.ts';
+import { listRegularFiles } from './orchestrator/safe-fs.ts';
+import { heldBackSpecs } from './orchestrator/stage5/unverified.ts';
 import { loadRolesManifest } from './roles.ts';
 import { locatorPolicy, storedLocatorPolicy, type LocatorPolicy } from './orchestrator/locator-policy.ts';
 import { buildRunReport, renderRunReportMarkdown, testabilityDebtLines } from './report.ts';
@@ -230,6 +232,8 @@ export function exportBundle(workspaceDir: string, outDir: string): ExportBundle
   const meta = loadWorkspaceMeta(workspaceDir);
   const state = loadRunState(meta.controlDir);
   const ws = meta.workspaceDir;
+  // Before anything is written: a bundle with a draft in it would be graded as if somebody had accepted it.
+  const held = heldBackSpecs(ws);
   const bundle = path.resolve(outDir);
   fs.mkdirSync(bundle, { recursive: true });
   fs.mkdirSync(path.join(bundle, 'cases'), { recursive: true });
@@ -373,14 +377,16 @@ export function exportBundle(workspaceDir: string, outDir: string): ExportBundle
   const shaLines = trackerPaths.map((abs) => `${trackerTampered ? badSha : sha(abs)}  ${path.relative(ROOT, abs)}`);
   fs.writeFileSync(path.join(bundle, 'tracker.sha256'), shaLines.join('\n') + '\n');
 
-  // 8. Copy web specs
-  const e2eSrc = path.join(ws, 'e2e', 'web');
-  if (fs.existsSync(e2eSrc)) {
-    const specs = fs.readdirSync(e2eSrc).filter((n) => n.endsWith('.ts'));
-    if (specs.length > 0) {
-      fs.mkdirSync(path.join(bundle, 'e2e-web'), { recursive: true });
-      for (const f of specs) fs.copyFileSync(path.join(e2eSrc, f), path.join(bundle, 'e2e-web', f));
+  // 8. Copy web specs and their helpers, without the drafts of unverified cases
+  for (const { name, abs } of listRegularFiles(ws, 'e2e/web', '.ts')) {
+    const target = path.join(bundle, 'e2e-web', name);
+    if (held.holds(`e2e/web/${name}`, fs.readFileSync(abs, 'utf8'))) {
+      // An earlier export into the same folder may have left it there.
+      fs.rmSync(target, { force: true });
+      continue;
     }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(abs, target);
   }
 
   // 9. Cost report (`cost.json` + `cost.tsv`)
@@ -389,7 +395,7 @@ export function exportBundle(workspaceDir: string, outDir: string): ExportBundle
   fs.writeFileSync(path.join(bundle, 'cost.json'), JSON.stringify({ basis: 'api-equivalent', ...costs }, null, 2) + '\n');
   const tsvHeader = 'date\trole\ttask\tmodel\tmode\tin_tokens\tout_tokens\tusd\tcache_read\tcache_create\tduration_ms\tturns\tauth';
   // One row per job that ran, a now-skipped job's earlier run included.
-  const tsvRows = Object.values(state.jobs)
+  const tsvRows = spendingJobs(state)
     .filter(jobHasRun)
     .map((j) =>
       [

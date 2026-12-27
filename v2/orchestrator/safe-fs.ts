@@ -408,6 +408,12 @@ export function removeRegularFileIfPresent(root: string, relative: string): void
   if (stat.isFile() || stat.isSymbolicLink()) fs.unlinkSync(abs);
 }
 
+/** Removes `relative` when it is a symlink, whatever it points to. A regular file stays, and a link on the way to it is not followed. */
+export function removeLinkIfPresent(root: string, relative: string): void {
+  const abs = lexicalTarget(path.resolve(root), relative);
+  if (abs && fs.lstatSync(abs, { throwIfNoEntry: false })?.isSymbolicLink()) removeRegularFileIfPresent(root, relative);
+}
+
 /**
  * Write a file below `root` in one step: the bytes go to a new file in the same
  * directory, which is then renamed over the target, so a reader sees the old

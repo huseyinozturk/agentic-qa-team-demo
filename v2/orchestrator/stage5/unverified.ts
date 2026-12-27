@@ -2,8 +2,9 @@
 // (docs/adr/stage5-packet-decomposition.md, "`unverified` is a state of its own").
 //
 // The state means that Stage 5 used up its rounds without one accepted run of the
-// spec. Stage 6 leaves such a spec out, the exit code is never green, and the
-// report names the case. All of them ask this module, so they cannot disagree.
+// spec. Stage 6, the kill matrices and the exported bundle leave such a spec out,
+// the exit code is never green, and the report names the case. All of them ask
+// this module, so they cannot disagree.
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseSpecHeader } from '../../../runner/src/webflows.ts';
@@ -91,4 +92,25 @@ export function misnamedDrafts(workspaceDir: string, cases: readonly UnverifiedC
     const { caseId } = parseSpecHeader(source);
     return !caseId || excluded.has(caseId) ? [] : [`${entry.spec_path} is the draft of ${entry.case_id}, but its header names case ${caseId}`];
   });
+}
+
+export type HeldBackSpecs = {
+  /** The unverified cases, sorted. */
+  case_ids: string[];
+  /** Whether a spec is a draft of one of them: by its path or by the case its header names. */
+  holds: (specPath: string, source: string) => boolean;
+};
+
+/**
+ * The drafts that whoever runs or hands on the specs of a workspace has to leave out.
+ * Nobody accepted them, so they are no tests: a measurement that ran them would not
+ * measure what the workspace delivers. It throws when nobody can say which ones they are.
+ */
+export function heldBackSpecs(workspaceDir: string): HeldBackSpecs {
+  const { cases, problems } = inspectUnverifiedCases(workspaceDir);
+  const unclear = [...problems, ...misnamedDrafts(workspaceDir, cases)];
+  if (unclear.length > 0) throw new Error(`the specs to leave out as unverified are not known: ${unclear.join('; ')}`);
+  const ids = new Set(cases.map((entry) => entry.case_id));
+  const paths = new Set(cases.map((entry) => entry.spec_path));
+  return { case_ids: [...ids].sort(), holds: (specPath, source) => paths.has(specPath) || ids.has(parseSpecHeader(source).caseId) };
 }

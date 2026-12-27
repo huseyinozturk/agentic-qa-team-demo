@@ -59,6 +59,13 @@ export type JobRecord = {
   promotedFrom?: string;
   /** Analyst jobs: SHA-256 of every owner answer the area's rules and cases cite, as the Analyst read it. */
   ownerAnswerHashes?: Record<string, string>;
+  /**
+   * Stage 5 in packets: this record stands for an area, and `usage` repeats what
+   * the named jobs spent. Whoever adds up usage has to leave it out (`spendingJobs`).
+   */
+  aggregates?: string[];
+  /** Stage 5 in packets: the application build on which the specs of the area were checked. */
+  appBuildHash?: string;
 };
 
 /** One grounded disagreement the automation writer may act on: exactly what its prompt shows, plus the case it names. */
@@ -245,6 +252,9 @@ export function saveRunState(controlDir: string, state: RunState): void {
   fs.renameSync(tmp, statePath(controlDir));
 }
 
+/** The jobs whose usage was spent by themselves. A roll-up only repeats what others spent. */
+export const spendingJobs = (state: Pick<RunState, 'jobs'>): JobRecord[] => Object.values(state.jobs).filter((job) => job.aggregates === undefined);
+
 /**
  * A job that ran: not skipped, or skipped in this execution after running in
  * an earlier one (its usage stays on the record). A conditional job skipped
@@ -297,7 +307,7 @@ export function summarizeCosts(state: RunState): {
   let totalOutputTokens = 0;
   let totalCacheReadTokens = 0;
 
-  for (const j of Object.values(state.jobs)) {
+  for (const j of spendingJobs(state)) {
     if (!jobHasRun(j)) continue;
     totalUsd += j.usage.costUsd;
     totalDurationMs += j.usage.durationMs;

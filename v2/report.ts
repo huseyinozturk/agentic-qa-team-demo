@@ -7,7 +7,8 @@ import path from 'node:path';
 import { loadRolesManifest, mergeProfileModels, type RolesManifest } from './roles.ts';
 import { controlDirFor, type StatementEntry } from './orchestrator/workspace.ts';
 import { isAuditReworkJob, jobHasRun, type JobRecord, type RunState } from './orchestrator/state.ts';
-import type { AreaCasesOutput, AutomationSpecEntry, RepairProposalsOutput, TestCase, TriageOutput } from './schemas.ts';
+import type { AreaCasesOutput, AutomationAreaOutput, AutomationDriftFinding, AutomationSpecEntry, RepairProposalsOutput, TestCase, TriageOutput } from './schemas.ts';
+import { validateAutomationManifest } from './schemas.ts';
 import { isDeferredPart } from './schemas-v3.ts';
 import { countStimulusDeletions, markdownCell as cell, readMappingRows, stimulusDeletionLine, type SpecMappingRow, type StimulusDeletionCounts } from './orchestrator/mapping.ts';
 import { blockedOnlyRules, type BlockedOnlyRule } from './orchestrator/warning-routing.ts';
@@ -201,6 +202,8 @@ export type RunReport = {
   unverified?: RunReportUnverified;
   /** Verified cases whose two runs shared one application instance; present only when there are any. */
   verifiedShared?: string[];
+  /** Names that Stage 5 in packets found different on the page, and elements many specs did not find; present only when there are any. */
+  driftFindings?: AutomationDriftFinding[];
   totals: RunReportTotals;
   verifiedCases: number;
   /** Bug drafts the owner approved (or approved with edits) in the Decision Inbox. */
@@ -918,6 +921,8 @@ function jobRows(state: RunState, manifest: RolesManifest): RunReportJobRow[] {
     if (typeof job.jobId !== 'string' || !job.jobId) continue;
     if (!job.usage) continue;
     if (!jobHasRun(job)) continue;
+    // The packets and draft fixes of an area have rows of their own; its roll-up would count them twice.
+    if (job.aggregates !== undefined) continue;
     const usage = job.usage ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, turns: 0, durationMs: 0, costUsd: 0 };
     const assignment = state.modelAssignments?.[job.role];
     const roleSpec = manifest.roles[job.role];
@@ -969,6 +974,13 @@ function sharedVerifiedCases(workspaceDir: string): string[] {
     .map((file) => readJsonFile<{ specs?: unknown }>(workspaceDir, `work/automation/${file.name}`));
   return [...new Set(manifests.flatMap((manifest) => plainObjects<AutomationSpecEntry>(manifest?.specs))
     .flatMap((entry) => (entry.state === 'verified' && entry.verification_mode === 'shared-repeat' && typeof entry.case_id === 'string' ? [entry.case_id] : [])))].sort();
+}
+
+/** The drift findings of all manifests that hold to their schema; the others are already a problem of their own. */
+function driftFindings(workspaceDir: string): AutomationDriftFinding[] {
+  return listRegularFiles(workspaceDir, 'work/automation', '.json')
+    .map((file) => readJsonFile<AutomationAreaOutput>(workspaceDir, `work/automation/${file.name}`))
+    .flatMap((manifest) => (manifest !== null && validateAutomationManifest(manifest).ok ? manifest.drift_findings ?? [] : []));
 }
 
 export function buildRunReport(
@@ -1076,6 +1088,7 @@ export function buildRunReport(
   const performance = inspectPerfProfiles(workspaceDir);
   const auditRework = auditReworkSummary(state);
   const unverified = unverifiedSummary(workspaceDir);
+  const drift = driftFindings(workspaceDir);
   const verifiedShared = sharedVerifiedCases(workspaceDir);
   const auditCompleted =
     opts.audit === undefined
@@ -1105,6 +1118,7 @@ export function buildRunReport(
     ...(auditRework === undefined ? {} : { auditRework }),
     ...(unverified === undefined ? {} : { unverified }),
     ...(verifiedShared.length === 0 ? {} : { verifiedShared }),
+    ...(drift.length === 0 ? {} : { driftFindings: drift }),
     totals,
     verifiedCases,
     confirmedBugs,
@@ -1272,6 +1286,18 @@ export function renderRunReportMarkdown(report: RunReport): string {
       '## Verified on a shared application',
       '',
       `${plural(report.verifiedShared.length, 'case was', 'cases were')} accepted after two runs on a shared application (\`verified-shared\`): ${cell(report.verifiedShared.join(', '))}. That proves less than a run on a fresh instance, because data of others can hide or cause a result.`,
+      '',
+    );
+  }
+  if (report.driftFindings) {
+    lines.push(
+      `## Differences between the design and the pages: ${report.driftFindings.length}`,
+      '',
+      'Stage 5 saw them while it prepared or checked the tests. No expected value changed because of them. Whether the page or the document is right is a decision for a person.',
+      '',
+      '| Page | Actor | Element | Designed | Observed (untrusted) | Cases |',
+      '| --- | --- | --- | --- | --- | --- |',
+      ...report.driftFindings.map((entry) => `| ${[entry.route, entry.actor, entry.role, entry.designed, entry.observed, entry.case_ids.join(', ')].map(cell).join(' | ')} |`),
       '',
     );
   }

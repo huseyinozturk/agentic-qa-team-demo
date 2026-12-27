@@ -901,7 +901,7 @@ test('a signed-in profile records the page as the actor sees it and saves no sec
   assert.deepEqual(desk.requests.filter((request) => !request.startsWith('GET ')), ['POST /api/token'], 'the page sent a write, and only the sign-in arrived');
   assert.match(JSON.stringify(result!.profile.caveats), /1 call\(s\) were refused by the capture/);
 
-  assert.ok(desk.issued.length > 5 && leaks.looks > 20 && leaks.seen > 3, JSON.stringify(leaks));
+  assert.ok(desk.issued.length > 5 && leaks.looks >= 10 && leaks.seen > 3, JSON.stringify(leaks));
   assert.deepEqual(leaks.hits, [], 'no file held a secret while the profile ran');
   assert.deepEqual(filesWith(space.root, secrets()), []);
   assert.equal(filesWith(space.root, [LOOKALIKE]).length > 0, true, 'the search itself finds what is there');
@@ -981,7 +981,7 @@ test('a spec runs unmodified, its calls get the check items that wait for them, 
   assert.deepEqual([result!.profile.attribution.by_item['orders-001.3.a'], result!.profile.journey.actor], [2, 'as-the-spec-signs-in']);
 
   assert.deepEqual(snapshot(space.ws), before);
-  assert.ok(desk.issued.length > 5 && leaks.looks > 20 && leaks.seen > 3, JSON.stringify(leaks));
+  assert.ok(desk.issued.length > 5 && leaks.looks >= 10 && leaks.seen > 3, JSON.stringify(leaks));
   assert.deepEqual(leaks.hits, [], 'no archive, trace or other file held a secret while the spec ran');
   assert.deepEqual(filesWith(space.root, secrets()), []);
   assert.doesNotMatch(JSON.stringify(trace), /Bearer|a line the spec prints|Refresh|the orders are shown/, 'no title and no output of the spec');

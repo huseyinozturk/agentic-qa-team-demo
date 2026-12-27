@@ -2,6 +2,7 @@
 // detection, and robust JSON extraction.
 import fs from 'node:fs';
 import type { ModelPrice, ProviderId, ResolvedProviderConfig, RoleSpec } from '../roles.ts';
+import type { TestCase } from '../schemas.ts';
 
 export type JobRequest = {
   jobId: string;
@@ -20,6 +21,8 @@ export type JobRequest = {
    * change what its own validation gate checks.
    */
   gateContext?: Record<string, unknown>;
+  /** The only specs this job may write, each with its one case (Stage 5 in packets). `spec_lint` answers for these alone. */
+  specCases?: Readonly<Record<string, TestCase>>;
   /** CLI `--allow-remote-target`: required before a non-loopback https target may run. */
   allowRemoteTarget?: boolean;
   provider: ProviderId;

@@ -66,6 +66,8 @@ export type ProjectRunnerOptions = {
   artifactsDir: string;
   runsFile?: string | null;
   timeoutMs?: number;
+  /** Keeps every error of a failed spec with its line in the record (`RunRecord.errors`), not only the first text. */
+  failureDetails?: boolean;
 };
 
 const stamp = (iso: string): string => iso.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
@@ -129,25 +131,35 @@ function findErrorContext(dir: string): string | null {
   return found[0]?.path ?? null;
 }
 
+type PlaywrightError = { message?: string; location?: { file?: unknown; line?: unknown } };
 type PlaywrightReport = {
   suites?: unknown[];
-  errors?: Array<{ message?: string }>;
+  errors?: PlaywrightError[];
 };
 
-function summarizePlaywrightReport(report: PlaywrightReport): {
+/** The line of the spec an error points to; null for one in a helper, in a package or without a place. */
+function lineInSpec(error: PlaywrightError, specName: string): number | null {
+  const { file, line } = error.location ?? {};
+  return typeof file === 'string' && path.basename(file) === specName && Number.isSafeInteger(line) && (line as number) > 0 ? line as number : null;
+}
+
+function summarizePlaywrightReport(report: PlaywrightReport, specName: string): {
   count: number;
   ok: boolean;
   errors: string[];
+  /** For each of `errors`, the line of the spec. */
+  lines: Array<number | null>;
 } {
   let count = 0;
   let ok = true;
   const errors: string[] = [];
+  const lines: Array<number | null> = [];
   const visit = (suites: unknown): void => {
     if (!Array.isArray(suites)) return;
     for (const rawSuite of suites) {
       if (!rawSuite || typeof rawSuite !== 'object') continue;
       const suite = rawSuite as {
-        specs?: Array<{ tests?: Array<{ results?: Array<{ status?: string; error?: { message?: string }; errors?: Array<{ message?: string }> }> }> }>;
+        specs?: Array<{ tests?: Array<{ results?: Array<{ status?: string; error?: PlaywrightError; errors?: PlaywrightError[] }> }> }>;
         suites?: unknown[];
       };
       for (const spec of suite.specs ?? []) {
@@ -159,9 +171,14 @@ function summarizePlaywrightReport(report: PlaywrightReport): {
             ok = false;
             const all = result.errors?.length ? result.errors : result.error ? [result.error] : [];
             for (const error of all) {
-              if (error?.message) errors.push(stripAnsi(String(error.message)));
+              if (!error?.message) continue;
+              errors.push(stripAnsi(String(error.message)));
+              lines.push(lineInSpec(error, specName));
             }
-            if (all.length === 0 && result.status) errors.push(`test ${result.status}`);
+            if (all.length === 0 && result.status) {
+              errors.push(`test ${result.status}`);
+              lines.push(null);
+            }
           }
         }
       }
@@ -170,9 +187,11 @@ function summarizePlaywrightReport(report: PlaywrightReport): {
   };
   visit(report.suites);
   for (const error of report.errors ?? []) {
-    if (error?.message) errors.push(stripAnsi(String(error.message)));
+    if (!error?.message) continue;
+    errors.push(stripAnsi(String(error.message)));
+    lines.push(lineInSpec(error, specName));
   }
-  return { count, ok, errors };
+  return { count, ok, errors, lines };
 }
 
 function isInside(parent: string, child: string): boolean {
@@ -346,6 +365,7 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
         const durationMs = Date.now() - startedMs;
         let ok = false;
         let errors: string[] = [];
+        let errorLines: Array<number | null> = [];
         let reportBytes: Buffer | null = null;
         let reportError: string | null = null;
         if (refusal.length === 0) {
@@ -364,7 +384,8 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
         } else if (reportBytes !== null) {
           try {
             const report = JSON.parse(reportBytes.toString('utf8')) as PlaywrightReport;
-            const summary = summarizePlaywrightReport(report);
+            const summary = summarizePlaywrightReport(report, path.basename(spec.relative));
+            errorLines = summary.lines;
             if (summary.count === 0) {
               infraCode = 'driver';
               errors = summary.errors.length > 0
@@ -454,6 +475,9 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
             env: 'local',
             resetBefore: false,
             resetReason: 'project-mode',
+            ...(opts.failureDetails === true && !ok
+              ? { errors: scrubbedErrors.map((message, index) => ({ message, line: errorLines[index] ?? null })) }
+              : {}),
             ...(infraCode && !ok
               ? {
                   infraError: {

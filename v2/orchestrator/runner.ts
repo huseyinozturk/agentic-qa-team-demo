@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { TestCase } from '../schemas.ts';
+import type { AutomationDriftFinding, TestCase } from '../schemas.ts';
 import type { SuiteMode } from './suite-selection.ts';
 import type { ResetPolicy, SpecResetDecision } from './test-data.ts';
 import { validateResetPolicy } from './test-data.ts';
@@ -17,6 +17,7 @@ import { ExecutionBroker } from '../broker/server.ts';
 import { projectSpecPreflightProblems, runnerCommand, urlPort } from '../broker/tools.ts';
 import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from '../profile.ts';
 import { resolveActorEnv, scrubSecrets, scrubSecretsDeep } from './actor-env.ts';
+import type { AriaExcerpt } from './aria-excerpt.ts';
 import { planTargetEgress, startTargetProxy } from './target-egress.ts';
 import { runProjectSpecs } from './project-runner.ts';
 import { isInfraError, type InfraErrorCode, type InfraErrorRecord } from './infra-error.ts';
@@ -42,7 +43,14 @@ export type RunRecord = {
   resetReason?: string;
   /** Set when the run failed around the test (broker, driver, timeout, refusal): not a verdict on the app. */
   infraError?: InfraErrorRecord;
+  /** Every error of a failed project run, in the order of the report. Only for a caller that asks for `failureDetails`. */
+  errors?: RunFailure[];
+  /** The page a failed web case ended on: untrusted text of the application. Only with `failureDetails`. */
+  ariaExcerpt?: AriaExcerpt;
 };
+
+/** One error of a run, and the line of the spec it points to when it points there. */
+export type RunFailure = { message: string; line: number | null };
 
 export type RerunAttempt = {
   ok: boolean;
@@ -54,7 +62,8 @@ export type RerunAttempt = {
 
 export type Reproducibility = 'persistent' | 'intermittent';
 
-export type CaseRerunExecutor = (workspaceDir: string, caseId: string) => Promise<RunRecord>;
+/** Runs one case. `target` names a fresh instance to run it on; an address it leaves out stays the one of the run. */
+export type CaseRerunExecutor = (workspaceDir: string, caseId: string, target?: { apiUrl?: string; webUrl?: string }) => Promise<RunRecord>;
 
 export type EvidencePacket = {
   case_id: string;
@@ -69,6 +78,17 @@ export type EvidencePacket = {
   execution_id: string;
   error_context_ref: string;
   aria_snapshot_ref?: string;
+  /** Only for a failure of a case that Stage 5 in packets has something to say about. */
+  stage5_notes?: EvidenceNotes;
+};
+
+/** What a page or a model said about a case in Stage 5. No check confirms it, so it is a hint for triage and no proof. */
+export type EvidenceNotes = {
+  untrusted: true;
+  /** Designed names, and what the page shows instead. */
+  drift_findings?: AutomationDriftFinding[];
+  /** What a draft fix reported instead of a patch. */
+  draft_fix_finding?: string;
 };
 
 export type SuiteExecutionResult = {
@@ -109,6 +129,8 @@ export type BrokerRunnerOptions = {
   webUrl?: string;
   profile?: TargetProfile;
   allowRemoteTarget?: boolean;
+  /** Adds `errors` and `ariaExcerpt` to the record of a failed run. Off, a record is what it always was. */
+  failureDetails?: boolean;
 };
 
 type RpcResponse = {
@@ -248,6 +270,7 @@ export class BrokerCaseRunner {
         webUrl: this.opts.webUrl,
         ...(this.opts.profile ? { profile: this.opts.profile } : {}),
         ...(this.opts.allowRemoteTarget === undefined ? {} : { allowRemoteTarget: this.opts.allowRemoteTarget }),
+        ...(this.opts.failureDetails === true ? { failureDetails: true } : {}),
       });
       try {
         const beforeCount = readRunsLines(this.resultsDir).length;
@@ -255,12 +278,13 @@ export class BrokerCaseRunner {
           ['http:', '', `${this.address.host}:${this.address.port}`].join('/'),
           token,
           { flows: [caseId], repeat: 1 },
-        ) as { results?: Array<{ case_id?: string; status?: string; error_excerpt?: string }> } | undefined;
+        ) as { results?: Array<{ case_id?: string; status?: string; error_excerpt?: string; aria_excerpt?: AriaExcerpt }> } | undefined;
         const result = structured?.results?.find((entry) => entry.case_id === caseId) ?? structured?.results?.[0];
         const recorded = latestRunForCaseSince(this.resultsDir, caseId, beforeCount);
         if (recorded) {
           const infraError = failedRunInfraError(recorded, result?.status);
-          return infraError ? { ...recorded, infraError } : { ...recorded };
+          const page = this.opts.failureDetails === true && !recorded.ok ? result?.aria_excerpt : undefined;
+          return { ...recorded, ...(infraError ? { infraError } : {}), ...(page === undefined ? {} : { ariaExcerpt: page }) };
         }
         const ok = result?.status === 'passed';
         return {
@@ -692,7 +716,7 @@ export function buildEvidencePackets(
   allCases: TestCase[],
   inventory: StatementEntry[],
   rerunsByCase: Record<string, RerunAttempt[]> = {},
-  opts: { executionId?: string } = {},
+  opts: { executionId?: string; notes?: ReadonlyMap<string, EvidenceNotes> } = {},
 ): SuiteExecutionResult {
   let actorSecrets: string[] = [];
   try {
@@ -802,6 +826,7 @@ export function buildEvidencePackets(
       execution_id: executionId,
       error_context_ref: path.join('work', 'evidence', `${rec.caseId}.json`),
       ...(ariaRef ? { aria_snapshot_ref: ariaRef } : {}),
+      ...(!rec.ok && opts.notes?.has(rec.caseId) ? { stage5_notes: opts.notes.get(rec.caseId) } : {}),
     } as EvidencePacket, actorSecrets);
     const rel = path.join('work', 'evidence', `${rec.caseId}.json`);
     fs.writeFileSync(path.join(workspaceDir, rel), JSON.stringify(packet, null, 2) + '\n');

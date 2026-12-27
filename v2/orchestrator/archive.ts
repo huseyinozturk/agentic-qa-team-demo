@@ -133,10 +133,16 @@ export type AttemptArchiveInput = {
   outcome: 'done' | 'gate_rejected' | 'adapter_error' | 'rate_limited';
   startedAt: string;
   finishedAt: string;
+  /**
+   * Stage 5 in packets: the workspace files this job owns. Only these are copied,
+   * instead of all of `e2e/web/`, so the archive does not grow with the number of
+   * packets times the number of specs. Left out, everything is copied.
+   */
+  scopedFiles?: readonly string[];
 };
 
 export function archiveAttempt(input: AttemptArchiveInput): string {
-  const { req, res, gateErrors, outcome, startedAt, finishedAt } = input;
+  const { req, res, gateErrors, outcome, startedAt, finishedAt, scopedFiles } = input;
   const actorSecrets = actorSecretsForControlDir(req.controlDir);
   const clean = (value: string): string => scrubSecrets(redact(value).text, actorSecrets);
   const jobAttemptsDir = path.join(req.controlDir, 'attempts', safeName(req.jobId));
@@ -189,7 +195,13 @@ export function archiveAttempt(input: AttemptArchiveInput): string {
   fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
 
   // 6. For automation jobs: snapshot e2e/web/ and the job's output file BEFORE any retry
-  if (req.role.id === 'automation-api' || req.role.id === 'automation-web') {
+  if (scopedFiles !== undefined) {
+    const root = 'e2e/web/';
+    for (const file of scopedFiles) {
+      if (!file.startsWith(root)) throw new Error(`the archive of ${req.jobId} takes specs of ${root} only: ${file}`);
+      copyWorkspaceFile(req.workspaceDir, file, path.join(dir, 'e2e-web', ...file.slice(root.length).split('/')), actorSecrets);
+    }
+  } else if (req.role.id === 'automation-api' || req.role.id === 'automation-web') {
     copyWorkspaceDir(req.workspaceDir, 'e2e/web', path.join(dir, 'e2e-web'), actorSecrets);
   }
   // The role's own output file is agent-written too: redact it like the specs.

@@ -170,14 +170,21 @@ export function classifyDeletedRun(record: RunRecord, testCase: TestCase, checks
   return inconclusive(`an assertion that names no item failed, so it shows nothing about an outcome: ${text}`);
 }
 
-/** Copies the workspace without results and installed packages. A link anywhere in it is refused, not followed. */
-function copyWorkspace(workspaceDir: string, target: string): void {
+/**
+ * Copies what a spec needs to run. A link in it is refused, not followed. Left out are
+ * results, installed packages and what the jobs hand in under `work/`, which a run does
+ * without. Jobs of other areas write while this copies, so a file that goes away in
+ * between, such as the temporary one of an atomic write, is no error either.
+ */
+export function copyWorkspace(workspaceDir: string, target: string): void {
   fs.cpSync(workspaceDir, target, {
     recursive: true,
     filter: (src) => {
       const rel = path.relative(workspaceDir, src).split(path.sep);
-      if (rel.includes('node_modules') || rel[0] === 'results' || rel.includes('.mock-state')) return false;
-      if (src !== workspaceDir && fs.lstatSync(src).isSymbolicLink()) throw new Error(`refusing symlink in the workspace: ${path.relative(workspaceDir, src)}`);
+      if (rel.includes('node_modules') || rel[0] === 'results' || rel[0] === 'work' || rel.includes('.mock-state') || /^\..+\.tmp$/.test(rel.at(-1)!)) return false;
+      const stat = fs.lstatSync(src, { throwIfNoEntry: false });
+      if (!stat) return false;
+      if (src !== workspaceDir && stat.isSymbolicLink()) throw new Error(`refusing symlink in the workspace: ${path.relative(workspaceDir, src)}`);
       return true;
     },
   });
