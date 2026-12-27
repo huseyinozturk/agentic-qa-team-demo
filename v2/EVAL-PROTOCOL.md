@@ -1069,6 +1069,27 @@ measures the changed pipeline:
 - **Not measured.** The effect of steps 1 to 4 on a live series is
   `[not measured: pending owner approval]`.
 
+### 7.9 Amendment of 27 December 2026: Stage 5 Track A (failure page excerpt, SPA routes, loopback port refusal)
+
+Track A of the Stage 5 decomposition (`docs/adr/stage5-packet-decomposition.md`)
+changed three pre-packet mechanisms:
+
+| Item | Change | Applies to |
+| --- | --- | --- |
+| A.1 | `target.routes` accepts validated SPA hash routes (`/#/...`), and `demo-app/qa-project.yaml` declares form auth and ClearLedger's real hash routes | project profiles |
+| A.2 | `spec_run` returns a scrubbed, bounded, `untrusted: true` ARIA page excerpt from `error-context.md` on failed browser cases (reading both `# Page snapshot` and Playwright 1.65 `# Error details` layouts, never `# Instructions`) | every profile (including `v2/profiles/tokenmart.yaml` and `v2/profiles/tokenmart-v3.yaml`) |
+| A.3 | Hardcoded loopback `<host>:<port>` addresses are refused in `spec_lint` and upstream `checkAreaCasesGate` (except declared non-target `input_values`) | project profiles |
+
+- **Never pooled.** Because A.2 changes the `spec_run` tool response and schema
+  for every profile, runs made after Track A form their own series and are never
+  pooled with pre-Track-A runs (including December 2026 protocol v1 or earlier
+  §7.8 runs).
+- **Unchanged.** The 9 roles (§2.3), pinned `v2/profiles/tokenmart.yaml` prompt
+  hashes, the 17 frozen bugs, the kill definition (§4), and the variance target
+  (§7.6).
+- **Not measured.** Live benchmark series under Track A are
+  `[not measured: pending owner approval]`.
+
 ## 8. Results status
 
 **No held-out run has been executed at pre-registration time.** Every planned

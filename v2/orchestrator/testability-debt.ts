@@ -23,7 +23,7 @@ import { UNSAFE_TEXT_RE } from '../profile.ts';
 import { caseUiTargets } from '../ui-targets.ts';
 import type { MissingTestIdRef } from './gates.ts';
 import type { EvidencePacket } from './runner.ts';
-import { extractAriaSnapshot } from './repair.ts';
+import { extractAriaSnapshot } from './aria-excerpt.ts';
 import { readJsonFile, readRegularFile } from './safe-fs.ts';
 
 export const TESTABILITY_DEBT_FILE = 'work/testability-debt.json';

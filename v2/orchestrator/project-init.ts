@@ -239,6 +239,10 @@ function playwrightConfigMjs(): string {
   ].join('\n');
 }
 
+/** Beside every address a role reads: `spec_lint` and the cases gate refuse a copied one (loopback-origin.ts). */
+const ADDRESS_NOTE =
+  'The addresses in this file are where the target usually answers; a run can use others. No case or spec states or expects one: it says the configured API or web base URL, and a spec takes API_URL and WEB_URL.';
+
 function envCapabilities(profile: TargetProfile): unknown {
   const policy = locatorPolicy(profile);
   const { testids, forbid } = policy.declared;
@@ -265,7 +269,7 @@ function envCapabilities(profile: TargetProfile): unknown {
     },
     open_testids: testids,
     support_module: profile.harness.support_module ?? null,
-    note: 'Runner-only actor credentials are injected into the runner jail; never read credential values in a spec file.',
+    note: `Runner-only actor credentials are injected into the runner jail; never read credential values in a spec file. ${ADDRESS_NOTE}`,
   };
 }
 
@@ -298,6 +302,7 @@ function appUrls(profile: TargetProfile): unknown {
       web: profile.surfaces.web.enabled,
     },
     routes: profile.target.routes ?? [],
+    note: ADDRESS_NOTE,
   };
 }
 

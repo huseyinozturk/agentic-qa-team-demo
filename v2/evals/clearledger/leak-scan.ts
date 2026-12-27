@@ -221,7 +221,9 @@ export async function serverSources(appDir: string, profile: TargetProfile): Pro
   const get = async (target: string, who = '', token?: string, appFile?: string): Promise<Answer> =>
     keep(await request(server.url, 'GET', target, { token }), who, appFile);
   try {
-    for (const route of new Set(['/', ...(profile.target.routes ?? []), '/favicon.ico', '/api/health', '/api/expenses', '/api/unknown'])) await get(route);
+    // A fragment stays in the browser: every hash route of the profile asks the server for the same page.
+    const pages = (profile.target.routes ?? []).map((route) => route.split('#')[0]!);
+    for (const route of new Set(['/', ...pages, '/favicon.ico', '/api/health', '/api/expenses', '/api/unknown'])) await get(route);
     // Every file at any depth; a link is asked for too, as the server would follow it.
     const publicDir = path.join(appDir, 'public');
     for (const entry of fs.readdirSync(publicDir, { recursive: true, withFileTypes: true })) {

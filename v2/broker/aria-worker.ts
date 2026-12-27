@@ -1,6 +1,6 @@
 import { chromium, type Page } from 'playwright';
 import { newCustomer, newOrder, routeUrl } from '../../runner/src/pagetext.ts';
-import { inPage, runSignedInCapture, takeBrowserProxy } from './capture-auth.ts';
+import { inPage, runSignedInCapture, surfaceUrl, takeBrowserProxy } from './capture-auth.ts';
 
 const webUrl = (process.env.WEB_URL ?? `http://127.0.0.1:${process.env.WEB_PORT ?? '5173'}`).replace(/\/+$/, '');
 
@@ -20,14 +20,14 @@ const MAX_SNAPSHOT_CHARS = 60_000;
 const testIds = (page: Page): Promise<string[]> =>
   inPage('reading the test ids', page.$$eval('[data-testid]', (els) => [...new Set(els.map((e) => e.getAttribute('data-testid') ?? ''))].sort()));
 
-/** A project route is a real path (or `/#/` hash route) against WEB_URL; null when it leaves the app. */
+/** A project route is a path or a hash route (`/#/orders`) below WEB_URL and its base path; null when it leaves the app. */
 function projectRouteUrl(): string | null {
   const raw = route.trim();
   const pathRoute = raw.startsWith('/') && !raw.startsWith('//');
   const hashRoute = raw.startsWith('#/');
-  if ((!pathRoute && !hashRoute) || /[\s\\]/.test(raw)) return null;
+  if ((!pathRoute && !hashRoute) || /[\s\\]/.test(raw) || raw.split(/[/?#]/).includes('..')) return null;
   try {
-    const url = new URL(raw, webUrl);
+    const url = new URL(surfaceUrl(webUrl, hashRoute ? `/${raw}` : raw));
     return url.origin === origin ? url.toString() : null;
   } catch {
     return null;

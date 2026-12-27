@@ -24,11 +24,15 @@ import { lintSpecFile } from '../broker/tools.ts';
 import { mappingHelperPaths } from '../roles.ts';
 import type { TargetProfile } from '../profile.ts';
 import { readRegularFile, writeRegularFile } from './safe-fs.ts';
+import { LOOPBACK_RULE } from './loopback-origin.ts';
 import { locatorPolicy, repairLocatorRank, startsWithLocatorCall, type LocatorPolicy } from './locator-policy.ts';
 import { checkStimulusContracts, stimulusFindingText, type StimulusFinding } from './stimulus-gate.ts';
 import { locatorChanges, semanticLocatorProblems } from './repair-locators.ts';
 import { caseUiTargets, type UiTarget } from '../ui-targets.ts';
 import { InfraError, isInfraError } from './infra-error.ts';
+import { codePointPrefix, extractAriaSnapshot, plainText } from './aria-excerpt.ts';
+
+export { extractAriaSnapshot };
 
 const ITEM_ID_RE = /\b([a-z][a-z0-9-]*-\d{3}\.\d+\.[a-z]+)\b/g;
 const SPEC_FILE_RE = /^e2e\/web\/[a-z0-9-]+\.spec\.ts$/;
@@ -226,27 +230,12 @@ function loadAppTestIds(workspaceDir: string): { static: string[]; dynamic: stri
   }
 }
 
-const ANSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
-/** Control characters left after colour codes go (tab and line breaks stay): noise to a model, and six bytes each once JSON-escaped. */
-const CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
-const plainText = (text: string): string => text.replace(ANSI_RE, '').replace(CONTROL_RE, '');
 /** Longest excerpt line, in UTF-16 units. */
 const MAX_EXCERPT_LINE_CHARS = 400;
 /** The excerpt's own bound, so one huge error line cannot push the aria snapshot out of the packet. */
 export const MAX_ERROR_EXCERPT_BYTES = 4_000;
 /** Sections of Playwright's error-context.md that are not the failure itself. */
 const SKIPPED_CONTEXT_SECTION = /^#{1,6}\s+(instructions|test info|page snapshot|test source)\s*$/i;
-
-/** A prefix of at most `maxUnits` UTF-16 units; a surrogate pair is never split. */
-function codePointPrefix(text: string, maxUnits: number): string {
-  if (text.length <= maxUnits) return text;
-  let out = '';
-  for (const char of text) {
-    if (out.length + char.length > maxUnits) break;
-    out += char;
-  }
-  return out;
-}
 
 /**
  * The failure lines of an error context. Playwright's error-context.md is
@@ -274,36 +263,6 @@ function errorContextLines(context: string): string[] {
     out.push(line);
   }
   return out;
-}
-
-/** A heading only Playwright's error-context.md writes. */
-const ERROR_CONTEXT_HEADING = /^# (Instructions|Test info|Error details)$/;
-
-/**
- * The aria tree of a case's snapshot file. A Playwright error-context.md
- * (it has an "# Instructions", "# Test info" or "# Error details" heading)
- * gives only the yaml fence of its last "# Page snapshot" section, so its
- * instructions to a model, error text and test source never reach
- * packet.aria_snapshot; without such a section it gives null, never the whole
- * file. Any other text is a plain snapshot and is kept whole. Colour codes and
- * control characters go either way.
- */
-export function extractAriaSnapshot(raw: string): string | null {
-  const lines = plainText(raw).split(/\r?\n/);
-  if (!lines.some((line) => ERROR_CONTEXT_HEADING.test(line.trimEnd()))) return plainText(raw);
-  for (let heading = lines.length - 1; heading >= 0; heading--) {
-    if (!/^# Page snapshot\s*$/.test(lines[heading])) continue;
-    let open = heading + 1;
-    while (open < lines.length && !lines[open].trim()) open++;
-    if (open >= lines.length || !/^```\s*yaml\s*$/i.test(lines[open])) continue;
-    const body: string[] = [];
-    for (let i = open + 1; i < lines.length; i++) {
-      if (/^```\s*$/.test(lines[i]) || /^# /.test(lines[i])) break;
-      body.push(lines[i]);
-    }
-    return body.join('\n');
-  }
-  return null;
 }
 
 /**
@@ -1001,7 +960,7 @@ function knownAppId(id: string, app: RepairCtx['appTestIds']): boolean {
 const PRE_TRIAL_LINT_RULES = new Set([
   'header', 'case-id', 'filename', 'tickets', 'name', 'tags', 'tag', 'tag-allowlist', 'config',
   'forbidden-construct', 'payment-mode', 'shipping-mode', 'sellers-mode', 'file-exists',
-  'credential-env', 'locator',
+  'credential-env', 'locator', LOOPBACK_RULE,
 ]);
 
 type LintProblem = ReturnType<typeof lintSpecFile>['problems'][number];
@@ -1082,7 +1041,7 @@ function analyzeSpecText(
     const stimulus = opts.testCase ? checkStimulusContracts(ast, opts.testCase) : [];
     const { semanticFirst } = locatorPolicy(opts.profile);
     const lint = opts.lint
-      ? lintSpecFile(root, specFile, [], null, { profile: opts.profile }).problems
+      ? lintSpecFile(root, specFile, opts.testCase ? [opts.testCase] : [], null, { profile: opts.profile }).problems
         .filter(
           (problem) =>
             (PRE_TRIAL_LINT_RULES.has(problem.rule) || (semanticFirst && problem.rule === 'testid')) &&

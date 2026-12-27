@@ -35,6 +35,7 @@ import { auditorAreaWebFiles, loadRolesManifest, resolveRoleReads } from '../rol
 import { escapeRegExp } from './cue-packs.ts';
 import { checkAreaDesignObligations, checkRefusalUnchanged } from './design-obligations.ts';
 import { locatorPolicy } from './locator-policy.ts';
+import { caseLoopbackProblems } from './loopback-origin.ts';
 import type { StimulusDeletionResult } from './stimulus-deletion.ts';
 import { DELETION_KINDS, stimulusContractObligations } from './stimulus-gate.ts';
 import { blockedOnlyFeedback, blockedOnlyRules, blockedOnlyWarnings, rereadFeedback, rereadWarnings } from './warning-routing.ts';
@@ -533,6 +534,8 @@ export function checkAreaCasesGate(
     }
   }
 
+  errors.push(...caseLoopbackProblems(out.cases, profile));
+
   // Every atomic rule must be covered by at least one case.
   const coveredRuleIds = new Set<string>();
   for (const c of out.cases) {
@@ -625,13 +628,57 @@ export type MissingTestIdRef = {
 };
 
 const VALID_APP_ROUTE_RE = /^\/([A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*)?$/;
+/** A hash route with the page it lives on: `/#/orders`, `/app#/settings?tab=2`. */
+const FULL_HASH_ROUTE_RE = /^\/(?:[A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*)?#\/(?:[A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*)?$/;
 
-export function extractAppRoutes(value: string, profileOption?: ProfileOption): string[] {
+const declaredHashRoutes = (profile: TargetProfile | undefined): string[] =>
+  profile === undefined || profile.project === 'tokenmart' ? [] : (profile.target.routes ?? []).filter((route) => route.includes('#'));
+
+/**
+ * The address under which a hash route of a project app opens, or null when the
+ * text is none. `/#/orders` stays as it is: the server of a single-page app
+ * knows no `/orders`. A short `#/orders` gets the page that `target.routes`
+ * declares for it, else the page of the first hash route there. The bench app
+ * keeps its own rule, a hash route without the `#`, which its page helpers add
+ * again; so does a project that declares no hash route.
+ */
+function projectHashRoute(raw: string, profile: TargetProfile | undefined): string | null {
+  if (profile === undefined || profile.project === 'tokenmart') return null;
+  let route = raw;
+  if (raw.startsWith('#')) {
+    const declared = declaredHashRoutes(profile);
+    const screen = raw.split('?')[0]!;
+    const exact = declared.find((entry) => entry.slice(entry.indexOf('#')) === screen);
+    const prefix =
+      exact ??
+      declared
+        .filter((entry) => {
+          const entryHash = entry.slice(entry.indexOf('#'));
+          return entryHash.length > 2 && screen.startsWith(`${entryHash}/`);
+        })
+        .sort((a, b) => b.slice(b.indexOf('#')).length - a.slice(a.indexOf('#')).length)[0];
+    const page = prefix ?? declared[0];
+    if (page === undefined) return null;
+    route = `${page.slice(0, page.indexOf('#'))}${raw}`;
+  }
+  return FULL_HASH_ROUTE_RE.test(route) && !route.includes('//') && !route.split(/[/?#]/).includes('..') ? route : null;
+}
+
+const TRAILING_PUNCTUATION_RE = /[.,;:!?]+$/;
+
+export function extractAppRoutes(text: string, profileOption?: ProfileOption): string[] {
   const routes = new Set<string>();
-  const bareRoutePattern = profileKnownBareRoutePattern(profileFromOption(profileOption));
+  const profile = profileFromOption(profileOption);
+  const bareRoutePattern = profileKnownBareRoutePattern(profile);
+  const value = text.replace(/(^|[\s("'`])((?:\/[A-Za-z0-9/_?=&.-]*)?#\/[A-Za-z0-9/_?=&.-]*)/g, (match, lead: string, raw: string) => {
+    const route = projectHashRoute(raw.replace(TRAILING_PUNCTUATION_RE, ''), profile);
+    if (route === null) return match;
+    routes.add(route);
+    return `${lead} `;
+  });
   const re = /(?:^|[\s("'`])(#?\/[A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*|#\/)/g;
   for (const match of value.matchAll(re)) {
-    const raw = match[1].replace(/[.,;:!?]+$/, '');
+    const raw = match[1].replace(TRAILING_PUNCTUATION_RE, '');
     if (raw.startsWith('//') || /^(?:https?:)?\/\//i.test(raw)) continue;
     const isHash = raw.startsWith('#');
     const route = isHash ? raw.slice(1) : raw;
@@ -653,8 +700,19 @@ export function extractCaseAppRoutes(c: TestCase, profileOption?: ProfileOption)
   for (const s of c.steps) {
     values.push(s.action, s.expected ?? '');
     if (s.route) {
-      const cleaned = s.route.trim().replace(/^#/, '');
-      if (VALID_APP_ROUTE_RE.test(cleaned) && !/^\/(?:otp|admin|api|orders)(?:\/|$)/.test(cleaned)) {
+      const trimmed = s.route.trim();
+      const profile = profileFromOption(profileOption);
+      const hashRoute = projectHashRoute(trimmed, profile);
+      const cleaned = trimmed.replace(/^#/, '');
+      const hasProjectHash = trimmed.startsWith('#') && declaredHashRoutes(profile).length > 0;
+      if (hashRoute !== null) routes.add(hashRoute);
+      else if (
+        !hasProjectHash &&
+        VALID_APP_ROUTE_RE.test(cleaned) &&
+        !cleaned.includes('//') &&
+        !cleaned.split(/[/?#]/).includes('..') &&
+        !/^\/(?:otp|admin|api|orders)(?:\/|$)/.test(cleaned)
+      ) {
         routes.add(cleaned === '' ? '/' : cleaned);
       }
     }
@@ -677,8 +735,9 @@ export function collectMissingTestIds(
 ): MissingTestIdRef[] {
   const policy = locatorPolicy(profile);
   if (policy.testIds.mode === 'none' || policy.testIds.mode === 'all') return [];
-  // A testid-only profile keeps the route pattern this diff has always used.
-  const routeProfile = policy.semanticFirst ? profile : undefined;
+  // A testid-only profile keeps the route pattern this diff has always used,
+  // unless it declares hash routes, which that pattern would take apart.
+  const routeProfile = policy.semanticFirst || declaredHashRoutes(profile).length > 0 ? profile : undefined;
   const staticSet = new Set(appTestIds.static);
   const dynamicPrefixes = appTestIds.dynamic;
 

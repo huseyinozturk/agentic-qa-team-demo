@@ -16,6 +16,22 @@ v2 architecture ([architecture](architecture-v2.md), [baseline](../v2/BASELINE.m
 
 ## 1. Decisions (real)
 
+### General-market product discipline (never overfit to bench targets)
+Decided with the owner on 2026-12-27:
+- Entologiq is built to go to market as a general-purpose autonomous QA platform
+  for arbitrary customer applications — **never** bend core architecture to fit
+  TokenMart or ClearLedger quirks.
+- TokenMart and ClearLedger are **bench-only** reference targets used to measure
+  and stress-test the platform. Every core mechanism (orchestration, context and
+  token budgeting, surface reconnaissance, verification, anti-self-healing
+  repair, and reporting) must work cleanly across unknown customer stacks:
+  diverse UI frameworks and routing styles (hash, path, SSR, SPA), diverse auth
+  mechanisms, shared staging environments with no reset or ephemeral-instance
+  hook, and both small-context (32k–128k) and large-context models.
+- Keep benchmark-specific parity strictly isolated behind target profiles and
+  explicit **bench-only** adapters; never leak bench assumptions into the core
+  **real** pipeline.
+
 ### Triggers
 - No change that affects product behaviour happens without a reason. It comes
   with a ticket, a document change or an equivalent work item, and the Watcher

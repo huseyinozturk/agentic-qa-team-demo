@@ -414,6 +414,8 @@ export const UNSAFE_TEXT_RE =
 const ROUTE_RE = /^\/[A-Za-z0-9_./-]*$/;
 /** A sign-in route: a path, or the hash route of a hash-routed app (`/#/login`). */
 const LOGIN_PATH_RE = /^\/[A-Za-z0-9_./-]*(?:#\/[A-Za-z0-9_./-]*)?$/;
+/** A route of the app: a path, or the hash route of a single-page app (`/#/orders`, `/app#/settings`; `/#` is its first screen). */
+const TARGET_ROUTE_RE = /^\/[A-Za-z0-9_./-]*(?:#(?:\/[A-Za-z0-9_./-]*)?)?$/;
 const MAX_AUTH_TEXT_CHARS = 200;
 const ARIA_ROLE_RE = /^[a-z]{2,32}$/;
 const JSON_FIELD_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
@@ -477,6 +479,15 @@ function appPathProblem(value: unknown, pattern: RegExp): string | null {
   }
   if (value.split(/[/#]/).includes('..')) return 'must not contain a ".." segment';
   if (looksLikeSecretLiteral(value)) return 'must not carry a literal secret or token';
+  return null;
+}
+
+/** What is wrong with an entry of `target.routes`; null when every reader of the list can open it as written. */
+function targetRouteProblem(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 200 || !TARGET_ROUTE_RE.test(value) || value.includes('//')) {
+    return 'must be a route string starting with a single "/" using only A-Z a-z 0-9 _ . / -, or a hash route such as "/#/orders" (one "#" that "/" or nothing follows)';
+  }
+  if (value.split(/[/#]/).some((segment) => segment === '.' || segment === '..')) return 'must not contain a "." or ".." segment';
   return null;
 }
 
@@ -947,11 +958,9 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
       } else {
         const validatedRoutes: string[] = [];
         rawTarget.routes.forEach((route, index) => {
-          if (typeof route !== 'string' || route.length > 200 || !ROUTE_RE.test(route)) {
-            add(`target.routes[${index}]`, 'must be a route string starting with "/" using only A-Z a-z 0-9 _ . / -');
-          } else {
-            validatedRoutes.push(route);
-          }
+          const problem = targetRouteProblem(route);
+          if (problem) add(`target.routes[${index}]`, problem);
+          else validatedRoutes.push(route as string);
         });
         routes = validatedRoutes;
       }

@@ -75,25 +75,35 @@ const REDACTED = '[REDACTED:actor-credential]';
  * encodings (request logs, query strings and page snapshots).
  */
 export function secretForms(secret: string): string[] {
-  const forms = new Set<string>([secret]);
-  const jsonOnce = JSON.stringify(secret).slice(1, -1);
-  forms.add(jsonOnce);
-  forms.add(JSON.stringify(jsonOnce).slice(1, -1));
-  try {
-    const uri = encodeURIComponent(secret);
-    forms.add(uri);
-    forms.add(uri.replace(/%20/g, '+'));
-  } catch {
-    // A lone surrogate has no URI form; the other forms still apply.
+  const bases = new Set<string>([secret]);
+  const collapsed = secret.replace(/\s+/g, ' ').trim();
+  if (collapsed.length > 0) bases.add(collapsed);
+  const forms = new Set<string>();
+  for (const base of bases) {
+    forms.add(base);
+    const jsonOnce = JSON.stringify(base).slice(1, -1);
+    forms.add(jsonOnce);
+    forms.add(JSON.stringify(jsonOnce).slice(1, -1));
+    try {
+      const uri = encodeURIComponent(base);
+      forms.add(uri);
+      forms.add(uri.replace(/%20/g, '+'));
+    } catch {
+      // A lone surrogate has no URI form; the other forms still apply.
+    }
+    forms.add(
+      base
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;'),
+    );
   }
-  forms.add(
-    secret
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;'),
-  );
+  // Playwright ARIA YAML single-quoted keys double every internal apostrophe.
+  for (const form of [...forms]) {
+    if (form.includes("'")) forms.add(form.replaceAll("'", "''"));
+  }
   return [...forms].filter((form) => form.length > 0);
 }
 

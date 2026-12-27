@@ -349,8 +349,25 @@ test('spec_run runs real specs to the right verdict on the agent path and the pr
         assert.equal(failed.failed_item_id, 'cart-002.1.a', `${label}: the failing check item is named`);
         assert.ok(failed.evidence_refs.some((ref: string) => ref.endsWith('/playwright.log')), `${label}: the run log is evidence`);
         assert.doesNotMatch(JSON.stringify(failedResponse), /HOST-RUNS-MARKER/);
+        assert.equal('aria_excerpt' in failed, false, `${label}: a case without a page has no page excerpt`);
       });
     }
+    // The bench runner's evidence gives the same excerpt as a project run.
+    fs.writeFileSync(path.join(ws, 'e2e', 'web', 'cart-002.spec.ts'), [
+      '// case: cart-002', '// tickets: [none]', '// name: cart-002', '// tags: [regression]',
+      "import { test, expect } from '@playwright/test';",
+      "test('cart-002', async ({ page }) => {",
+      "  await page.setContent('<main><h1>Cart</h1><button>Pay now</button></main>');",
+      "  await expect(page.getByRole('button', { name: 'Pay later' }), 'cart-002.1.a').toBeVisible({ timeout: 200 });",
+      '});', '',
+    ].join('\n'));
+    await withBroker({ area: 'cart', allowedTools: ['spec_run'], workspaceDir: ws, apiUrl }, async (call) => {
+      const failed = (await call('spec_run', { flows: ['cart-002'] })).result.structuredContent.results[0];
+      assert.equal(failed.status, 'failed');
+      assert.equal(failed.aria_excerpt?.untrusted, true, failed.error_excerpt);
+      assert.match(failed.aria_excerpt.text, /heading "Cart"[\s\S]*button "Pay now"/);
+      assert.doesNotMatch(failed.aria_excerpt.text, /# Instructions|Test source/);
+    });
     assert.equal(fs.readFileSync(runsFile, 'utf8'), seeded, 'the workspace log is neither read nor appended');
     assert.ok(fs.readFileSync(path.join(privateResults, 'runs.jsonl'), 'utf8').includes('"caseId":"cart-002"'), 'the private results folder holds the records');
   } finally {

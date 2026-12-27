@@ -626,7 +626,7 @@ test('project init builds a clean ClearLedger workspace with all 628 statements 
   assert.deepEqual(environment.enabled_surfaces, ['api', 'web']);
   assert.equal(JSON.stringify(environment).includes('payment'), false);
   const urls = readJson<Record<string, any>>(path.join(ws, 'app-facts', 'urls.json'));
-  assert.deepEqual(urls.routes, ['/', '/dashboard', '/expenses', '/approvals', '/finance']);
+  assert.deepEqual(urls.routes, ['/', '/#/dashboard', '/#/expenses', '/#/approvals', '/#/finance']);
   const testids = readJson<{ static: string[]; dynamic: string[] }>(path.join(ws, 'app-facts', 'testids.json'));
   assert.deepEqual(testids.static, [
     'login-screen',
@@ -1224,6 +1224,7 @@ test('API-only range skips testability, never wakes automation-web, and executes
     // G2: an API-only profile allows a single-kind range past Stage 5.
     const rawProfile = readJson<Record<string, any>>(path.join(controlDirFor(ws), 'profile.json'));
     rawProfile.surfaces.web.enabled = false;
+    delete rawProfile.auth; // A capture signs in to a page.
     const apiOnly = validateTargetProfile(rawProfile);
     assert.ok(!('errors' in apiOnly));
     if (!('errors' in apiOnly)) {
@@ -2469,6 +2470,7 @@ test('disabled-surface automation files are not written when the automation stag
   const { ws, meta } = newWorkspace('cl-disabled-surface-write-');
   const raw = readJson<Record<string, any>>(path.join(meta.controlDir, 'profile.json'));
   raw.surfaces.web.enabled = false;
+  delete raw.auth; // A capture signs in to a page.
   const profile = validateProfileOrThrow(raw);
   writeEffectiveProfile(meta.controlDir, profile);
   const fixture = buildClearLedgerArea(inventoryOf(ws), { includeWebCase: true });

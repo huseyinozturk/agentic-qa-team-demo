@@ -20,11 +20,12 @@
 // use of dedicated low-privilege test accounts remain the primary controls.
 import { builtinModules } from 'node:module';
 import ts from 'typescript';
+import { LOOPBACK_RULE, loopbackOrigins } from '../orchestrator/loopback-origin.ts';
 import { positionalPicks } from './positional-locators.ts';
 
 export type SpecPolicyFinding = {
   line: number;
-  rule: 'credential-env' | 'locator' | 'testid';
+  rule: 'credential-env' | 'locator' | 'testid' | typeof LOOPBACK_RULE;
   message: string;
 };
 
@@ -384,6 +385,156 @@ export function specCredentialAccessFindings(sourceText: string, fileName = 'spe
         }
       } else if (!isClearlyNumericIndex(node.argumentExpression)) {
         add(node, 'spec code must not use a computed property name that is not a plain numeric index (it can reach the runner environment)');
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return findings;
+}
+
+/** Text that only names something for a reader: a test or step title, and the message of an `expect`. */
+function isLabel(node: ts.Node): boolean {
+  const call = node.parent;
+  if (!call || !ts.isCallExpression(call)) return false;
+  let callee: ts.Expression = call.expression;
+  while (ts.isPropertyAccessExpression(callee)) callee = callee.expression;
+  if (!ts.isIdentifier(callee)) return false;
+  return (callee.text === 'test' && call.arguments[0] === node) || (callee.text === 'expect' && call.arguments[1] === node);
+}
+
+/** True when `ident` is shadowed by a local parameter, catch, import, function or variable declaration. */
+function isShadowedIdentifier(ident: ts.Identifier): boolean {
+  const name = ident.text;
+  const bindsName = (bindingName: ts.BindingName): boolean => {
+    if (ts.isIdentifier(bindingName)) return bindingName.text === name;
+    return bindingName.elements.some((el) => !ts.isOmittedExpression(el) && bindsName(el.name));
+  };
+  let current: ts.Node | undefined = ident.parent;
+  while (current) {
+    if (ts.isFunctionLike(current)) {
+      if (current.parameters.some((p) => bindsName(p.name))) return true;
+      if ((ts.isFunctionExpression(current) || ts.isFunctionDeclaration(current)) && current.name?.text === name) return true;
+    } else if (ts.isCatchClause(current) && current.variableDeclaration && bindsName(current.variableDeclaration.name)) {
+      return true;
+    } else if (ts.isBlock(current) || ts.isSourceFile(current) || ts.isCaseClause(current) || ts.isDefaultClause(current)) {
+      for (const stmt of current.statements) {
+        if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.some((d) => bindsName(d.name))) return true;
+        if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === name) return true;
+        if (ts.isClassDeclaration(stmt) && stmt.name?.text === name) return true;
+        if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+          if (stmt.importClause.name?.text === name) return true;
+          const named = stmt.importClause.namedBindings;
+          if (named && ts.isNamespaceImport(named) && named.name.text === name) return true;
+          if (named && ts.isNamedImports(named) && named.elements.some((el) => el.name.text === name)) return true;
+        }
+      }
+    } else if (ts.isForStatement(current) && current.initializer && ts.isVariableDeclarationList(current.initializer)) {
+      if (current.initializer.declarations.some((d) => bindsName(d.name))) return true;
+    } else if ((ts.isForInStatement(current) || ts.isForOfStatement(current)) && ts.isVariableDeclarationList(current.initializer)) {
+      if (current.initializer.declarations.some((d) => bindsName(d.name))) return true;
+    }
+    current = current.parent;
+  }
+  return false;
+}
+
+/** The fallback in `process.env.API_URL ?? '...'`: the run sets the variable for enabled surfaces, so the text decides nothing. */
+function isRuntimeUrlDefault(node: ts.Node, enabledRuntimeUrls: ReadonlySet<string>): boolean {
+  const parent = node.parent;
+  if (!parent || !ts.isBinaryExpression(parent) || parent.right !== node) return false;
+  if (parent.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken && parent.operatorToken.kind !== ts.SyntaxKind.BarBarToken) return false;
+  const key = parent.left;
+  if (!ts.isPropertyAccessExpression(key) || !ts.isPropertyAccessExpression(key.expression)) return false;
+  if (!enabledRuntimeUrls.has(key.name.text)) return false;
+  const root = key.expression.expression;
+  return ts.isIdentifier(root) && root.text === 'process' && !isShadowedIdentifier(root) && isAllowedProcessRead(root);
+}
+
+/** Stands for a part of a text that the source alone does not decide. */
+const UNKNOWN_TEXT = '\0';
+/** Longer joined text is no address; the bound keeps nested constants from growing without end. */
+const MAX_JOINED_TEXT_CHARS = 4_096;
+
+const DEFAULT_RUNTIME_URLS: ReadonlySet<string> = new Set(['API_URL', 'WEB_URL']);
+
+/**
+ * Loopback addresses with a port that a spec writes into its code: as text, in
+ * a pattern, or joined from literal parts and constants. Comments, types and
+ * labels do nothing in a run and are left alone, and so is an address in
+ * `allowed`, the test data the case declares.
+ */
+export function specLoopbackFindings(
+  sourceText: string,
+  allowed: ReadonlySet<string>,
+  fileName = 'spec.ts',
+  opts?: { enabledRuntimeUrls?: ReadonlySet<string> },
+): SpecPolicyFinding[] {
+  const enabledRuntimeUrls = opts?.enabledRuntimeUrls ?? DEFAULT_RUNTIME_URLS;
+  const sourceFile = parse(sourceText, fileName);
+  const findings: SpecPolicyFinding[] = [];
+  const known = new Map<ts.Node, string>();
+  const textOf = (node: ts.Expression): string => {
+    const seen = known.get(node);
+    if (seen !== undefined) return seen;
+    known.set(node, UNKNOWN_TEXT); // A constant that names itself.
+    const text = readText(node);
+    known.set(node, text);
+    return text;
+  };
+  const joined = (text: string): string => (text.length > MAX_JOINED_TEXT_CHARS ? UNKNOWN_TEXT : text);
+  const readText = (node: ts.Expression): string => {
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isNumericLiteral(node)) return node.text;
+    // A pattern says the same with escapes: /127\.0\.0\.1:3100/.
+    if (ts.isRegularExpressionLiteral(node)) return node.text.replace(/\\([^A-Za-z0-9])/g, '$1');
+    if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) {
+      return textOf(node.expression);
+    }
+    if (ts.isTemplateExpression(node)) {
+      return joined(node.head.text + node.templateSpans.map((span) => textOf(span.expression) + span.literal.text).join(''));
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) return joined(textOf(node.left) + textOf(node.right));
+    if (ts.isIdentifier(node)) {
+      const binding = findInnermostBinding(node);
+      if (!binding?.initializer || !ts.isVariableDeclarationList(binding.parent) || (binding.parent.flags & ts.NodeFlags.Const) === 0) return UNKNOWN_TEXT;
+      const value = textOf(binding.initializer);
+      return loopbackOrigins(value).length > 0 ? UNKNOWN_TEXT : value; // Reported once, where the constant is written.
+    }
+    return UNKNOWN_TEXT;
+  };
+  const visitEmbedded = (expr: ts.Expression): void => {
+    if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return;
+    if (ts.isTemplateExpression(expr)) {
+      for (const span of expr.templateSpans) visit(span.expression);
+      return;
+    }
+    if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      visitEmbedded(expr.left);
+      visitEmbedded(expr.right);
+      return;
+    }
+    visit(expr);
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isTypeNode(node)) return;
+    if (
+      ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateExpression(node) || ts.isRegularExpressionLiteral(node) ||
+      (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken)
+    ) {
+      if (isLabel(node) || isRuntimeUrlDefault(node, enabledRuntimeUrls)) {
+        visitEmbedded(node);
+        return;
+      }
+      const named = loopbackOrigins(textOf(node)).filter((origin) => !allowed.has(origin));
+      if (named.length > 0) {
+        findings.push({
+          line: lineOf(sourceFile, node),
+          rule: LOOPBACK_RULE,
+          message:
+            `${named.join(', ')} is an address of one machine and a run sets its own: use API_URL or WEB_URL from ./support, or a path below baseURL, and never expect a fixed one. ` +
+            "If the case demands this address, the case is wrong. An address that is input of the test, not the application's own, belongs in the case's input_values",
+        });
+        return;
       }
     }
     ts.forEachChild(node, visit);

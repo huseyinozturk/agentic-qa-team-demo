@@ -35,10 +35,10 @@ target:
   environment: test
   routes:
     - /
-    - /dashboard
-    - /expenses
-    - /approvals
-    - /finance
+    - '/#/dashboard'
+    - '/#/expenses'
+    - '/#/approvals'
+    - '/#/finance'
 actors:
   employee:
     user_env: QA_TEST_CRED_EMPLOYEE_USER
@@ -54,6 +54,19 @@ actors:
     role: finance
   anonymous:
     role: anonymous
+auth:
+  mode: form
+  login_path: /
+  signed_in_marker:
+    testid: app-shell
+  form:
+    user:
+      label: Work email
+    secret:
+      label: Password
+    submit:
+      role: button
+      name: Sign in
 domain:
   money_minor_units: 2
   timezone: UTC
@@ -87,7 +100,7 @@ harness:
     analyst_service_note: 'Use only the ClearLedger REST API and browser surfaces declared in the target profile; model money as integer cents and dates in UTC. ClearLedger has no reset endpoint: measure pre-test baselines (such as department committedCents and counts) and assert exact deltas or remaining headroom instead of hard-coded absolute totals.'
     api_helper_line: 'These are API cases: open NO browser page. Use apiSignInAs, apiCall and signInAs from e2e/web/support.ts. Because ClearLedger is persistent with no reset endpoint, read pre-test baselines (for example department committedCents) and compute exact deltas or remaining headroom before approving.'
     web_locator_line: 'These are Web UI cases: prefer getByRole, getByLabel and getByText; use getByTestId only for the nine allowlisted region test ids in app-facts/testids.json. After every screen navigation, assert an element unique to the destination screen is visible before the next action.'
-    spec_forbidden_line: 'NEVER call administrative state endpoints, hardcode credentials, or read QA_ACTOR_* or QA_TEST_CRED_* variables in a spec file; use the helpers in e2e/web/support.ts.'
+    spec_forbidden_line: 'NEVER call administrative state endpoints, hardcode credentials, or read QA_ACTOR_* or QA_TEST_CRED_* variables in a spec file; use the helpers in e2e/web/support.ts. NEVER write a localhost or 127.0.0.1 address with a port: use API_URL and WEB_URL from ./support.'
 test_design:
   method: test-case-design@1
   enforce: true

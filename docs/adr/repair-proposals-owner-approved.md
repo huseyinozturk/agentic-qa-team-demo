@@ -19,6 +19,14 @@ Design delta D3 of the v2 plan draws the line:
 
 Repair is a proposal path, never a write path for a model.
 
+> **Boundary, owner-approved on 27 December 2026.** This record covers every spec that has
+> been accepted once. A draft that was never accepted (`accepted_once: false`) is still
+> being written, and the planned step 5.4b may fix a proven script error in it, behind a
+> guard on the syntax tree. The first acceptance is final: from then on, also after a new
+> build of the application, only `repair-proposer` and the owner's approval change the
+> spec. See [`stage5-packet-decomposition.md`](stage5-packet-decomposition.md) (decided, not
+> implemented).
+
 ### 1. Triage asks first
 
 `triage-drafter` is read-only. A finding may carry a `repair` request only when
@@ -34,8 +42,9 @@ For every qualifying finding, `buildRepairPackets` in
 
 - the numbered spec, `spec_item_ids`, `design_testids`, the case's check items
   and the failing locator;
-- the Playwright `# Page snapshot` extracted from the case's aria snapshot,
-  never the whole evidence file;
+- the page's aria tree from the case's Playwright error context (its
+  `# Page snapshot`, or the tree after a failed web assertion), never the whole
+  evidence file;
 - `app-facts` test ids and a failure excerpt;
 - watch entries, marked untrusted;
 - a hard cap: 48 KB (`48_000` bytes) by default

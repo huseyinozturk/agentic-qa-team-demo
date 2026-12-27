@@ -319,6 +319,14 @@ unchanged:
   (`v2/orchestrator/cue-packs.ts`, `v2/orchestrator/transition-sampling.ts`,
   `v2/orchestrator/design-obligations.ts`, `v2/test/v3-triggers-step4.test.ts`,
   `docs/adr/95pct-detection-loop-and-stimulus-gates.md`).
+- **Real:** a target profile can name hash routes (`/#/orders`), and every reader keeps
+  them. `spec_run` returns the start of the page a failed web case ended on: only the aria
+  tree, scrubbed before it is cut, marked untrusted, for at most four cases per call. For a
+  project target, a ready case and a spec may not name a loopback address with a port; an
+  address that is input of a test belongs in `input_values`. The effect is
+  `[not measured: pending owner approval]` (`v2/orchestrator/aria-excerpt.ts`,
+  `v2/orchestrator/loopback-origin.ts`, `v2/test/stage5-track-a.test.ts`, Track A of
+  `docs/adr/stage5-packet-decomposition.md`).
 - **Bench-only:** three more planted audit defects leave out the event a spec should test.
   They are opt-in (`v2/evals/audit-defects/missing-stimulus.ts`); the default stays the
   twelve of December 2026. Not run against a live auditor yet.
@@ -387,6 +395,11 @@ unchanged:
   ground for the bar (`docs/adr/95pct-detection-loop-and-stimulus-gates.md`).
   `v2/EVAL-PROTOCOL.md` section 7.8 records the bar, both ceilings, and that later runs
   are never pooled with the December 2026 series.
+- **Stage 5 in packets (owner decision of 27 December 2026).** Decided and not
+  implemented: `automation.mode: packets`, with small authoring calls and planning,
+  verification and assembly in code, for models of 32k to 128k context. `area` stays the
+  default. A draft may be fixed by a model only until it is accepted for the first time
+  (Track B of `docs/adr/stage5-packet-decomposition.md`).
 - **The rest of the held-out series.** The primary held-out series ran on the
   frozen commit `e6ab0b0` (6 of 6 runs, 10 and 11 Dec 2026), together with the
   Day 13 judge calibration and planted audit defects; every measured value and

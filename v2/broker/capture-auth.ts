@@ -302,7 +302,8 @@ async function lockToOrigin(
   return { violation: () => violation, blockedSignInRequest: () => blocked };
 }
 
-function surfaceUrl(base: string, route: string): string {
+/** The address of a route: below the base path of the app, which `new URL(route, base)` would drop. */
+export function surfaceUrl(base: string, route: string): string {
   return `${base.replace(/\/+$/, '')}${route}`;
 }
 
