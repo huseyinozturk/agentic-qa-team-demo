@@ -239,6 +239,7 @@ export function reopenRepairTransition(
     ...(prior?.missingTicketLink !== undefined ? { missingTicketLink: prior.missingTicketLink } : {}),
     ...(prior?.resetPolicy !== undefined ? { resetPolicy: prior.resetPolicy } : {}),
     ...(prior?.resetPlanHash !== undefined ? { resetPlanHash: prior.resetPlanHash } : {}),
+    ...(prior?.unverifiedCases !== undefined ? { unverifiedCases: prior.unverifiedCases } : {}),
     caseOutcomes,
     caseExecutions,
     ranAt: new Date().toISOString(),

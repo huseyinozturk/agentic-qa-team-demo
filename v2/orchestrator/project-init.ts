@@ -288,7 +288,7 @@ function environmentJson(profile: TargetProfile): unknown {
         base_url: profile.surfaces.web.base_url,
       },
     },
-    note: 'Target environment and declared surfaces from the target profile.',
+    note: `Target environment and declared surfaces from the target profile. ${ADDRESS_NOTE}`,
   };
 }
 

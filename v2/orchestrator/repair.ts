@@ -1009,7 +1009,7 @@ function newImportsOutsideScope(specFile: string, before: string, after: string,
  * resolve and nothing else does. With `lint`, the same copy also gets the web
  * lint (only the pre-trial rules), so a patched spec costs one copy, not two.
  */
-function analyzeSpecText(
+export function analyzeSpecText(
   workspaceDir: string,
   specFile: string,
   text: string,

@@ -1,7 +1,7 @@
 # Stage 5 in packets: small calls to the model, verification in code
 
-*Owner decision of 27 December 2026. Track A is implemented. Track B is decided and not
-implemented.*
+*Owner decision of 27 December 2026. Track A is implemented. Of Track B, the modules and the
+guard rails around `unverified` exist; the engine does not call the modules yet.*
 
 ## Context
 
@@ -45,11 +45,14 @@ depend on words of one language or on names of one application.
 | A.1 Routes and sign-in form in `demo-app/qa-project.yaml` | **bench-only** | implemented |
 | A.2 The page of a failed case in the answer of `spec_run` | **real** | implemented |
 | A.3 No loopback address with a port in cases and specs | **real** | implemented |
-| `automation.mode: packets` and the steps 5.0 to 5.5 | **real** | decided |
-| `verified-shared`: two runs on a target without a reset | **real** | decided |
+| The profile section `automation` | **real** | implemented; `mode: packets` has no effect yet |
+| The code of 5.0, 5.1, 5.4a, 5.5, the ledger, and the prompts of 5.2 and 5.4b | **real** | implemented, not connected to the engine |
+| The runs of 5.3 and the calls to the model in 5.2 and 5.4b | **real** | decided |
+| `unverified`: refused from a role, left out of Stage 6, never exit code 0 | **real** | implemented |
+| `verified-shared`: two runs on a target without a reset | **real** | ledger, manifest and report implemented; the runs decided |
 | An optional hook of the target that starts a fresh instance | **real** | decided |
 | The implementation of that hook for ClearLedger and TokenMart | **bench-only** | decided |
-| `accepted_once` and the guard of step 5.4b | **real** | decided |
+| `accepted_once` and the guard of step 5.4b | **real** | implemented, not connected to the engine |
 | Separate measurement series, byte parity of the TokenMart prompts | **bench-only** | in force |
 
 ## Track A: eyes and honest addresses (implemented)
@@ -104,13 +107,27 @@ Comments, types, test titles, `expect` messages and the default in
 `process.env.API_URL ?? '...'` are left alone, because they decide nothing in a run. An
 address can also be input of a test, for example a webhook target that must be refused. The
 case then lists it in `input_values`, and both sides accept it, unless it is the port of the
-application itself. `inputs/env-capabilities.json` and `app-facts/urls.json` say that their
-addresses belong to one run. The TokenMart bench keeps its rules.
+application itself. `inputs/env-capabilities.json`, `inputs/environment.json` and
+`app-facts/urls.json` say that their addresses belong to one run. The TokenMart bench keeps
+its rules.
 
-## Track B: packets (decided, not implemented)
+## Track B: packets (modules implemented, not connected)
 
 The optional profile field `automation.mode` is `area` (the default, as today) or
-`packets`. It does not follow `test_design.enforce`.
+`packets`. It does not follow `test_design.enforce`. Until the second part of Track B the
+engine does not read it: a profile with `packets` is valid and still runs per area.
+
+| Field of `automation` | Allowed | Default |
+| --- | --- | --- |
+| `mode` | `area`, `packets` | `area` |
+| `max_cases_per_packet` | 1 to 20 | 5 |
+| `context_window_tokens` | at least 16,000 | 128,000 |
+| `max_packet_attempts` | 1 to 5 | 2 |
+| `max_draft_fix_rounds` | 0 to 3, plus one when the failure moves to a later step | 2 |
+| `area_turn_cap` | at least 1 | 300 |
+
+The first turn of a packet gets a quarter of the context window. Three bytes of UTF-8 count
+as one token, which is cautious for English and about right for other scripts.
 
 | Step | Done by | Unit | What it does |
 | --- | --- | --- | --- |
@@ -144,7 +161,9 @@ The optional profile field `automation.mode` is `area` (the default, as today) o
   cannot add up unnoticed.
 - **`unverified` is a state of its own.** Only the orchestrator can write it, for a case
   whose rounds are used up. Such a case does not enter Stage 6, and the run ends with a
-  non-zero exit code under every policy. It can never look like a pass.
+  non-zero exit code under every policy. It can never look like a pass. An automation
+  manifest that cannot be read, or that breaks its schema, could hide such a case. Stage 6
+  does not start then, and the exit code is `3` whatever else the run found.
 - **Nine roles stay nine.** The same automation roles do the work. The role manifest is
   pinned by `v2/EVAL-PROTOCOL.md` section 2.3.
 - **TokenMart stays byte for byte.** `buildAutomationPrompt` is not touched. Packets get
@@ -187,6 +206,35 @@ model. The owner approved this boundary on 27 December 2026:
 Everything else in that record stays as it is, and this record does not weaken it: an
 accepted test never changes without the owner.
 
+### How the guard reads that rule
+
+- **An observed name inside an assertion.** The atlas has to have recorded the drift, and
+  the check item may not state the designed name. A matcher about a state, such as
+  `toBeDisabled`, only uses the name to say which element it means, so there the observed
+  name is allowed. Without recorded drift, an element that an assertion does not find stays
+  `app-suspect`.
+- **No scope chosen by the expected value.** `filter({ hasText: 'Saved' })` in front of
+  `toHaveText('Saved')` would find a match whatever else the page shows.
+- **No narrower scope for a check that something is absent** (`.not`, `toBeHidden`,
+  `toHaveCount`, `toBeEmpty`, `toBeVisible({ visible: false })`,
+  `toBeAttached({ attached: false })`) or for a matcher that gets a list. It would pass
+  more easily.
+- **No element chosen by its place.** A fix may add `first()`. It may not add `nth()` or
+  `last()`, also not in the stimulus.
+- **A new action only before the stimulus, and never one the draft already has.** Opening a
+  menu to reach a control is a repair. A second click, or a page loaded again after the
+  event, does what the application failed to do. The new action also has to run where the
+  draft already does something, not in a new condition, loop or function. The arguments of a
+  helper stay, because they say who acts and what is sent.
+- **Every event keeps its place.** Assertions, actions, requests and calls of helpers come
+  again in the same order, on the same side of the stimulus and in the same condition, loop
+  or function (`v2/orchestrator/stage5/spec-events.ts`).
+- **An action counts under any name.** A call through a function of the file, an alias or a
+  callback is an event like the action itself. What only a run could resolve is refused: a
+  computed method name, `eval`, `Function`, `call`, `apply` and `bind`.
+- **A name keeps its value.** A name that is declared again in an inner scope, or a list or
+  an object that is changed in place, counts as a changed value wherever a check reads it.
+
 ## Measurement (bench-only)
 
 - Runs with Track A are not pooled with runs before it, on either target. The ClearLedger
@@ -209,6 +257,14 @@ excerpt one character at a time, and repeats the assertion of `r1` on both sides
 `v2/test/cleanup-hardening.test.ts` checks the excerpt on the bench runner. No model was
 called.
 
+## Verification of the Track B modules
+
+`v2/test/stage5-track-b1.test.ts` uses an invented application, partly in Turkish and
+Japanese, and error texts as Playwright 1.65.1 writes them. It also runs the engine with fake
+roles over a manifest with an `unverified` case, and opens two pages of ClearLedger as a
+visitor through the real capture. No model was called, and no packet has been written by a
+model yet.
+
 ## Limits
 
 - A route with a query inside the profile, a hashbang (`/#!/x`) or a plain anchor is not
@@ -228,4 +284,6 @@ called.
 - Track B follows in two parts: first the modules for the plan, atlas, ledger, classifier
   and guard, then their connection to the engine with end-to-end tests. Each part gets an
   independent review.
-- Until then Stage 5 works as before, one call per area and surface, with better eyes.
+  The first part is done.
+- Until the second part Stage 5 works as before, one call per area and surface, with better
+  eyes.

@@ -15,11 +15,12 @@ import { lintSpecFile, projectSpecPreflightProblems, TOOL_DEFINITIONS, validateT
 import { resolveCrawlTarget } from '../discovery/crawler.ts';
 import { routeKey } from '../discovery/routes.ts';
 import { startAppServer } from '../evals/clearledger/app-server.ts';
-import { extractAriaSnapshot, failureAriaExcerpt, MAX_ARIA_EXCERPT_CHARS } from '../orchestrator/aria-excerpt.ts';
+import { scrubSecrets, secretForms } from '../orchestrator/actor-env.ts';
+import { extractAriaSnapshot, failureAriaExcerpt, MAX_ARIA_EXCERPT_CHARS, plainText } from '../orchestrator/aria-excerpt.ts';
 import { checkAreaCasesGate, collectMissingTestIds, extractAppRoutes, extractCaseAppRoutes } from '../orchestrator/gates.ts';
 import { loopbackOrigins } from '../orchestrator/loopback-origin.ts';
 import { initProjectWorkspace } from '../orchestrator/project-init.ts';
-import { loadBuiltinTokenMartProfile, loadTargetProfile, signInActors, validateTargetProfile, type TargetProfile } from '../profile.ts';
+import { loadBuiltinTokenMartProfile, loadTargetProfile, signInActors, UNSAFE_TEXT_RE, validateTargetProfile, type TargetProfile } from '../profile.ts';
 import type { CaseCheckItem, TestCase } from '../schemas.ts';
 import { resolveScreenUrl } from '../visual-check.ts';
 
@@ -193,6 +194,41 @@ test('A.1: a hash route in a case stays a hash route, so the page collector open
   assert.deepEqual(extractAppRoutes('visit #/reports and /dashboard', paths), ['/dashboard', '/reports']);
 });
 
+test('A.1: a short hash route that leaves its screen or the host is no route at all, never a path without its "#"', () => {
+  for (const profile of [loadTargetProfile(CLEARLEDGER), profileWith((raw) => { raw.target.routes = ['/#', '/#/expenses', '/x']; })]) {
+    for (const bad of ['#/../x', '#//evil.example.test', '#/expenses/..', '#/expenses/.', '#/./x', '#/a/../b', '/#/../x', '/#/expenses/..']) {
+      for (const text of [bad, `Open ${bad}`, `Open "${bad}", then stop.`, `Open (${bad}).`, `Open ${bad}, then stop`]) {
+        assert.deepEqual(extractAppRoutes(text, profile), [], text);
+      }
+      assert.deepEqual(extractCaseAppRoutes(uiCase({ route: bad, action: 'open the page' }), profile), [], `route ${bad}`);
+      assert.deepEqual(extractCaseAppRoutes(uiCase({ action: `open ${bad}` }), profile), [], `action ${bad}`);
+      assert.deepEqual(extractCaseAppRoutes(uiCase({ title: `The screen ${bad} opens` }), profile), [], `title ${bad}`);
+    }
+    // The dots of a sentence are still no part of a route, and a bad route takes no good one with it.
+    assert.deepEqual(extractAppRoutes('Open #/expenses. Then wait for #/expenses...', profile), ['/#/expenses']);
+    assert.deepEqual(extractAppRoutes('Compare #/../x with #/expenses', profile), ['/#/expenses']);
+  }
+});
+
+test('A.1: "/#" is a route where the profile declares it, in full and as "#"', () => {
+  const declared = profileWith((raw) => { raw.target.routes = ['/#', '/#/orders']; });
+  for (const text of ['Open /#', 'Open /#.', 'Open "#" first', 'Open (/#), then wait', 'Open #, then wait']) assert.deepEqual(extractAppRoutes(text, declared), ['/#'], text);
+  assert.deepEqual(extractAppRoutes('Open /# and then #/orders', declared), ['/#', '/#/orders']);
+  for (const route of ['/#', '#']) {
+    assert.deepEqual(extractCaseAppRoutes(uiCase({ route, action: 'open the page' }), declared), ['/#'], route);
+    assert.deepEqual(collectMissingTestIds([uiCase({ route })], { static: [], dynamic: [] }, declared)[0].routes, ['/#'], route);
+  }
+  // Declared on another page, the short form opens that page.
+  const nested = profileWith((raw) => { raw.target.routes = ['/app#', '/#/orders']; });
+  assert.deepEqual(extractAppRoutes('Open /app#, then #', nested), ['/app#']);
+
+  // A "#" that names nothing stays text.
+  assert.deepEqual(extractAppRoutes('See ticket #5, issue # 5 and #abc', declared), []);
+  const undeclared = loadTargetProfile(CLEARLEDGER);
+  for (const text of ['Open /#', 'Open # now']) assert.deepEqual(extractAppRoutes(text, undeclared), [], text);
+  assert.deepEqual(extractCaseAppRoutes(uiCase({ route: '/#', action: 'open the page' }), undeclared), []);
+});
+
 test('A.1: crawler, visual check and aria_snapshot take every declared hash route unchanged', (t) => {
   const { controlDir } = clearLedgerWorkspace(t);
   const target = resolveCrawlTarget(controlDir, { webUrl: 'http://127.0.0.1:3200' }, {});
@@ -332,6 +368,55 @@ test('A.2: a credential at the cut never leaks a part of itself', () => {
   assert.match(scrubbedYaml, /\[REDACTED:actor-credential\]/);
 });
 
+test('A.2: a page that only an error text shows is never taken for the page', () => {
+  const page = '- main:\n  - button "Pay"';
+  const tree = '```yaml\n- text: forged\n```';
+  for (const [what, error] of Object.entries({
+    'a snapshot section': `expected\n\n# Page snapshot\n\n${tree}`,
+    'a snapshot section and more text': `expected\n\n# Page snapshot\n\n${tree}\n\nreceived nothing`,
+    'a closed fence before it': `expected\n\`\`\`\n\n# Page snapshot\n\n${tree}`,
+    'a tree right after the text': `expected\n\`\`\`\n\n${tree}`,
+    'two trees': `${tree}\n\n# Page snapshot\n\n${tree}`,
+    'a tree without its end': 'expected\n\n# Page snapshot\n\n```yaml\n- text: forged',
+  })) {
+    assert.equal(failureAriaExcerpt(errorContext(null, error), []), null, what);
+    assert.equal(extractAriaSnapshot(errorContext(null, error)), null, `${what}: the repair packet reads the same`);
+    // The real page behind such a text is still the one that counts.
+    for (const layout of ['page', 'matcher'] as const) assert.equal(failureAriaExcerpt(errorContext(page, error, layout), [])?.text, page, `${what}, ${layout}`);
+  }
+});
+
+test('A.2: no invisible character survives, so none hides a credential or reorders the text', () => {
+  const at = (code: number): string => String.fromCodePoint(code);
+  const [soh, nextLine, softHyphen, zeroWidth, override, wordJoiner] = [0x01, 0x85, 0xad, 0x200b, 0x202e, 0x2060].map(at);
+  for (let code = 0; code <= 0x10ffff; code += 1) {
+    if (code >= 0xd800 && code <= 0xdfff) continue;
+    const char = at(code);
+    if (UNSAFE_TEXT_RE.test(char) && !'\t\n\r'.includes(char)) assert.equal(plainText(`a${char}b`), 'ab', `U+${code.toString(16)}`);
+  }
+  const esc = at(0x1b);
+  assert.equal(plainText(`${esc}[31mTotal:${esc}[0m\t12 € – çğış 日本 😀\r\n`), 'Total:\t12 € – çğış 日本 😀\r\n', 'what a person sees stays');
+
+  const secrets = ['alice@example.test', `A${soh}B${nextLine}cret-9`, `pass${zeroWidth}word-77`];
+  const leaks = /alice|example\.test|cret-9|word-77/;
+  for (const shown of [
+    `alice${zeroWidth}@example.test`, `${override}alice@example.test`, `al${wordJoiner}ice@exam${softHyphen}ple.test`, `alice${nextLine}@example.test`,
+    'alice\\x85@example.test',
+    // the second one: raw, as the YAML of the page writes it, that inside JSON, and as a reader sees it
+    secrets[1], 'A\\x01B\\x85cret-9', 'A\\\\x01B\\\\x85cret-9', 'AB\\x85cret-9', 'ABcret-9',
+    // the third one, with and without the character it was typed with
+    secrets[2], 'password-77', `pass${wordJoiner}word-77`,
+  ]) {
+    for (const text of [failureAriaExcerpt(errorContext(`- text: "${shown}"`), secrets)!.text, scrubSecrets(`- text: "${shown}"`, secrets)]) {
+      assert.match(text, /\[REDACTED:actor-credential\]/, JSON.stringify(shown));
+      assert.doesNotMatch(plainText(text), leaks, JSON.stringify(shown));
+    }
+  }
+  for (const form of ['A\\x01B\\x85cret-9', 'ABcret-9']) assert.ok(secretForms(secrets[1]).includes(form), form);
+  const other = `- text: "bob${zeroWidth}@example.test \\x85"`;
+  assert.equal(scrubSecrets(other, secrets), other, 'a text without a credential is not touched');
+});
+
 test('A.2: a long page is cut at a line and says so', () => {
   const line = '  - listitem: "Order 😀 1234567890"';
   const page = Array.from({ length: 400 }, () => line).join('\n');
@@ -429,10 +514,19 @@ test('A.3: a loopback address counts only with its port', () => {
     [SIGNED_LOOPBACK, ['127.0.0.1:3100']],
     ['ws://app.localhost:81/x', ['app.localhost:81']],
     ['127.8.0.1:9, 0.0.0.0:3000', ['127.8.0.1:9', '0.0.0.0:3000']],
+    // the dot of the DNS root, and every way to write the zeros of an IPv6 address
+    ['http://localhost.:3000/x', ['localhost.:3000']], ['app.localhost.:81', ['app.localhost.:81']], ['127.0.0.1.:3100', ['127.0.0.1.:3100']],
+    ...[
+      '[0::1]', '[::0]', '[::]', '[0::]', '[::0:1]', '[0:0::0001]', '[0:0:0:0:0:0:0:1]', '[0000:0000:0000:0000:0000:0000:0000:0000]',
+      '[::ffff:127.0.0.1]', '[::ffff:7f00:1]', '[0:0:0:0:0:ffff:127.0.0.1]',
+    ].map((host): [string, string[]] => [`ws:${'//'}${host}:3100/x`, [`${host}:3100`]]),
     // no port, another host, or no address at all
     ['http://127.0.0.1/ http://localhost/x', []],
     ['10.127.0.0.1:80', []], ['https://localhost.example.test:3000', []], ['my-localhost:3000', []],
     ['at 12:30 the localhost: 3 items', []], ['https://staging.example.test:8443', []],
+    ['localhost.example.test:3000', []], ['it runs on localhost.: 3 items', []], ['http://localhost./x', []], [`ws:${'//'}[0::1]/x`, []],
+    ...['[::2]', '[1::1]', '[::10]', '[fe80::1]', '[2001:db8::1]', '[::ffff:10.0.0.1]', '[::ffff:8000:1]', '[0:1]', '[1]']
+      .map((host): [string, string[]] => [`ws:${'//'}${host}:3100/x`, []]),
   ] as Array<[string, string[]]>) assert.deepEqual(loopbackOrigins(text), origins, text);
 });
 
@@ -478,6 +572,17 @@ test('A.3 lint: a project spec that writes a loopback address with a port is ref
     ['a default of another name', "const base = API_URL || 'http://localhost:3100'; void base;", 'localhost:3100'],
     ['embedded expression in test label', 'test(`check ${await page.goto(\'http://127.0.0.1:3100\')}`, async () => {});', '127.0.0.1:3100'],
     ['embedded comparison in expect message', "expect(true, 'port check ' + (API_URL === 'http://127.0.0.1:3100')).toBe(true);", '127.0.0.1:3100'],
+    ['an IPv6 alias', `await page.goto('http:${'//'}[0::1]:8080/');`, '[0::1]:8080'],
+    ['a name with the root dot', "await page.goto('http://localhost.:3100/');", 'localhost.:3100'],
+    ['a pattern with hex escapes', 'await expect(page).toHaveURL(/\\x31\\x32\\x37\\.0\\.0\\.1:3100/);', '127.0.0.1:3100'],
+    ['a pattern with Unicode escapes', 'await expect(page).toHaveURL(/\\u0031\\u00327\\.0\\.0\\.1\\u003a3100/);', '127.0.0.1:3100'],
+    ['a pattern with code points', 'await expect(page).toHaveURL(/\\u{31}27\\.0\\.0\\.1:31\\u{000030}0/u);', '127.0.0.1:3100'],
+    ['a condition on another variable', "const base = process.env.API_URL ? process.env.WEB_URL : 'http://127.0.0.1:3100'; void base;", '127.0.0.1:3100'],
+    ['a condition the wrong way round', "const base = process.env.API_URL ? 'http://127.0.0.1:3100' : process.env.API_URL; void base;", '127.0.0.1:3100'],
+    ['a condition on something else', "const base = API_URL ? API_URL : 'http://127.0.0.1:3100'; void base;", '127.0.0.1:3100'],
+    ['a comparison as the condition', "const base = process.env.API_URL === 'x' ? process.env.API_URL : 'http://127.0.0.1:3100'; void base;", '127.0.0.1:3100'],
+    ['a shadowed condition', "((process: any) => process.env.API_URL ? process.env.API_URL : 'http://127.0.0.1:3100')({ env: {} });", '127.0.0.1:3100'],
+    ['a shadowed wrapped fallback', "((process: any) => (process.env.API_URL as string) ?? 'http://127.0.0.1:3100')({ env: {} });", '127.0.0.1:3100'],
     ['shadowed process fallback', "((process: { env: { API_URL?: string } }) => process.env.API_URL ?? 'http://127.0.0.1:3100')({ env: {} });", '127.0.0.1:3100'],
   ] as const) {
     const { rel, text, found } = lintIn(ws, [line], { profile });
@@ -502,8 +607,14 @@ test('A.3 lint: a project spec that writes a loopback address with a port is ref
     raw.surfaces.web.enabled = false;
     delete raw.auth;
   });
-  const disabledFallback = lintIn(ws, ["const web = process.env.WEB_URL ?? 'http://127.0.0.1:3100'; void web;"], { profile: apiOnlyProfile });
-  assert.equal(disabledFallback.found.length, 1, 'WEB_URL fallback on API-only profile must be refused');
+  for (const value of [
+    "process.env.WEB_URL ?? 'http://127.0.0.1:3100'",
+    "(process.env.WEB_URL as string) || 'http://127.0.0.1:3100'",
+    "process.env.WEB_URL ? process.env.WEB_URL : 'http://127.0.0.1:3100'",
+  ]) {
+    const disabledFallback = lintIn(ws, [`const web = ${value}; void web;`], { profile: apiOnlyProfile });
+    assert.equal(disabledFallback.found.length, 1, `WEB_URL fallback on API-only profile must be refused: ${value}`);
+  }
 });
 
 test('A.3 lint: comments, labels, types, runtime defaults and other hosts are left alone, and so is the bench app', (t) => {
@@ -518,6 +629,12 @@ test('A.3 lint: comments, labels, types, runtime defaults and other hosts are le
     "const typed: 'http://127.0.0.1:3100' | string = API_URL; void typed;",
     "const api = process.env.API_URL ?? 'http://127.0.0.1:3100'; void api;",
     "const web = process.env.WEB_URL || 'http://localhost:3100'; void web;",
+    "const api = (process.env.API_URL) ?? 'http://127.0.0.1:3100'; void api;",
+    "const api = (process.env.API_URL as string | undefined) || ('http://127.0.0.1:3100'); void api;",
+    "const api = process.env.API_URL! ?? ('http://127.0.0.1:3100' as string); void api;",
+    "const api = process.env.API_URL ? process.env.API_URL : 'http://127.0.0.1:3100'; void api;",
+    "const api = (process.env.API_URL as any) ? (process.env.API_URL!) : ('http://127.0.0.1:3100' as string); void api;",
+    'await expect(page).toHaveURL(/\\x2forders\\/\\u0031:[0-9]+$/);',
     "await page.goto('/#/expenses');",
     'await page.goto(`${WEB_URL}/#/expenses`);',
     "expect(new URL(WEB_URL).hostname).not.toBe('127.0.0.1');",
@@ -586,7 +703,7 @@ test('A.3 cases: a ready case of a project cannot demand a loopback address with
 
 test('A.3 cases: the files that show a role the address say that it is no expected value', (t) => {
   const { ws } = clearLedgerWorkspace(t);
-  for (const file of ['inputs/env-capabilities.json', 'app-facts/urls.json']) {
+  for (const file of ['inputs/env-capabilities.json', 'inputs/environment.json', 'app-facts/urls.json']) {
     const { note } = JSON.parse(fs.readFileSync(path.join(ws, file), 'utf8')) as { note: string };
     assert.match(note, /a run can use others\. No case or spec states or expects one/, file);
   }

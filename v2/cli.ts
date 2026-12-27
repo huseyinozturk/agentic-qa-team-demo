@@ -1176,6 +1176,17 @@ function printOnboarding(exit: ExitCodeResolution): void {
   console.log(`onboarding questions awaiting an owner answer (they block a release): ${open.length}: ${listed}${more}`);
 }
 
+/** Cases without one accepted run of their test: the reason why a run that looks finished is not green. */
+function printUnverified(exit: ExitCodeResolution): void {
+  if (!exit.unverified) return;
+  const { cases, problem } = exit.unverified;
+  if (cases.length > 0) {
+    const more = cases.length > MAX_LISTED_QUESTIONS ? ` and ${cases.length - MAX_LISTED_QUESTIONS} more` : '';
+    console.log(`unverified cases (their tests never passed their own checks and did not run; no policy makes this green): ${cases.length}: ${cases.slice(0, MAX_LISTED_QUESTIONS).join(', ')}${more}`);
+  }
+  if (problem !== undefined) console.log(`automation manifests cannot be read, so unverified cases may be hidden: ${problem}`);
+}
+
 function listStatus(raw: string | undefined, allowed: readonly string[]): string {
   if (raw === undefined) return 'all';
   if (raw === 'all' || allowed.includes(raw)) return raw;
@@ -1203,6 +1214,7 @@ function printDecisionResult(result: ApplyDecisionResult, opts: { exitLine?: boo
       console.log(`non-blocking pending decisions (policy=${exit.policy}): ${exit.nonBlockingDecisions.join(', ')}`);
     }
     printOnboarding(exit);
+    printUnverified(exit);
     if (exitLine) console.log(`exit code: ${exit.code} (${exit.reason})`);
   } else if (result.exitCode !== undefined) {
     if (result.reason === 'blocking_decisions_remain' && result.remainingBlockingDecisions.length > 0) {
@@ -1377,6 +1389,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
       console.log(`non-blocking pending decisions (policy=${exit.policy}): ${exit.nonBlockingDecisions.join(', ')}`);
     }
     printOnboarding(exit);
+    printUnverified(exit);
     let final: FinalExit = { code: exit.code, reason: exit.reason };
     if (f.has('with-visual')) final = await runVisualPostStep(ws, out, final, deps, f.has('allow-remote-target'));
     console.log(`exit code: ${final.code} (${final.reason})`);

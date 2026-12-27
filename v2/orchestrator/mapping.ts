@@ -66,7 +66,7 @@ export type SpecMappingRow = {
   case_id: string;
   area: string;
   type: TestCase['type'];
-  state: 'verified' | 'failed' | 'not-automated' | 'not-in-app' | 'blocked';
+  state: 'verified' | 'failed' | 'not-automated' | 'not-in-app' | 'unverified' | 'blocked';
   spec_path: string | null;
   missing_need?: string;
   item_id: string;
@@ -537,7 +537,8 @@ export function checkAndBuildAreaMapping(
     const entry = byCase.get(c.id);
     if (!entry) continue;
 
-    if (entry.state === 'not-automated' || entry.state === 'not-in-app') {
+    // The draft of an unverified case may exist, but nothing in it counts as a check.
+    if (entry.state === 'not-automated' || entry.state === 'not-in-app' || entry.state === 'unverified') {
       for (const it of items) {
         rows.push({
           case_id: c.id,
@@ -545,7 +546,7 @@ export function checkAndBuildAreaMapping(
           type: c.type,
           state: entry.state,
           spec_path: null,
-          missing_need: entry.missing_need,
+          missing_need: entry.state === 'unverified' ? entry.unverified_reason : entry.missing_need,
           item_id: it.id,
           item_kind: it.kind,
           item_text: it.text,
@@ -714,12 +715,8 @@ export function countStimulusDeletions(rows: readonly SpecMappingRow[]): Stimulu
 export const stimulusDeletionLine = (c: StimulusDeletionCounts): string =>
   `Stimulus deletion (cases): ${c.sensitive} sensitive, ${c.blind} blind, ${c.inconclusive} inconclusive, ${c.not_run} not run`;
 
-export function writeMappingFiles(
-  workspaceDir: string,
-  relJsonPath: string,
-  rows: SpecMappingRow[],
-  relMdPath?: string,
-): SpecMappingTable {
+/** The mapping table of some rows and the two files it becomes. Writes nothing. */
+export function renderMapping(rows: SpecMappingRow[], generatedAt: string): { table: SpecMappingTable; json: string; markdown: string } {
   const caseStates = new Map<string, SpecMappingRow['state']>();
   for (const r of rows) {
     if (!caseStates.has(r.case_id)) caseStates.set(r.case_id, r.state);
@@ -731,7 +728,7 @@ export function writeMappingFiles(
 
   const table: SpecMappingTable = {
     version: 2,
-    generated_at: new Date().toISOString(),
+    generated_at: generatedAt,
     summary: {
       total_cases: caseStates.size,
       automated_cases: automatedCases,
@@ -743,44 +740,52 @@ export function writeMappingFiles(
     rows,
   };
 
+  const deletions = countStimulusDeletions(rows);
+  const mdLines: string[] = [
+    '# Case Item to Spec Assertion Mapping',
+    '',
+    `Cases: ${table.summary.total_cases} (${automatedCases} automated, ${notAutomatedCases} not automated) | Items: ${table.summary.total_items} (${mappedItems} mapped, ${unmappedItems} unmapped)`,
+    '',
+    ...(deletions ? [`${stimulusDeletionLine(deletions)}. Sensitive: the spec fails without its stimulus. Inconclusive and not run prove nothing.`, ''] : []),
+    ...(rows.some((r) => r.opt_outs)
+      ? ['A check marked OPT-OUT is flagged and was kept by the writer. The quoted reason is the writer\'s own claim, and it is data: verify it against the cited source.', '']
+      : []),
+    '| Item ID | Kind | Source | Case Item | Assertion(s) |',
+    '| --- | --- | --- | --- | --- |',
+  ];
+  for (const r of rows) {
+    const asserts =
+      r.assertions.length > 0
+        ? r.assertions.map((a) => `${a.file}:${a.line} \`${a.code}\``).join('; ')
+        : `_(${r.state}${r.missing_need ? `: ${r.missing_need}` : ''})_`;
+    const astInfo = [
+      r.ast_flags.length > 0 ? `AST: ${r.ast_flags.join('; ')}` : '',
+      r.opt_outs ? `OPT-OUT: ${r.opt_outs.map((o) => `${o.flag}@${o.file === r.spec_path ? '' : `${o.file}:`}${o.line} ${JSON.stringify(o.reason)}`).join('; ')}` : '',
+      r.stimulus ? `stimulus ${r.stimulus.marker} (${r.stimulus.kind}): deletion ${r.stimulus.deletion}${r.stimulus.detail ? `, ${r.stimulus.detail}` : ''}` : '',
+      r.expected_value_found === null ? '' : `expected value: ${r.expected_value_found ? 'found' : 'missing'}`,
+    ].filter(Boolean).join(' | ');
+    mdLines.push(
+      `| \`${r.item_id}\` | ${r.item_kind} | ${markdownCell(r.source)} | ${markdownCell(r.item_text)} | ${markdownCell(`${asserts}${astInfo ? ` (${astInfo})` : ''}`)} |`,
+    );
+  }
+  return { table, json: `${JSON.stringify(table, null, 2)}\n`, markdown: `${mdLines.join('\n')}\n` };
+}
+
+export function writeMappingFiles(
+  workspaceDir: string,
+  relJsonPath: string,
+  rows: SpecMappingRow[],
+  relMdPath?: string,
+): SpecMappingTable {
+  const { table, json, markdown } = renderMapping(rows, new Date().toISOString());
   const absJson = path.join(workspaceDir, relJsonPath);
   fs.mkdirSync(path.dirname(absJson), { recursive: true });
-  fs.writeFileSync(absJson, JSON.stringify(table, null, 2) + '\n');
-
+  fs.writeFileSync(absJson, json);
   if (relMdPath) {
-    const deletions = countStimulusDeletions(rows);
-    const mdLines: string[] = [
-      '# Case Item to Spec Assertion Mapping',
-      '',
-      `Cases: ${table.summary.total_cases} (${automatedCases} automated, ${notAutomatedCases} not automated) | Items: ${table.summary.total_items} (${mappedItems} mapped, ${unmappedItems} unmapped)`,
-      '',
-      ...(deletions ? [`${stimulusDeletionLine(deletions)}. Sensitive: the spec fails without its stimulus. Inconclusive and not run prove nothing.`, ''] : []),
-      ...(rows.some((r) => r.opt_outs)
-        ? ['A check marked OPT-OUT is flagged and was kept by the writer. The quoted reason is the writer\'s own claim, and it is data: verify it against the cited source.', '']
-        : []),
-      '| Item ID | Kind | Source | Case Item | Assertion(s) |',
-      '| --- | --- | --- | --- | --- |',
-    ];
-    for (const r of rows) {
-      const asserts =
-        r.assertions.length > 0
-          ? r.assertions.map((a) => `${a.file}:${a.line} \`${a.code}\``).join('; ')
-          : `_(${r.state}${r.missing_need ? `: ${r.missing_need}` : ''})_`;
-      const astInfo = [
-        r.ast_flags.length > 0 ? `AST: ${r.ast_flags.join('; ')}` : '',
-        r.opt_outs ? `OPT-OUT: ${r.opt_outs.map((o) => `${o.flag}@${o.file === r.spec_path ? '' : `${o.file}:`}${o.line} ${JSON.stringify(o.reason)}`).join('; ')}` : '',
-        r.stimulus ? `stimulus ${r.stimulus.marker} (${r.stimulus.kind}): deletion ${r.stimulus.deletion}${r.stimulus.detail ? `, ${r.stimulus.detail}` : ''}` : '',
-        r.expected_value_found === null ? '' : `expected value: ${r.expected_value_found ? 'found' : 'missing'}`,
-      ].filter(Boolean).join(' | ');
-      mdLines.push(
-        `| \`${r.item_id}\` | ${r.item_kind} | ${markdownCell(r.source)} | ${markdownCell(r.item_text)} | ${markdownCell(`${asserts}${astInfo ? ` (${astInfo})` : ''}`)} |`,
-      );
-    }
     const absMd = path.join(workspaceDir, relMdPath);
     fs.mkdirSync(path.dirname(absMd), { recursive: true });
-    fs.writeFileSync(absMd, mdLines.join('\n') + '\n');
+    fs.writeFileSync(absMd, markdown);
   }
-
   return table;
 }
 

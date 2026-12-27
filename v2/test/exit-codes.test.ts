@@ -939,8 +939,10 @@ test('smoke-only fails closed on a symlinked, corrupt or invalid case, automatio
         throw error;
       }
       const res = resolvePipelineExitCode(findingsOutcome(), { workspaceDir: ws, policy: 'smoke-only' });
-      assert.equal(res.code, EXIT_CODES.AWAITING_DECISION, label);
-      assert.equal(res.reason, 'awaiting_smoke_decision_unreadable_metadata', label);
+      // An automation manifest can also hide an unverified case, and no decision settles that.
+      const isManifest = /automation|work directory/.test(label) && !label.includes('triage');
+      assert.equal(res.code, isManifest ? EXIT_CODES.INFRA_OR_PAUSED : EXIT_CODES.AWAITING_DECISION, label);
+      assert.equal(res.reason, isManifest ? 'automation_manifests_unreadable' : 'awaiting_smoke_decision_unreadable_metadata', label);
       assert.deepEqual(res.blockingDecisions, ['dec-auth'], label);
     } finally {
       cleanupWorkspace(ws);
@@ -1298,12 +1300,12 @@ test('empty inbox, unapproved strategy under findings, caseOutcomes failures, EN
     assert.equal(inconsistentStage.code, EXIT_CODES.INFRA_OR_PAUSED);
     assert.equal(inconsistentStage.reason, 'inconsistent_stage');
 
-    // ENOTDIR when `ws/work` is replaced by a regular file fails closed as unreadable metadata.
+    // ENOTDIR when `ws/work` is replaced by a regular file fails closed: nobody can read the automation manifests either.
     fs.rmSync(path.join(ws, 'work'), { recursive: true, force: true });
     fs.writeFileSync(path.join(ws, 'work'), 'not a directory');
     const enotdir = resolvePipelineExitCode(findingsOutcome(), { workspaceDir: ws, policy: 'smoke-only' });
-    assert.equal(enotdir.code, EXIT_CODES.AWAITING_DECISION);
-    assert.equal(enotdir.reason, 'awaiting_smoke_decision_unreadable_metadata');
+    assert.equal(enotdir.code, EXIT_CODES.INFRA_OR_PAUSED);
+    assert.equal(enotdir.reason, 'automation_manifests_unreadable');
 
     // --help on run/resume returns 0.
     assert.equal((await captureMain(['run', '--help'], fakeDeps(makeOutcome('completed', 'completed')))).code, EXIT_CODES.GREEN);

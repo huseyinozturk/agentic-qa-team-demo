@@ -518,8 +518,8 @@ test('the tool-agnostic decision and the architecture name the core, the four ad
   const repairStart = schemaLines.findIndex((line) => line.startsWith('export function validateRepairProposalsOutput('));
   const repairEnd = schemaLines.findIndex((line, index) => index > repairStart && line.startsWith('export function '));
   const cited: Array<[string, string[], number, RegExp]> = [
-    ['v2/schemas.ts', schemaLines, 1214, /raw\.spec_file[^\n]*\^e2e\\\/web\\\/\[a-z0-9-\]\+\\\.spec\\\.ts\$/],
-    ['v2/schemas.ts', schemaLines, 1241, /locator_after[^\n]*startsWithLocatorCall\(edit\.locator_after, locatorMethods\)/],
+    ['v2/schemas.ts', schemaLines, 1295, /raw\.spec_file[^\n]*\^e2e\\\/web\\\/\[a-z0-9-\]\+\\\.spec\\\.ts\$/],
+    ['v2/schemas.ts', schemaLines, 1322, /locator_after[^\n]*startsWithLocatorCall\(edit\.locator_after, locatorMethods\)/],
     ['v2/broker/tools.ts', toolLines, 73, /inputSchema[^\n]*pattern: '\^e2e\/web\//],
     ['v2/broker/tools.ts', toolLines, 89, /inputSchema[^\n]*route: \{ type: 'string', pattern: '\^\//],
   ];
@@ -527,7 +527,7 @@ test('the tool-agnostic decision and the architecture name the core, the four ad
     assert.match(source[line - 1] ?? '', pattern, `${file} line ${line} no longer carries the pattern the decision record cites`);
     assert.match(squash(adr), new RegExp(`\\(line ${line}\\)`), `the decision record no longer cites ${file} line ${line}`);
   }
-  for (const line of [1214, 1241]) assert.ok(line - 1 > repairStart && line - 1 < repairEnd, `v2/schemas.ts line ${line} is outside validateRepairProposalsOutput`);
+  for (const line of [1295, 1322]) assert.ok(line - 1 > repairStart && line - 1 < repairEnd, `v2/schemas.ts line ${line} is outside validateRepairProposalsOutput`);
   const toolName = (line: number): string | undefined => toolLines.slice(0, line).reverse().map((text) => /^\s*name: '([a-z_]+)'/.exec(text)?.[1]).find(Boolean);
   assert.equal(toolName(73), 'spec_lint');
   assert.equal(toolName(89), 'aria_snapshot');

@@ -628,8 +628,8 @@ export type MissingTestIdRef = {
 };
 
 const VALID_APP_ROUTE_RE = /^\/([A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*)?$/;
-/** A hash route with the page it lives on: `/#/orders`, `/app#/settings?tab=2`. */
-const FULL_HASH_ROUTE_RE = /^\/(?:[A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*)?#\/(?:[A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*)?$/;
+/** A hash route with the page it lives on: `/#/orders`, `/app#/settings?tab=2`, or `/#`, the first screen of the app. */
+const FULL_HASH_ROUTE_RE = /^\/(?:[A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*)?#(?:\/(?:[A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*)?)?$/;
 
 const declaredHashRoutes = (profile: TargetProfile | undefined): string[] =>
   profile === undefined || profile.project === 'tokenmart' ? [] : (profile.target.routes ?? []).filter((route) => route.includes('#'));
@@ -638,9 +638,11 @@ const declaredHashRoutes = (profile: TargetProfile | undefined): string[] =>
  * The address under which a hash route of a project app opens, or null when the
  * text is none. `/#/orders` stays as it is: the server of a single-page app
  * knows no `/orders`. A short `#/orders` gets the page that `target.routes`
- * declares for it, else the page of the first hash route there. The bench app
- * keeps its own rule, a hash route without the `#`, which its page helpers add
- * again; so does a project that declares no hash route.
+ * declares for it, else the page of the first hash route there. `/#`, or `#` for
+ * short, is a route only where the profile declares it, because in a text a bare
+ * `#` is often none. The bench app keeps its own rule, a hash route without the
+ * `#`, which its page helpers add again; so does a project that declares no hash
+ * route.
  */
 function projectHashRoute(raw: string, profile: TargetProfile | undefined): string | null {
   if (profile === undefined || profile.project === 'tokenmart') return null;
@@ -661,26 +663,39 @@ function projectHashRoute(raw: string, profile: TargetProfile | undefined): stri
     if (page === undefined) return null;
     route = `${page.slice(0, page.indexOf('#'))}${raw}`;
   }
-  return FULL_HASH_ROUTE_RE.test(route) && !route.includes('//') && !route.split(/[/?#]/).includes('..') ? route : null;
+  if (route.endsWith('#') && !(profile.target.routes ?? []).includes(route)) return null;
+  return FULL_HASH_ROUTE_RE.test(route) && !route.includes('//') && !hasDotSegment(route) ? route : null;
 }
 
+const hasDotSegment = (route: string): boolean => route.split(/[/?#]/).some((segment) => segment === '.' || segment === '..');
+
 const TRAILING_PUNCTUATION_RE = /[.,;:!?]+$/;
+
+/** The hash route a sentence names. A `..` at its end leaves the screen and is no full stop, so it is looked for before the punctuation goes. */
+function hashRouteInText(raw: string, profile: TargetProfile | undefined): string | null {
+  const route = projectHashRoute(raw.replace(TRAILING_PUNCTUATION_RE, ''), profile);
+  if (route === null || !hasDotSegment(raw)) return route;
+  // "Open /#/." names a declared route at the end of a sentence.
+  return raw.endsWith('/.') && !hasDotSegment(raw.slice(0, -1)) && (profile?.target.routes ?? []).includes(route) ? route : null;
+}
 
 export function extractAppRoutes(text: string, profileOption?: ProfileOption): string[] {
   const routes = new Set<string>();
   const profile = profileFromOption(profileOption);
   const bareRoutePattern = profileKnownBareRoutePattern(profile);
-  const value = text.replace(/(^|[\s("'`])((?:\/[A-Za-z0-9/_?=&.-]*)?#\/[A-Za-z0-9/_?=&.-]*)/g, (match, lead: string, raw: string) => {
-    const route = projectHashRoute(raw.replace(TRAILING_PUNCTUATION_RE, ''), profile);
-    if (route === null) return match;
-    routes.add(route);
-    return `${lead} `;
+  const hashRouted = declaredHashRoutes(profile).length > 0;
+  const value = text.replace(/(^|[\s("'`])((?:\/[A-Za-z0-9/_?=&.-]*)?#(?:\/[A-Za-z0-9/_?=&.-]*|(?![^\s"'`)\]}>.,;:!?]|\s*\d)))/g, (match, lead: string, raw: string) => {
+    const route = hashRouteInText(raw, profile);
+    if (route !== null) routes.add(route);
+    // What looks like a hash route and is none is no other route either: `#/../x` never becomes `/../x`.
+    return route !== null || (hashRouted && !raw.endsWith('#')) ? `${lead} ` : match;
   });
   const re = /(?:^|[\s("'`])(#?\/[A-Za-z0-9_?=&.-][A-Za-z0-9/_?=&.-]*|#\/)/g;
   for (const match of value.matchAll(re)) {
     const raw = match[1].replace(TRAILING_PUNCTUATION_RE, '');
     if (raw.startsWith('//') || /^(?:https?:)?\/\//i.test(raw)) continue;
     const isHash = raw.startsWith('#');
+    if (isHash && hashRouted) continue;
     const route = isHash ? raw.slice(1) : raw;
     if (!VALID_APP_ROUTE_RE.test(route) || /^\/(?:otp|admin|api|orders)(?:\/|$)/.test(route)) continue;
     if (!isHash) {
@@ -704,7 +719,7 @@ export function extractCaseAppRoutes(c: TestCase, profileOption?: ProfileOption)
       const profile = profileFromOption(profileOption);
       const hashRoute = projectHashRoute(trimmed, profile);
       const cleaned = trimmed.replace(/^#/, '');
-      const hasProjectHash = trimmed.startsWith('#') && declaredHashRoutes(profile).length > 0;
+      const hasProjectHash = trimmed.includes('#') && declaredHashRoutes(profile).length > 0;
       if (hashRoute !== null) routes.add(hashRoute);
       else if (
         !hasProjectHash &&
@@ -857,7 +872,8 @@ export function checkTestabilityGate(
 
 // ------------------------------------------------------------------ 5. Automation Area Gate
 
-const EXCUSE_RE = /\b(budget|too many cases|time limit|ran out of|out of turns|partial|skip(?:ped)? for now)\b/i;
+/** Reasons that say a role stopped early. None of them is a technical need. */
+export const EXCUSE_RE = /\b(budget|too many cases|time limit|ran out of|out of turns|partial|skip(?:ped)? for now)\b/i;
 
 // Heuristic check for loosened numeric latency thresholds (e.g. case says
 // "under 4 seconds" / "< 4s", spec asserts `< 4500`).

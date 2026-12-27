@@ -779,16 +779,40 @@ export function validateTestabilityOutput(v: unknown): ValidationResult {
 
 // ------------------------------------------------------------------ Automation Area
 
+/**
+ * How the two runs behind `verified` were made: the first on a fresh instance of
+ * the application, or both on a shared one, which proves less.
+ */
+export const VERIFICATION_MODES = ['fresh+repeat', 'shared-repeat'] as const;
+export type VerificationMode = (typeof VERIFICATION_MODES)[number];
+
+/** A designed control that a page shows under another name. Advice for triage, never a changed requirement. */
+export type AutomationDriftFinding = {
+  actor: string;
+  route: string;
+  role: string;
+  /** The accessible name or label as the case states it. */
+  designed: string;
+  /** The name the page showed: untrusted text of the application. */
+  observed: string;
+  case_ids: string[];
+};
+
 export type AutomationSpecEntry = {
   case_id: string;
   spec_path: string | null;
-  state: 'verified' | 'failed' | 'not-in-app' | 'not-automated';
+  /** `unverified`: a draft that never passed its checks. Only the orchestrator writes it, and it is never a pass. */
+  state: 'verified' | 'failed' | 'not-in-app' | 'not-automated' | 'unverified';
   run_id?: string | null;
   evidence: string;
   missing_need?: string;
   checked_rules: string[];
   /** More specs of the same case, added by an accepted audit rework. Only the orchestrator writes this. */
   extra_spec_paths?: string[];
+  /** Why the state is `unverified`. Only the orchestrator writes this. */
+  unverified_reason?: string;
+  /** On a `verified` entry. Only the orchestrator writes this. */
+  verification_mode?: VerificationMode;
 };
 
 /** Why a flagged check stays as it is. The gate judges the reason; the mapping and the run report show it. */
@@ -804,6 +828,8 @@ export type AutomationAreaOutput = {
   area: string;
   specs: AutomationSpecEntry[];
   warning_opt_outs?: WarningOptOut[];
+  /** Only the orchestrator writes this. */
+  drift_findings?: AutomationDriftFinding[];
 };
 
 const WARNING_OPT_OUT_KEYS = new Set(['spec_path', 'item_id', 'flag', 'reason']);
@@ -830,14 +856,60 @@ export function warningOptOutProblems(value: unknown): string[] {
   });
 }
 
+/** The states an automation role may write. `unverified` is not one of them. */
 const AUTO_STATES = new Set(['verified', 'failed', 'not-in-app', 'not-automated']);
+const DRIFT_FINDING_KEYS = new Set(['actor', 'route', 'role', 'designed', 'observed', 'case_ids']);
 
+/** What a role must leave out: the orchestrator alone knows it. */
+function orchestratorOnlyProblems(v: Record<string, unknown>, specs: readonly unknown[]): string[] {
+  const refuse = (where: string): string => `${where} is written by the orchestrator only`;
+  return [
+    ...(v.drift_findings === undefined ? [] : [refuse('drift_findings')]),
+    ...specs.flatMap((s, i) => (isObj(s)
+      ? [
+          ...(s.state === 'unverified' ? [refuse(`specs[${i}].state "unverified"`)] : []),
+          ...(['unverified_reason', 'verification_mode'] as const).filter((key) => s[key] !== undefined).map((key) => refuse(`specs[${i}].${key}`)),
+        ]
+      : [])),
+  ];
+}
+
+function driftFindingProblems(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return ['drift_findings must be an array'];
+  return value.flatMap((entry, i) => {
+    const where = `drift_findings[${i}]`;
+    if (!isObj(entry)) return [`${where} must be an object`];
+    const errors = Object.keys(entry).filter((key) => !DRIFT_FINDING_KEYS.has(key)).map((key) => `${where} has unknown key ${JSON.stringify(key.slice(0, 80))}`);
+    for (const key of ['actor', 'route', 'role', 'designed', 'observed'] as const) if (!isNonEmptyStr(entry[key])) errors.push(`${where}.${key} is required`);
+    if (!isNonEmptyStrArr(entry.case_ids)) errors.push(`${where}.case_ids must be a non-empty string array`);
+    return errors;
+  });
+}
+
+/** What an automation role answered. It may not claim anything that only the orchestrator can know. */
 export function validateAutomationAreaOutput(v: unknown): ValidationResult {
+  return automationAreaResult(v, false);
+}
+
+/**
+ * An automation output as it lies in `work/automation/`: a role's accepted
+ * answer, or a manifest the orchestrator assembled, which may hold `unverified`
+ * cases. For readers of saved files only. A role's answer goes through
+ * `validateAutomationAreaOutput`.
+ */
+export function validateAutomationManifest(v: unknown): ValidationResult {
+  return automationAreaResult(v, true);
+}
+
+function automationAreaResult(v: unknown, byOrchestrator: boolean): ValidationResult {
   const errors: string[] = [];
   if (!isObj(v)) return fail(['automation-area output must be an object']);
   if (v.kind !== 'api' && v.kind !== 'web') errors.push('kind must be api or web');
   if (!isNonEmptyStr(v.area)) errors.push('area is required');
   if (!Array.isArray(v.specs)) return fail([...errors, 'specs must be an array']);
+  if (byOrchestrator) errors.push(...driftFindingProblems(v.drift_findings));
+  else errors.push(...orchestratorOnlyProblems(v, v.specs));
   const seen = new Set<string>();
   for (const [i, s] of v.specs.entries()) {
     if (!isObj(s)) {
@@ -847,7 +919,16 @@ export function validateAutomationAreaOutput(v: unknown): ValidationResult {
     if (!isNonEmptyStr(s.case_id)) errors.push(`specs[${i}].case_id is required`);
     else if (seen.has(s.case_id)) errors.push(`duplicate spec entry for case_id: ${s.case_id}`);
     else seen.add(s.case_id);
-    if (typeof s.state !== 'string' || !AUTO_STATES.has(s.state)) errors.push(`specs[${i}].state invalid`);
+    const unverified = byOrchestrator && s.state === 'unverified';
+    if (!unverified && (typeof s.state !== 'string' || !AUTO_STATES.has(s.state))) errors.push(`specs[${i}].state invalid`);
+    if (byOrchestrator) {
+      if (unverified ? !isNonEmptyStr(s.unverified_reason) : s.unverified_reason !== undefined) errors.push(`specs[${i}].unverified_reason is required for state unverified, and for no other`);
+      // An unverified entry may name its draft, so a reader can find it and leave it out of a run.
+      if (unverified && s.spec_path !== null && (typeof s.spec_path !== 'string' || !/^e2e\/web\/[a-z0-9-]+\.spec\.ts$/.test(s.spec_path))) errors.push(`specs[${i}].spec_path of an unverified case must be null or a spec file directly in e2e/web`);
+      if (s.verification_mode !== undefined && (s.state !== 'verified' || !(VERIFICATION_MODES as readonly unknown[]).includes(s.verification_mode))) {
+        errors.push(`specs[${i}].verification_mode needs state verified, and must be one of ${VERIFICATION_MODES.join(', ')}`);
+      }
+    }
     if ((s.state === 'verified' || s.state === 'failed') && !isNonEmptyStr(s.spec_path)) {
       errors.push(`specs[${i}] state=${s.state} requires spec_path`);
     }

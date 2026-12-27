@@ -395,10 +395,13 @@ unchanged:
   ground for the bar (`docs/adr/95pct-detection-loop-and-stimulus-gates.md`).
   `v2/EVAL-PROTOCOL.md` section 7.8 records the bar, both ceilings, and that later runs
   are never pooled with the December 2026 series.
-- **Stage 5 in packets (owner decision of 27 December 2026).** Decided and not
-  implemented: `automation.mode: packets`, with small authoring calls and planning,
-  verification and assembly in code, for models of 32k to 128k context. `area` stays the
-  default. A draft may be fixed by a model only until it is accepted for the first time
+- **Stage 5 in packets (owner decision of 27 December 2026).** The modules exist in
+  `v2/orchestrator/stage5/` (plan, atlas, ledger, classifier, draft guard, prompts,
+  assembly) and are tested without a model (`v2/test/stage5-track-b1.test.ts`). Open: the
+  engine does not call them, so `automation.mode: packets` is accepted in a profile and has
+  no effect yet. `area` stays the default. The state `unverified` already holds everywhere:
+  a role may not write it, Stage 6 leaves the case out, and no policy ends such a run with
+  exit code 0. An automation manifest that is unreadable or breaks its schema ends with 3
   (Track B of `docs/adr/stage5-packet-decomposition.md`).
 - **The rest of the held-out series.** The primary held-out series ran on the
   frozen commit `e6ab0b0` (6 of 6 runs, 10 and 11 Dec 2026), together with the

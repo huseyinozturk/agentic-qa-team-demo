@@ -322,7 +322,7 @@ export function recoverPendingRework(workspaceDir: string, controlDir: string, s
 // ---------------------------------------------------------------- the additive-only rule
 
 /** What `after` lacks of `before`, each entry counted. */
-function missingFrom(before: readonly string[], after: readonly string[]): string[] {
+export function missingFrom(before: readonly string[], after: readonly string[]): string[] {
   const left = new Map<string, number>();
   for (const entry of after) left.set(entry, (left.get(entry) ?? 0) + 1);
   return before.filter((entry) => {
@@ -332,9 +332,9 @@ function missingFrom(before: readonly string[], after: readonly string[]): strin
   });
 }
 
-const parse = (source: string): ts.SourceFile => ts.createSourceFile('spec.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+export const parse = (source: string): ts.SourceFile => ts.createSourceFile('spec.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 
-function walk(root: ts.Node, visit: (node: ts.Node) => void): void {
+export function walk(root: ts.Node, visit: (node: ts.Node) => void): void {
   visit(root);
   ts.forEachChild(root, (child) => walk(child, visit));
 }
@@ -345,7 +345,7 @@ const accessKey = (node: ts.PropertyAccessExpression | ts.ElementAccessExpressio
     : ts.isStringLiteralLike(node.argumentExpression) || ts.isNumericLiteral(node.argumentExpression) ? node.argumentExpression.text : '*';
 
 /** The name an expression starts from: `test` in `(test as any).describe['fail']()`. */
-function rootName(expr: ts.Expression): string | null {
+export function rootName(expr: ts.Expression): string | null {
   let current = unwrapped(expr);
   while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current) || ts.isCallExpression(current) || ts.isAwaitExpression(current)) {
     current = unwrapped(current.expression);
@@ -359,7 +359,7 @@ function rootName(expr: ts.Expression): string | null {
  * often, it runs. An awaited `test.step` decides nothing and is left out; one
  * whose promise is stored or chained can swallow a failure, so it counts.
  */
-function placement(node: ts.Node, sf: ts.SourceFile, roots: ReadonlySet<string>): string {
+export function placement(node: ts.Node, sf: ts.SourceFile, roots: ReadonlySet<string>): string {
   const chain: string[] = [];
   const text = (part: ts.Node | undefined): string => (part ? tokenText(part, sf) : '');
   for (let child = node, parent = node.parent; parent; child = parent, parent = parent.parent) {
@@ -402,7 +402,7 @@ function placedExpects(sf: ts.SourceFile): string[] {
 }
 
 /** Names of this file whose call runs an assertion: functions, and objects and classes that hold one, also through each other. */
-function assertingNames(sf: ts.SourceFile): Set<string> {
+export function assertingNames(sf: ts.SourceFile): Set<string> {
   const names = new Set<string>();
   const asserts = new Set<ts.Node>(expectCallNodes(sf));
   const candidates: Array<{ name: string; body: ts.Node; alias?: string }> = [];
@@ -433,9 +433,8 @@ function assertingNames(sf: ts.SourceFile): Set<string> {
  * check item id to a helper, and one of (or with) a function of this file that
  * asserts. The assertion itself stays where it is when such a call goes.
  */
-function helperCalls(sf: ts.SourceFile, helpers: ReadonlySet<string>): string[] {
-  const roots = testRootsOf(sf);
-  const out: string[] = [];
+export function helperCallNodes(sf: ts.SourceFile, helpers: ReadonlySet<string>): ts.CallExpression[] {
+  const out: ts.CallExpression[] = [];
   walk(sf, (node) => {
     if (!ts.isCallExpression(node)) return;
     const root = rootName(node.expression);
@@ -443,17 +442,24 @@ function helperCalls(sf: ts.SourceFile, helpers: ReadonlySet<string>): string[] 
     const byName = (root !== null && helpers.has(root)) || node.arguments.some((arg) => ts.isIdentifier(arg) && helpers.has(arg.text));
     const isStep = ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'step';
     if (!byName && (isStep || !node.arguments.some((arg) => ts.isStringLiteralLike(arg) && arg.text.match(ITEM_ID_RE)))) return;
-    const args = node.arguments.filter((arg) => !ts.isFunctionLike(arg)).map((arg) => tokenText(arg, sf));
-    out.push(`${isExpressionAwaitedOrReturned(node) ? 'await ' : ''}${tokenText(node.expression, sf)} ( ${args.join(' , ')} ) @ ${placement(node, sf, roots)}`);
+    out.push(node);
   });
   return out;
+}
+
+function helperCalls(sf: ts.SourceFile, helpers: ReadonlySet<string>): string[] {
+  const roots = testRootsOf(sf);
+  return helperCallNodes(sf, helpers).map((node) => {
+    const args = node.arguments.filter((arg) => !ts.isFunctionLike(arg)).map((arg) => tokenText(arg, sf));
+    return `${isExpressionAwaitedOrReturned(node) ? 'await ' : ''}${tokenText(node.expression, sf)} ( ${args.join(' , ')} ) @ ${placement(node, sf, roots)}`;
+  });
 }
 
 /** What inverts, repeats or leaves out a test, on the test object or its `testInfo`. */
 const TEST_CONTROLS: ReadonlySet<string> = new Set(['fail', 'configure', 'fixme', 'skip', 'expectedStatus', '*']);
 
 /** Names that stand for the test object, a `testInfo` or the info of a step: the imports, the parameter of the callback, and what is taken from them. */
-function testHandles(sf: ts.SourceFile): Set<string> {
+export function testHandles(sf: ts.SourceFile): Set<string> {
   const handles = new Set(testRootsOf(sf));
   /** The call on the test object that runs this function, inline or by its name. */
   const runBy = (fn: ts.SignatureDeclaration): ts.CallExpression | undefined => {
@@ -484,7 +490,7 @@ function testHandles(sf: ts.SourceFile): Set<string> {
 }
 
 /** Everything that gives `expect`, the test object or one of `helpers` its meaning, and every use of a test control. */
-function testMachinery(sf: ts.SourceFile, helpers: ReadonlySet<string> = new Set()): string[] {
+export function testMachinery(sf: ts.SourceFile, helpers: ReadonlySet<string> = new Set()): string[] {
   const roots = testRootsOf(sf);
   const handles = testHandles(sf);
   const names = new Set([...roots, 'expect']);
@@ -516,7 +522,7 @@ function testMachinery(sf: ts.SourceFile, helpers: ReadonlySet<string> = new Set
   return out;
 }
 
-const shortCode = (text: string): string => (text.length > 160 ? `${text.slice(0, 157)}...` : text);
+export const shortCode = (text: string): string => (text.length > 160 ? `${text.slice(0, 157)}...` : text);
 
 /** Why a changed spec is not the old one plus something. Empty when it is. */
 export function additiveProblems(before: string, after: string): string[] {

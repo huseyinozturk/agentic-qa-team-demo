@@ -50,6 +50,7 @@ import {
   validateAreaCasesOutput,
   validateAuditOutput,
   validateAutomationAreaOutput,
+  validateAutomationManifest,
   validateRepairProposalsOutput,
   validateStrategyOutput,
   validateTestabilityOutput,
@@ -135,6 +136,7 @@ import {
   type StageRange,
   type StaleInputReport,
 } from './stages.ts';
+import { inspectUnverifiedCases, misnamedDrafts, unverifiedEntries } from './stage5/unverified.ts';
 import { collectCaseItems, hasStepBeforeTestId, writeConsolidatedMapping } from './mapping.ts';
 import { buildWatchPacketViaMcp, writeWatchPacket } from './watch-mcp.ts';
 import { runnerCommand, acquireNodeModules, releaseNodeModules } from '../broker/tools.ts';
@@ -2444,7 +2446,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       const loaded = readRequiredArtifact<AutomationAreaOutput>(
         meta.workspaceDir,
         relative,
-        validateAutomationAreaOutput,
+        validateAutomationManifest,
         `saved automation output for ${shard.kind} ${shard.area}`,
       );
       if ('error' in loaded) return missingPrerequisite('automation', jobId, relative, loaded.error);
@@ -2492,21 +2494,36 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       .map((c) => c.id),
   );
   const filterByEnabledSurfaces = enabledSurfaceKinds.length < 2;
+  // A draft that never passed its checks lies in e2e/web like any other spec. It must not run: a
+  // lucky pass would read as a verified case. The manifests on disk also name cases of a kind or
+  // area that this range left out.
+  const unverified = inspectUnverifiedCases(meta.workspaceDir);
+  const unverifiedCaseIds = new Set([
+    ...unverified.cases,
+    ...autoOutcomes.flatMap((x) => unverifiedEntries((x.outcome as { value?: unknown }).value)),
+  ].map((entry) => entry.case_id));
   const currentSpecOrder = (order: { suite?: 'regression' } = {}): string[] => {
     const ids = workspaceSpecCaseOrder(meta.workspaceDir, order);
-    return filterByEnabledSurfaces ? ids.filter((id) => enabledCaseIds.has(id)) : ids;
+    return ids.filter((id) => (!filterByEnabledSurfaces || enabledCaseIds.has(id)) && !unverifiedCaseIds.has(id));
   };
   const specCaseOrder = currentSpecOrder();
   const suiteSelection: SuiteSelectionResult = selectSuiteCases(allCases, validatedSuite, {
     runnableCaseIds: [...new Set(specCaseOrder)].sort(),
     knownTicketKeys: allTicketKeys,
+    unverifiedCaseIds,
   });
-  const suiteSelectionEmpty =
-    suiteSelection.selectedCaseIds !== null && suiteSelection.selectedCaseIds.length === 0;
+  /**
+   * The cases this execution names to the runner; null runs every spec. A full suite becomes a list
+   * once a case is unverified, because the runner itself knows no reason to leave out a spec.
+   */
+  const executionCaseIds = suiteSelection.selectedCaseIds ?? (unverifiedCaseIds.size === 0
+    ? null
+    : [...new Set(currentSpecOrder(usesBenchRunner(profile) ? { suite: 'regression' } : {}))]);
+  const suiteSelectionEmpty = executionCaseIds !== null && executionCaseIds.length === 0;
   /** The reset plan of the specs as they are now; an accepted rework can add one. */
   const planTestData = (): WorkspaceTestDataPlan => resolveWorkspaceTestDataPlan(
     meta.workspaceDir,
-    predictedSpecSequence(currentSpecOrder(suiteSelection.selectedCaseIds === null ? { suite: 'regression' } : {}), suiteSelection.selectedCaseIds),
+    predictedSpecSequence(currentSpecOrder(executionCaseIds === null ? { suite: 'regression' } : {}), executionCaseIds),
     allCases,
     { resetPolicy: explicitResetPolicy },
   );
@@ -2520,7 +2537,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
   };
   const suiteSelectionContext: SuiteSelectionContext = {
     mode: suiteSelection.mode,
-    caseIds: suiteSelection.selectedCaseIds,
+    caseIds: executionCaseIds,
     flows: suiteSelection.selectedFlows,
     hardGate: suiteSelection.hardGate,
     resetPolicy: testDataPlan.resetPolicy,
@@ -2534,12 +2551,18 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     const bundleHash = preflight?.status === 'skipped' ? state.executionSummary?.bundle_hash : preflight?.bundle_hash;
     return hashAppBuildInputs(meta.workspaceDir, normalizedAppBuild, bundleHash ? { provided: provided ?? null, bundleHash } : provided);
   };
-  const failEmptySuite = (): EngineOutcome => {
-    const message = `suite selection for mode "${suiteSelection.mode}" matched zero runnable ready cases; refusing to run an empty suite`;
+  const failExecution = (message: string): EngineOutcome => {
     state.pausedReason = message;
     saveRunState(meta.controlDir, state);
     return { status: 'failed', stage: state.stage, message, state, stageRange };
   };
+  const failEmptySuite = (): EngineOutcome => failExecution(
+    `suite selection for mode "${suiteSelection.mode}" matched zero runnable ready cases; refusing to run an empty suite` +
+    (unverifiedCaseIds.size === 0 ? '' : ` (left out as unverified: ${[...unverifiedCaseIds].sort().join(', ')})`),
+  );
+  /** Whether a saved execution left out the same unverified cases as one would now. */
+  const sameUnverifiedCases = (summary: RunState['executionSummary'] | undefined): boolean =>
+    JSON.stringify([...(summary?.unverifiedCases ?? [])].sort()) === JSON.stringify([...unverifiedCaseIds].sort());
 
   if (inRange('execution')) {
     if (staleInputs.length > 0) return failStale();
@@ -2548,6 +2571,10 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     state.stage = 'execution';
     state.pausedReason = null;
     saveRunState(meta.controlDir, state);
+    // A manifest that nobody can read is a broken input of this stage, not a failure of the application or its tests.
+    if (unverified.problems.length > 0) return missingPrerequisite('automation', 'automation', 'work/automation', unverified.problems.join('; '));
+    const drafts = misnamedDrafts(meta.workspaceDir, unverified.cases);
+    if (drafts.length > 0) return failExecution(`the specs to leave out as unverified are not known, so nothing runs: ${drafts.join('; ')}`);
     if (suiteSelectionEmpty) return failEmptySuite();
     await assertNoBundleDrift('execution');
     opts.onResetPlan?.(testDataPlan);
@@ -2577,6 +2604,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       prior.appBuildHash.length > 0 &&
       prior.appBuildHash === appBuildHash &&
       priorSuiteSelectionOk &&
+      sameUnverifiedCases(prior) &&
       resetPlanMatches(prior) &&
       prior.caseOutcomes &&
       prior.caseExecutions &&
@@ -2608,19 +2636,21 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         if (name.endsWith('.json') || name.endsWith('.aria-snapshot.md')) fs.rmSync(path.join(evidenceDir, name), { force: true });
       }
     }
-    const records = opts.suiteExecutor
+    const executed = opts.suiteExecutor
       ? await opts.suiteExecutor(meta.workspaceDir, suiteSelectionContext)
       : await executeLiveWebSuite(meta.workspaceDir, {
           controlDir: meta.controlDir,
-          ...(suiteSelection.selectedCaseIds !== null
-            ? { caseIds: suiteSelection.selectedCaseIds }
-            : { suite: 'regression' }),
+          ...(executionCaseIds === null
+            ? { suite: 'regression' }
+            : { caseIds: executionCaseIds, ...(suiteSelection.selectedCaseIds === null ? { label: 'regression' } : {}) }),
           ...(filterByEnabledSurfaces ? { allowedCaseIds: enabledCaseIds } : {}),
           resetPolicy: testDataPlan.resetPolicy,
           resetPlan: testDataPlan.decisions,
           profile,
           allowRemoteTarget: opts.allowRemoteTarget,
         });
+    // Whatever an executor ran beyond its list: no result of an unverified draft becomes evidence.
+    const records = executed.filter((record) => !unverifiedCaseIds.has(record.caseId));
     // A run that failed around a test is not a result: stop before it becomes
     // evidence that a model is paid to triage.
     const stopOnInfraError = (failure: InfraErrorRecord | undefined, caseId: string): void => {
@@ -2678,6 +2708,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     missingTicketLink: suiteSelection.missingTicketLink,
     resetPolicy: testDataPlan.resetPolicy,
     resetPlanHash: testDataPlan.resetPlanHash,
+    ...(unverifiedCaseIds.size === 0 ? {} : { unverifiedCases: [...unverifiedCaseIds].sort() }),
     caseOutcomes: aggregatedCaseOutcomes,
     caseExecutions,
     ranAt: reusable && prior ? prior.ranAt : new Date().toISOString(),
@@ -2838,6 +2869,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         : suiteSelection.mode === 'regression' &&
           (summary.suiteMode === undefined || summary.suiteMode === 'regression');
     if (!suiteSelectionMatches) changed.push('suite-selection');
+    if (!sameUnverifiedCases(summary)) changed.push('unverified-cases');
     if (!resetPlanMatches(summary)) changed.push('test-data-reset-plan');
     const packets = new Map<string, EvidencePacket>();
     for (const caseId of summary.failingCases) {

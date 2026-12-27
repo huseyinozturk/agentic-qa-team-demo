@@ -198,6 +198,8 @@ export type RunState = {
     resetPolicy?: ResetPolicy;
     /** SHA-256 of the canonical test data reset plan; required to match for checkpoint reuse. */
     resetPlanHash?: string;
+    /** Cases left out of the execution because their spec never passed its checks; absent when there are none. */
+    unverifiedCases?: string[];
     /** Result of every case in its latest execution. */
     caseOutcomes?: Record<string, 'passed' | 'failed'>;
     /** Execution that produced each case's current result and evidence packet. */

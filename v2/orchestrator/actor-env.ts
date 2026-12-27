@@ -68,22 +68,52 @@ export function resolveActorEnv(
 const REDACTED = '[REDACTED:actor-credential]';
 
 /**
+ * Characters nobody sees: C0 and C1 controls, zero-width, bidi and format
+ * characters, and whatever else Unicode ignores by default. Tab and line breaks
+ * are not among them. It holds every other character of `UNSAFE_TEXT_RE`
+ * (v2/profile.ts); a jailed worker loads this file alone, so it stands here.
+ */
+const INVISIBLE_CLASS =
+  '[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufff9-\\ufffb\\p{Default_Ignorable_Code_Point}]';
+const INVISIBLE_RE = new RegExp(INVISIBLE_CLASS, 'gu');
+
+export const withoutInvisible = (text: string): string => text.replace(INVISIBLE_RE, '');
+
+/** What can stand inside a credential without a reader noticing: an invisible character, or a control as YAML or JSON writes it (`\\x85`, `\\u0007`). */
+const HIDDEN = `(?:${INVISIBLE_CLASS}|\\\\(?:x|u00)(?:[01][0-9a-f]|7f|[89][0-9a-f]))`;
+const HIDDEN_RE = new RegExp(HIDDEN, 'gu');
+
+const collapsed = (text: string): string => text.replace(/\s+/g, ' ').trim();
+
+/** A value inside a double-quoted YAML scalar, as Playwright's aria snapshot escapes it. */
+const yamlEscaped = (text: string): string =>
+  text.replace(/[\\"\u0000-\u001f\u007f-\u009f]/g, (char) => {
+    const short = { '\\': '\\\\', '"': '\\"', '\b': '\\b', '\f': '\\f', '\n': '\\n', '\r': '\\r', '\t': '\\t' }[char];
+    return short ?? `\\x${char.charCodeAt(0).toString(16).padStart(2, '0')}`;
+  });
+
+/**
  * The encoded forms a credential takes in runner output and archives: the raw
  * value, its JSON string escape (a value with a quote, backslash or control
  * character inside a JSON report, tool trace or output file), that escape
- * escaped again (JSON stored inside a JSON string), and its URL and HTML
- * encodings (request logs, query strings and page snapshots).
+ * escaped again (JSON stored inside a JSON string), its escape in the YAML of a
+ * page snapshot, and its URL and HTML encodings (request logs, query strings and
+ * page snapshots). Each also as a reader sees it: without invisible characters,
+ * and with white space collapsed.
  */
 export function secretForms(secret: string): string[] {
-  const bases = new Set<string>([secret]);
-  const collapsed = secret.replace(/\s+/g, ' ').trim();
-  if (collapsed.length > 0) bases.add(collapsed);
+  const visible = withoutInvisible(secret);
+  const bases = new Set([secret, collapsed(secret), visible, collapsed(visible), withoutInvisible(collapsed(secret))].filter((base) => base.trim() !== ''));
+  if (bases.size === 0) bases.add(secret);
   const forms = new Set<string>();
   for (const base of bases) {
     forms.add(base);
     const jsonOnce = JSON.stringify(base).slice(1, -1);
     forms.add(jsonOnce);
     forms.add(JSON.stringify(jsonOnce).slice(1, -1));
+    const yaml = yamlEscaped(base);
+    forms.add(yaml);
+    forms.add(JSON.stringify(yaml).slice(1, -1));
     try {
       const uri = encodeURIComponent(base);
       forms.add(uri);
@@ -116,9 +146,18 @@ export function scrubSecrets(text: string, secrets: readonly string[]): string {
     for (const form of secretForms(secret)) forms.add(form);
   }
   // Longest first so a form that contains another is replaced whole.
+  const ordered = [...forms].sort((a, b) => b.length - a.length);
   let out = text;
-  for (const form of [...forms].sort((a, b) => b.length - a.length)) {
+  for (const form of ordered) {
     if (out.includes(form)) out = out.split(form).join(REDACTED);
+  }
+  // `ali<zero width space>ce` is no match above, and whoever cleans the text later would show it whole.
+  const seen = out.replace(HIDDEN_RE, '');
+  if (seen === out) return out;
+  for (const form of ordered) {
+    if (!seen.includes(form)) continue;
+    const spread = [...form].map((char) => char.replace(/[\\^$.*+?()[\]{}|/]/, '\\$&')).join(`${HIDDEN}*`);
+    out = out.replace(new RegExp(spread, 'gu'), REDACTED);
   }
   return out;
 }

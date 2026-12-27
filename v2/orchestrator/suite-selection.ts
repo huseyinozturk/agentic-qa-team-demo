@@ -49,6 +49,8 @@ export type SuiteSelectionOptions = {
    * even before any case cites those tickets.
    */
   knownTicketKeys?: Iterable<string>;
+  /** Cases whose spec never passed its checks. No suite runs them, and each selected one is a warning. */
+  unverifiedCaseIds?: ReadonlySet<string>;
 };
 
 const SUITE_MODE_SET = new Set<string>(SUITE_MODES);
@@ -176,9 +178,15 @@ export function selectSuiteCases(
 ): SuiteSelectionResult {
   const readyCases = allCases.filter((c) => c.status === 'ready');
   const runnable = opts.runnableCaseIds === undefined ? null : new Set(opts.runnableCaseIds);
+  const isUnverified = (id: string): boolean => opts.unverifiedCaseIds?.has(id) === true;
+  const warnUnverified = (ids: string[], warnings: string[]): void => {
+    if (ids.length > 0) warnings.push(`${ids.length} selected ready case(s) are unverified and are not run: ${ids.join(', ')}`);
+  };
   // A subset keeps only cases the runner can run; a dropped case is reported.
   const keepRunnable = (ids: Iterable<string>, warnings: string[]): string[] => {
-    const sorted = [...new Set(ids)].sort();
+    const selected = [...new Set(ids)].sort();
+    warnUnverified(selected.filter(isUnverified), warnings);
+    const sorted = selected.filter((id) => !isUnverified(id));
     if (runnable === null) return sorted;
     const dropped = sorted.filter((id) => !runnable.has(id));
     if (dropped.length > 0) {
@@ -202,6 +210,7 @@ export function selectSuiteCases(
       selectionHash: '',
     };
     result.selectionHash = selectionHashFor(result);
+    warnUnverified(readyCases.map((c) => c.id).filter(isUnverified).sort(), result.warnings);
     return result;
   }
 

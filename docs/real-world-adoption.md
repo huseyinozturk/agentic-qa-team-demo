@@ -281,13 +281,18 @@ tests, no test ids) is decided in the
   and a pending findings decision lets the run through only when every reference
   it carries (case, item, spec, area, draft, clarification or source) resolves
   cleanly to known non-smoke metadata; a smoke reference, an unresolved
-  reference, or an unreadable strategy, case, automation, triage or inbox file
-  blocks. A failing test still exits `1` unless an actionable non-blocking
+  reference, or an unreadable strategy, case, triage or inbox file blocks. A
+  failing test still exits `1` unless an actionable non-blocking
   pending decision (not an `audit-flag` or `stopped-by-checks` repair) covers
   it. In a `semantic-first` project a well-formed pending `testid-request` is
   testability debt: it blocks under neither policy and covers no failing test,
   while a malformed one, or any without a readable target profile, still blocks.
   A broken invocation or thrown infrastructure error exits `3`, never `2`.
+  A case with the state `unverified` (its test never passed its own checks) turns
+  every `0` into `1` (`unverified_cases`) under both policies. An automation
+  manifest that cannot be read or breaks its schema makes every result `3`
+  (`automation_manifests_unreadable`), also a pending decision or a failing test,
+  because nobody knows what it hides.
 - **Closed — Run identity:** Stage 6 computes `appBuildHash` with
   `hashAppBuildInputs` over the validated `appBuild` identifier (`--app-build`
   or `QA_APP_BUILD` on `run`/`resume`; control, invisible formatting and

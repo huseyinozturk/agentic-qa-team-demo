@@ -50,7 +50,7 @@ import { parseSpecHeader } from '../runner/src/webflows.ts';
 import { redact } from '../scripts/redact.ts';
 import {
   validateAreaCasesOutput,
-  validateAutomationAreaOutput,
+  validateAutomationManifest,
   validateDecisionInbox,
   validateStrategyOutput,
   type AreaCasesOutput,
@@ -1397,7 +1397,7 @@ export function planSpecPublication(workspaceDir: string, opts: SpecPublishOptio
   const automationFiles = readWorkJsonDir<AutomationAreaOutput>(
     wsAbs,
     'work/automation',
-    validateAutomationAreaOutput,
+    validateAutomationManifest,
     'automation',
   );
 

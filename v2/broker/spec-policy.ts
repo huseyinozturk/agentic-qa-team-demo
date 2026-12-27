@@ -439,16 +439,50 @@ function isShadowedIdentifier(ident: ts.Identifier): boolean {
   return false;
 }
 
-/** The fallback in `process.env.API_URL ?? '...'`: the run sets the variable for enabled surfaces, so the text decides nothing. */
+/** An expression without its parentheses and type assertions. */
+function bareExpression(node: ts.Expression): ts.Expression {
+  let current = node;
+  while (
+    ts.isParenthesizedExpression(current) || ts.isAsExpression(current) || ts.isTypeAssertionExpression(current) ||
+    ts.isSatisfiesExpression(current) || ts.isNonNullExpression(current)
+  ) current = current.expression;
+  return current;
+}
+
+/**
+ * The fallback in `process.env.API_URL ?? '...'`, in the same with `||`, and in
+ * `process.env.API_URL ? process.env.API_URL : '...'`: the run sets the variable
+ * for enabled surfaces, so the text decides nothing.
+ */
 function isRuntimeUrlDefault(node: ts.Node, enabledRuntimeUrls: ReadonlySet<string>): boolean {
-  const parent = node.parent;
-  if (!parent || !ts.isBinaryExpression(parent) || parent.right !== node) return false;
-  if (parent.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken && parent.operatorToken.kind !== ts.SyntaxKind.BarBarToken) return false;
-  const key = parent.left;
-  if (!ts.isPropertyAccessExpression(key) || !ts.isPropertyAccessExpression(key.expression)) return false;
-  if (!enabledRuntimeUrls.has(key.name.text)) return false;
-  const root = key.expression.expression;
-  return ts.isIdentifier(root) && root.text === 'process' && !isShadowedIdentifier(root) && isAllowedProcessRead(root);
+  /** The variable that `process.env.<name>` reads, when the run sets it. */
+  const runtimeUrl = (expr: ts.Expression): string | null => {
+    const key = bareExpression(expr);
+    if (!ts.isPropertyAccessExpression(key) || !ts.isPropertyAccessExpression(key.expression) || !enabledRuntimeUrls.has(key.name.text)) return null;
+    const root = key.expression.expression;
+    return ts.isIdentifier(root) && root.text === 'process' && !isShadowedIdentifier(root) && isAllowedProcessRead(root) ? key.name.text : null;
+  };
+  let fallback = node;
+  while (fallback.parent && ts.isExpression(fallback.parent) && bareExpression(fallback.parent) === node) fallback = fallback.parent;
+  const { parent } = fallback;
+  if (!parent) return false;
+  if (ts.isConditionalExpression(parent)) {
+    const tested = runtimeUrl(parent.condition);
+    return parent.whenFalse === fallback && tested !== null && runtimeUrl(parent.whenTrue) === tested;
+  }
+  return (
+    ts.isBinaryExpression(parent) && parent.right === fallback &&
+    (parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken || parent.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
+    runtimeUrl(parent.left) !== null
+  );
+}
+
+/** A pattern as the text it matches, as far as its escapes say: `127\.0`, `\x31`, `1`. */
+function unescapedPattern(pattern: string): string {
+  return pattern.replace(
+    /\\(?:x([0-9a-f]{2})|u([0-9a-f]{4})|u\{0*([0-9a-f]{1,5})\}|([^a-z0-9]))/gi,
+    (_match, byte?: string, unit?: string, point?: string, char?: string) => char ?? String.fromCodePoint(Number.parseInt((byte ?? unit ?? point)!, 16)),
+  );
 }
 
 /** Stands for a part of a text that the source alone does not decide. */
@@ -485,8 +519,7 @@ export function specLoopbackFindings(
   const joined = (text: string): string => (text.length > MAX_JOINED_TEXT_CHARS ? UNKNOWN_TEXT : text);
   const readText = (node: ts.Expression): string => {
     if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isNumericLiteral(node)) return node.text;
-    // A pattern says the same with escapes: /127\.0\.0\.1:3100/.
-    if (ts.isRegularExpressionLiteral(node)) return node.text.replace(/\\([^A-Za-z0-9])/g, '$1');
+    if (ts.isRegularExpressionLiteral(node)) return unescapedPattern(node.text);
     if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) {
       return textOf(node.expression);
     }

@@ -20,6 +20,7 @@ import { redact } from '../scripts/redact.ts';
 import { readOptionalRegularFileBytes } from './orchestrator/safe-fs.ts';
 import { nonRoutableProviderHostReason } from './broker/egress-proxy.ts';
 import { auditReworkLimitProblems } from './orchestrator/audit-rework-limits.ts';
+import { parseAutomationSection, type TargetProfileAutomation } from './orchestrator/stage5/limits.ts';
 import { isLanguagePackId, LANGUAGE_PACK_IDS, type LanguagePackId } from './orchestrator/cue-packs.ts';
 
 export const MAX_TARGET_PROFILE_BYTES = 512 * 1024;
@@ -141,6 +142,7 @@ const TOP_LEVEL_KEYS = new Set([
   'harness',
   'test_design',
   'audit_rework',
+  'automation',
   'models',
 ]);
 const SOURCES_KEYS = new Set(['docs', 'tickets', 'intake_mode', 'hierarchy']);
@@ -387,6 +389,8 @@ export type TargetProfile = {
   harness: TargetProfileHarness;
   test_design: TargetProfileTestDesign;
   audit_rework?: TargetProfileAuditRework;
+  /** How Stage 5 works. Left out, it works per area and the field stays out of the pinned profile. */
+  automation?: TargetProfileAutomation;
   models?: TargetProfileModels;
 };
 
@@ -1419,6 +1423,14 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
     }
   }
 
+  // ------------------------------------------------------------- automation
+  let automation: TargetProfileAutomation | undefined;
+  if (raw.automation !== undefined) {
+    const parsed = parseAutomationSection(raw.automation);
+    for (const { field, message } of parsed.problems) add(field ? `automation.${field}` : 'automation', message);
+    automation = parsed.section;
+  }
+
   // ----------------------------------------------------------------- models
   const cloneSafeJson = (
     value: unknown,
@@ -1794,6 +1806,7 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
       harness,
       test_design: testDesign,
       ...(auditRework === undefined ? {} : { audit_rework: auditRework }),
+      ...(automation === undefined ? {} : { automation }),
       ...(models === undefined ? {} : { models }),
     },
   };

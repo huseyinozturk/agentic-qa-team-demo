@@ -39,6 +39,16 @@
 // decision in the precedence above and does not depend on `smoke-only`. A queue
 // that cannot be read exits 3 there: no owner answer can settle it, so it is an
 // infrastructure problem and, as above, wins over a waiting decision.
+//
+// An `unverified` case (docs/adr/stage5-packet-decomposition.md) is a test that
+// never passed its own checks. Stage 6 leaves it out, so nothing else in a run
+// would show it. Under every policy, with or without the hard gate, and also
+// for a run limited to earlier stages, a result that would be 0 is then 1
+// (`unverified_cases`). Every other result keeps its code and names the cases.
+// An automation manifest that cannot be read, or that breaks its schema, may hide
+// one: whatever else a run says, it is then 3 (`automation_manifests_unreadable`).
+// That wins over known unverified cases and over a waiting decision, because no
+// answer of the owner can settle it.
 import fs from 'node:fs';
 import path from 'node:path';
 import type { EngineOutcome } from './orchestrator/engine.ts';
@@ -47,10 +57,11 @@ import { controlDirFor } from './orchestrator/workspace.ts';
 import { pendingTestIdRequestIsDebt, storedLocatorPolicy } from './orchestrator/locator-policy.ts';
 import { listRegularFiles, readJsonFile } from './orchestrator/safe-fs.ts';
 import { expectedPipelineStageFor, stageIndex } from './orchestrator/stages.ts';
+import { inspectUnverifiedCases } from './orchestrator/stage5/unverified.ts';
 import {
   getItemSources,
   validateAreaCasesOutput,
-  validateAutomationAreaOutput,
+  validateAutomationManifest,
   validateDecisionInbox,
   validateStrategyOutput,
   validateTriageOutput,
@@ -89,6 +100,8 @@ export type ExitCodeResolution = {
   nonBlockingDecisions: string[];
   /** Present when owner answers are missing: ids of the open onboarding questions, or why they cannot be read. */
   onboarding?: { open: string[]; problem?: string };
+  /** Present when a case is unverified, or when a manifest that could hold one cannot be read. Such a run is never green. */
+  unverified?: { cases: string[]; problem?: string };
 };
 
 export type PendingDecisionInspection = {
@@ -332,7 +345,7 @@ function collectSmokeMetadata(workspaceDir: string, items: DecisionItem[]): Smok
   const automation = loadJsonDir<AutomationAreaOutput>(
     workspaceDir,
     'work/automation',
-    (value) => validateAutomationAreaOutput(value).ok,
+    (value) => validateAutomationManifest(value).ok,
   );
   const triage = loadJson<TriageOutput>(workspaceDir, 'work/triage.json', (value) => validateTriageOutput(value).ok);
   meta.intact = strategy.intact && cases.intact && automation.intact && triage.intact;
@@ -736,11 +749,36 @@ export function inspectPendingDecisions(
  * approval always blocks because it precedes smoke execution. A failing test
  * that a non-blocking actionable pending decision still covers does not fail
  * the run; any other failing test does. A hard gate also waits for every open
- * onboarding question (2) and refuses a queue that cannot be read (3).
+ * onboarding question (2) and refuses a queue that cannot be read (3). No policy
+ * makes a run with an unverified case green.
  */
 export function resolvePipelineExitCode(
   outcome: EngineOutcome,
   opts: { workspaceDir?: string; policy?: DecisionBlockingPolicy; hardGate?: boolean } = {},
+): ExitCodeResolution {
+  return holdUnverified(resolveWithOnboarding(outcome, opts), outcome, opts.workspaceDir);
+}
+
+/** The last word on a result: whatever decided it, 0 needs every case to be verified, failed or openly not automated, and manifests that say so. */
+function holdUnverified(resolved: ExitCodeResolution, outcome: EngineOutcome, workspaceDir: string | undefined): ExitCodeResolution {
+  const found = workspaceDir ? inspectUnverifiedCases(workspaceDir) : { cases: [], problems: [] };
+  // The execution recorded what it left out: that still holds when the manifests are gone.
+  const recorded: unknown = outcome.state?.executionSummary?.unverifiedCases;
+  const cases = [...new Set([...found.cases.map((entry) => entry.case_id), ...stringList(recorded)])].sort();
+  if (cases.length === 0 && found.problems.length === 0) return resolved;
+  const unverified = { cases, ...(found.problems.length === 0 ? {} : { problem: found.problems.join('; ') }) };
+  // A run that is 3 already keeps the reason that stopped it.
+  if (found.problems.length > 0 && resolved.code !== EXIT_CODES.INFRA_OR_PAUSED) {
+    return { ...resolved, code: EXIT_CODES.INFRA_OR_PAUSED, reason: 'automation_manifests_unreadable', unverified };
+  }
+  return cases.length > 0 && resolved.code === EXIT_CODES.GREEN
+    ? { ...resolved, code: EXIT_CODES.FAILURE, reason: 'unverified_cases', unverified }
+    : { ...resolved, unverified };
+}
+
+function resolveWithOnboarding(
+  outcome: EngineOutcome,
+  opts: { workspaceDir?: string; policy?: DecisionBlockingPolicy; hardGate?: boolean },
 ): ExitCodeResolution {
   const hardGate = opts.hardGate === true || outcome.state?.executionSummary?.hardGate === true;
   const resolved = resolveOutcome(outcome, opts, hardGate);

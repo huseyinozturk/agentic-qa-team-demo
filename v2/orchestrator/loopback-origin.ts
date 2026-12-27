@@ -17,9 +17,21 @@ import type { TargetProfile } from '../profile.ts';
 
 export const LOOPBACK_RULE = 'loopback-origin';
 
-/** `localhost`, `*.localhost`, 127.0.0.0/8, the unspecified address and their IPv6 forms, with a port. A scheme may stand before it. */
-const LOOPBACK_RE =
-  /(?<![\w.-])(?:(?:[a-z0-9-]+\.)*localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[(?:::1?|(?:0{1,4}:){7}0{0,3}[01]|::ffff:127(?:\.\d{1,3}){3})\]):(\d{1,5})(?!\d)/gi;
+/**
+ * `localhost`, `*.localhost`, 127.0.0.0/8, the unspecified address and their IPv6
+ * forms, with a port. A scheme may stand before it. A name may end with the dot of
+ * the DNS root, and an IPv6 address may write its zeros in any way: `[0::1]`,
+ * `[::0]`, `[0:0:0:0:0:0:0:1]`, `[::ffff:7f00:1]`.
+ */
+const LOOPBACK_RE = new RegExp(
+  String.raw`(?<![\w.-])(?:(?:[a-z0-9-]+\.)*localhost\.?|127(?:\.\d{1,3}){3}\.?|0\.0\.0\.0\.?|\[(?:` +
+  // The value 0 or 1: all eight groups, or `::` for some of them.
+  String.raw`(?:0{1,4}:){7}0{0,3}[01]|(?:0{1,4}(?::0{1,4}){0,6})?::(?:(?:0{1,4}:){0,6}0{0,3}[01])?` +
+  // An IPv4 loopback address inside an IPv6 one.
+  String.raw`|(?:(?:0{1,4}:){5}|(?:0{1,4}(?::0{1,4}){0,4})?::(?:0{1,4}:){0,4})ffff:(?:127(?:\.\d{1,3}){3}|7f[0-9a-f]{2}:[0-9a-f]{1,4})` +
+  String.raw`)\]):(\d{1,5})(?!\d)`,
+  'gi',
+);
 
 /** Every loopback address with a port in a text, in lower case and without its scheme: `127.0.0.1:3100`. */
 export function loopbackOrigins(text: string): string[] {

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { loadRolesManifest, mergeProfileModels, type RolesManifest } from './roles.ts';
 import { controlDirFor, type StatementEntry } from './orchestrator/workspace.ts';
 import { isAuditReworkJob, jobHasRun, type JobRecord, type RunState } from './orchestrator/state.ts';
-import type { AreaCasesOutput, RepairProposalsOutput, TestCase, TriageOutput } from './schemas.ts';
+import type { AreaCasesOutput, AutomationSpecEntry, RepairProposalsOutput, TestCase, TriageOutput } from './schemas.ts';
 import { isDeferredPart } from './schemas-v3.ts';
 import { countStimulusDeletions, markdownCell as cell, readMappingRows, stimulusDeletionLine, type SpecMappingRow, type StimulusDeletionCounts } from './orchestrator/mapping.ts';
 import { blockedOnlyRules, type BlockedOnlyRule } from './orchestrator/warning-routing.ts';
@@ -21,6 +21,7 @@ import { caseHasCurrentRequirement, sourceFreshnessLookup, type FreshnessLookup 
 import { activeAnswerHashes, casesWithChangedAnswers, loadOwnerAnswersFailClosed, type ActiveAnswerHashes } from './owner-answers.ts';
 import { inspectOnboardingQuestions } from './onboarding-questions.ts';
 import { inspectDiscoveryLedger, type DiscoverySummary } from './discovery/ledger.ts';
+import { inspectUnverifiedCases, type UnverifiedCase } from './orchestrator/stage5/unverified.ts';
 import { formatBytes } from './perf/render.ts';
 import { inspectPerfProfiles, type PerfSummary } from './perf/store.ts';
 import {
@@ -163,6 +164,9 @@ export type RunReportAuditRework = {
   failed_audits: Array<{ area: string; reason: string }>;
 };
 
+/** Cases without one accepted run of their test. `problem`: a manifest that could hold more of them cannot be read. */
+export type RunReportUnverified = { cases: UnverifiedCase[]; problem?: string };
+
 export type RunReport = {
   jobs: RunReportJobRow[];
   /** Whether Stage 8 audit ran for this workspace; a run stopped before audit says so explicitly. */
@@ -193,6 +197,10 @@ export type RunReport = {
   stimulusDeletion?: StimulusDeletionCounts;
   /** Present only when the audit rework ran for the current specs. */
   auditRework?: RunReportAuditRework;
+  /** Present only when a case is unverified or could be. It never counts as verified, failed or run. */
+  unverified?: RunReportUnverified;
+  /** Verified cases whose two runs shared one application instance; present only when there are any. */
+  verifiedShared?: string[];
   totals: RunReportTotals;
   verifiedCases: number;
   /** Bug drafts the owner approved (or approved with edits) in the Decision Inbox. */
@@ -949,6 +957,20 @@ function jobRows(state: RunState, manifest: RolesManifest): RunReportJobRow[] {
 
 export const AUDIT_SKIPPED_MARKDOWN = 'Audit: skipped (stopped before audit — outputs are unaudited)';
 
+function unverifiedSummary(workspaceDir: string): RunReportUnverified | undefined {
+  const { cases, problems } = inspectUnverifiedCases(workspaceDir);
+  if (cases.length === 0 && problems.length === 0) return undefined;
+  return { cases, ...(problems.length === 0 ? {} : { problem: problems.join('; ') }) };
+}
+
+/** Cases the orchestrator accepted on a shared application only, by its own mark in the automation manifests. */
+function sharedVerifiedCases(workspaceDir: string): string[] {
+  const manifests = listRegularFiles(workspaceDir, 'work/automation', '.json')
+    .map((file) => readJsonFile<{ specs?: unknown }>(workspaceDir, `work/automation/${file.name}`));
+  return [...new Set(manifests.flatMap((manifest) => plainObjects<AutomationSpecEntry>(manifest?.specs))
+    .flatMap((entry) => (entry.state === 'verified' && entry.verification_mode === 'shared-repeat' && typeof entry.case_id === 'string' ? [entry.case_id] : [])))].sort();
+}
+
 export function buildRunReport(
   workspaceDir: string,
   opts: { rolesManifest?: RolesManifest; audit?: 'completed' | 'skipped' } = {},
@@ -1053,6 +1075,8 @@ export function buildRunReport(
   const discovery = inspectDiscoveryLedger(workspaceDir);
   const performance = inspectPerfProfiles(workspaceDir);
   const auditRework = auditReworkSummary(state);
+  const unverified = unverifiedSummary(workspaceDir);
+  const verifiedShared = sharedVerifiedCases(workspaceDir);
   const auditCompleted =
     opts.audit === undefined
       ? Boolean(
@@ -1079,6 +1103,8 @@ export function buildRunReport(
     ...(routing === undefined ? {} : { warningRouting: routing }),
     ...(stimulusDeletion === undefined ? {} : { stimulusDeletion }),
     ...(auditRework === undefined ? {} : { auditRework }),
+    ...(unverified === undefined ? {} : { unverified }),
+    ...(verifiedShared.length === 0 ? {} : { verifiedShared }),
     totals,
     verifiedCases,
     confirmedBugs,
@@ -1219,10 +1245,36 @@ function perfLines(perf: PerfSummary): string[] {
   return lines;
 }
 
+/** A person must meet these before any count: a run with one of them is not green, whatever else it shows. */
+function unverifiedLines({ cases, problem }: RunReportUnverified): string[] {
+  return [
+    `## Unverified cases: ${cases.length} (not a pass)`,
+    '',
+    'The test of each case never passed its own checks. Stage 6 leaves it out, no count below includes it as verified, and the run does not end with exit code 0 under any policy.',
+    '',
+    ...(cases.length === 0 ? [] : [
+      '| Case | Area | Kind | Draft | Reason |',
+      '| --- | --- | --- | --- | --- |',
+      ...cases.map((entry) => `| ${cell(entry.case_id)} | ${cell(entry.area)} | ${cell(entry.kind)} | ${cell(entry.spec_path ?? '(none)')} | ${cell(entry.reason)} |`),
+      '',
+    ]),
+    ...(problem === undefined ? [] : [`An automation manifest cannot be read, so there may be more: ${cell(problem)}`, '']),
+  ];
+}
+
 export function renderRunReportMarkdown(report: RunReport): string {
   const lines: string[] = ['# Run report', ''];
   lines.push(report.audit.markdown);
   lines.push('');
+  if (report.unverified) lines.push(...unverifiedLines(report.unverified));
+  if (report.verifiedShared) {
+    lines.push(
+      '## Verified on a shared application',
+      '',
+      `${plural(report.verifiedShared.length, 'case was', 'cases were')} accepted after two runs on a shared application (\`verified-shared\`): ${cell(report.verifiedShared.join(', '))}. That proves less than a run on a fresh instance, because data of others can hide or cause a result.`,
+      '',
+    );
+  }
   lines.push('## Onboarding coverage summary', '', '| Count | Value | What it means |', '| --- | --- | --- |');
   for (const row of onboardingCountRows(report.onboarding)) lines.push(`| ${row.label} | ${row.count} | ${cell(row.meaning)} |`);
   lines.push('');

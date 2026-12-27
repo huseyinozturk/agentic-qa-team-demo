@@ -10,12 +10,15 @@
 // Repair packets, the testability debt list and the broker's `spec_run` all take
 // the tree from here.
 import { redact } from '../../scripts/redact.ts';
-import { scrubSecrets } from './actor-env.ts';
+import { scrubSecrets, withoutInvisible } from './actor-env.ts';
 
 const ANSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
-/** Control characters left after colour codes go (tab and line breaks stay): noise to a model, and six bytes each once JSON-escaped. */
-const CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
-export const plainText = (text: string): string => text.replace(ANSI_RE, '').replace(CONTROL_RE, '');
+/**
+ * A text without colour codes and without the characters nobody sees (tab and
+ * line breaks stay). To a model they are noise, they can hide or reorder what a
+ * person reads, and one inside a credential would hide it.
+ */
+export const plainText = (text: string): string => withoutInvisible(text.replace(ANSI_RE, ''));
 
 /** A prefix of at most `maxUnits` UTF-16 units; a surrogate pair is never split. */
 export function codePointPrefix(text: string, maxUnits: number): string {
@@ -32,26 +35,68 @@ export function codePointPrefix(text: string, maxUnits: number): string {
 const ERROR_CONTEXT_HEADING = /^# (Instructions|Test info|Error details)$/;
 const isErrorContext = (lines: readonly string[]): boolean => lines.some((line) => ERROR_CONTEXT_HEADING.test(line.trimEnd()));
 
+const isClosingFence = (line: string | undefined): boolean => line !== undefined && /^```\s*$/.test(line);
+const isYamlFence = (line: string | undefined): boolean => line !== undefined && /^```\s*yaml\s*$/i.test(line);
+
+/** Where a tree stands: its first line, and the line of the fence after it. */
+type Tree = { from: number; to: number };
+
 /**
- * The aria tree of an error context: the last yaml fence that follows a
- * "# Page snapshot" heading or the closed fence of an error, or null without
- * one. Playwright writes nothing but the test source after it, with a line
- * number before every line, so text in an error message cannot come last.
+ * The aria tree of an error context, or null without one. The file is read as
+ * Playwright writes it, from the first section on: the errors, each in a fence
+ * and perhaps followed by a tree of its own, then "# Page snapshot", then
+ * "# Test source".
+ *
+ * The text of an error can hold fences and headings itself, so not every
+ * "```" ends it. One that does is followed by the end of the file, or by a blank
+ * line and a further part that is complete down to the end. So a page that only
+ * an error text shows is never taken for the page, and the real one behind such a
+ * text is still found.
  */
 function pageSnapshotSection(lines: readonly string[]): string | null {
-  for (let open = lines.length - 1; open > 0; open--) {
-    if (!/^```\s*yaml\s*$/i.test(lines[open])) continue;
-    let before = open - 1;
-    while (before > 0 && !lines[before].trim()) before--;
-    if (!/^(?:# Page snapshot|```)\s*$/.test(lines[before])) continue;
-    const body: string[] = [];
-    for (let i = open + 1; i < lines.length; i++) {
-      if (/^```\s*$/.test(lines[i]) || /^# /.test(lines[i])) break;
-      body.push(lines[i]);
+  const end = lines.findLastIndex((line) => line.trim() !== '') + 1;
+  const isSource = (at: number): boolean => /^# Test source\s*$/.test(lines[at] ?? '');
+  /** Closing fences that end a part, each with the last tree of what follows it. */
+  const ends = new Map<number, Tree | null>();
+  // The nearest line after a line that is not blank, that closes a fence, and that ends a part.
+  const text = new Int32Array(end + 1).fill(end);
+  const fence = new Int32Array(end + 1).fill(end);
+  const part = new Int32Array(end + 1).fill(end);
+
+  /** What follows a closed fence: a tree, null without one, undefined when Playwright would not go on like this. */
+  const rest = (close: number): Tree | null | undefined => {
+    const next = text[close];
+    if (next === end) return null;
+    if (next === close + 1) return undefined;
+    if (isClosingFence(lines[next])) return ends.get(part[next]);
+    if (isYamlFence(lines[next])) {
+      const later = ends.get(fence[next]);
+      return later === null ? { from: next + 1, to: fence[next] } : later;
     }
-    return body.join('\n');
+    if (isSource(next)) return /^```/.test(lines[text[next]] ?? '') && fence[text[next]] === end - 1 ? null : undefined;
+    return /^# Page snapshot\s*$/.test(lines[next]) ? pageAt(next) : undefined;
+  };
+  const pageAt = (heading: number): Tree | undefined => {
+    const open = text[heading];
+    const close = fence[open];
+    const isLast = ends.get(close) === null && (text[close] === end || isSource(text[close]));
+    return isYamlFence(lines[open]) && isLast ? { from: open + 1, to: close } : undefined;
+  };
+  // From the end, because only what follows a fence tells what it closes.
+  for (let i = end - 1; i >= 0; i--) {
+    if (i + 1 < end) {
+      text[i] = lines[i + 1].trim() !== '' ? i + 1 : text[i + 1];
+      fence[i] = isClosingFence(lines[i + 1]) ? i + 1 : fence[i + 1];
+      part[i] = ends.has(i + 1) ? i + 1 : part[i + 1];
+    }
+    if (!isClosingFence(lines[i])) continue;
+    const tree = rest(i);
+    if (tree !== undefined) ends.set(i, tree);
   }
-  return null;
+  const start = lines.findIndex((line) => /^# (?:Error details|Page snapshot)\s*$/.test(line));
+  if (start < 0) return null;
+  const tree = lines[start].startsWith('# Page') ? pageAt(start) : isClosingFence(lines[text[start]]) ? ends.get(part[text[start]]) : null;
+  return tree ? lines.slice(tree.from, tree.to).join('\n') : null;
 }
 
 /**
@@ -60,7 +105,7 @@ function pageSnapshotSection(lines: readonly string[]): string | null {
  * gives only the yaml fence with the tree, so its instructions to a model, error
  * text and test source never reach packet.aria_snapshot; without a tree it
  * gives null, never the whole file. Any other text is a plain snapshot and is
- * kept whole. Colour codes and control characters go either way.
+ * kept whole. Colour codes and invisible characters go either way.
  */
 export function extractAriaSnapshot(raw: string): string | null {
   const text = plainText(raw);
@@ -83,8 +128,7 @@ export type AriaExcerpt = {
  * The start of the page in one failure's error-context.md, or null when the
  * file has no aria tree; unlike `extractAriaSnapshot` it never takes a file
  * it does not know as a snapshot. Every credential goes before the cut, because
- * half of one would no longer be recognized. Control characters go before that:
- * one inside a credential would hide it.
+ * half of one would no longer be recognized. Invisible characters go before that.
  */
 export function failureAriaExcerpt(errorContext: string, secrets: readonly string[]): AriaExcerpt | null {
   const lines = plainText(errorContext).split(/\r?\n/);
