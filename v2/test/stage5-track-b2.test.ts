@@ -2107,9 +2107,9 @@ test('infra: an instance for the deletion check that does not start is no result
 
 test('timeouts: packet author and draft-fix roles cap wall-clock timeouts without raising a lower base timeout', () => {
   const base = loadRolesManifest().roles['automation-web'];
-  assert.equal(packetAuthorRole({ ...base, timeout_seconds: undefined }, 'jobs', ['e2e/web/jobs-001.spec.ts'], 'work/stage5/packets/p.json', 2).timeout_seconds, 420);
+  assert.equal(packetAuthorRole({ ...base, timeout_seconds: undefined }, 'jobs', ['e2e/web/jobs-001.spec.ts'], 'work/stage5/packets/p.json', 2).timeout_seconds, 600);
   assert.equal(draftFixRole({ ...base, timeout_seconds: undefined }, 'jobs', 'e2e/web/jobs-001.spec.ts', 'work/stage5/draft-fix/f.json').timeout_seconds, 300);
-  assert.equal(packetAuthorRole({ ...base, timeout_seconds: 900 }, 'jobs', ['e2e/web/jobs-001.spec.ts'], 'work/stage5/packets/p.json', 2).timeout_seconds, 420);
+  assert.equal(packetAuthorRole({ ...base, timeout_seconds: 900 }, 'jobs', ['e2e/web/jobs-001.spec.ts'], 'work/stage5/packets/p.json', 2).timeout_seconds, 600);
   assert.equal(packetAuthorRole({ ...base, timeout_seconds: 180 }, 'jobs', ['e2e/web/jobs-001.spec.ts'], 'work/stage5/packets/p.json', 2).timeout_seconds, 180);
   assert.equal(draftFixRole({ ...base, timeout_seconds: 120 }, 'jobs', 'e2e/web/jobs-001.spec.ts', 'work/stage5/draft-fix/f.json').timeout_seconds, 120);
 });

@@ -427,7 +427,8 @@ the corpus of cheating patches stays refused as a whole
   value for a field that the refusal names or whose documented rule the old value breaks.
   The value may hold a time or a random part, because setup data usually does. A field that
   the case names and a value that the case states stay as they are, also under a corrected
-  name. A value that the documents allow stays, too: its refusal is a finding. When no
+  name. A value that the documents allow stays, too: its refusal is a finding (the next
+  section says when one of two such values may change, and where a case has to name a field). When no
   document explains the refusal, the fix leaves a drift finding (recorded in
   `work/automation/<kind>-<area>.json` and surfaced in `work/report.md` / `report.json`). For the event nothing
   changed: there the rules of the doc-bound payload guard hold as before.
@@ -446,6 +447,107 @@ the corpus of cheating patches stays refused as a whole
   that no file is to be read. An answer that is empty or no JSON is asked for once more
   within the same round. A timeout, a refused answer or any other error is not.
 
-Limits: a payload that the caller hands to a helper, `createExpense({ ... })`, still gets no
-fix there, only one inside the helper; and a spec that marks no event has to check its setup
-before its calls count as setup calls.
+Limit: a spec that marks no event has to check its setup before its calls count as setup
+calls.
+
+### What the Gate 1A slice changed (real, implemented)
+
+A second short live slice showed where honest repairs of a setup were still refused, and
+where an author was slow or guessed. The changes follow. None of them knows an
+application. For the event, for what a case states, for a case about a refusal and for every
+expected value nothing changed, and the corpus of cheating patches stays refused as a whole.
+
+- **The body of a request that a document shows only as an example.** A JSON block under a
+  heading or a label such as `**Request body**` or `Request:` gives its fields, also those
+  inside of a field, to the body of the endpoint and to its line in the index. A label or
+  heading of the answer ends that, and "No request body" gives none. So does a table or a list
+  of the fields: it is the announced body, and the example after it has to say for itself what
+  it is. A line that begins with a status or with what the call returns, such as "Returns the
+  created order", names an answer in any case. An example states
+  nothing as required, so these names carry no `*`. The index keeps its budget of about 600
+  tokens and stays a part of `slice.sha256`.
+- **Pages of the packet's own cases.** An author sees the pages of the routes that its cases
+  name, as the people who act in them, and not every page of every actor
+  (`relevantPages` in `v2/orchestrator/stage5/atlas.ts`). Who acts is read from the rules, the
+  profile and the names of the actors in the text. A route that a case names always stays;
+  when nobody knows who acts, it stays for each of them. When the view of its actor is an
+  error, a redirect or the page of another route, the best whole view of somebody else comes
+  first. A case without a route gets up to
+  three pages that show its controls or whose address speaks of its words, else a first look
+  at the application, and `omitted_pages` says that there are more. The pages take at most 30%
+  of the first turn and never more than 8,000 tokens. What is captured, compared with the
+  design and reported as drift is the same as before.
+- **More time for a slow first answer.** A call without any output ends after five minutes
+  instead of four, and a job of a packet after ten minutes instead of seven. A draft fix keeps
+  its five minutes.
+- **Setup calls, four more repairs** (`v2/orchestrator/stage5/doc-bound.ts`,
+  `draft-guard.ts`). All of them need what the section above asks for: a call that only
+  prepares the test and that the application refused with 400 or 422.
+  - *A refusal that names its field in passing.* Without a list of fields, the keys of its
+    `details` and the whole words of its code and message count, as far as a document knows a
+    field of that name. An answer that does list its fields is taken at its word instead. One
+    that repeats everything that was sent names nothing.
+  - *A body that the draft forgot.* A call that certainly sends none may get one. An object
+    from elsewhere, a spread of it or an option that nobody knows could hold a body, so beside
+    them the call stays. Only the exact name of a credential or of a caller, such as `token`,
+    `tokenOf(...)` or `{ as }`, holds none: `makeUser(...)` and `{ newUser }` could. Each field of the new body has to be required by a document, or
+    documented and named by the refusal. Nothing else may come with it, such as a header.
+  - *Two values that do not go together.* When one error names several documented fields, such
+    as `{ plan, seatLimit, seats }`, one of them may become another value that keeps
+    every documented rule, although the old value kept them, too. One name is one field here:
+    `INVALID_POSTAL_CODE` does not say that `shipping.postalCode` and `billing.postalCode` do
+    not go together. Only one per call, also over
+    several fixes, and none when another value of the request already explains the refusal. An
+    error for each field, or a single field, is no such case: there a value that the documents
+    allow stays, and its refusal is a finding.
+  - *A value that the caller hands over.* `await addFiller(month, 600000)` is judged like the
+    field it ends in, when the function belongs to the spec, only prepares the test, and every
+    use of the value is a field of such a request (`v2/orchestrator/stage5/setup-argument.ts`).
+    A value that also reaches an address, a check, a condition, the page, a calculation or an
+    answer that is handed back stays. The same holds for the object that carries it: after
+    `sentPayload = payload` a check could compare with the repaired value. And it stays when
+    the function has a default for it that the old call may have used, because nobody would ask
+    whether the case states that default or a document allows it.
+- **Where a case has to name a field.** It keeps a field of a setup call when it names it
+  where it speaks of its setup: in its title, its steps and items of the setup, or the data
+  that make its outcome telling. Before, a check that mentions the field was enough, which is
+  the rule and not the exception: a case about a total names the amount. A value that the case
+  states anywhere stays as before. When a check speaks of a field that a fix changed, the fix
+  leaves a drift finding, like one that no document explains.
+- **What a check expects, through a function.** The words of a parameter never change, so a
+  comparison of the words alone would pass over a caller that hands over something else. For
+  every value that a check expects, the guard also compares what each caller gives
+  (`givenDifference` in `v2/orchestrator/stage5/spec-compare.ts`). A call that is added takes
+  nothing from the old ones, and when only a run would tell who calls, the value counts as
+  changed.
+- **Reach and oracle.** Two answers no longer send a failure to the wrong side. A `GET` that
+  gets a 401 before anybody has signed in is the question of a page that did not know yet, and
+  no refusal of the way. Between the sign-ins of two people it is one, and a new token of a
+  project signs nobody in. And when the failing check reads its value from the answer of the
+  event, and that answer is a 400 or 403 itself, the draft may have sent the event wrongly and
+  gets a fix. This does not hold for a call after the event, for a refusal over a field or a
+  value that the case states, for a case about a refusal, for a check of the status or of the
+  error, or when nobody can tell which of several answers the check reads.
+- **A refused event is never dropped.** When everything before the event worked and no fix gets
+  past its refusal, the draft of the author comes back and the case is `failed`: triage looks
+  at it, and it counts as a failure of the suite. This also holds when the draft fix is turned
+  off or when a fix passes and cannot be proven. Before, such a case ended as `unverified`.
+- **Two rules for authors of web cases.** A text that a case only paraphrases is looked up in
+  the page. A cue without markup, such as an icon, is not turned into a sign, a CSS class or
+  `role="status"` alone.
+
+Limits:
+
+- An application that wrongly answers the event with 400 or 403 now gets a draft fix first
+  when the check reads that answer. The guard keeps the event as it is, so the case costs up to
+  two rounds before it ends as `failed` and goes to triage. An event that is refused over a
+  field of which the case says nothing, while the check reads another answer, still ends as
+  `unverified` with a note for triage.
+- The words of a refusal are compared with the names of documented fields. A message in
+  another language than the names, or with a synonym, names none.
+- A value is followed only through functions of the spec and only while it is handed on as it
+  is. What a helper of another file does with it is not known, so it stays.
+- One cross-field refusal can be right and hide a fault, for example a cap that is computed
+  wrongly. The drift finding is what tells triage about it.
+- A window of 32,000 tokens leaves about 2,400 tokens for pages, less of a single long page
+  than before.

@@ -15,7 +15,9 @@
 // (doc-bound.ts). A check of the setup, or a name that holds a part of an answer, may
 // read another place of it when the recorded answer shows it (setup-path.ts). Both are
 // for the way to the event only, and a call that only prepares the test (setup-call.ts)
-// may get more than the event: a field or a value that the application asked for.
+// may get more than the event: a field, a body or a value that the application asked
+// for, also where a caller hands the value to a function that only sends it there
+// (setup-argument.ts).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,13 +31,14 @@ import { collectCaseItems, ITEM_ID_RE } from '../mapping.ts';
 import { analyzeSpecText, itemIds, parseErrors, tokenText } from '../repair.ts';
 import { readRegularFile } from '../safe-fs.ts';
 import { stimulusFindingText } from '../stimulus-gate.ts';
-import type { ContractSlice } from './contract-slice.ts';
+import { documentedBodyFields, type ContractSlice } from './contract-slice.ts';
 import type { DiagnosticTrace } from './diagnostic-recorder.ts';
-import { keepsRule, payloadChangeProblem, plainField, rulesOfField, setupChangeProblem, type NamesRefused, type SentValue } from './doc-bound.ts';
+import { isDocumentedValid, keepsRule, namesField, payloadChangeProblem, refusedFields, rulesOfField, setupChangeProblem, type SentValue, type SetupRefusal } from './doc-bound.ts';
+import { handedTo, joined, localFunctionOf } from './setup-argument.ts';
 import { setupAnswerLimit, setupCallsOf } from './setup-call.ts';
 import { movedNameProblem, setupPathVerdict } from './setup-path.ts';
-import { constantOf, httpCallOf, httpCallsIn, isMadeUp, payloadFields, piecesOf, recordedCallsOf, type Constant, type SpecHttpCall } from './spec-calls.ts';
-import { difference, folded, isFixture, isReference, isWordForWord, knownText, locatorChain, MAX_COMPARE_STEPS, optionsOf, specFacts, valuesOf, type CompareOptions, type PayloadJudge, type PayloadProperty, type SpecFacts } from './spec-compare.ts';
+import { bodyOf, constantOf, httpCallOf, httpCallsIn, isMadeUp, literalOf, payloadFields, piecesOf, recordedCallsOf, sendsNoBody, type Constant, type SpecHttpCall } from './spec-calls.ts';
+import { difference, folded, isFixture, isReference, knownText, locatorChain, MAX_COMPARE_STEPS, optionsOf, payloadProperties, specFacts, valuesOf, type CompareOptions, type PayloadJudge, type PayloadProperty, type SpecFacts } from './spec-compare.ts';
 import { ACTION_METHODS, HTTP_METHODS, sideOf, stimulusSteps, type SpecCall, type SpecEvent, type SpecSide } from './spec-events.ts';
 
 export type DraftFixInput = {
@@ -97,6 +100,8 @@ type Judge = {
   isSetup: (side: SpecSide, call: ts.CallExpression) => boolean;
   /** Names whose new place is being looked at, so that no name asks for itself. */
   moving: Set<ts.Node>;
+  /** By setup call, the one field that changed although its own rule allowed the old value. */
+  shared: Map<ts.Node, string>;
 };
 
 const idsIn = (node: ts.Node): string[] => {
@@ -123,22 +128,110 @@ const literalsOf = (nodes: readonly ts.Node[]): string[] => {
 
 const valueOf = (property: PayloadProperty): ts.Expression => (ts.isPropertyAssignment(property) ? property.initializer : property.name);
 
+/** What the application said about a setup call that it refused, for the value that a fix sends now. */
+type RefusalOf = (repaired: (field: string) => boolean) => SetupRefusal;
+
 /**
  * Whether the application refused a setup call, and which fields it named. An earlier
  * fix that was allowed counts as well: its call works now, so the trace no longer
  * shows the refusal. Null without one, and then nothing but the documents decides.
  */
-function refusalOf(call: SpecHttpCall, { now, trace, allowed, isSetup }: Judge): ((sent: ts.Expression) => NamesRefused) | null {
+function refusalOf(call: SpecHttpCall, { old, now, contract, trace, allowed, isSetup }: Judge): RefusalOf | null {
   const answers = trace === null ? [] : recordedCallsOf(trace.calls, call);
   const isRefusal = ({ status }: (typeof answers)[number]): boolean => status === 400 || status === 422;
   const same = (side: SpecSide): SpecHttpCall[] => httpCallsIn(side.facts.sf, side.facts).filter((other) => other.method === call.method && other.path === call.path);
   // Bound setup refusals to the AST setup calls so a later browser XHR or support-helper stimulus 4xx is never attributed to a 2xx setup call.
   const limit = setupAnswerLimit(now, same(now), (node) => isSetup(now, node));
   const refusals = (limit === null ? answers : answers.slice(0, limit)).filter(isRefusal);
-  const named = new Set(refusals.flatMap((answer) => answer.validation_fields).flatMap(({ field }) => (field === null ? [] : [plainField(field)])));
-  const repaired = allowed === null ? [] : same(allowed).filter((other) => isSetup(allowed, other.node)).flatMap((other) => payloadFields(other, allowed.facts));
-  if (refusals.length === 0 && repaired.length === 0) return null;
-  return (sent) => (field) => named.has(field) || repaired.some((entry) => entry.field === field && tokenText(entry.value, allowed!.facts.sf) === tokenText(sent, now.facts.sf));
+  if (refusals.length === 0 && (allowed === null || !same(allowed).some((other) => isSetup(allowed, other.node)))) return null;
+  const documented = documentedBodyFields(contract, call.method, call.path);
+  const sent = same(old).flatMap((other) => payloadFields(other, old.facts));
+  const said = refusals.map((answer) => refusedFields(answer, documented, new Set(sent.map(({ field }) => field))));
+  /** One value that breaks its own rule explains the refusal, so the fields beside it stay what they are. */
+  const isExplained = (fields: ReadonlySet<string>): boolean => sent.some(({ field, value }) => fields.has(field) && breaksRule(contract, call, field, constantOf(value, old.facts)));
+  const together = said.filter((entry) => !isExplained(entry.together));
+  return (repaired) => ({
+    names: (field) => said.some(({ named }) => named.has(field)) || repaired(field),
+    shares: (field) => together.some((entry) => entry.together.has(field)) || repaired(field),
+  });
+}
+
+/** One change of what a setup call sends, with the pieces of the spec it is made of. */
+type FieldChange = { call: SpecHttpCall; field: string; renamed_from?: string | null; before: ts.Expression | null; after: ts.Expression; is_new_body?: boolean };
+
+/** Judges one change of what a refused setup call sends; null when it may stay. */
+function setupFieldProblem({ call, field, renamed_from: oldName = null, before, after, is_new_body: isNewBody }: FieldChange, refusal: SetupRefusal, judge: Judge): string | null {
+  const { old, now, testCase, contract, notes, shared } = judge;
+  const sentValue = (value: ts.Expression, { facts }: SpecSide): SentValue => ({ constant: constantOf(value, facts), pieces: piecesOf(value, facts), is_plain: isMadeUp(value, facts) });
+  const change = { field, renamed_from: oldName, before: before && sentValue(before, old), after: sentValue(after, now), is_new_body: isNewBody };
+  const reason = setupChangeProblem(contract, call, change, refusal, testCase);
+  if (reason !== null) return reason;
+  const target = `${call.method} ${call.path}`;
+  if (before === null) {
+    if (isNewBody && !rulesOfField(contract, call, field).some((rule) => rule.kind === 'required' && rule.value === true)) notes.add(`${target} refused a setup call without a body, and no document says that ${field} is required`);
+    return null;
+  }
+  if (oldName !== null) return null;
+  const was = change.before!.constant;
+  if (was !== undefined && isDocumentedValid(rulesOfField(contract, call, field), was)) {
+    // Two values that do not go together: one of them gives way. With both of them the setup would be another one.
+    const other = shared.get(call.node) ?? field;
+    if (other !== field) return `the refusal of ${target} is about ${other} and ${field} together, and only one of them may change`;
+    shared.set(call.node, field);
+  }
+  // No document explains this refusal, so somebody should hear of it.
+  if (!breaksRule(contract, call, field, was)) notes.add(`${target} refused what the setup sent for ${field}, and no document says which rule it broke`);
+  if (namesField(testCase, field)) notes.add(`the setup sends another ${field} to ${target} now, and a check of the case speaks of it`);
+  return null;
+}
+
+/** The fields of a body that a call did not send before; null when only a run would tell one of them. */
+function wholeBody(body: ts.Expression, facts: SpecFacts, at = ''): Array<{ field: string; value: ts.Expression }> | null {
+  const literal = literalOf(body, facts);
+  const properties = literal && payloadProperties(literal);
+  if (!properties || properties.length === 0) return null;
+  const out: Array<{ field: string; value: ts.Expression }> = [];
+  for (const { key, property } of properties) {
+    if (key === null || ts.isSpreadAssignment(property)) return null;
+    const [field, value] = [joined(at, key), valueOf(property)];
+    const inner = literalOf(value, facts) ? wholeBody(value, facts, field) : [{ field, value }];
+    if (inner === null) return null;
+    out.push(...inner);
+  }
+  return out;
+}
+
+/** Judges the body of a refused setup call that the draft sent without any. Undefined when the draft may have sent one after all. */
+function newBodyProblem(was: SpecHttpCall, is: SpecHttpCall, body: ts.Expression, judge: Judge): string | null | undefined {
+  const { old, now, contract, allowed } = judge;
+  if (!judge.isSetup(old, was.node) || !judge.isSetup(now, is.node)) return undefined;
+  // What stands beside the method and the address may be the body itself or hold it: then its fields are no new ones.
+  const documented = documentedBodyFields(contract, is.method, is.path);
+  if (!sendsNoBody(was, old.facts) || payloadFields(was, old.facts).some(({ field }) => documented.has(field))) return undefined;
+  const refusal = refusalOf(is, judge);
+  if (refusal === null) return undefined;
+  const said = `${is.method} ${is.path} got a body in the setup`;
+  const fields = wholeBody(body, now.facts);
+  if (fields === null) return `${said}: only a run would tell what it sends`;
+  const earlier = allowed === null ? [] : httpCallsIn(allowed.facts.sf, allowed.facts).filter((other) => other.method === is.method && other.path === is.path).flatMap((other) => payloadFields(other, allowed.facts));
+  for (const { field, value } of fields) {
+    const isRepaired = (name: string): boolean => earlier.some((entry) => entry.field === name && tokenText(entry.value, allowed!.facts.sf) === tokenText(value, now.facts.sf));
+    const reason = setupFieldProblem({ call: is, field, before: null, after: value, is_new_body: true }, refusal(isRepaired), judge);
+    if (reason !== null) return `${said}: ${reason}`;
+  }
+  return null;
+}
+
+/** Judges one more argument of a request: `request.post(url)` that became `request.post(url, { data })`. */
+function addedBodyProblem(b: ts.Node, a: ts.Node, judge: Judge): string | null | undefined {
+  const [was, is] = [httpCallOf(b, judge.old.facts), httpCallOf(a, judge.now.facts)];
+  if (!was || !is || was.method !== is.method || was.path !== is.path || was.by_helper !== is.by_helper) return undefined;
+  const added = is.node.arguments.at(-1)!;
+  const body = bodyOf(is, judge.now.facts);
+  if (body === null) return undefined;
+  // The argument is the body, or holds the body and nothing else: a header could make it the call of somebody else.
+  const holds = body.holder === null ? body.value === added : literalOf(added, judge.now.facts)?.properties.length === 1 && body.holder.parent === literalOf(added, judge.now.facts);
+  return holds ? newBodyProblem(was, is, body.value, judge) : undefined;
 }
 
 /**
@@ -146,7 +239,7 @@ function refusalOf(call: SpecHttpCall, { now, trace, allowed, isSetup }: Judge):
  * is known by its node, so an object that is no payload of this very call is none here.
  */
 function payloadJudgeOf(b: ts.Node, a: ts.Node, judge: Judge): PayloadJudge | null {
-  const { old, now, testCase, contract, notes } = judge;
+  const { old, now, testCase, contract, allowed } = judge;
   const [was, is] = [httpCallOf(b, old.facts), httpCallOf(a, now.facts)];
   if (!was || !is || was.method !== is.method || was.path !== is.path || was.by_helper !== is.by_helper) return null;
   const [sent, sends] = [payloadFields(was, old.facts), payloadFields(is, now.facts)];
@@ -159,15 +252,21 @@ function payloadJudgeOf(b: ts.Node, a: ts.Node, judge: Judge): PayloadJudge | nu
     }
     return value !== null && (ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value));
   };
-  let route: ReturnType<typeof refusalOf> | undefined;
+  let route: RefusalOf | null | undefined;
   /** The way of a call that only prepares the test and that the application refused. Null when this is none. */
-  const setupRoute = (): ReturnType<typeof refusalOf> => (route === undefined ? route = judge.isSetup(old, was.node) && judge.isSetup(now, is.node) ? refusalOf(is, judge) : null : route);
-  const sentValue = (property: PayloadProperty, { facts }: SpecSide): SentValue =>
-    ({ constant: constantOf(valueOf(property), facts), pieces: piecesOf(valueOf(property), facts), is_plain: isMadeUp(valueOf(property), facts) });
+  const setupRoute = (): RefusalOf | null => (route === undefined ? route = judge.isSetup(old, was.node) && judge.isSetup(now, is.node) ? refusalOf(is, judge) : null : route);
+  /** What an earlier fix was allowed to send for a field. */
+  const repaired = (sentNow: ts.Expression) => (field: string): boolean => allowed !== null && httpCallsIn(allowed.facts.sf, allowed.facts)
+    .filter((other) => other.method === is.method && other.path === is.path && judge.isSetup(allowed, other.node)).flatMap((other) => payloadFields(other, allowed.facts))
+    .some((entry) => entry.field === field && tokenText(entry.value, allowed.facts.sf) === tokenText(sentNow, now.facts.sf));
   /** What `{ ...overrides }` gives cannot be told, so nothing new may stand behind it and take the place of a value of the caller. */
   const spreads = (property: PayloadProperty): ts.ObjectLiteralElementLike[] => property.parent.properties.filter(ts.isSpreadAssignment);
   return (before, after) => {
     const fields = namesOf(sends, after);
+    if (before === null && fields.length === 0) {
+      const body = bodyOf(is, now.facts);
+      return body?.holder === after ? newBodyProblem(was, is, body.value, judge) : undefined;
+    }
     const names = before === null ? fields : namesOf(sent, before);
     if (fields.length === 0 || names.length === 0) return undefined;
     // The fields inside are judged one by one, and what is wrong with one of them says more.
@@ -186,26 +285,79 @@ function payloadJudgeOf(b: ts.Node, a: ts.Node, judge: Judge): PayloadJudge | nu
         problem = `${what}: ${reason}`;
       } else problem = `${what}: only a run would tell what the spread beside it sends`;
     }
-    const isRefused = setupRoute();
-    if (isRefused === null) return problem ?? undefined;
+    const refusal = setupRoute();
+    if (refusal === null) return problem ?? undefined;
     const said = before === null ? `${fields[0]} is new` : isRenamed ? `${names[0]} became ${fields[0]}` : `what ${fields[0]} sends in the setup changed`;
     if (fields.length !== 1 || names.length !== 1) return `${said}: it is sent in more than one place`;
     const [field, name] = [fields[0], names[0]];
     if (isRenamed && (sent.some((entry) => entry.field === field) || sends.some((entry) => entry.field === name))) return `${said}: a field of the draft changes places with another one`;
     if ((before === null || isRenamed) && spreads(after).some((spread) => spread.pos < after.pos)) return `${said}: it stands behind a spread and could take the place of what that one sends`;
-    const sentNow = sentValue(after, now);
-    const change = { field, renamed_from: isRenamed ? name : null, before: before && sentValue(before, old), after: sentNow };
-    const reason = setupChangeProblem(contract, is, change, isRefused(valueOf(after)), testCase);
-    if (reason !== null) return `${said}: ${reason}`;
-    // No document explains this refusal, so somebody should hear of it.
-    if (before !== null && !isRenamed && !breaksRule(contract, is, field, from)) notes.add(`${is.method} ${is.path} refused what the setup sent for ${field}, and no document says which rule it broke`);
-    return null;
+    const reason = setupFieldProblem({ call: is, field, renamed_from: isRenamed ? name : null, before: before && valueOf(before), after: valueOf(after) }, refusal(repaired(valueOf(after))), judge);
+    return reason === null ? null : `${said}: ${reason}`;
   };
 }
 
 /** Whether the documents explain why a value was refused. */
 const breaksRule = (contract: ContractSlice | null, call: SpecHttpCall, field: string, value: Constant | undefined): boolean =>
   value !== undefined && rulesOfField(contract, call, field).some((rule) => keepsRule(rule, value) === false);
+
+type ChangedPart = { place: string; before: ts.Expression | null; after: ts.Expression };
+
+/** The parts of an argument that are not what they were; null when they cannot be told apart. */
+function changedParts(before: ts.Expression, after: ts.Expression, judge: Judge, place = ''): ChangedPart[] | null {
+  const [b, a] = [literalOf(before, judge.old.facts), literalOf(after, judge.now.facts)];
+  if (b === null && a === null) return difference(before, after, optionsFor(judge, STRICT)) === null ? [] : [{ place, before, after }];
+  const [from, to] = [b && payloadProperties(b), a && payloadProperties(a)];
+  if (!from || !to || [...from, ...to].some(({ key }) => key === null) || from.some(({ key }) => !to.some((entry) => entry.key === key))) return null;
+  const parts = to.map(({ key, property }): ChangedPart[] | null => {
+    const [at, old] = [joined(place, key!), from.find((entry) => entry.key === key)];
+    const value = valueOf(property as PayloadProperty);
+    return old === undefined ? [{ place: at, before: null, after: value }] : changedParts(valueOf(old.property as PayloadProperty), value, judge, at);
+  });
+  return parts.includes(null) ? null : parts.flatMap((part) => part!);
+}
+
+/**
+ * Judges a value that the caller of a function hands it, when that function only
+ * prepares the test and sends the value as a field: the rules are those of the request
+ * itself. Undefined when the value does anything else.
+ */
+function handedOverProblem(b: ts.CallExpression, a: ts.CallExpression, at: number, judge: Judge): string | null | undefined {
+  const { old, now, allowed } = judge;
+  const placesOf = (call: ts.CallExpression, side: SpecSide): ReturnType<typeof handedTo> => handedTo(call, at, side, (node) => judge.isSetup(side, node));
+  const [was, is] = [placesOf(b, old), placesOf(a, now)];
+  const known = (places: NonNullable<typeof is>): string => places.map(({ from, call, field, is_spread: isSpread }) => JSON.stringify([from, call.method, call.path, field, isSpread])).sort().join();
+  if (!was || !is || is.length === 0 || known(was) !== known(is)) return undefined;
+  const parts = changedParts(b.arguments[at], a.arguments[at], judge);
+  if (parts === null || parts.length === 0) return undefined;
+  const callee = shortCode(tokenText(a.expression, now.facts.sf));
+  /** What an earlier fix was allowed to hand to the same function at the same place. */
+  const earlier: ts.Expression[] = [];
+  if (allowed !== null) walk(allowed.facts.sf, (node) => {
+    if (ts.isCallExpression(node) && node.arguments[at] && localFunctionOf(node, allowed.facts) !== null && tokenText(node.expression, allowed.facts.sf) === tokenText(a.expression, now.facts.sf)) earlier.push(node.arguments[at]);
+  });
+  const partAt = (root: ts.Expression, place: string, facts: SpecFacts): ts.Expression | null => place.split('.').filter(Boolean).reduce<ts.Expression | null>((value, key) => {
+    const found = value && literalOf(value, facts) && payloadProperties(literalOf(value, facts)!)?.find((entry) => entry.key === key)?.property;
+    return found && !ts.isSpreadAssignment(found) ? valueOf(found) : null;
+  }, root);
+  for (const { place, before, after } of parts) {
+    const reached = is.filter(({ from }) => from === '' || place === from || place.startsWith(`${from}.`)).map((entry) => ({ ...entry, field: joined(entry.field, entry.from === '' ? place : place.slice(entry.from.length + 1)) }));
+    // A new part of what is spread has a value already, and one that reaches no field may mean anything.
+    if (reached.length === 0 || reached.some(({ field, is_spread: isSpread }) => field === '' || (before === null && isSpread))) return undefined;
+    for (const { call, field } of reached) {
+      const said = `what ${callee} gets for ${field} changed`;
+      const refusal = refusalOf(call, judge);
+      if (refusal === null) return `${said}: the application did not refuse ${call.method} ${call.path}`;
+      const isRepaired = (): boolean => earlier.some((root) => {
+        const value = partAt(root, place, allowed!.facts);
+        return value !== null && tokenText(value, allowed!.facts.sf) === tokenText(after, now.facts.sf);
+      });
+      const reason = setupFieldProblem({ call, field, before, after }, refusal(isRepaired), judge);
+      if (reason !== null) return `${said}: ${reason}`;
+    }
+  }
+  return null;
+}
 
 /** Judges a name that reads the same field at another place of the same answer. */
 function movedReadOf(b: ts.Identifier, a: ts.Identifier, judge: Judge): string | null | undefined {
@@ -224,10 +376,11 @@ function movedReadOf(b: ts.Identifier, a: ts.Identifier, judge: Judge): string |
 
 const optionsFor = (judge: Judge, more: Partial<CompareOptions>): CompareOptions => ({
   old: judge.old.facts, now: judge.now.facts, narrow: false, drift: judge.drift, steps: judge.steps,
-  payloadOf: (b, a) => payloadJudgeOf(b, a, judge), movedRead: (b, a) => movedReadOf(b, a, judge), ...more,
+  payloadOf: (b, a) => payloadJudgeOf(b, a, judge), movedRead: (b, a) => movedReadOf(b, a, judge),
+  addedBody: (b, a) => addedBodyProblem(b, a, judge), handedOver: (b, a, at) => handedOverProblem(b, a, at, judge), ...more,
 });
 /** Where a piece has to stay what it was, whatever a document or an answer says. */
-const STRICT: Partial<CompareOptions> = { payloadOf: undefined, movedRead: undefined };
+const STRICT: Partial<CompareOptions> = { payloadOf: undefined, movedRead: undefined, addedBody: undefined, handedOver: undefined };
 
 /** Modifiers between `expect(...)` and the matcher, in order: `not`, `resolves`, `rejects`. */
 function modifiersOf(matcherCall: ts.CallExpression): string[] {
@@ -307,13 +460,18 @@ function assertionDifference(before: SpecEvent, after: SpecEvent, judge: Judge):
 function argumentsDifference(b: SpecCall, a: SpecCall, judge: Judge, narrow = false, isPayload = true): string | null {
   const [from, to] = [b.arguments ?? [], a.arguments ?? []];
   const sent: Partial<CompareOptions> = isPayload ? { payload: payloadJudgeOf(b, a, judge) ?? undefined } : STRICT;
-  if (from.length !== to.length) return 'its arguments changed';
+  if (from.length !== to.length) {
+    const word = isPayload && to.length === from.length + 1 ? addedBodyProblem(b, a, judge) : undefined;
+    if (word !== null) return `its arguments changed${word === undefined ? '' : `: ${word}`}`;
+  }
   for (const [i, arg] of from.entries()) {
     // What a function of the file does is compared event by event; here only its name counts.
     const [was, is] = [unwrapped(arg), unwrapped(to[i])];
     if (ts.isIdentifier(was) && ts.isIdentifier(is) && was.text === is.text && judge.old.acting.has(was.text) && judge.now.acting.has(is.text)) continue;
     const reason = difference(arg, to[i], optionsFor(judge, { narrow, ...sent }));
-    if (reason) return `its arguments changed: ${reason}`;
+    // A function that checks something may still only send this value: then its checks are compared where they stand.
+    const word = reason !== null && ts.isCallExpression(b) && ts.isCallExpression(a) ? handedOverProblem(b, a, i, judge) : undefined;
+    if (reason !== null && word !== null) return `its arguments changed: ${word ?? reason}`;
   }
   return null;
 }
@@ -467,7 +625,8 @@ function oracleProblems(judge: Judge): string[] {
  * reach the control also changes what is checked, and nobody could say which of the two
  * was meant. Each of them can get a locator of its own instead, which is judged alone.
  */
-function sharedLocatorProblems({ old, now }: Judge): string[] {
+function sharedLocatorProblems(judge: Judge): string[] {
+  const { old, now } = judge;
   /** The names of locators that a piece uses, also those that stand behind another name. */
   const locatorsIn = (nodes: readonly ts.Node[]): Set<string> => {
     const found = new Set<string>();
@@ -486,7 +645,7 @@ function sharedLocatorProblems({ old, now }: Judge): string[] {
   const acted = locatorsIn(now.events.filter((event) => event.type !== 'assertion' && event.type !== 'helper').map((event) => event.node));
   return [...checked].filter((name) => {
     const [from, to] = [old.facts.feeds.get(name), now.facts.feeds.get(name) ?? []];
-    return acted.has(name) && from !== undefined && (from.length !== to.length || !from.every((feed, i) => isWordForWord(feed, to[i], old.facts, now.facts)));
+    return acted.has(name) && from !== undefined && (from.length !== to.length || !from.every((feed, i) => difference(feed, to[i], optionsFor(judge, STRICT)) === null));
   }).map((name) => `the locator ${name} is used by a check and by an action, so it stays: give the action a locator of its own`);
 }
 
@@ -683,7 +842,7 @@ function judgeOf(input: DraftFixInput, before: ts.SourceFile, after: ts.SourceFi
   return {
     old: sideOf(before, helpers, found), now: sideOf(after, helpers, found), testCase, drift: input.drift ?? [],
     contract: input.contractSlice ?? null, trace: input.diagnosticTrace ?? null, steps: { left: MAX_COMPARE_STEPS }, notes,
-    allowed: before.text === beforeSource ? null : sideOf(parse(beforeSource), helpers), isSetup, moving: new Set(),
+    allowed: before.text === beforeSource ? null : sideOf(parse(beforeSource), helpers), isSetup, moving: new Set(), shared: new Map(),
   };
 }
 

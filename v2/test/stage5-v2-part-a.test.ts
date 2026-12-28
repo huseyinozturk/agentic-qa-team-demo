@@ -21,7 +21,7 @@ import { initProjectWorkspace } from '../orchestrator/project-init.ts';
 import type { RunRecord } from '../orchestrator/runner.ts';
 import { loadRunState } from '../orchestrator/state.ts';
 import {
-  buildContractSlice, contractCovers, contractSliceForCases, documentedBodyRules, documentedConstraints, documentedResponsePaths, jsonExampleShape, loadContractIndex, MAX_CONTRACT_SLICE_TOKENS, normalizedPath,
+  buildContractSlice, contractCovers, contractSliceForCases, documentedBodyFields, documentedBodyRules, documentedConstraints, documentedResponsePaths, jsonExampleShape, loadContractIndex, MAX_CONTRACT_SLICE_TOKENS, MAX_ENDPOINT_INDEX_TOKENS, normalizedPath,
   type ContractConstraint, type ContractSlice,
 } from '../orchestrator/stage5/contract-slice.ts';
 import {
@@ -34,6 +34,8 @@ import { packetInputSha256, pinnedSpecPaths, planAreaPackets, TURN1_WINDOW_SHARE
 import { buildDraftFixPrompt, buildPacketAuthorPrompt, contractPromptTokens, MAX_DRAFT_FIX_PROMPT_BYTES, type DraftFixPromptInput } from '../orchestrator/stage5/prompts.ts';
 import { byteLength, estimateTokens, SHA256_RE } from '../orchestrator/stage5/shared.ts';
 import type { DiagnosticRunner, PacketSpecRunner } from '../orchestrator/stage5/verify.ts';
+import { DEFAULT_OPENCODE_IDLE_TIMEOUT_MS } from '../adapters/opencode.ts';
+import { atlasSliceForPacket, type AtlasState, type Stage5Atlas } from '../orchestrator/stage5/atlas.ts';
 import { validateTargetProfile, type TargetProfile } from '../profile.ts';
 import type { AreaCasesOutput, CaseStep, TestCase } from '../schemas.ts';
 
@@ -341,6 +343,84 @@ test('contract slice: a credential in an example reaches no prompt', (t) => {
   assert.doesNotMatch(contractSliceForCases(ws, [CREATE])!.text, /abcdefghijabcdefghij/);
 });
 
+/** Sections of one endpoint each: `/api/kind-0`, `/api/kind-1` and so on. */
+const sectionsOf = (bodies: readonly string[]): string => `# API\n\n${bodies.map((body, n) => `### POST /api/kind-${n}\n\n${body}\n`).join('\n')}`;
+const json = (text: string): string => `${FENCE}json\n${text}\n${FENCE}`;
+
+test('contract slice: an example under the name of the request gives the fields of the body, and what stands under the answer does not', (t) => {
+  const ANSWER = `**Response** \`200\`\n\n${json('{ "id": "x", "state": "sent" }')}`;
+  const kinds: Array<[what: string, body: string, fields: string[], line: string]> = [
+    ['a bold label', `**Request body**\n\n${json('{ "email": "a@example.test", "secret": "x" }')}\n\n${ANSWER}`, ['email', 'secret'], 'req: email, secret — 2xx: id, state'],
+    ['a label with a colon', `Request:\n${FENCE}\n{ "note": "x" }\n${FENCE}\nResponse:\n${FENCE}\n{ "id": "x" }\n${FENCE}`, ['note'], 'req: note — 2xx: id'],
+    ['a heading and a sentence about the answer', `#### Request body\n\nThe reason is returned to the author.\n\n${json('{ "reason": "x" }')}\n\n#### Response\n\nThe record.\n\n${json('{ "id": "x" }')}`, ['reason'], 'req: reason — 2xx: id'],
+    ['fields inside of a field and of a list', `**Request body**\n\n${json('{ "to": { "city": "x", "zip": "1" }, "rows": [{ "sku": "x" }] }')}`, ['to', 'to.city', 'to.zip', 'rows', 'rows[].sku'], 'req: to{city, zip}, rows[]{sku}'],
+    ['a label that names the answer, too', `Request body, answers \`201\` with the record:\n\n${json('{ "title": "x" }')}`, ['title'], 'req: title'],
+    ['a line of code', 'Request body: `{ "comment": "x" }`', ['comment'], 'req: comment'],
+    ['a table before the example says what is required', `**Request body**\n\n| Field | Type | Required |\n|---|---|---|\n| \`title\` | string | yes |\n| \`memo\` | string | no |\n\n${json('{ "title": "x", "memo": "x" }')}`, ['title', 'memo'], 'req: title*, memo'],
+    ['no body at all', `No request body.\n\n${ANSWER}`, [], '2xx: id, state'],
+    ['an answer alone', ANSWER, [], '2xx: id, state'],
+    ['the body of a refusal', `**Errors**\n\n${json('{ "error": { "code": "X" } }')}`, [], ''],
+  ];
+  const index = loadContractIndex(workspaceWith(t, { 'inputs/docs/API.md': sectionsOf(kinds.map(([, body]) => body)) }));
+  const slice = buildContractSlice(index, [], { indexAlone: true })!;
+  for (const [n, [what, , fields, line]] of kinds.entries()) {
+    const known = documentedBodyFields(slice, 'POST', `/api/kind-${n}`);
+    assert.deepEqual([...known].sort(), [...fields].sort(), what);
+    assert.equal(slice.text.split('\n').find((entry) => entry.startsWith(`POST /api/kind-${n}`)), `POST /api/kind-${n}${line === '' ? '' : ` — ${line}`}`, what);
+  }
+});
+
+test('contract slice: a table or a list is the announced body, and the example after it says for itself what it is', (t) => {
+  const TABLE = '| Field | Type | Required |\n|---|---|---|\n| `sku` | string | yes |';
+  const ORDER = json('{ "orderId": "o-1", "totalCents": 4200 }');
+  const index = loadContractIndex(workspaceWith(t, { 'inputs/docs/API.md': `# API\n\n### POST /api/orders\n\n**Request body**\n\n${TABLE}\n\nReturns the created order with its total in cents.\n\n${ORDER}\n` }));
+  const slice = buildContractSlice(index, [], { indexAlone: true })!;
+  assert.ok(slice.text.split('\n').includes('POST /api/orders — req: sku* — 2xx: orderId, totalCents'), slice.text);
+  assert.deepEqual([...documentedBodyFields(slice, 'POST', '/api/orders')], ['sku']);
+  assert.deepEqual(documentedResponsePaths(slice, 'POST', '/api/orders').sort(), ['orderId', 'totalCents']);
+
+  const answers = ['orderId', 'totalCents'];
+  const kinds: Array<[what: string, body: string, fields: string[], paths: string[]]> = [
+    ['a list of fields', `**Request body**\n\n- \`sku\` (string, required): the article\n\nReturns the created order.\n\n${ORDER}`, ['sku'], answers],
+    ['a list under a heading', `#### Request body\n\n- \`sku\` (string, required)\n- \`note\` (string)\n\nThe created order is returned:\n\n${ORDER}`, ['note', 'sku'], answers],
+    ['a table and a sentence that ends in the answer', `**Request body**\n\n${TABLE}\n\nThe created order is returned to the buyer.\n\n${ORDER}`, ['sku'], answers],
+    ['a list and a sentence that ends in the answer', `**Request body**\n\n- \`sku\` (string, required)\n\nThe created order is returned to the buyer.\n\n${ORDER}`, ['sku'], answers],
+    ['a table and a status', `**Request body**\n\n${TABLE}\n\nHTTP 201 Created\n\n${ORDER}`, ['sku'], answers],
+    // Without a table before it, only what the line begins with tells whose example it is.
+    ['a status with its protocol', `**Request body**\n\nHTTP/1.1 201 Created\n\n${ORDER}`, [], answers],
+    ['a status with a word', `**Request body**\n\nStatus: 201 and the new body\n\n${ORDER}`, [], answers],
+    ['a sentence about what comes back', `**Request body**\n\nThe response has the new order\n\n${ORDER}`, [], answers],
+    ['a sentence that begins with what it returns', `**Request body**\n\nReturns the created order.\n\n${ORDER}`, [], answers],
+    ['a list entry with a code', `**Request body**\n\n- \`201\` the order\n\n${ORDER}`, [], answers],
+    ['a refusal below the body', `**Request body**\n\nStatus 400 for a missing field\n\n${json('{ "error": { "code": "X" } }')}`, [], []],
+    // What stays the example of the request.
+    ['a sentence that ends in what is returned', `**Request body**\n\nWhat you send is returned to the author.\n\n${json('{ "sku": "x" }')}`, ['sku'], []],
+    ['a table and an example without a word', `**Request body**\n\n${TABLE}\n\n${json('{ "sku": "x" }')}`, ['sku'], []],
+    ['a table and an example with a name', `**Request body**\n\n${TABLE}\n\nExample:\n\n${json('{ "sku": "x" }')}`, ['sku'], []],
+    ['a sentence with a number', `**Request body**\n\nAt most 200 articles in one order.\n\n${json('{ "sku": "x" }')}`, ['sku'], []],
+    // The side of an error stays, whatever its sentence begins with.
+    ['an error that says what it returns', `**Errors**\n\nReturns the reason of the refusal.\n\n${json('{ "error": { "code": "X" } }')}`, [], []],
+  ];
+  const all = buildContractSlice(loadContractIndex(workspaceWith(t, { 'inputs/docs/API.md': sectionsOf(kinds.map(([, body]) => body)) })), [], { indexAlone: true })!;
+  for (const [n, [what, , fields, paths]] of kinds.entries()) {
+    assert.deepEqual([...documentedBodyFields(all, 'POST', `/api/kind-${n}`)].sort(), fields, what);
+    assert.deepEqual(documentedResponsePaths(all, 'POST', `/api/kind-${n}`).sort(), paths, what);
+  }
+});
+
+test('contract slice: the names of the bodies stay inside the budget of the index, and the same documents give the same hash', (t) => {
+  const bodies = Array.from({ length: 24 }, (_, n) => `**Request body**\n\n${json(JSON.stringify(Object.fromEntries(Array.from({ length: 12 }, (_x, f) => [`field${n}_${f}`, 'x']))))}\n\n**Response**\n\n${json('{ "id": "x" }')}`);
+  const files = { 'inputs/docs/API.md': sectionsOf(['**Request body**\n\n' + json('{ "reason": "x" }'), ...bodies]) };
+  const [one, two] = [files, files].map((entry) => contractSliceForCases(workspaceWith(t, entry), [apiCase('jobs-001', 'send POST /api/kind-0 with a reason')])!);
+  assert.equal(one.text, two.text);
+  assert.equal(one.sha256, two.sha256);
+  assert.match(one.sha256, SHA256_RE);
+  const index = one.text.split('\n').filter((line) => line.startsWith('POST /api/kind-'));
+  assert.ok(index.length > 0 && estimateTokens(index.join('\n')) <= MAX_ENDPOINT_INDEX_TOKENS, `${estimateTokens(index.join('\n'))}`);
+  const other = contractSliceForCases(workspaceWith(t, { 'inputs/docs/API.md': files['inputs/docs/API.md'].replace('"reason"', '"cause"') }), [apiCase('jobs-001', 'send POST /api/kind-0 with a reason')])!;
+  assert.notEqual(other.sha256, one.sha256, 'another field is another document');
+});
+
 // ================================================================ 2. the budget
 
 const rawProfile = (url = local(4010)): Record<string, any> => ({
@@ -400,10 +480,12 @@ test('budget: huge documents stay inside the first turn of a 32k and a 200k wind
   // Every endpoint found a place on 32k, because a packet with too many documents was split.
   const small = planAreaPackets({ area: areaOf(cases), kind: 'api', profile: profileOf(), contextWindowTokens: 32_000, contract });
   assert.deepEqual(new Set(small.packets.flatMap((packet) => packet.contract_slice!.sections.map(({ path: at }) => at))).size + small.packets.flatMap((packet) => packet.contract_slice!.omitted_endpoints).length, 30);
-  // The pages of a web packet get what the documents leave.
+  // The pages of a web packet keep their share next to the documents, and get no more without them.
   const web = [caseOf('jobs-001', { step: { action: 'open /jobs, which sends POST /api/kind-0' } })];
   const [withDocs, without] = [contract, null].map((entry) => planAreaPackets({ area: areaOf(web), kind: 'web', profile: profileOf(), contextWindowTokens: 32_000, contract: entry }).packets[0]);
-  assert.equal(withDocs.budget.atlas_tokens + withDocs.budget.contract_tokens, without.budget.atlas_tokens);
+  const ofPages = Math.ceil(32_000 * TURN1_WINDOW_SHARE * 0.3);
+  assert.deepEqual([withDocs.budget.atlas_tokens, without.budget.atlas_tokens], [ofPages, ofPages]);
+  assert.ok(withDocs.budget.contract_tokens > 0);
   assert.deepEqual([without.contract_slice, without.budget.contract_tokens], [null, 0]);
   assert.notEqual(withDocs.input_sha256, without.input_sha256);
 });
@@ -426,6 +508,121 @@ test('author prompt: the slice is a fenced reference, the shared target rules al
     assert.match(text, /Never add one to a value the case states, to a boundary or format value, or to a text that an assertion names/);
     assert.match(text, /never with a fixed total of the whole system/);
   }
+});
+
+/** Three people and nine pages each, about 6 KB a page: more than any first turn may carry. */
+const PAGES = ['/orders', '/orders/new', '/customers', '/reports', '/budgets', '/settings', '/team', '/audit', '/help'];
+function officeProfile(): TargetProfile {
+  const raw = rawProfile();
+  const person = (name: string): Record<string, string> => ({ role: name, user_env: `QA_TEST_CRED_${name.toUpperCase()}_USER`, secret_env: `QA_TEST_CRED_${name.toUpperCase()}_PASS` });
+  raw.target.routes = ['/login', ...PAGES];
+  raw.actors = { clerk: person('clerk'), manager: person('manager'), auditor: person('auditor') };
+  raw.auth = { mode: 'form', login_path: '/login', signed_in_marker: { testid: 'shell' }, form: { user: { label: 'E-mail' }, secret: { label: 'Password' }, submit: { role: 'button', name: 'Sign in' } } };
+  raw.locators.testids = ['shell'];
+  return profileOf(raw);
+}
+const pageOf = (actor: string | null, route: string, over: Partial<AtlasState> = {}): AtlasState => ({
+  actor, route, health: 'ok', problem: null, redirected_to: null, alias_of: null, controls: [], non_unique_controls: [],
+  observed: { untrusted: true, truncated: false, text: `- main:\n${Array.from({ length: 100 }, (_, n) => `  - row "Entry number ${n} of ${route} for ${actor}"`).join('\n')}` }, ...over,
+}) as AtlasState;
+const officeAtlas = (change: (page: AtlasState) => AtlasState = (page) => page): Stage5Atlas => ({
+  version: 1, app_build_sha256: null, profile_sha256: 'x', references: [],
+  states: [pageOf(null, '/login'), ...['clerk', 'manager', 'auditor'].flatMap((actor) => PAGES.map((route) => pageOf(actor, route)))].map(change),
+}) as unknown as Stage5Atlas;
+/** The pages that the author of one packet sees, as `actor route`, and what the slice says it left out. */
+function pagesFor(cases: TestCase[], contextWindowTokens = 128_000, atlas = officeAtlas()): { shown: string[]; omitted: number; bytes: number; tokens: number; packets: number } {
+  const { packets } = planAreaPackets({ area: areaOf(cases), kind: 'web', profile: officeProfile(), contextWindowTokens });
+  const slice = atlasSliceForPacket(atlas, packets[0]);
+  const shown = slice.text.split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.route !== undefined).map(({ actor, route }) => `${actor} ${route}`);
+  return { shown, omitted: slice.omitted_states, bytes: byteLength(slice.text), tokens: packets[0].budget.atlas_tokens, packets: packets.length };
+}
+const webCase = (id: string, action: string, route?: string): TestCase => caseOf(id, { step: { action, route, expected: 'it shows', items: [{ id: `${id}.1.a`, kind: 'expectation', text: 'it shows', source: 'PRD P1' }] } });
+
+test('atlas pages: a packet carries the pages of its own routes and people, not every page of the application', () => {
+  // A route and somebody who acts: that page alone.
+  assert.deepEqual(pagesFor([webCase('jobs-001', 'the manager opens the list', '/orders'), webCase('jobs-002', 'the manager looks at the list', '/orders')]).shown, ['manager /orders']);
+  // A route of one case, two people of it, and no page of anybody else.
+  assert.deepEqual(pagesFor([webCase('jobs-001', 'the clerk hands it in and the manager looks at it', '/orders')]).shown.sort(), ['clerk /orders', 'manager /orders']);
+  // Nobody knows who acts, so the route stays as everybody sees it.
+  assert.deepEqual(pagesFor([webCase('jobs-001', 'look at the list', '/orders')]).shown.sort(), ['auditor /orders', 'clerk /orders', 'manager /orders']);
+  // A route that the action names counts like one of its own field.
+  assert.deepEqual(pagesFor([webCase('jobs-001', 'the auditor opens /reports')]).shown, ['auditor /reports']);
+});
+
+test('atlas pages: a case without a route gets the pages its words and its controls speak of, and a few others when they speak of none', () => {
+  const byWords = pagesFor([webCase('jobs-001', 'the auditor opens the budgets page')]);
+  assert.deepEqual(byWords.shown, ['auditor /budgets']);
+  assert.ok(byWords.omitted > 0, 'the author hears that there are more pages');
+  // A control that the case designs leads to the page that shows it.
+  const control = { role: 'button', name: 'Invite a person' };
+  const withControl = officeAtlas((page) => (page.route === '/team' ? { ...page, controls: [control] } as AtlasState : page));
+  const byControl = { ...webCase('jobs-001', 'the manager presses the button'), ui_targets: [control] } as unknown as TestCase;
+  assert.deepEqual(pagesFor([byControl], 128_000, withControl).shown, ['manager /team']);
+  // Nothing leads anywhere: a first look at the application, and never an empty one.
+  const nothing = pagesFor([webCase('jobs-001', 'look at it')]);
+  assert.equal(nothing.shown.length, 3);
+  assert.equal(nothing.omitted, 28 - 3);
+  // One case with a route does not hide what another one without a route needs.
+  const both = pagesFor([webCase('jobs-001', 'the manager opens the list', '/orders'), webCase('jobs-002', 'the manager opens the settings', undefined)]);
+  assert.ok(both.packets > 1 || both.shown.includes('manager /settings'), both.shown.join());
+});
+
+test('atlas pages: they stay inside their share of the first turn, and a page of a named route is always there', () => {
+  for (const window of [32_000, 128_000, 1_000_000]) {
+    for (const cases of [[webCase('jobs-001', 'look at the list', '/orders')], [webCase('jobs-001', 'look at it')], [webCase('jobs-001', `look at ${PAGES.slice(0, 6).join(' and ')}`)]]) {
+      const { shown, bytes, tokens } = pagesFor(cases, window);
+      assert.ok(tokens <= 8_000 && tokens <= Math.ceil(window * TURN1_WINDOW_SHARE * 0.3), `${window}: ${tokens}`);
+      assert.ok(bytes <= tokens * 3, `${window}: ${bytes} bytes in ${tokens} tokens`);
+      assert.ok(shown.length > 0, String(window));
+    }
+    assert.deepEqual(pagesFor([webCase('jobs-001', 'look at the list', '/orders')], window).shown.length, 3, 'the named route, for everybody who may act');
+  }
+  // Nobody could look at the page as the one who acts. Another view of the route is better than none.
+  const locked = officeAtlas();
+  locked.states = locked.states.filter(({ actor, route }) => !(actor === 'manager' && route === '/orders'));
+  assert.deepEqual(pagesFor([webCase('jobs-001', 'the manager opens the list', '/orders')], 128_000, locked).shown.sort(), ['auditor /orders', 'clerk /orders']);
+  assert.equal(DEFAULT_OPENCODE_IDLE_TIMEOUT_MS, 300_000, 'a slow first answer is no dead one');
+});
+
+test('atlas pages: a page that is an error or a redirect hides no whole view of its route', () => {
+  const orders = [webCase('jobs-001', 'the manager opens the list', '/orders')];
+  const damaged = (over: Partial<AtlasState>, actors = ['manager']): Stage5Atlas => officeAtlas((page) => (page.route === '/orders' && actors.includes(page.actor ?? '') ? { ...page, observed: null, ...over } as AtlasState : page));
+  const kinds: Array<[string, Partial<AtlasState>]> = [
+    ['an error', { health: 'error-page', problem: 'status 500' }], ['a redirect to the login', { health: 'login-redirect', redirected_to: '/login' }], ['no answer', { health: 'unreachable', problem: 'timeout' }],
+    ['the page of another route', { alias_of: '/help' }],
+  ];
+  for (const [what, over] of kinds) {
+    const { shown } = pagesFor(orders, 128_000, damaged(over));
+    assert.deepEqual([...shown].sort(), ['auditor /orders', 'clerk /orders', 'manager /orders'], what);
+    assert.notEqual(shown[0], 'manager /orders', `${what}: what shows something comes first`);
+    // A small window has room for less, and still not for the broken view alone.
+    assert.ok(pagesFor(orders, 32_000, damaged(over)).shown.some((page) => page !== 'manager /orders'), what);
+  }
+  // A whole view of its own actor is enough, and one of a person the case also speaks of is, too.
+  assert.deepEqual(pagesFor(orders).shown, ['manager /orders']);
+  const two = [webCase('jobs-001', 'the clerk hands it in and the manager looks at it', '/orders')];
+  assert.deepEqual(pagesFor(two, 128_000, damaged({ health: 'error-page' }, ['clerk'])).shown.sort(), ['clerk /orders', 'manager /orders']);
+  // Nobody has a whole one: then the others have nothing to add, also for a route that is a second name of another one.
+  for (const over of [{ health: 'unreachable' }, { alias_of: '/help' }] as Array<Partial<AtlasState>>) assert.deepEqual(pagesFor(orders, 128_000, damaged(over, ['clerk', 'manager', 'auditor'])).shown, ['manager /orders']);
+});
+
+test('author prompt: a web author learns to look up paraphrased texts and to guess no sign, class or status, and an API author does not', () => {
+  const profile = profileOf();
+  const promptOf = (kind: 'api' | 'web', testCase: TestCase): string => {
+    const [packet] = planAreaPackets({ area: areaOf([testCase]), kind, profile }).packets;
+    return buildPacketAuthorPrompt({ role: ROLE, packet, profile, atlas: null, helpers: null, contract: null, outputPath: 'work/x.json' });
+  };
+  const [web, api] = [promptOf('web', caseOf('jobs-001')), promptOf('api', CREATE)];
+  const rules = [
+    /A text that a case quotes is asserted as it stands there\. When the case only paraphrases a text, look up in "observed" how the screen words it and assert that wording/,
+    /visual or passing cue without its markup .*guess none: no Unicode sign for an icon, no CSS class, and not role="status" alone/,
+  ];
+  for (const rule of rules) {
+    assert.match(web, rule);
+    assert.doesNotMatch(api, rule);
+  }
+  // The rule about a wrong label stays: a designed text is a check, not something to adapt.
+  assert.match(web, /When an assertion is about a designed text, keep the designed text, even if it will fail: a wrong label is a finding/);
 });
 
 // ================================================================ 3. the recorder, against a real server

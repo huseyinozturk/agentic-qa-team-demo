@@ -190,7 +190,7 @@ function confinedRole(base: RoleSpec, area: string, writes: string[], over: Pick
   };
 }
 
-const PACKET_TIMEOUT_SECONDS = 420;
+const PACKET_TIMEOUT_SECONDS = 600;
 const DRAFT_FIX_TIMEOUT_SECONDS = 300;
 const cappedTimeout = (base: RoleSpec, cap: number): number =>
   base.timeout_seconds === undefined ? cap : Math.min(base.timeout_seconds, cap);
@@ -297,7 +297,13 @@ type Failing = {
  * ledger counts the round; null is an accepted or an unusable spec. `evidence` names what
  * the text comes from, when that is no answer of a model for this case.
  */
-type FixRound = { round: number; log: (failed: Failing | null) => void; evidence?: string[] };
+type FixRound = {
+  round: number;
+  log: (failed: Failing | null) => void;
+  evidence?: string[];
+  /** The draft of the author showed that the application refuses the event, so a fix that proves nothing leaves the case failed and not without a result. */
+  keepsFailure?: boolean;
+};
 /** How the draft fix of one case ended. `application` is a failure of the fixed draft that belongs to triage. */
 type FixEnd = 'accepted' | 'application' | 'finding' | 'given-up';
 type FixResult = { stop: Interruption | null; end: FixEnd };
@@ -877,7 +883,8 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
         return null;
       }
       if (check.result === 'unusable') {
-        giveUp(entry, check, check.reason, { rounds, evidence });
+        if (fix?.keepsFailure) recordCase(entry, check, 'failed', { rounds, evidence: [...evidence, noFixPast(check.reason)] });
+        else giveUp(entry, check, check.reason, { rounds, evidence });
         return null;
       }
       const judged = judge(entry, input, check);
@@ -937,6 +944,8 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       const found = items.find((item) => item.verdict.zone === 'reach');
       return found ? [`${NOT_REACHED}${safeLine(found.verdict.reason, 500, run.secrets)}`] : [];
     };
+    /** What triage reads about a draft whose event the application refused (`eventRefused`) and that no fix got past. */
+    const noFixPast = (reason: string): string => `${FIX_FINDING}${safeLine(`the application refused the event of the case, and no fix got past that: ${reason}`, 500, run.secrets)}`;
     /** A failure for triage. A spec that a static gate refuses cannot be one, because Stage 6 could not run it. */
     const leaveToTriage = (item: Failing, reason: string, more: { rounds?: number; evidence?: string[] } = {}): void => {
       const { static_findings: findings } = item.check.failure;
@@ -999,7 +1008,8 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       } else if (known && known.spec_sha256 === item.check.hashes.spec_sha256 && known.app_build_sha256 === item.check.hashes.app_build_sha256) leaveToTriage(item, 'the draft fix reported a finding', { evidence: [`${FIX_FINDING}${known.text}`] });
       else if (config.maxDraftFixRounds < 1) {
         const told = withoutFixes(item);
-        giveUp(told.planned, told.check, `the draft fix is turned off, and the draft has a script error: ${item.verdict.reason}`, { evidence: [item.evidence, ...notReached(item)] });
+        if (item.verdict.eventRefused) leaveToTriage(told, item.verdict.reason, { evidence: [noFixPast(`the draft fix is turned off; ${item.verdict.reason}`)] });
+        else giveUp(told.planned, told.check, `the draft fix is turned off, and the draft has a script error: ${item.verdict.reason}`, { evidence: [item.evidence, ...notReached(item)] });
       } else fixable.push(item);
     }
 
@@ -1066,7 +1076,13 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       const { testCase, specPath } = entry;
       const caseId = testCase.id;
       const found = loadDraft(controlDir, caseId);
+      /** The refusal that the draft of the author ran into is the news, whatever became of its fixes. */
+      const { eventRefused: isEventRefused = false } = first.verdict;
       if (!found || found.source === null) {
+        if (isEventRefused) {
+          leaveToTriage(first, first.verdict.reason, { evidence: [noFixPast(`nobody can undo a fix of this draft; ${first.verdict.reason}`)] });
+          return { stop: null, end: 'application' };
+        }
         giveUp(entry, first.check, 'nothing says what the author wrote, so a fix could not be undone', { evidence: [first.evidence] });
         return { stop: null, end: 'given-up' };
       }
@@ -1179,6 +1195,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
             restoreSpec(workspaceDir, specPath, after);
             const next = await settle(entry, {
               round,
+              keepsFailure: isEventRefused,
               log: (failed) => log({
                 advanced: failed !== null && didFailureAdvance(current.check.last_failed_step_index, failed.check.last_failed_step_index),
                 feedback: [],
@@ -1192,9 +1209,12 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
               if (settled.status === 'unverified') {
                 restoreSpec(workspaceDir, specPath, original);
                 giveUp(entry, unchecked(entry), settled.unverified_reason!, { rounds: round, evidence: [...settled.evidence_refs, ...notReached(first)] });
+              } else if (settled.status === 'failed') {
+                restoreSpec(workspaceDir, specPath, original);
+                leaveToTriage(withoutFixes(item, first), first.verdict.reason, { rounds: round, evidence: settled.evidence_refs });
               }
               close();
-              return { stop: paused, end: settled.status === 'unverified' ? 'given-up' : 'accepted' };
+              return { stop: paused, end: settled.status === 'unverified' ? 'given-up' : settled.status === 'failed' ? 'application' : 'accepted' };
             }
             if (isInterruption(next)) return { stop: next, end: 'given-up' };
             if (!mayFix(next.verdict)) {
@@ -1214,6 +1234,11 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       if (changed) restoreSpec(workspaceDir, specPath, original);
       update({ pending: null, advanced: false, drift_notes: undefined });
       const { draft_fix_rounds: rounds = 0 } = ledgerEntry(loadLedger(controlDir), caseId) ?? {};
+      if (isEventRefused) {
+        // The draft did its part and the application said no. Without a better draft that is a finding, and a case without a result would hide it.
+        leaveToTriage(withoutFixes(item, first), first.verdict.reason, { evidence: [noFixPast(`${first.verdict.reason}; no accepted run after ${rounds} round(s) of the draft fix: ${last}`)] });
+        return { stop: null, end: 'application' };
+      }
       // The last runs were those of a fix. The evidence keeps them, but they say nothing about the text that stays.
       giveUp(entry, changed ? unchecked(entry) : item.check, `no accepted run after ${rounds} round(s) of the draft fix: ${last}`, { evidence: [item.evidence, ...notReached(item, first)] });
       return { stop: null, end: 'given-up' };

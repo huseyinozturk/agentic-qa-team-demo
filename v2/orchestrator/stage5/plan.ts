@@ -9,8 +9,8 @@
 import type { TargetProfile } from '../../profile.ts';
 import type { AreaCasesOutput, TestCase } from '../../schemas.ts';
 import { atlasSliceForPacket, type Stage5Atlas } from './atlas.ts';
-import { actorsOf, caseKind, caseLine, screensOf } from './case-facts.ts';
-import { buildContractSlice, MAX_CONTRACT_SLICE_TOKENS, type ContractIndex, type ContractSlice } from './contract-slice.ts';
+import { actorsOf, caseKind, caseLine, pageFocusOf, screensOf, type PageFocus } from './case-facts.ts';
+import { buildContractSlice, MAX_CONTRACT_SLICE_TOKENS, textsOf, type ContractIndex, type ContractSlice } from './contract-slice.ts';
 import type { HelperSignatures } from './helper-signatures.ts';
 import { resolveAutomationConfig } from './limits.ts';
 import { contractPromptTokens, packetPromptOverheadTokens } from './prompts.ts';
@@ -22,8 +22,8 @@ import { byText, CASE_ID_RE, estimateTokens, hashOf, sha256, SPEC_DIR } from './
 export const TURN1_WINDOW_SHARE = 0.25;
 /** Part of the first turn that a group of web cases leaves to the atlas, and what a large case alone must leave. */
 const ATLAS_SHARE = { group: 0.3, solo: 0.1 } as const;
-/** More of a page than this does not help an author, however large the window is. */
-const MAX_ATLAS_TOKENS = 12_000;
+/** More pages than this do not help an author, however large the window is: two of the largest, and usually one or two small ones. */
+const MAX_ATLAS_TOKENS = 8_000;
 /** The part of the first turn that the documents of the endpoints may take: 1,200 tokens of a window of 32,000. */
 const CONTRACT_SHARE = 0.15;
 
@@ -34,7 +34,7 @@ export type PacketBudget = {
   case_tokens: number;
   /** The documents of the endpoints with the text around them. 0 when no document describes one. */
   contract_tokens: number;
-  /** What is left for the atlas slice. 0 for API packets. */
+  /** The room of the atlas slice: its share of the first turn, or what the rest leaves when that is less. 0 for API packets. */
   atlas_tokens: number;
 };
 
@@ -63,9 +63,11 @@ export type Packet = {
   primary_actor: string | null;
   /** A route, or for an API case the start of its first endpoint. Null when the case names none. */
   primary_screen: string | null;
-  /** Whose signed-in pages the atlas slice shows, the primary actor first. */
+  /** Whose signed-in pages the atlas captures for the packet, the primary actor first. */
   actors: string[];
   routes: string[];
+  /** Whose pages, and which, each case is about. Only those stand in the prompt (`atlasSliceForPacket`). */
+  page_focus: Record<string, PageFocus>;
   cases: TestCase[];
   /** The one file of each case. The jail of the author grants these and no folder. */
   spec_paths: Record<string, string>;
@@ -212,6 +214,7 @@ export function planAreaPackets(input: PlanInput): AreaPacketPlan {
       primary_screen: first.screen.primary,
       actors: [...new Set(members.flatMap((member) => member.actor.shown))],
       routes: [...new Set([...(first.screen.primary === null ? [] : [first.screen.primary]), ...members.flatMap((member) => member.screen.routes)])],
+      page_focus: Object.fromEntries(members.map(({ testCase }) => [testCase.id, pageFocusOf(testCase, textsOf(testCase).join('\n'), rules, profile)])),
       cases: members.map((member) => member.testCase),
       spec_paths: Object.fromEntries(members.map((member) => [member.testCase.id, member.specPath])),
       solo,
@@ -221,7 +224,8 @@ export function planAreaPackets(input: PlanInput): AreaPacketPlan {
         overhead_tokens: overhead,
         case_tokens: caseTokens,
         contract_tokens: contract.tokens,
-        atlas_tokens: kind === 'web' ? Math.min(MAX_ATLAS_TOKENS, free - caseTokens - contract.tokens) : 0,
+        // Its share and no more: what small cases leave of the first turn is no reason to fill it with pages.
+        atlas_tokens: kind === 'web' ? Math.min(MAX_ATLAS_TOKENS, Math.ceil(ceiling * ATLAS_SHARE.group), free - caseTokens - contract.tokens) : 0,
       },
       input_sha256: '',
     };

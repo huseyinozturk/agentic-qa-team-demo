@@ -194,7 +194,8 @@ export function httpCallsIn(root: ts.Node, facts: SpecFacts): SpecHttpCall[] {
   return out;
 }
 
-const BASE_SEGMENT_RE = /^(?:api|rest|v\d{1,3}(?:\.\d{1,3})?)$/i;
+/** A part of an address that only says where the API begins. */
+export const BASE_SEGMENT_RE = /^(?:api|rest|v\d{1,3}(?:\.\d{1,3})?)$/i;
 
 /**
  * Whether a recorded address is the one a spec names. The recorder writes `{id}` for
@@ -237,17 +238,44 @@ export type AnswerRead = {
 /** Names under which a helper commonly hands over the JSON of an answer. */
 const JSON_HOLDERS: ReadonlySet<string> = new Set(['body', 'data', 'json', 'payload']);
 
-/** The call whose answer an expression reads, and the place in it. Null when more than one value could stand behind a name. */
-export function answerRead(expr: ts.Expression, facts: SpecFacts, level = 0): AnswerRead | null {
+/** The one value that a `test.step` or a function of the file gives back; null when it has none or several. */
+function resultOf(call: ts.CallExpression, facts: SpecFacts): ts.Expression | null {
+  const callee = unwrapped(call.expression);
+  const [run, ...more]: ReadonlyArray<ts.Node | undefined> = ts.isIdentifier(callee) ? valuesOf(callee, facts) : memberOf(callee)?.key === 'step' ? [call.arguments[1]] : [];
+  const fn = run && ts.isExpression(run) ? unwrapped(run) : run;
+  if (more.length > 0 || !fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isFunctionDeclaration(fn)) || !fn.body) return null;
+  if (!ts.isBlock(fn.body)) return fn.body;
+  const returns: ts.ReturnStatement[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isReturnStatement(node)) returns.push(node);
+    else if (!ts.isFunctionLike(node)) ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(fn.body, visit);
+  return returns.length === 1 ? returns[0].expression ?? null : null;
+}
+
+/** The one value that `let answer;` gets later, such as in the step of the event; null when it gets several. */
+function laterValue(feeds: readonly ts.Node[]): ts.Expression | null {
+  const [declared, set] = feeds;
+  return feeds.length === 2 && ts.isVariableDeclaration(declared) && !declared.initializer && ts.isBinaryExpression(set) && set.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(unwrapped(set.left)) ? set.right : null;
+}
+
+/**
+ * The call whose answer an expression reads, and the place in it. Null when more than one
+ * value could stand behind a name. `isHanded`: also an answer that a step or a function
+ * gives back, and one that a name gets after its declaration. That is enough to say what
+ * a check looked at, and too little to let a draft read something else.
+ */
+export function answerRead(expr: ts.Expression, facts: SpecFacts, level = 0, isHanded = false): AnswerRead | null {
   let e = unwrapped(expr);
   while (ts.isAwaitExpression(e)) e = unwrapped(e.expression);
   if (level > 12) return null;
   if (ts.isPropertyAccessExpression(e)) {
-    const inner = answerRead(e.expression, facts, level + 1);
+    const inner = answerRead(e.expression, facts, level + 1, isHanded);
     return inner && { ...inner, path: [...inner.path, e.name.text] };
   }
   if (ts.isElementAccessExpression(e)) {
-    const inner = answerRead(e.expression, facts, level + 1);
+    const inner = answerRead(e.expression, facts, level + 1, isHanded);
     const key = unwrapped(e.argumentExpression);
     return inner && (ts.isStringLiteralLike(key) && !/^\d+$/.test(key.text) ? { ...inner, path: [...inner.path, key.text] } : { ...inner, path: [...inner.path, '[]'], indexed: true });
   }
@@ -255,19 +283,23 @@ export function answerRead(expr: ts.Expression, facts: SpecFacts, level = 0): An
     const call = httpCallOf(e, facts);
     if (call) return { call, is_json: false, path: [], indexed: false };
     const member = memberOf(e.expression);
+    const result = isHanded ? resultOf(e, facts) : null;
+    if (result !== null) return answerRead(result, facts, level + 1, isHanded);
     if (member?.key !== 'json' || e.arguments.length > 0) return null;
-    const inner = answerRead(member.object, facts, level + 1);
+    const inner = answerRead(member.object, facts, level + 1, isHanded);
     return inner && inner.path.length === 0 && !inner.is_json ? { ...inner, is_json: true } : null;
   }
   if (!ts.isIdentifier(e)) return null;
   const feeds = valuesOf(e, facts);
   const [pattern, source] = feeds;
-  if (feeds.length === 1 && ts.isExpression(pattern)) return answerRead(pattern, facts, level + 1);
+  if (feeds.length === 1 && ts.isExpression(pattern)) return answerRead(pattern, facts, level + 1, isHanded);
+  const later = isHanded ? laterValue(feeds) : null;
+  if (later !== null) return answerRead(later, facts, level + 1, isHanded);
   // `const { body } = await api(...)`: the name is one step into the answer.
   if (feeds.length !== 2 || !ts.isBindingElement(pattern) || !ts.isExpression(source) || pattern.initializer || pattern.dotDotDotToken || !ts.isIdentifier(pattern.name)
     || !ts.isObjectBindingPattern(pattern.parent) || !ts.isVariableDeclaration(pattern.parent.parent)) return null;
   const key = pattern.propertyName === undefined ? pattern.name.text : ts.isBindingName(pattern.propertyName) ? pattern.propertyName.text : propertyKey(pattern.propertyName);
-  const inner = key === undefined ? null : answerRead(source, facts, level + 1);
+  const inner = key === undefined ? null : answerRead(source, facts, level + 1, isHanded);
   return inner && { ...inner, path: [...inner.path, key!] };
 }
 
@@ -283,6 +315,9 @@ export function jsonPathsOf(read: AnswerRead): string[][] {
   if (holder === undefined || !JSON_HOLDERS.has(holder)) return [];
   return [...(rest.length > 0 ? [rest] : []), ...(holder === 'data' ? [read.path] : [])];
 }
+
+/** Whether a read looks into the JSON of an answer, and not at its status or its headers. */
+export const readsBody = (read: AnswerRead): boolean => read.is_json || (read.call.by_helper && JSON_HOLDERS.has(read.path[0] ?? ''));
 
 // ---------------------------------------------------------------- a recorded shape
 
@@ -345,6 +380,67 @@ function fieldsOf(expr: ts.Expression, facts: SpecFacts, at: string, out: Payloa
     out.push({ field, property: entry, value });
     fieldsOf(value, facts, field, out, level + 1);
   }
+}
+
+/** The object literal that an expression is, also behind a name or `JSON.stringify`. */
+export function literalOf(expr: ts.Expression, facts: SpecFacts, level = 0): ts.ObjectLiteralExpression | null {
+  const e = unwrapped(expr);
+  if (level > 8) return null;
+  if (ts.isObjectLiteralExpression(e)) return e;
+  if (ts.isCallExpression(e)) return memberOf(e.expression)?.key === 'stringify' && e.arguments[0] ? literalOf(e.arguments[0], facts, level + 1) : null;
+  const value = ts.isIdentifier(e) ? onlyValue(e, facts) : null;
+  return value === null ? null : literalOf(value, facts, level + 1);
+}
+
+/** The body that a call sends, and the option that holds it. */
+export type SentBody = { holder: PayloadField['property'] | null; value: ts.Expression };
+
+/** The body of a call; null when it sends none, or when more than one part of it could be the body. */
+export function bodyOf(call: SpecHttpCall, facts: SpecFacts): SentBody | null {
+  const objects = call.node.arguments.filter((arg) => literalOf(arg, facts) !== null);
+  const holders = objects.flatMap((arg) => literalOf(arg, facts)!.properties).flatMap((property): SentBody[] => {
+    if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) return [];
+    return BODY_OPTIONS.has(propertyKey(property.name) ?? '') ? [{ holder: property, value: ts.isPropertyAssignment(property) ? property.initializer : property.name }] : [];
+  });
+  if (holders.length > 0 || !call.by_helper) return holders.length === 1 ? holders[0] : null;
+  return objects.length === 1 ? { holder: null, value: objects[0] } : null;
+}
+
+/**
+ * How a spec names what somebody signs in with: `token`, `accessToken`, `tokenOf(...)`.
+ * The whole name, because `makeUser(...)` and `newSession` can be the very thing that is sent.
+ */
+const CREDENTIAL_RE = /^(?:(?:access|auth|bearer|api|csrf)_?token|token|jwt|auth|authorization|session|cookies?|credentials?|bearer)(?:Of|For)?$/i;
+/** The options under which a helper is told who sends the request. As an argument without a name, a `user` can be the body. */
+const CALLER_OPTION_RE = /^(?:as|actor|user|role)$/i;
+/** Options of a request that are no body. */
+const PLAIN_OPTION_RE = /^(?:headers?|params|query|search_?params|timeout(?:_?ms)?|retries|max_?(?:redirects|retries)|fail_?on_?status_?code|ignore_?https_?errors|method|mode|cache|redirect|signal|keepalive)$/i;
+
+/** Whether an argument is what somebody signs in with, by its own name or by what it was made with: `const manager = await tokenOf('manager')`. */
+function isCredential(arg: ts.Expression, facts: SpecFacts, level = 0): boolean {
+  let e = unwrapped(arg);
+  while (ts.isAwaitExpression(e) || ts.isCallExpression(e)) e = unwrapped(e.expression);
+  if (CREDENTIAL_RE.test(ts.isIdentifier(e) ? e.text : ts.isPropertyAccessExpression(e) ? e.name.text : '')) return true;
+  const value = ts.isIdentifier(e) && level < 8 ? onlyValue(e, facts) : null;
+  return value !== null && isCredential(value, facts, level + 1);
+}
+
+/**
+ * Whether a call certainly sends no body. What could hold one counts as one: an object
+ * from elsewhere, a spread of it, and an option whose name nobody knows.
+ */
+export function sendsNoBody(call: SpecHttpCall, facts: SpecFacts): boolean {
+  const isKnown = (name: string | undefined): boolean => name !== undefined && (CREDENTIAL_RE.test(name) || CALLER_OPTION_RE.test(name) || PLAIN_OPTION_RE.test(name));
+  const holdsNone = (options: ts.ObjectLiteralExpression): boolean => options.properties.every((property) => {
+    if (!ts.isSpreadAssignment(property)) return (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) && isKnown(propertyKey(property.name));
+    const inner = literalOf(property.expression, facts);
+    return inner !== null && holdsNone(inner);
+  });
+  return call.node.arguments.every((arg) => {
+    const options = literalOf(arg, facts);
+    if (options !== null) return holdsNone(options);
+    return constantOf(arg, facts) !== undefined || addressOf(arg, facts) !== null || isCredential(arg, facts);
+  });
 }
 
 /**

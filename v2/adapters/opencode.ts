@@ -45,8 +45,8 @@ import { createEgressProxy, defaultAllowedHostsForModel, type EgressProxy } from
 import { ExecutionBroker } from '../broker/server.ts';
 
 export const DEFAULT_OPENCODE_TIMEOUT_MS = DEFAULT_OPENCODE_TIMEOUT_SECONDS * 1000;
-/** Cut stalled upstream OpenCode calls after 4 minutes of zero stdout/stderr activity while allowing slow reasoning turns. */
-export const DEFAULT_OPENCODE_IDLE_TIMEOUT_MS = 240_000;
+/** Cut stalled upstream OpenCode calls after 5 minutes of zero stdout/stderr activity while allowing slow reasoning turns. */
+export const DEFAULT_OPENCODE_IDLE_TIMEOUT_MS = 300_000;
 
 export type OpenCodeAdapterOptions = {
   bin?: string;

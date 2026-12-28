@@ -11,6 +11,8 @@ import { nestedRegexProblem } from '../../profile.ts';
 import type { TestCase } from '../../schemas.ts';
 import { collectCaseItems } from '../mapping.ts';
 import { documentedBodyFields, documentedBodyRules, textsOf, type ContractConstraint, type ContractSlice } from './contract-slice.ts';
+import type { DiagnosticCall, ValueShape } from './diagnostic-recorder.ts';
+import { isPlainObject } from './shared.ts';
 import type { Constant } from './spec-calls.ts';
 
 const MAX_PATTERN_TEXT = 2_000;
@@ -81,14 +83,36 @@ export function isStated(testCase: TestCase, value: Constant): boolean {
   return statedTexts(testCase).some((text) => word.test(flat(text)));
 }
 
-/** Whether the case is about a field: it names it, as one word or as the words of `costCenter` and `cost_center`. */
-export function namesField(testCase: TestCase, field: string): boolean {
-  const name = field.replace(/\[\]|\d+/g, '').split('.').filter(Boolean).at(-1) ?? field;
-  const words = name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[\s_-]+/).filter(Boolean).map(escaped);
-  if (words.length === 0) return true;
-  const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${words.join('[\\s_-]*')}(?![\\p{L}\\p{N}])`, 'iu');
-  return textsOf(testCase).some((text) => pattern.test(text));
+/** The words of a field name: `cost` and `center` of `costCenter`, `cost_center` and `items[].costCenter`. */
+const wordsOfField = (field: string): string[] =>
+  (field.replace(/\[\]|\d+/g, '').split('.').filter(Boolean).at(-1) ?? field).replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[\s_-]+/).filter(Boolean);
+
+/** Whether a text names a field, as one word or as its words. Null for a name without any. */
+function textNames(text: string, field: string): boolean | null {
+  const words = wordsOfField(field).map(escaped);
+  return words.length === 0 ? null : new RegExp(`(?<![\\p{L}\\p{N}])${words.join('[\\s_-]*')}(?![\\p{L}\\p{N}])`, 'iu').test(text);
 }
+
+/** Whether the case is about a field: it names it, as one word or as the words of `costCenter` and `cost_center`. */
+export const namesField = (testCase: TestCase, field: string): boolean => textsOf(testCase).some((text) => textNames(text, field) ?? true);
+
+/**
+ * The texts in which a case says what its setup is: its title, the steps and items of
+ * the setup, and the data that make its outcome tell a right application from a wrong
+ * one. A case without a step for its setup describes it in its actions.
+ */
+function setupTexts(testCase: TestCase): string[] {
+  const setups = testCase.steps.filter((step) => step.kind === 'setup');
+  const items = testCase.steps.flatMap((step) => (step.items ?? []).filter((item) => step.kind === 'setup' || item.kind === 'setup'));
+  return [
+    testCase.title, testCase.special_setup, testCase.stimulus_contract?.discriminating_data,
+    ...(setups.length > 0 ? setups.flatMap((step) => [step.action, step.expected, ...(step.unchanged_checks ?? [])]) : testCase.steps.map((step) => step.action)),
+    ...items.flatMap((item) => [item.text, item.expected_value]),
+  ].filter((text): text is string => typeof text === 'string' && text !== '');
+}
+
+/** Whether the case names a field where it describes its setup. */
+const namesInSetup = (testCase: TestCase, field: string): boolean => setupTexts(testCase).some((text) => textNames(text, field) ?? true);
 
 /** Which refusals a case is about: the 4xx it states, and whether it speaks of a refusal at all. */
 export function refusalsOf(testCase: TestCase): { statuses: ReadonlySet<number>; is_about_one: boolean } {
@@ -144,28 +168,87 @@ export type SentValue = {
   is_plain: boolean;
 };
 
-/** One change of what a setup call sends. `before` is null for a new field; `renamed_from` is the old name of a field that got another one. */
-export type SetupChange = { field: string; renamed_from: string | null; before: SentValue | null; after: SentValue };
+/**
+ * One change of what a setup call sends. `before` is null for a new field; `renamed_from`
+ * is the old name of a field that got another one. `is_new_body`: the draft sent no body
+ * at all, so nobody could say which of its fields it forgot.
+ */
+export type SetupChange = { field: string; renamed_from: string | null; before: SentValue | null; after: SentValue; is_new_body?: boolean };
 
-/** Whether the refusal of the application names a field. */
-export type NamesRefused = (field: string) => boolean;
+/** What the refusal of a setup call says about its fields. */
+export type SetupRefusal = {
+  /** Whether it names a field. */
+  names: (field: string) => boolean;
+  /** Whether one error names it together with another field, so that a value can be wrong although its own rule allows it. */
+  shares: (field: string) => boolean;
+};
+
+/** Where an error answer keeps what it is about, and what describes the error itself. */
+const DETAIL_KEYS = /^(?:details?|errors|context|violations|fields)$/i;
+const ERROR_KEYS = /^(?:message|msg|code|type|reason|description)$/i;
+/** With fewer fields than this, an answer that names all of them can still mean them. */
+const MIN_ECHO_FIELDS = 3;
+
+/**
+ * The documented fields that an error answer names without saying "this is the field":
+ * by the keys of its `details`, such as `{ plan, seatLimit, seats }`, or by
+ * the words of its code and its message, such as `CANCEL_REASON_TOO_SHORT`. An
+ * answer that does say which fields it means is taken at its word instead.
+ *
+ * `together` are those that this one error means with each other. A common word of a
+ * message, such as `name` or `date`, is no proof of that; a key and a name of several
+ * words are. One name is still one, however many fields have it: `INVALID_POSTAL_CODE`
+ * does not say that `shipping.postalCode` and `billing.postalCode` do not go together.
+ */
+export function refusedFields(answer: Pick<DiagnosticCall, 'response_shape' | 'error_code' | 'validation_fields'>, documented: ReadonlySet<string>, sent: ReadonlySet<string>): { named: Set<string>; together: Set<string> } {
+  const stated = answer.validation_fields.flatMap(({ field }) => (field === null ? [] : [plainField(field)]));
+  if (stated.length > 0) return { named: new Set(stated), together: new Set() };
+  const keys = new Set<string>();
+  const visit = (shape: ValueShape | null, at: string | null, depth: number): void => {
+    if (!isPlainObject(shape) || depth > 4) return;
+    for (const [key, value] of Object.entries(shape) as Array<[string, ValueShape]>) {
+      const place = at === null ? null : plainField(at === '' ? key : `${at}.${key}`);
+      if (place !== null && !ERROR_KEYS.test(key) && documented.has(place)) keys.add(place);
+      visit(value, DETAIL_KEYS.test(key) && (at === null || at === '') ? '' : place, depth + 1);
+    }
+  };
+  visit(answer.response_shape, null, 0);
+  // It gives back what it was sent, which says nothing about what is wrong with it.
+  if (sent.size >= MIN_ECHO_FIELDS && [...sent].every((field) => keys.has(field))) keys.clear();
+  const texts = [answer.error_code, ...answer.validation_fields.map(({ message }) => message)].filter((text): text is string => typeof text === 'string').map((text) => text.replace(/([a-z0-9])([A-Z])/g, '$1 $2'));
+  const said = [...documented].filter((field) => texts.some((text) => textNames(text, field) === true));
+  const sure = new Set([...keys, ...said.filter((field) => wordsOfField(field).length > 1)]);
+  // `address` and `address.city` are one place.
+  const places = [...sure].filter((field) => ![...sure].some((other) => other.startsWith(`${field}.`) || other.startsWith(`${field}[`)));
+  const phraseOf = (field: string): string => ` ${wordsOfField(field).join(' ').toLowerCase()} `;
+  const byKey = places.filter((field) => keys.has(field));
+  const phrases = [...new Set(places.filter((field) => !keys.has(field)).map(phraseOf))];
+  // `amount cents` inside of `total amount cents` is no name of its own either.
+  const more = phrases.filter((phrase) => ![...byKey.map(phraseOf), ...phrases.filter((other) => other !== phrase)].some((other) => other.includes(phrase)));
+  return { named: new Set([...keys, ...said]), together: new Set(byKey.length + more.length > 1 ? sure : []) };
+}
 
 /** What a setup change may not touch: a value the case states, in any piece of it. */
 const statedPiece = (testCase: TestCase, value: SentValue): string | undefined => value.pieces?.find((piece) => /[\p{L}\p{N}]/u.test(piece) && isStated(testCase, piece.trim()));
 
 /**
  * Why a setup call that the application refused may not send something else; null when
- * the documents allow it. Three changes are repairs: a required field that the draft
- * forgot, a name that no document knows and that became a required one, and another
- * value for a field that the refusal names or whose rule the old value breaks.
+ * the documents allow it. Four changes are repairs: a required field that the draft
+ * forgot, a body that it forgot as a whole, a name that no document knows and that
+ * became a required one, and another value for a field that the refusal names or whose
+ * rule the old value breaks.
+ *
+ * A value that its own rule allows stays, unless one error names its field together
+ * with another one: a cap for each category refuses an amount that is fine alone. Then
+ * it may become another value that the documents allow.
  */
-export function setupChangeProblem(contract: ContractSlice | null, call: { method: string; path: string }, change: SetupChange, isRefused: NamesRefused, testCase: TestCase): string | null {
-  const { field, renamed_from: oldName, before, after } = change;
+export function setupChangeProblem(contract: ContractSlice | null, call: { method: string; path: string }, change: SetupChange, refusal: SetupRefusal, testCase: TestCase): string | null {
+  const { field, renamed_from: oldName, before, after, is_new_body: isNewBody = false } = change;
   const endpoint = `${call.method} ${call.path}`;
   const rules = rulesOfField(contract, call, field);
   const fields = documentedBodyFields(contract, call.method, call.path);
   const isRequired = rules.some((rule) => rule.kind === 'required' && rule.value === true);
-  const named = [field, ...(oldName === null ? [] : [oldName])].find((name) => namesField(testCase, name));
+  const named = [field, ...(oldName === null ? [] : [oldName])].find((name) => namesInSetup(testCase, name));
   if (named !== undefined) return `the case speaks of ${named}, so what the setup sends for it stays`;
   if (before !== null) {
     if (before.pieces === null) return `only a run would tell what ${oldName ?? field} was sent with, and the case may state it`;
@@ -174,14 +257,17 @@ export function setupChangeProblem(contract: ContractSlice | null, call: { metho
   }
   if (!fields.has(field)) return `no document of ${endpoint} knows a field ${field}`;
   if (oldName !== null && fields.has(oldName)) return `a document of ${endpoint} knows ${oldName}, so it keeps its name`;
-  if ((before === null || oldName !== null) && !isRequired) return `no document says that ${field} is required`;
+  if ((before === null || oldName !== null) && !isRequired && !(isNewBody && refusal.names(field))) return `no document says that ${field} is required`;
   if (!after.is_plain) return `${field} gets a value that only a run would tell`;
   if (after.constant === '') return `an empty ${field} is no value`;
   const broken = after.constant === undefined ? rules.find((rule) => rule.kind === 'enum') : rules.find((rule) => keepsRule(rule, after.constant!) === false);
   if (broken !== undefined) return after.constant === undefined ? `the documents list the values of ${field}, so it has to be one of them` : `${JSON.stringify(after.constant)} does not keep every documented rule of ${field}`;
   if (before === null || oldName !== null) return null;
   const was = before.constant;
-  if (was !== undefined && isDocumentedValid(rules, was)) return `the documents allow ${JSON.stringify(was)} for ${field}`;
+  if (was !== undefined && isDocumentedValid(rules, was)) {
+    if (!refusal.shares(field)) return `the documents allow ${JSON.stringify(was)} for ${field}`;
+    return after.constant !== undefined && isDocumentedValid(rules, after.constant) ? null : `${field} may only become another value that the documents allow`;
+  }
   if (was !== undefined && rules.some((rule) => keepsRule(rule, was) === false)) return null;
-  return isRefused(field) ? null : `the refusal of ${endpoint} does not name ${field}, and its old value breaks no documented rule`;
+  return refusal.names(field) ? null : `the refusal of ${endpoint} does not name ${field}, and its old value breaks no documented rule`;
 }

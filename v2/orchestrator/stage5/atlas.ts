@@ -12,7 +12,8 @@ import { signInActors, type TargetProfile } from '../../profile.ts';
 import type { AutomationDriftFinding, TestCase } from '../../schemas.ts';
 import { readOptionalRegularFileBytes, writeRegularFileAtomic } from '../safe-fs.ts';
 import { namedNodes, printedErrorStatus } from './aria-page.ts';
-import { designedControls, seesAsVisitor } from './case-facts.ts';
+import { designedControls, seesAsVisitor, webScreens, type PageFocus } from './case-facts.ts';
+import { stemsOf, textsOf } from './contract-slice.ts';
 import type { Packet } from './plan.ts';
 import { byText, byteLength, BYTES_PER_TOKEN, cutAtLine, fitText, isPlainObject, safeLine, scrubbed, sha256, SHA256_RE } from './shared.ts';
 
@@ -429,33 +430,90 @@ export function driftFindings(atlas: Stage5Atlas, packets: readonly PacketView[]
 
 // ---------------------------------------------------------------- the part for one packet
 
+/** Pages for a case that names none: the few that fit it best, or a first look at the application. */
+const MAX_GUESSED_PAGES = 3;
+/** A page with less room than this shows little more than its own frame, so the least important ones go first. */
+const MIN_PAGE_ROOM = 1_500;
+
+/**
+ * The pages that the cases of a packet are about, the most important first.
+ *
+ * A case that names a route gets that route as every actor it is about, always. A
+ * case that names none gets the pages that show a control it designs or whose
+ * address speaks of its words, and without either a first look at the
+ * application. So one packet does not carry every screen of every actor, which
+ * makes a first turn slow and leaves a small window without room.
+ */
+function relevantPages(packet: PacketView & Partial<Pick<Packet, 'page_focus'>>, all: readonly AtlasComparison[], maxBytes: number): { pages: AtlasComparison[]; cut: number } {
+  // Tier 0 is what a case is about, 1 what it may be about, 2 a first look at the application.
+  const found = new Map<AtlasComparison, { tier: number; fit: number; cases: number }>();
+  const add = (page: AtlasComparison, tier: number, fit: number): void => {
+    const before = found.get(page);
+    found.set(page, { tier: Math.min(before?.tier ?? tier, tier), fit: Math.max(before?.fit ?? 0, fit), cases: (before?.cases ?? 0) + 1 });
+  };
+  const routes = [...new Set(all.map(({ state }) => state.route))];
+  let guessed = false;
+  for (const testCase of packet.cases) {
+    const focus: PageFocus = packet.page_focus?.[testCase.id] ?? { actors: [...packet.actors], others: [], routes: webScreens(testCase, routes) };
+    const seenBy = ({ state }: AtlasComparison): number | null => (state.actor === null || focus.actors.includes(state.actor) ? 0 : focus.others.includes(state.actor) ? 1 : null);
+    const named = all.filter(({ state }) => focus.routes.includes(state.route));
+    // The page of its actor can be an error, a redirect or missing, for example because that actor cannot sign in. Then the best whole
+    // view of the route stands in for it and goes first: it is the only one that shows what is there.
+    const [best] = named.filter(({ state }) => state.health === 'ok' && state.alias_of === null).sort((a, b) => (seenBy(a) ?? 2) - (seenBy(b) ?? 2));
+    const visible = best === undefined ? named.some((page) => seenBy(page) !== null) : seenBy(best) !== null;
+    for (const page of named) {
+      const by = seenBy(page);
+      const isStandIn = page === best && by !== 0;
+      if (!visible || by !== null) add(page, isStandIn ? 0 : by ?? 1, isStandIn ? 1 : 0);
+    }
+    if (focus.routes.length > 0) continue;
+    guessed = true;
+    const words = new Set(textsOf(testCase).flatMap(stemsOf));
+    const controls = designedControls(testCase, routes);
+    const fits = all.flatMap((page) => {
+      const by = seenBy(page);
+      if (by === null) return [];
+      const shown = controls.filter(({ role, name }) => page.state.controls.some((control) => control.role === role && comparable(control.name) === comparable(name))).length;
+      return [{ page, by, fit: shown * 3 + new Set(stemsOf(page.state.route).filter((stem) => words.has(stem))).size }];
+    });
+    const fitting = fits.filter(({ fit }) => fit > 0).sort((a, b) => b.fit - a.fit || a.by - b.by).slice(0, MAX_GUESSED_PAGES);
+    if (fitting.length > 0) for (const { page, by, fit } of fitting) add(page, by, fit);
+    else for (const { page, by } of fits.sort((a, b) => a.by - b.by).slice(0, MAX_GUESSED_PAGES)) add(page, 2 + by, 0);
+  }
+  const ranked = [...found].sort(([a, x], [b, y]) => x.tier - y.tier || y.fit - x.fit || y.cases - x.cases || all.indexOf(a) - all.indexOf(b));
+  const room = Math.max(1, Math.floor(maxBytes / MIN_PAGE_ROOM));
+  const pages = ranked.filter(([, { tier }], i) => i < room || (tier === 0 && !guessed)).map(([page]) => page);
+  return { pages, cut: guessed ? all.length - pages.length : ranked.length - pages.length };
+}
+
 export type AtlasSlice = {
   /** One JSON object per line and page. As JSON, no text of a page can end its own string. */
   text: string;
   sha256: string;
-  /** Pages that had no room at all. */
+  /** Pages that had no room at all. For a case that names no route also those that seemed to be about something else. */
   omitted_states: number;
 };
 
 const MAX_LISTED = 25;
 
 /**
- * What the atlas says about the pages of one packet, in at most `maxBytes`
- * UTF-8 bytes. Names, drift and warnings go before page text, and the main page
+ * What the atlas says about the pages that the cases of one packet are about, in at
+ * most `maxBytes` UTF-8 bytes. Names, drift and warnings go before page text, and the main page
  * gets twice the room of another.
  */
 export function atlasSliceForPacket(
   atlas: Stage5Atlas,
-  packet: PacketView & Pick<Packet, 'budget'>,
+  packet: PacketView & Pick<Packet, 'budget'> & Partial<Pick<Packet, 'page_focus'>>,
   maxBytes: number = packet.budget.atlas_tokens * BYTES_PER_TOKEN,
 ): AtlasSlice {
-  const comparisons = compareWithDesign(atlas, packet);
-  const shownRoutes = new Set(comparisons.map(({ state }) => state.route));
+  const all = compareWithDesign(atlas, packet);
+  const { pages: comparisons, cut } = relevantPages(packet, all, maxBytes);
+  const shownRoutes = new Set(all.map(({ state }) => state.route));
   const lines: string[] = [];
   const notCaptured = packet.kind === 'web' ? packet.routes.filter((route) => !shownRoutes.has(route)) : [];
   const note = (omitted: number): string => JSON.stringify({ omitted_pages: omitted });
-  let left = maxBytes - byteLength(note(comparisons.length)) - 1;
-  let omitted = 0;
+  let left = maxBytes - byteLength(note(all.length)) - 1;
+  let omitted = cut;
   const put = (line: string): boolean => {
     const size = byteLength(line) + 1;
     if (size > left) return false;

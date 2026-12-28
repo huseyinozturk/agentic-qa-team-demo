@@ -4,8 +4,8 @@
 // in a narrower scope, and only where the caller allows it.
 import ts from 'typescript';
 import type { AutomationDriftFinding } from '../../schemas.ts';
-import { shortCode, walk } from '../audit-rework.ts';
-import { memberOf, propertyKey, unwrapped } from '../mapping-ast.ts';
+import { rootName, shortCode, walk } from '../audit-rework.ts';
+import { memberOf, propertyKey, testRootsOf, unwrapped } from '../mapping-ast.ts';
 import { tokenText } from '../repair.ts';
 
 // ---------------------------------------------------------------- what a file gives its names
@@ -352,6 +352,17 @@ export type CompareOptions = {
   /** The judge of the call that the comparison is in. */
   payload?: PayloadJudge;
   /**
+   * Asked for a call that got one argument more: whether that is the body it was sent
+   * without. Null when it may have it, a reason when it may not, undefined when the new
+   * argument is something else. Left out where no value may change.
+   */
+  addedBody?: (before: ts.CallExpression, after: ts.CallExpression) => string | null | undefined;
+  /**
+   * Asked for an argument that differs: whether the function that is called only sends
+   * it as a field of a request, and whether that field may change. The same three answers.
+   */
+  handedOver?: (before: ts.CallExpression, after: ts.CallExpression, at: number) => string | null | undefined;
+  /**
    * Asked for a name whose value differs: whether it reads the same field at another
    * place of the same answer. Null when it may, a reason when it may not, undefined
    * for every other difference. Left out where no value may change.
@@ -388,6 +399,83 @@ export function isReference(node: ts.Identifier): boolean {
   return !ts.isTypeNode(parent) && !ts.isImportSpecifier(parent);
 }
 
+// ---------------------------------------------------------------- what the callers give a parameter
+
+/** The parameter that a value of a name is, or that it is a part of: `cents` of `({ cents }) => ...`. */
+function parameterOf(feed: ts.Node): ts.ParameterDeclaration | null {
+  let node = feed;
+  while (ts.isBindingElement(node)) node = node.parent.parent;
+  return ts.isParameter(node) ? node : null;
+}
+
+type Givers = ts.Node[][] | null;
+const knownGivers = new WeakMap<ts.ParameterDeclaration, Givers>();
+
+/**
+ * What decides the value of a parameter, once for each place that runs its function: the
+ * argument that stands there, or, for a function that is handed to a call, that call with
+ * everything else it is given, such as the list of `amounts.forEach((cents) => ...)`. The
+ * runner gives a test its `page` whatever the title says, so a title counts for nothing.
+ * None for a function that nobody runs, and null when only a run would tell who does.
+ */
+function giversOf(parameter: ts.ParameterDeclaration, facts: SpecFacts): Givers {
+  const known = knownGivers.get(parameter);
+  if (known !== undefined) return known;
+  const fn = parameter.parent;
+  const at = fn.parameters.indexOf(parameter);
+  const out: ts.Node[][] = [];
+  const met = new Set<ts.Node>();
+  const roots = testRootsOf(facts.sf);
+  const isRunner = (callee: ts.Expression): boolean => roots.has(rootName(callee) ?? '') && !facts.feeds.has(rootName(callee)!);
+  /** Whether every place where a name of the function stands could be read. */
+  const isRead = (name: string, value: ts.Node): boolean => {
+    let isWhole = true;
+    walk(facts.sf, (node) => {
+      if (ts.isIdentifier(node) && node.text === name && isReference(node) && !ts.isExportSpecifier(node.parent) && valuesOf(node, facts).includes(value)) isWhole &&= isRun(node);
+    });
+    return isWhole;
+  };
+  /** The same for a function that is a member of something: whatever has a member of that name could be it. */
+  const isMemberRead = (name: ts.PropertyName): boolean => {
+    const key = propertyKey(name);
+    let isWhole = key !== undefined;
+    walk(facts.sf, (node) => {
+      if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && memberOf(node)?.key === key) isWhole &&= isRun(node);
+    });
+    return isWhole;
+  };
+  const isRun = (node: ts.Expression): boolean => {
+    if (met.has(node)) return true;
+    met.add(node);
+    let e = node;
+    while (ts.isExpression(e.parent) && unwrapped(e.parent) === unwrapped(node)) e = e.parent;
+    const { parent } = e;
+    if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) {
+      const args = [...(parent.arguments ?? [])];
+      const isOpen = parameter.dotDotDotToken !== undefined || args.slice(0, at + 1).some(ts.isSpreadElement);
+      if (parent.expression === e) out.push(isOpen ? args : args.slice(at, at + 1));
+      else out.push([parent.expression, ...(isRunner(parent.expression) ? [] : args.filter((arg) => arg !== e))]);
+      return true;
+    }
+    if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) return isRead(parent.name.text, e);
+    return ts.isPropertyAssignment(parent) && isMemberRead(parent.name);
+  };
+  const owner = ts.isConstructorDeclaration(fn) ? fn.parent : fn;
+  const isWhole = ts.isFunctionDeclaration(owner) || ts.isClassDeclaration(owner) ? owner.name !== undefined && isRead(owner.name.text, owner)
+    : ts.isMethodDeclaration(owner) ? isMemberRead(owner.name)
+    : ts.isExpression(owner) && isRun(owner);
+  const givers = isWhole ? out : null;
+  knownGivers.set(parameter, givers);
+  return givers;
+}
+
+/** The functions of the file that an expression is or names, by the place where each of them stands. */
+function functionsIn(node: ts.Node, facts: SpecFacts): string[] {
+  const e = ts.isExpression(node) ? unwrapped(node) : node;
+  const feeds = ts.isIdentifier(e) && isReference(e) ? valuesOf(e, facts).map((feed) => (ts.isExpression(feed) ? unwrapped(feed) : feed)) : [e];
+  return feeds.filter(ts.isFunctionLike).map((fn) => `()${fn.pos}`);
+}
+
 // ---------------------------------------------------------------- the short way for what did not change
 
 /** What a piece of code is made of: its tokens, the tree they form, and the names it uses. */
@@ -422,7 +510,8 @@ const sideOf = (feed: ts.Node, ref: ts.Identifier): number => (feed.end <= ref.p
  * same words, too, however far that goes. It says yes only where the long comparison
  * would find no difference: a declaration, a parameter, an assignment or a change in
  * place that one side has and the other has not is another number of values, and one
- * that differs has other words. A no means nothing and leaves the question open.
+ * that differs has other words. The words of a parameter are always the same, so what its
+ * callers give it is compared in its place. A no means nothing and leaves the question open.
  */
 export function isWordForWord(before: ts.Node, after: ts.Node, old: SpecFacts, now: SpecFacts): boolean {
   const known = samePairs.get(before)?.get(after);
@@ -442,13 +531,20 @@ export function isWordForWord(before: ts.Node, after: ts.Node, old: SpecFacts, n
     pairs.push([b, a]);
     return pairs.length <= MAX_SAME_PAIRS;
   };
+  /** Whether a parameter gets the same from every caller, and any other value of a name is given by nobody. */
+  const isGivenAlike = (b: ts.Node, a: ts.Node): boolean => {
+    const [from, to] = [parameterOf(b), parameterOf(a)];
+    if (from === null || to === null) return from === to;
+    const [was, is] = [giversOf(from, old), giversOf(to, now)];
+    return was !== null && is !== null && was.length === is.length && was.every((given, i) => given.length === is[i].length && given.every((part, n) => add(part, is[i][n])));
+  };
   const isSame = (b: ts.Node, a: ts.Node): boolean => {
     const [was, is] = [printOf(b, old.sf), printOf(a, now.sf)];
     if (was.tokens !== is.tokens || was.tree !== is.tree || was.references.length !== is.references.length) return false;
     return was.references.every((name, i) => {
       const [from, to] = [valuesOf(name, old), valuesOf(is.references[i], now)];
       return name.text === is.references[i].text && from.length === to.length
-        && from.every((feed, n) => sideOf(feed, name) === sideOf(to[n], is.references[i]) && add(feed, to[n]));
+        && from.every((feed, n) => sideOf(feed, name) === sideOf(to[n], is.references[i]) && add(feed, to[n]) && isGivenAlike(feed, to[n]));
     });
   };
   add(before, after);
@@ -461,7 +557,7 @@ export function isWordForWord(before: ts.Node, after: ts.Node, old: SpecFacts, n
 }
 
 /** The fields of an object literal in their order; a spread has no key. Null when only a run would tell a name, or one stands there twice. */
-function payloadProperties(node: ts.ObjectLiteralExpression): Array<{ key: string | null; property: PayloadProperty | ts.SpreadAssignment }> | null {
+export function payloadProperties(node: ts.ObjectLiteralExpression): Array<{ key: string | null; property: PayloadProperty | ts.SpreadAssignment }> | null {
   const out: Array<{ key: string | null; property: PayloadProperty | ts.SpreadAssignment }> = [];
   for (const property of node.properties) {
     if (ts.isSpreadAssignment(property)) {
@@ -474,6 +570,35 @@ function payloadProperties(node: ts.ObjectLiteralExpression): Array<{ key: strin
     out.push({ key, property });
   }
   return out;
+}
+
+/**
+ * Why a parameter of a function can have another value than before; null when every old
+ * caller still gives it the same one, in the old order. A new caller, such as an added
+ * setup call, takes nothing from the old ones.
+ */
+function givenDifference(before: ts.ParameterDeclaration, after: ts.ParameterDeclaration, options: CompareOptions, seen: ReadonlySet<string>): string | null {
+  const { old, now } = options;
+  const key = `G${before.pos}:${after.pos}`;
+  // The call that the comparison came through is compared itself, with all that it gives.
+  if (seen.has(key) || seen.has(`()${before.parent.pos}`)) return null;
+  const [was, is] = [giversOf(before, old), giversOf(after, now)];
+  const name = code(before.name, old);
+  if (was === null || is === null) return `only a run would tell what ${name} gets from its callers`;
+  const inner = new Set([...seen, key]);
+  let next = 0;
+  for (const given of was) {
+    let why: string | null = null;
+    const found = is.findIndex((other, i) => {
+      if (i < next) return false;
+      const reason = given.length !== other.length ? 'it gets another number of arguments' : given.reduce<string | null>((known, part, n) => known ?? difference(part, other[n], options, inner), null);
+      why ??= reason;
+      return reason === null;
+    });
+    if (found < 0) return `${name} gets another value from its caller: ${why ?? 'the call is gone'}`;
+    next = found + 1;
+  }
+  return null;
 }
 
 /** Why `after` is not the same as `before`; null when it is. */
@@ -512,7 +637,9 @@ export function difference(before: ts.Node, after: ts.Node, options: CompareOpti
     const inner = new Set([...seen, key]);
     for (const [i, node] of from.entries()) {
       if (sideOf(node, b) !== sideOf(to[i], a)) return `${b.text} is changed at another point relative to this check`;
-      const reason = difference(node, to[i], options, inner);
+      const [given, handed] = [parameterOf(node), parameterOf(to[i])];
+      // Where a value may change, the call that gives it is judged as an event of its own. What a check expects may not change on any way.
+      const reason = difference(node, to[i], options, inner) ?? (given && handed && options.handedOver === undefined ? givenDifference(given, handed, options, inner) : null);
       if (reason === null) continue;
       const word = options.movedRead?.(b, a);
       return word === undefined ? `${b.text} gets another value: ${reason}` : word;
@@ -553,6 +680,17 @@ export function difference(before: ts.Node, after: ts.Node, options: CompareOpti
     const reason = addedFieldsDifference(b, a, options, payload, seen);
     return reason === undefined ? changed() : reason;
   }
+  if (ts.isCallExpression(b) && ts.isCallExpression(a) && a.arguments.length === b.arguments.length + 1 && options.addedBody) {
+    const word = options.addedBody(b, a);
+    if (word === undefined || (b.typeArguments?.length ?? 0) !== (a.typeArguments?.length ?? 0)) return changed();
+    if (word !== null) return word;
+    const pairs: Array<readonly [ts.Node, ts.Node]> = [[b.expression, a.expression], ...[...(b.typeArguments ?? []), ...b.arguments].map((part, i) => [part, [...(a.typeArguments ?? []), ...a.arguments][i]] as const)];
+    for (const [part, next] of pairs) {
+      const reason = difference(part, next, options, seen);
+      if (reason !== null) return reason;
+    }
+    return null;
+  }
   const from = parts(b, old);
   const to = parts(a, now);
   if (from.length === 0 && to.length === 0) return b.getText(old.sf) === a.getText(now.sf) ? null : changed();
@@ -562,14 +700,17 @@ export function difference(before: ts.Node, after: ts.Node, options: CompareOpti
     : ts.isVariableDeclaration(b) && ts.isVariableDeclaration(a) ? payloadOfName(b, a, options) : undefined;
   const inner = { ...options, ...(member && COUNTING_READS.has(member.key) ? { narrow: false } : {}), ...(judge ? { payload: judge } : {}) };
   for (const [i, part] of from.entries()) {
-    const reason = difference(part, to[i], inner, seen);
+    // What this call gives to the function it runs stands next to it, so no other call of that function counts.
+    const run = ts.isCallExpression(b) || ts.isNewExpression(b) ? functionsIn(part, old) : [];
+    const reason = difference(part, to[i], inner, run.length > 0 ? new Set([...seen, ...run]) : seen);
     if (reason === null) continue;
     if (ts.isVariableDeclaration(b) && ts.isVariableDeclaration(a) && ts.isIdentifier(b.name) && ts.isIdentifier(a.name)) {
       const word = options.movedRead?.(b.name, a.name);
       return word === undefined ? reason : word;
     }
     // Only a whole field is judged, by what it is worth in the end: its value may stand in a constant somewhere else.
-    const word = payload && isSameField ? payload(b as PayloadProperty, a as PayloadProperty) : undefined;
+    const at = ts.isCallExpression(b) && ts.isCallExpression(a) ? b.arguments.indexOf(part as ts.Expression) : -1;
+    const word = payload && isSameField ? payload(b as PayloadProperty, a as PayloadProperty) : at >= 0 ? options.handedOver?.(b as ts.CallExpression, a as ts.CallExpression, at) : undefined;
     return word === undefined ? reason : word;
   }
   return null;

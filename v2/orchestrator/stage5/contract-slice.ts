@@ -423,6 +423,30 @@ function labelLocation(line: string, next: string | null): Location | null {
   return next === null ? null : locationOf(wordsOf(plain).slice(0, 4).join(' '));
 }
 
+/** What a block under a heading or a label is: what the client sends, what comes back, or the answer to a refusal. */
+type Side = 'request' | 'response' | 'error';
+
+/** A label that starts with the name of the request: "Example request body, answers `201`:" is about what is sent. */
+const REQUEST_LABEL_RE = /^(?:(?:example|sample|full|minimal|typical|json|the|a)\s+){0,3}(?:(?:request|input)(?:\s+(?:body|payload|example|sample|json|data|format|schema|fields?|parameters?))*|(?:body|payload)(?:\s+(?:example|sample|json|schema|fields?|parameters?))*)\s*(?=$|[,;:(–—-])/i;
+const NO_BODY_RE = /\b(?:no|without(?: an?| any)?)\s+(?:(?:request|json)\s+){0,2}(?:body|payload)\b|\b(?:body|payload)\b\W{0,4}(?:is\s+)?(?:none|empty|not\s+(?:required|needed|used|expected))\b/i;
+
+/**
+ * The side that a heading or a label names: `**Request body** (all required)`,
+ * `Response 201:`, `#### Errors`. Null for a list item and for a sentence, which
+ * can speak of both sides. A bare "Body" is of the side it stands under.
+ */
+function sideOfLabel(line: string, under: Side | null): Side | null {
+  if (LIST_ITEM_RE.test(line) || line.length > 300 || NO_BODY_RE.test(line)) return null;
+  const plain = withoutMarkup(line).trim();
+  const lead = /^\s*(?:\*\*|__)(.{1,80}?)(?:\*\*|__)/.exec(line)?.[1] ?? /^([^:]{1,80}):(?:\s|$)/.exec(plain)?.[1] ?? plain;
+  const name = withoutMarkup(lead).trim().replace(/:$/, '');
+  if (wordsOf(name).length > 8 || /[.!?]$/.test(name)) return null;
+  if (REQUEST_LABEL_RE.test(name)) return under !== null && under !== 'request' && !/\b(?:request|input)\b/i.test(name) ? null : 'request';
+  if (/\berrors?\b/i.test(name)) return 'error';
+  if (/\b(?:responses?|returns?|answers?|result|output)\b/i.test(name)) return 'response';
+  return wordsOf(name).length <= 6 && /\brequest\b/i.test(name) ? 'request' : null;
+}
+
 /** The names of a table or a list as fields of the request, as far as their place says so. A label that is missing leaves it to `isField`. */
 const requestNames = (names: string[], where: Location, isField: boolean): Partial<Block> =>
   where === 'body' || (where === 'unknown' && isField) ? { requestFields: names } : where === 'unknown' ? { maybeRequestFields: names } : {};
@@ -486,24 +510,43 @@ function lineBlock(line: Line, file: string, location: Location, knownFields: Re
   return block(constraints.some(({ kind }) => kind !== 'status') ? PRIORITY.rule : /[`\d]/.test(text) ? PRIORITY.detail : PRIORITY.prose, text, line.number, { constraints, ...names });
 }
 
+/** Whether a line of a table or a list says something about a field. */
+const speaksOfField = (entry: Block): boolean => entry.requestFields.length > 0 || entry.maybeRequestFields.length > 0 || entry.constraints.some(({ field }) => field !== null);
+
+/** A line that begins with a status, such as `HTTP 201 Created`, `Status: 400` or `- 200`. */
+const STATUS_LEAD_RE = /^(?:[-*+]\s+)?(?:HTTP(?:\/\d(?:\.\d)?)?|status|codes?|[\s:=-])*[1-5]\d\d\b/i;
+/** A sentence that begins with what the call answers: "Returns the created order". One that only speaks of it, such as "What you write is returned", does not. */
+const ANSWER_LEAD_RE = /^(?:[-*+]\s+)?(?:the\s+)?(?:returns?|responses?|answers?)\b/i;
+
 type FenceMeaning = { answer: 'success' | 'error' | 'request' | 'none'; json: string | null };
 
-/** Whether a fence is a 2xx answer or a request, by its own first line, else by its label. A block nobody labels is an answer only of a GET. */
-function fenceMeaning(content: string, info: string, label: string, method: string): FenceMeaning {
+/**
+ * Whether a fence is a 2xx answer or a request: by its own first line, else by the line
+ * above it, else by the heading or label it stands under. That one comes first while
+ * its own block is still `awaited`: "**Request body**", a sentence about the fields, and
+ * then the example. A line that begins with a status or with what the call returns names
+ * the block below it all the same. A block nobody labels is an answer only of a GET.
+ */
+function fenceMeaning(content: string, info: string, label: string, method: string, under: Side | null = null, awaited = false): FenceMeaning {
   const first = content.trimStart().split('\n', 1)[0].slice(0, MAX_LINE_CHARS);
   const afterHead = (): string => /\n\s*\n([\s\S]*)$/.exec(content)?.[1] ?? '';
   const status = /^HTTP\/\d(?:\.\d)?\s+([1-5])\d\d\b/.exec(first);
   if (status !== null) return { answer: status[1] === '2' ? 'success' : 'error', json: afterHead() };
   if (new RegExp(`^${METHOD}\\s`).test(first)) return { answer: 'request', json: afterHead() };
   if (/^(?:json[5c]?|jsonc|javascript|js|typescript|ts|http)?$/i.test(info) === false) return { answer: 'none', json: null };
-  const plain = withoutMarkup(label);
+  const plain = withoutMarkup(label).trim();
+  const bySide: FenceMeaning | null = under === null ? null : { answer: under === 'response' ? 'success' : under, json: content };
+  if (REQUEST_LABEL_RE.test(plain) && (under === null || under === 'request' || /\b(?:request|input)\b/i.test(plain))) return { answer: 'request', json: content };
+  const isStatusLead = STATUS_LEAD_RE.test(plain);
+  if (bySide !== null && awaited && !plain.endsWith(':') && !isStatusLead && !(under === 'request' && ANSWER_LEAD_RE.test(plain))) return bySide;
   const codes = [...plain.matchAll(/(?<![\p{L}\p{N}.,-])([1-5])\d\d(?![\p{L}\p{N}]|[.,]\d)/gu)].map((match) => match[1]);
   const answer = /\b(?:responses?|returns?|returned|answers?|result|output)\b/i.test(plain);
   const request = /\b(?:request|payload|body|input|send|parameters?)\b/i.test(plain);
-  if (codes.length > 0 && (answer || !request)) return { answer: codes.every((code) => code === '2') ? 'success' : codes.every((code) => code !== '2') ? 'error' : 'none', json: content };
+  if (codes.length > 0 && (answer || !request || isStatusLead)) return { answer: codes.every((code) => code === '2') ? 'success' : codes.every((code) => code !== '2') ? 'error' : 'none', json: content };
   if (/\berrors?\b/i.test(plain)) return { answer: 'error', json: content };
   if (answer) return { answer: 'success', json: content };
-  if (request) return { answer: 'request', json: content };
+  if (request && (under === null || under === 'request')) return { answer: 'request', json: content };
+  if (bySide !== null) return bySide;
   return { answer: method === 'GET' ? 'success' : 'none', json: content };
 }
 
@@ -607,6 +650,10 @@ function sectionBlocks(lines: readonly MarkdownLine[], file: string, method: str
   let label = '';
   let heading = '';
   let location: Location = 'unknown';
+  // The side of the last heading or label, whether its own block is still to come, and the level of that heading.
+  let [side, awaited, sideLevel]: [Side | null, boolean, number] = [null, false, 0];
+  /** The fields of the request example above; empty after "No request body". Null while neither stands there. */
+  let example: ReadonlySet<string> | null = null;
   const knownFields = new Set<string>();
   // Fields are known before the sentences that speak about them, wherever those stand.
   for (const line of lines) {
@@ -618,7 +665,11 @@ function sectionBlocks(lines: readonly MarkdownLine[], file: string, method: str
     if (line.heading !== null) {
       blocks.push(block(i === 0 ? PRIORITY.heading : PRIORITY.answer, line.text, line.number));
       [heading, label] = [i === 0 ? '' : line.text, ''];
-      location = locationOf(heading) ?? (i === 0 ? location : 'unknown');
+      location = NO_BODY_RE.test(heading) ? 'unknown' : locationOf(heading) ?? (i === 0 ? location : 'unknown');
+      const named = i === 0 ? null : sideOfLabel(line.heading.text, null);
+      // "##### Example" below "#### Request body" is still about the request.
+      if (named !== null || line.heading.level <= sideLevel || side === null) [side, awaited, sideLevel] = [named, named !== null, line.heading.level];
+      if (named !== null || side === null) example = null;
       continue;
     }
     if (line.fence !== null) {
@@ -628,11 +679,13 @@ function sectionBlocks(lines: readonly MarkdownLine[], file: string, method: str
       const closed = inside.length > 1 && /^ {0,3}(?:`{3,}|~{3,})\s*$/.test(inside.at(-1)!.text);
       const content = inside.slice(1, closed ? -1 : undefined).map(({ text }) => text).join('\n');
       const info = /^ {0,3}[`~]+\s*([^\s`{]*)/.exec(line.text)?.[1] ?? '';
-      const meaning = fenceMeaning(content, info, label || heading, method);
+      const meaning = fenceMeaning(content, info, NO_BODY_RE.test(label) ? '' : label || heading, method, side, awaited);
       if (new RegExp(`^\\s*${METHOD}\\s`).test(content)) location = 'body'; // What follows an example of the request explains its fields.
       const shape = meaning.json === null ? null : jsonExampleShape(meaning.json);
       const paths = shape === null || whole ? [] : shapePaths(shape);
       const answers = meaning.answer === 'success' ? paths : [];
+      if (shape !== null) awaited = false;
+      if (shape !== null && meaning.answer === 'request') example = new Set(paths);
       blocks.push(block(shape !== null || i === 0 ? PRIORITY.answer : PRIORITY.detail, inside.map(({ text }) => text).join('\n') + (closed ? '' : '\n```'), line.number, { responsePaths: answers, ...(meaning.answer === 'request' ? { requestFields: paths } : meaning.answer === 'none' ? { maybeRequestFields: paths } : {}) }));
       if (whole && shape !== null) object ??= { paths: shapePaths(shape), json: blocks.at(-1)! };
       i = end - 1;
@@ -641,28 +694,45 @@ function sectionBlocks(lines: readonly MarkdownLine[], file: string, method: str
     if (isTableRow(line.text)) {
       let end = i;
       while (end < lines.length && lines[end].fence === null && isTableRow(lines[end].text)) end += 1;
-      blocks.push(...tableBlocks(lines.slice(i, end), file, location));
+      const rows = tableBlocks(lines.slice(i, end), file, location);
+      // The table is what "**Request body**" announced, so the next example has to say for itself what it is.
+      if (side === 'request' && rows.some(speaksOfField)) awaited = false;
+      blocks.push(...rows);
       i = end - 1;
       continue;
     }
     const next = lines.slice(i + 1).find(({ text }) => text.trim() !== '');
     const isLabel = next !== undefined && (next.fence !== null || isTableRow(next.text)) && line.text.length <= 300;
     label = line.text.slice(0, MAX_LINE_CHARS);
-    location = labelLocation(line.text, isLabel || (next !== undefined && LIST_ITEM_RE.test(next.text)) ? next!.text : null) ?? location;
+    const bodyless = NO_BODY_RE.test(label) && !LIST_ITEM_RE.test(label);
+    const place = bodyless ? 'unknown' : labelLocation(line.text, isLabel || (next !== undefined && LIST_ITEM_RE.test(next.text)) ? next!.text : null);
+    if (place !== null) [location, example] = [place, bodyless ? new Set() : null];
+    const named = sideOfLabel(label, side);
+    // A label ends at the next heading, whatever its level.
+    if (named !== null) [side, awaited, sideLevel] = [named, true, 6];
+    if (bodyless && side === 'request') side = null;
     const entry = lineBlock(line, file, location, knownFields);
+    // "`status` must be `draft`" below an example without a `status` speaks of the record. An entry with a type or a rule is a field all the same.
+    if (example !== null && entry.constraints.every(({ field }) => field === null) && !/^\s*\S+\s+\S+\s*\(/.test(label) && entry.requestFields.some((name) => !example!.has(name))) {
+      [entry.requestFields, entry.maybeRequestFields] = [[], [...entry.maybeRequestFields, ...entry.requestFields]];
+    }
+    // A list of fields is the announced block just as a table is.
+    if (side === 'request' && LIST_ITEM_RE.test(label) && speaksOfField(entry)) awaited = false;
     // **Request body:** `{ "email": "..." }`
     const inline = /`(\{[^`]{2,900}\}|\[[^`]{2,900}\])`/.exec(label)?.[1];
     const shape = inline === undefined ? null : jsonExampleShape(inline);
     if (shape !== null) {
       entry.priority = PRIORITY.answer;
-      const { answer } = fenceMeaning(inline!, '', label.replace(inline!, ''), method);
+      const { answer } = fenceMeaning(inline!, '', label.replace(inline!, '').replace(/[`*\s]+$/, ''), method, side);
+      awaited = false;
+      if (answer === 'request') example = new Set(shapePaths(shape));
       if (answer === 'success' && !whole) entry.responsePaths = shapePaths(shape);
       else if (answer !== 'error' && !whole) entry[answer === 'request' ? 'requestFields' : 'maybeRequestFields'] = shapePaths(shape);
       if (whole) object ??= { paths: shapePaths(shape), json: entry };
     }
     const plain = withoutMarkup(label);
-    const named = /(?<![\p{L}\p{N}_])([\p{L}][\p{L}\p{N}_]{2,60}) object(?!s)\b/u.exec(plain)?.[1];
-    if (named !== undefined && /\b(?:response|returns?)\b/i.test(plain) && !/\b(?:list|array|page|each|every|containing)\b|\[|\{/i.test(plain) && statusCodesOf(label).every((code) => code >= 200 && code < 300)) entry.responseShape = named;
+    const objectName = /(?<![\p{L}\p{N}_])([\p{L}][\p{L}\p{N}_]{2,60}) object(?!s)\b/u.exec(plain)?.[1];
+    if (objectName !== undefined && /\b(?:response|returns?)\b/i.test(plain) && !/\b(?:list|array|page|each|every|containing)\b|\[|\{/i.test(plain) && statusCodesOf(label).every((code) => code >= 200 && code < 300)) entry.responseShape = objectName;
     if (isLabel || i === 0) entry.priority = Math.min(entry.priority, i === 0 ? PRIORITY.heading : PRIORITY.answer);
     blocks.push(entry);
   }
@@ -1050,12 +1120,17 @@ type IndexEntry = { ref: EndpointRef; endpoints: Endpoint[]; request: Map<string
 const INDEX_NAME_RE = /^[\p{L}_$][\p{L}\p{N}_$-]{0,59}$/u;
 const MAX_INDEX_LINE_CHARS = 400;
 const INDEX_HEAD = 'Every documented endpoint in one line: req = fields of the request body (* required), 2xx = fields of the answer, {...} = inside of the field, [] = a list';
-/** From the poorest line to the richest: how many names, how deep, and whether optional ones and the answer count. */
+/**
+ * From the poorest line to the richest: how many names, how deep, whether the answer
+ * counts, and which fields of the request do. An example shows what is sent and states
+ * nothing as required, so a request without a stated one gives all its names early.
+ */
 const INDEX_LEVELS = [
-  { names: 8, request: 0, answer: -1, optional: false },
-  { names: 8, request: 0, answer: 0, optional: false },
-  { names: 10, request: 0, answer: 1, optional: true },
-  { names: 20, request: 1, answer: 2, optional: true },
+  { names: 8, request: 0, answer: -1, sent: 'required' },
+  { names: 8, request: 0, answer: -1, sent: 'required or unstated' },
+  { names: 8, request: 0, answer: 0, sent: 'required or unstated' },
+  { names: 10, request: 0, answer: 1, sent: 'all' },
+  { names: 20, request: 1, answer: 2, sent: 'all' },
 ] as const;
 
 function namedFields(paths: Iterable<string>, required: ReadonlySet<string> = new Set()): Map<string, NamedField> {
@@ -1084,14 +1159,15 @@ function namesText(fields: ReadonlyMap<string, NamedField>, limit: number, depth
 
 function indexLine({ ref, request, answer, lines }: IndexEntry, at: number): string {
   const level = INDEX_LEVELS[at];
-  const wanted = level.optional ? request : new Map([...request].filter(([, field]) => field.required));
+  const required = new Map([...request].filter(([, field]) => field.required));
+  const wanted = level.sent === 'all' || (level.sent !== 'required' && required.size === 0) ? request : required;
   const sent = namesText(wanted, level.names, level.request);
   const answered = level.answer < 0 ? '' : namesText(answer, level.names, level.answer);
   return lines[at] ??= safeLine(`${ref.method} ${safeLine(ref.path, 160)}${sent === '' ? '' : ` — req: ${sent}`}${answered === '' ? '' : ` — 2xx: ${answered}`}`, MAX_INDEX_LINE_CHARS);
 }
 
 /** `finish` and `invoices` of an address, in the form in which a sentence and an address meet. */
-const stemsOf = (text: string): string[] =>
+export const stemsOf = (text: string): string[] =>
   (text.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').toLowerCase().match(/\p{L}{3,40}/gu) ?? []).map((word) => word.replace(/ies$/, 'y').replace(/(?:(?<=ss|x|ch|sh)es|(?<!s)s)$/, ''));
 
 /** A plan asks about the same documents for every case. */

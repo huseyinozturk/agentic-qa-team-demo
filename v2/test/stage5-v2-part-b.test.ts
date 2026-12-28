@@ -27,11 +27,11 @@ import { initProjectWorkspace } from '../orchestrator/project-init.ts';
 import { runProjectSpecs } from '../orchestrator/project-runner.ts';
 import type { RunRecord } from '../orchestrator/runner.ts';
 import { loadRunState } from '../orchestrator/state.ts';
-import { classifyFailure, detectFailureClusters, mayFix, type ClusterContext, type FailedSpec, type FailureInput } from '../orchestrator/stage5/classify.ts';
+import { classifyFailure, detectFailureClusters, mayFix, type ClusterContext, type FailedSpec, type FailureInput, type FailureVerdict } from '../orchestrator/stage5/classify.ts';
 import { applyRewrites, locatorRewrites } from '../orchestrator/stage5/cluster-repair.ts';
 import { buildContractSlice, loadContractIndex, MAX_ENDPOINT_INDEX_TOKENS, type ContractSlice } from '../orchestrator/stage5/contract-slice.ts';
 import { formatPooledShapes, MAX_POOLED_SHAPES_BYTES, maskTexts, pooledShapes, receivedTexts, type DiagnosticCall, type DiagnosticRun, type ValueShape } from '../orchestrator/stage5/diagnostic-recorder.ts';
-import { payloadChangeProblem } from '../orchestrator/stage5/doc-bound.ts';
+import { payloadChangeProblem, refusedFields } from '../orchestrator/stage5/doc-bound.ts';
 import { checkDraftFix, type DraftFixInput, type DraftFixVerdict } from '../orchestrator/stage5/draft-guard.ts';
 import { MAX_DRAFT_FIX_TURNS, NOT_REACHED_FILE, writeNotReached } from '../orchestrator/stage5/driver.ts';
 import { loadDraft } from '../orchestrator/stage5/drafts.ts';
@@ -39,7 +39,7 @@ import { ledgerEntry, loadLedger, type LedgerEntry } from '../orchestrator/stage
 import { pinnedSpecPaths } from '../orchestrator/stage5/plan.ts';
 import { MAX_DRAFT_FIX_PROMPT_BYTES } from '../orchestrator/stage5/prompts.ts';
 import { byteLength, estimateTokens } from '../orchestrator/stage5/shared.ts';
-import { calledEndpoints, httpCallsIn, payloadFields } from '../orchestrator/stage5/spec-calls.ts';
+import { calledEndpoints, httpCallsIn, payloadFields, sendsNoBody } from '../orchestrator/stage5/spec-calls.ts';
 import { difference, isWordForWord, MAX_COMPARE_STEPS, specFacts, type CompareOptions } from '../orchestrator/stage5/spec-compare.ts';
 import { exportedValues, withSupportImport } from '../orchestrator/stage5/support-import.ts';
 import { failedStepIndex, failedStepInfo, verifyCase, type CaseInput, type DiagnosticRunner, type FailedStepInfo, type PacketSpecRunner, type VerifyContext } from '../orchestrator/stage5/verify.ts';
@@ -520,6 +520,61 @@ test('spec compare: a value is found behind an arrow, a default, another name an
   assert.equal(isWordForWord(old.sf.statements.at(-1)!, now.sf.statements.at(-1)!, old, now), true);
 });
 
+test('spec compare: a parameter stands for what its callers give it, also when no word of the function changed', () => {
+  const check = "await expect(page.getByRole('status')).toHaveText";
+  const spec = (top: string, body: string): string => `${top}\ntest('x', async ({ page }) => {\n  ${body}\n});\n`;
+  /** The one assertion of a file that says `toHaveText(...)`. */
+  const compared = (before: string, after: string): { isSame: boolean; reason: string | null } => {
+    const [old, now] = [factsOf(before), factsOf(after)];
+    const assertion = (facts: typeof old): ts.Node => walkNodes(facts.sf).filter((node) => ts.isExpressionStatement(node) && node.getText(facts.sf).startsWith(check)).at(-1)!;
+    return {
+      isSame: isWordForWord(assertion(old), assertion(now), old, now),
+      reason: difference(assertion(old), assertion(now), { old, now, narrow: false, drift: [], steps: { left: MAX_COMPARE_STEPS } }),
+    };
+  };
+  const cases: Array<[what: string, source: (value: string) => string]> = [
+    ['an argument', (value) => spec(`async function shows(page: any, wanted: string) {\n  ${check}(wanted);\n}`, `await shows(page, ${value});`)],
+    ['a part of an argument', (value) => spec(`async function shows(page: any, { wanted }: any) {\n  ${check}(wanted);\n}`, `await shows(page, { wanted: ${value} });`)],
+    ['a renamed part inside of a part', (value) => spec(`const shows = async (page: any, { row: { text: wanted } }: any) => {\n  ${check}(wanted);\n};`, `await shows(page, { row: { text: ${value} } });`)],
+    ['the list of a callback', (value) => spec('', `for (const go of [1]) await Promise.all([${value}].map(async (wanted) => {\n    ${check}(wanted);\n  }));`)],
+    ['a callback that has a name', (value) => spec('', `const shows = async (wanted: string) => {\n    ${check}(wanted);\n  };\n  await Promise.all([${value}].map(shows));`)],
+    ['the rest of the arguments', (value) => spec(`async function shows(page: any, ...wanted: string[]) {\n  ${check}(wanted[1]);\n}`, `await shows(page, 'a', ${value});`)],
+    ['a spread', (value) => spec(`async function shows(page: any, wanted: string) {\n  ${check}(wanted);\n}`, `const args = [page, ${value}] as const;\n  await shows(...args);`)],
+    ['two functions away', (value) => spec(`async function shows(page: any, wanted: string) {\n  ${check}(wanted);\n}\nconst both = async (page: any, text: string) => shows(page, text);`, `await both(page, ${value});`)],
+    ['a function of an object', (value) => spec(`const see = { shows: async (page: any, wanted: string) => {\n  ${check}(wanted);\n} };`, `await see.shows(page, ${value});`)],
+    ['a method and what its class was made with', (value) => spec(`class Screen {\n  constructor(private page: any, private wanted: string) { this.text = wanted; }\n  text: string;\n  async shows(page: any, wanted: string) {\n  ${check}(wanted);\n  }\n}`, `await new Screen(page, 'x').shows(page, ${value});`)],
+    ['an object that a function fills for the check', (value) => spec("let sent: any;\nasync function send(text: string) {\n  const payload = { text };\n  sent = payload;\n}", `await send(${value});\n  ${check}(sent.text);`)],
+  ];
+  for (const [what, source] of cases) {
+    const changed = compared(source("'done'"), source("'open'"));
+    assert.equal(changed.isSame, false, what);
+    assert.match(changed.reason ?? '', /'done' became 'open'/, what);
+    // The same callers, and one change that has nothing to do with them.
+    assert.deepEqual(compared(source("'done'"), `const other = 1;\n${source("'done'")}`), { isSame: true, reason: null }, what);
+  }
+  // Nobody can say who runs a function that lies in a list, so nothing vouches for what it gets.
+  const handed = (value: string): string => spec(`const shows = async (page: any, wanted: string) => {\n  ${check}(wanted);\n};\nconst all = [shows];`, `await all[0](page, ${value});`);
+  assert.equal(compared(handed("'done'"), handed("'open'")).isSame, false);
+  assert.match(compared(handed("'done'"), handed("'open'")).reason ?? '', /only a run would tell what page gets from its callers/);
+
+  // A call that is added gives the old ones nothing, and what a call in the check gives stands in the check.
+  const shows = `async function shows(page: any, wanted: string) {\n  ${check}(wanted);\n}`;
+  assert.deepEqual(compared(spec(shows, "await shows(page, 'done');"), spec(shows, "await shows(page, 'new');\n  await shows(page, 'done');")), { isSame: false, reason: null });
+  assert.match(compared(spec(shows, "await shows(page, 'a');\n  await shows(page, 'b');"), spec(shows, "await shows(page, 'b');\n  await shows(page, 'a');")).reason ?? '', /wanted gets another value from its caller/, 'the order counts');
+  assert.match(compared(spec(shows, "await shows(page, 'done');"), spec(shows, '')).reason ?? '', /the call is gone/);
+  // The runner gives a test its page, whatever the title says. What a function of the file gives with it counts.
+  const titled = (title: string, run = 'test'): string => `const check = async (text: string, go: any) => go({ page: {} }, text);\n${run}('${title}', async ({ page }: any, wanted: any) => {\n  ${check}(wanted);\n});\n`;
+  assert.deepEqual(compared(titled('done'), titled('open')), { isSame: true, reason: null });
+  assert.match(compared(titled('done', 'check'), titled('open', 'check')).reason ?? '', /'done' became 'open'/);
+  const money = 'const money = (cents: number) => `${cents / 100} EUR`;';
+  assert.deepEqual(compared(spec(money, `await page.getByLabel('Amount').fill(money(500));\n  ${check}(money(100));`), spec(money, `await page.getByLabel('Amount').fill(money(700));\n  ${check}(money(100));`)), { isSame: false, reason: null });
+  assert.match(compared(spec(money, `${check}(money(100));`), spec(money, `${check}(money(200));`)).reason ?? '', /100 became 200/);
+  // A function that calls itself, and one that nobody calls, come to an end.
+  const again = `async function shows(page: any, wanted: string, left: number) {\n  ${check}(wanted);\n  if (left > 0) await shows(page, wanted, left - 1);\n}`;
+  assert.deepEqual(compared(spec(again, "await shows(page, 'done', 2);"), spec(again, "await shows(page, 'done', 2);\n  const x = 1;")), { isSame: true, reason: null });
+  assert.deepEqual(compared(spec(shows, ''), spec(shows, 'const x = 1;')), { isSame: true, reason: null });
+});
+
 test('payload fields: of the options of a helper only the body counts, and a helper without such an option gets the body itself', () => {
   const fields = (call: string): string[] => {
     const facts = factsOf(`const retry = { retries: 2, title: 'none' };\nconst body = { title: 'AB', hours: 2 };\n${call};\n`);
@@ -531,6 +586,25 @@ test('payload fields: of the options of a helper only the body counts, and a hel
     assert.deepEqual(fields(call), ['hours', 'title'], call);
   }
   assert.deepEqual(fields("request.post('/api/jobs', { data: body, headers: { a: 'b' }, timeout: 5 })"), ['hours', 'title']);
+});
+
+test('payload fields: only the exact name of a caller or a credential stands for no body', () => {
+  const isBodyless = (call: string, top = ''): boolean => {
+    const facts = factsOf(`${top}\n${call};\n`);
+    const [sent, ...more] = httpCallsIn(facts.sf, facts);
+    assert.ok(sent && more.length === 0, call);
+    return sendsNoBody(sent, facts);
+  };
+  const post = (rest: string): string => `apiCall('POST', '/api/users'${rest})`;
+  for (const rest of ['', ', token', ', { token }', ', { as: manager }', ", { actor: 'manager' }", ", { role: 'clerk' }", ', accessToken', ", await tokenOf('clerk')", ', session.token', ', { ...{ token } }', ', { headers: { a: 1 }, timeout: 5 }', ", { auth: tokenOf('clerk') }"]) {
+    assert.equal(isBodyless(post(rest)), true, post(rest));
+  }
+  assert.equal(isBodyless(post(', manager'), "const manager = await tokenOf('manager');"), true, 'a name is what it was made with');
+  for (const rest of [', makeUser(x)', ', await makeUser(x)', ', newUser', ', user', ', { newUser: opaquePayload }', ', { newUser }', ', buildSession(x)', ', { deviceToken: opaque }', ', { userRole: opaque }', ', { ...opaque }', ', payload.newUser', ', { nextActor: opaque, token }']) {
+    assert.equal(isBodyless(post(rest)), false, post(rest));
+  }
+  assert.equal(isBodyless(post(', made'), 'const made = makeUser(x);'), false);
+  assert.equal(isBodyless(post(', made'), "const makeToken = (x: any) => x;\nconst made = makeToken({ name: 'x' });"), false);
 });
 
 // ================================================================ 5. Gate 0: what a fix may do
@@ -1064,6 +1138,505 @@ test('setup helper: its payload may be repaired although the event uses what it 
   ]));
 });
 
+// ================================================================ 5c. refusals that name no field, and values that come from a caller
+
+/** A made-up application of a customer. Its bodies are examples, and it says what is wrong in a code or in the details of an error. */
+const CLAIMS_MD = `# Claims
+
+### POST /api/claims
+
+**Request body**
+
+| Field | Type | Required | Rules |
+|---|---|---|---|
+| \`vendor\` | string | yes | 2-80 characters |
+| \`amountCents\` | integer | yes | between 1 and 500000 |
+| \`category\` | string | yes | one of \`travel\`, \`meals\` |
+| \`memo\` | string | no | free text |
+| \`urgent\` | boolean | no | |
+
+**Response** \`201\`
+
+${FENCE}json
+{ "id": "c-1", "status": "draft" }
+${FENCE}
+
+### POST /api/claims/:id/reject
+
+The author sees the reason and gets the claim back.
+
+**Request body**
+
+What the reviewer writes is returned to the author.
+
+${FENCE}json
+{ "reason": "The receipt is missing", "notify": true }
+${FENCE}
+
+**Response** \`200\`
+
+${FENCE}json
+{ "id": "c-1", "status": "rejected" }
+${FENCE}
+
+### POST /api/claims/:id/submit
+
+**Request body:** \`{ "comment": "Please have a look" }\`
+
+### POST /api/members
+
+**Request body:** \`{ "role": "clerk", "city": "Bergen" }\`
+
+### GET /api/budgets
+
+**Response** \`200\`
+
+${FENCE}json
+{ "counted": 1 }
+${FENCE}
+`;
+const CLAIM_CASE: TestCase = {
+  ...API_CASE, id: 'claim-001', title: 'What is handed in counts', can_fail_rationale: 'The count stays the same when the rule is broken.',
+  steps: [
+    step('setup', 'the budget is nearly used up and one more claim waits', [item('claim-001.1.a', 'setup', 'there is something to hand in', { expected_value: 201 })]),
+    step('check', 'hand it in and send GET /api/budgets', [item('claim-001.2.a', 'expectation', 'the budget counts the amountCents and the category of the claim', { expected_value: 1 })]),
+  ],
+  stimulus_contract: { kind: 'state-change', stimulus_marker: 'hand-in', stimulus_action: 'Somebody hands it in', outcome_item_ids: ['claim-001.2.a'], discriminating_data: 'Nothing was counted before' },
+} as TestCase;
+const CLAIM = "{ vendor: 'Corner cafe', amountCents: 4200, category: 'meals' }";
+type ClaimParts = { /** Functions above the test. */ top: string; setup: string; created: string; inEvent: string; event: string; subject: string; expected: string; fixtures: string };
+const claimSpec = (over: Partial<ClaimParts> = {}): string => {
+  const parts: ClaimParts = { top: '', setup: '', created: `{ body: ${CLAIM} }`, inEvent: '', event: ", { body: { comment: 'please' } }", subject: 'budgets.body.counted', expected: '1', fixtures: '', ...over };
+  return [
+    '// case: claim-001', '// tickets: [none]', '// name: What is handed in counts', '// tags: [regression]', "import { test, expect } from '@playwright/test';", "import { apiCall, tokenOf } from './support.ts';", ...(parts.top ? [parts.top] : []), '',
+    `test('claim-001', async (${parts.fixtures}) => {`, "  const token = await tokenOf('clerk');", ...(parts.setup ? [`  ${parts.setup}`] : []),
+    `  const created = await apiCall('POST', '/api/claims', ${parts.created});`, "  expect(created.status, 'claim-001.1.a').toBe(201);",
+    "  await test.step('stimulus: hand-in', async () => {", ...(parts.inEvent ? [`    ${parts.inEvent}`] : []), `    await apiCall('POST', \`/api/claims/\${created.body.id}/submit\`${parts.event});`, '  });',
+    "  const budgets = await apiCall('GET', '/api/budgets');", `  expect(${parts.subject}, 'claim-001.2.a').toBe(${parts.expected});`, '});', '',
+  ].join('\n');
+};
+/** A refusal that says in its details, its code or its message what it is about, and in no list of fields. */
+const claimRefused = (details: Record<string, string> | null, message = 'the claim cannot be taken', errorCode = 'CLAIM_REFUSED', target = 'POST /api/claims'): DiagnosticCall =>
+  callOf(2, target, 400, { error_code: errorCode, response_shape: { error: { code: 'string', message: 'string', ...(details ? { details } : {}) } }, validation_fields: [{ field: null, message }] });
+const CAP = { category: 'string', capCents: 'number', amountCents: 'number' };
+const OVER_CAP = claimRefused(CAP, 'the cap of the month is reached', 'CAP_EXCEEDED');
+const REASON_TOO_SHORT = claimRefused(null, 'A rejection reason has at least ten characters.', 'REJECTION_REASON_TOO_SHORT', 'POST /api/claims/{id}/reject');
+
+type ClaimPatch = { what: string; from: Partial<ClaimParts>; to: Partial<ClaimParts>; first?: Partial<ClaimParts>; calls?: DiagnosticCall[]; testCase?: TestCase; problem?: RegExp; notes?: RegExp[] };
+function judgeClaims(t: Cleanup, patches: readonly ClaimPatch[], usual: DiagnosticCall[]): Array<{ patch: ClaimPatch; verdict: DraftFixVerdict }> {
+  const ws = tempDir(t);
+  put(ws, 'inputs/docs/API.md', CLAIMS_MD);
+  const contractSlice = buildContractSlice(loadContractIndex(ws), [CLAIM_CASE], { indexAlone: true })!;
+  return patches.map((patch) => ({ patch, verdict: checkDraftFix({
+    beforeSource: claimSpec(patch.from), afterSource: claimSpec(patch.to), ...(patch.first ? { originalSource: claimSpec(patch.first) } : {}), testCase: patch.testCase ?? CLAIM_CASE, specPath: 'e2e/web/claim-001.spec.ts',
+    contractSlice, diagnosticTrace: runOf(patch.calls ?? usual).trace,
+  }) }));
+}
+function claimsPass(results: ReturnType<typeof judgeClaims>): void {
+  assert.deepEqual(results.filter(({ verdict }) => !verdict.ok).map(({ patch, verdict }) => `${patch.what}: ${verdict.problems.join('; ')}`), []);
+  for (const { patch, verdict } of results) {
+    const [notes, wanted] = [verdict.driftNotes ?? [], patch.notes ?? []];
+    assert.equal(notes.length, wanted.length, `${patch.what}: ${notes.join('; ')}`);
+    for (const note of wanted) assert.ok(notes.some((text) => note.test(text)), `${patch.what}: ${note} in ${notes.join('; ')}`);
+  }
+}
+function claimsFail(results: ReturnType<typeof judgeClaims>): void {
+  assert.deepEqual(results.filter(({ verdict }) => verdict.ok).map(({ patch }) => patch.what), [], 'no patch of this list may pass');
+  for (const { patch, verdict } of results) {
+    if (patch.problem) assert.match(verdict.problems.join('\n'), patch.problem, patch.what);
+    assert.equal(verdict.driftNotes, undefined, patch.what);
+  }
+}
+const claimCaseWith = (over: Partial<CaseStep>, more: Partial<TestCase> = {}): TestCase => ({ ...CLAIM_CASE, steps: [{ ...CLAIM_CASE.steps[0], ...over } as CaseStep, CLAIM_CASE.steps[1]], ...more });
+const UNEXPLAINED = (field: string): RegExp => new RegExp(`refused what the setup sent for ${field}, and no document says which rule it broke`);
+const SPOKEN_OF = (field: string): RegExp => new RegExp(`the setup sends another ${field} to POST \\S+ now, and a check of the case speaks of it`);
+
+test('refused fields: the keys of details, a code and a message name a documented field, and nothing else does', () => {
+  const documented = new Set(['category', 'amountCents', 'reason', 'title', 'message', 'code', 'address', 'address.city', 'expenseDate']);
+  const read = (over: Partial<DiagnosticCall>, sent: string[] = ['title']): [string[], string[]] => {
+    const { named, together } = refusedFields({ response_shape: null, error_code: null, validation_fields: [], ...over }, documented, new Set(sent));
+    return [[...named].sort(), [...together].sort()];
+  };
+  const inDetails = (details: Record<string, unknown>): Partial<DiagnosticCall> => ({ response_shape: { error: { code: 'string', message: 'string', details } } as never });
+  assert.deepEqual(read(inDetails(CAP)), [['amountCents', 'category'], ['amountCents', 'category']], 'capCents is no field of the request');
+  assert.deepEqual(read({ response_shape: { details: { fields: { category: 'string' } } } }), [['category'], []], 'one field alone is nothing together');
+  assert.deepEqual(read({ response_shape: { category: 'string', amountCents: 'number' } }), [[], []], 'the answer itself is no detail of an error');
+  assert.deepEqual(read(inDetails({ message: 'string', code: 'string', reason: 'string' })), [[], []], 'what describes the error names no field');
+  assert.deepEqual(read(inDetails({ address: { city: 'string' } })), [['address', 'address.city'], []], 'a place and its part are one');
+  // An answer that repeats the whole request names nothing in it.
+  assert.deepEqual(read(inDetails({ category: 'string', amountCents: 'number', title: 'string' }), ['category', 'amountCents', 'title']), [[], []]);
+  assert.deepEqual(read(inDetails(CAP), ['category', 'amountCents', 'title']), [['amountCents', 'category'], ['amountCents', 'category']]);
+  // Words of a code and of a message, whole ones only.
+  const said = (code: string | null, message: string | null): Partial<DiagnosticCall> => ({ error_code: code, validation_fields: [{ field: null, message }] });
+  assert.deepEqual(read(said('REJECTION_REASON_TOO_SHORT', null)), [['reason'], []]);
+  assert.deepEqual(read(said('RejectionReasonTooShort', null)), [['reason'], []]);
+  assert.deepEqual(read(said(null, 'A rejection reason has at least ten characters.')), [['reason'], []]);
+  assert.deepEqual(read(said('FUTURE_DATE', 'unreasonable subtitles')), [[], []], 'a part of a word or of a name is none');
+  assert.deepEqual(read(said(null, 'the title and the category do not fit')), [['category', 'title'], []], 'common words of a sentence are no proof that the two belong together');
+  assert.deepEqual(read(said(null, 'the amount cents of an expense date')), [['amountCents', 'expenseDate'], ['amountCents', 'expenseDate']]);
+  // An answer that says which field it means is taken at its word.
+  assert.deepEqual(read({ ...inDetails(CAP), validation_fields: [{ field: 'body.title', message: 'the category does not allow it' }] }), [['title'], []]);
+});
+
+test('setup payload: a refusal without a list of fields counts for the field its code, message or details name', (t) => {
+  const memo = (text: string): Partial<ClaimParts> => ({ created: `{ body: { vendor: 'Corner cafe', amountCents: 4200, category: 'meals', memo: ${text} } }` });
+  const reject = (body: string): Partial<ClaimParts> => ({ setup: `await apiCall('POST', '/api/claims/c-9/reject', { token, body: ${body} });` });
+  claimsPass(judgeClaims(t, [
+    { what: 'by its code and its message', from: reject("{ reason: 'no' }"), to: reject("{ reason: 'The receipt cannot be read' }"), calls: [REASON_TOO_SHORT], notes: [UNEXPLAINED('reason')] },
+    { what: 'by its code alone', from: reject("{ reason: 'no' }"), to: reject("{ reason: 'The receipt cannot be read' }"), calls: [{ ...REASON_TOO_SHORT, validation_fields: [] }], notes: [UNEXPLAINED('reason')] },
+    { what: 'by a key of its details', from: memo("'x'"), to: memo("'Lunch with a customer'"), calls: [claimRefused({ memo: 'string', max: 'number' })], notes: [UNEXPLAINED('memo')] },
+  ], []));
+  claimsFail(judgeClaims(t, [
+    { what: 'a field that it does not name', from: memo("'x'"), to: memo("'Lunch with a customer'"), calls: [claimRefused({ vendor: 'string' })], problem: /does not name memo/ },
+    { what: 'a key outside of the details', from: memo("'x'"), to: memo("'Lunch with a customer'"), calls: [{ ...claimRefused(null), response_shape: { memo: 'string', error: { code: 'string' } } }], problem: /does not name memo/ },
+    { what: 'a part of a word', from: memo("'x'"), to: memo("'Lunch with a customer'"), calls: [claimRefused(null, 'the memory is full', 'OUT_OF_MEMORY')], problem: /does not name memo/ },
+    { what: 'another field that the answer names in a list', from: memo("'x'"), to: memo("'Lunch with a customer'"), calls: [{ ...claimRefused({ memo: 'string' }), validation_fields: [{ field: 'vendor', message: 'too short' }] }], problem: /does not name memo/ },
+    { what: 'a single field whose rule allows the old value', from: { created: "{ body: { vendor: 'Corner cafe', amountCents: 400000, category: 'meals' } }" }, to: { created: "{ body: { vendor: 'Corner cafe', amountCents: 4200, category: 'meals' } }" }, calls: [claimRefused({ amountCents: 'number', capCents: 'number' })], problem: /the documents allow 400000 for amountCents/ },
+    { what: 'a value of the event', from: { event: ", { body: { comment: 'no' } }" }, to: { event: ", { body: { comment: 'please look' } }" }, calls: [callOf(2, 'POST /api/claims', 201), claimRefused({ comment: 'string' }, 'the comment is too short', 'COMMENT_TOO_SHORT', 'POST /api/claims/{id}/submit')] },
+    { what: 'a value that the case states', from: memo("'Team lunch'"), to: memo("'Lunch with a customer'"), calls: [claimRefused({ memo: 'string', max: 'number' })], testCase: claimCaseWith({ action: 'a claim for the "Team lunch" waits' }), problem: /the case states "Team lunch"/ },
+    { what: 'a field that the setup of the case names', from: memo("'x'"), to: memo("'Lunch with a customer'"), calls: [claimRefused({ memo: 'string', max: 'number' })], testCase: claimCaseWith({ action: 'a claim with a short memo waits' }), problem: /the case speaks of memo/ },
+  ], []));
+});
+
+test('setup payload: a body that the draft forgot may be added with documented fields that are required or refused', (t) => {
+  const reject = (options: string): Partial<ClaimParts> => ({ setup: `await apiCall('POST', '/api/claims/c-9/reject'${options});` });
+  const post = (options: string): Partial<ClaimParts> => ({ fixtures: '{ request }', setup: `await request.post('/api/claims/c-9/reject'${options});` });
+  const claim = (options: string): Partial<ClaimParts> => ({ setup: `await apiCall('POST', '/api/claims'${options});` });
+  const REASON = "{ reason: 'The receipt cannot be read' }";
+  const NEW_BODY = /POST \/api\/claims\/c-9\/reject refused a setup call without a body, and no document says that reason is required/;
+  claimsPass(judgeClaims(t, [
+    { what: 'next to the token', from: reject(', { token }'), to: reject(`, { token, body: ${REASON} }`), notes: [NEW_BODY] },
+    { what: 'as a new argument of a helper', from: reject(''), to: reject(`, { body: ${REASON} }`), notes: [NEW_BODY] },
+    { what: 'as the new argument itself', from: reject(''), to: reject(`, ${REASON}`), notes: [NEW_BODY] },
+    { what: 'after the token', from: reject(', token'), to: reject(`, token, ${REASON}`), notes: [NEW_BODY] },
+    { what: 'beside a spread that holds only the token', from: reject(', { ...{ token } }'), to: reject(`, { ...{ token }, body: ${REASON} }`), notes: [NEW_BODY] },
+    { what: 'for the client of the runner', from: post(''), to: post(`, { data: ${REASON} }`), notes: [NEW_BODY] },
+    { what: 'as a text', from: reject(', { token }'), to: reject(`, { token, body: JSON.stringify(${REASON}) }`), notes: [NEW_BODY] },
+    { what: 'under a name', from: reject(', { token }'), to: { setup: `const body = ${REASON};\n  await apiCall('POST', '/api/claims/c-9/reject', { token, body });` }, notes: [NEW_BODY] },
+    { what: 'with required fields that no refusal names', from: claim(', { token }'), to: claim(`, { token, body: ${CLAIM} }`), calls: [claimRefused(null, 'the request has no body')] },
+    { what: 'a second fix after the body worked', first: { ...reject(', { token }'), created: "{ body: { amountCents: 4200, category: 'meals' } }" }, from: { ...reject(`, { token, body: ${REASON} }`), created: "{ body: { amountCents: 4200, category: 'meals' } }" }, to: reject(`, { token, body: ${REASON} }`), calls: [claimRefused({ vendor: 'string' })], notes: [NEW_BODY] },
+  ], [REASON_TOO_SHORT]));
+  claimsFail(judgeClaims(t, [
+    { what: 'a body of the event', from: { event: ', { token }' }, to: { event: ", { token, body: { comment: 'please' } }" }, calls: [callOf(2, 'POST /api/claims', 201), claimRefused({ comment: 'string' }, 'a comment is missing', 'COMMENT_MISSING', 'POST /api/claims/{id}/submit')] },
+    { what: 'a body of the event as a new argument', from: { event: '' }, to: { event: ", { body: { comment: 'please' } }" }, calls: [callOf(2, 'POST /api/claims', 201), claimRefused({ comment: 'string' }, 'a comment is missing', 'COMMENT_MISSING', 'POST /api/claims/{id}/submit')], problem: /its arguments changed/ },
+    { what: 'a call in the event to the address of the setup', from: { inEvent: "await apiCall('POST', '/api/claims/c-9/reject');" }, to: { inEvent: `await apiCall('POST', '/api/claims/c-9/reject', { body: ${REASON} });` } },
+    { what: 'a body although the application took the call', from: reject(', { token }'), to: reject(`, { token, body: ${REASON} }`), calls: [callOf(2, 'POST /api/claims/{id}/reject', 200)] },
+    { what: 'a body after a missing right', from: reject(', { token }'), to: reject(`, { token, body: ${REASON} }`), calls: [{ ...REASON_TOO_SHORT, status: 403 }] },
+    { what: 'a field that is neither required nor refused', from: reject(', { token }'), to: reject(", { token, body: { reason: 'The receipt cannot be read', notify: false } }"), problem: /no document says that notify is required/ },
+    { what: 'a field that no document knows', from: reject(', { token }'), to: reject(", { token, body: { reason: 'The receipt cannot be read', force: true } }"), problem: /knows a field force/ },
+    { what: 'a value that breaks its rule', from: claim(', { token }'), to: claim(", { token, body: { vendor: 'Corner cafe', amountCents: 0, category: 'meals' } }"), calls: [claimRefused(null, 'the request has no body')], problem: /0 does not keep every documented rule of amountCents/ },
+    { what: 'a body that only a run tells', from: reject(', { token }'), to: reject(`, { token, body: { ...${REASON} } }`), problem: /only a run would tell what it sends/ },
+    { what: 'a header next to the body', from: reject(''), to: reject(`, { headers: { 'x-user': 'finance' }, body: ${REASON} }`), problem: /its arguments changed/ },
+    { what: 'another token next to the body', from: reject(', { token }'), to: reject(`, { token: await tokenOf('finance'), body: ${REASON} }`) },
+    { what: 'another field in a body that was sent', from: reject(", { token, body: { notify: true } }"), to: reject(", { token, body: { notify: true, reason: 'The receipt cannot be read' } }"), problem: /no document says that reason is required/ },
+    { what: 'a second body beside the one that was sent', from: claim(", { vendor: 'Corner cafe', amountCents: 4200, category: 'meals' }"), to: claim(", { vendor: 'Corner cafe', amountCents: 4200, category: 'meals', body: { vendor: 'Other', amountCents: 1, category: 'travel' } }"), calls: [claimRefused(CAP)] },
+    { what: 'a body beside an object from elsewhere', from: { ...reject(', { ...opts }'), fixtures: '{ opts }' }, to: { ...reject(`, { ...opts, body: ${REASON} }`), fixtures: '{ opts }' } },
+    { what: 'a body beside a spread that holds one', from: reject(', { ...{ token, body: { notify: true } } }'), to: reject(`, { ...{ token, body: { notify: true } }, body: ${REASON} }`) },
+    { what: 'a body beside an option that nobody knows', from: reject(', { token, content: token }'), to: reject(`, { token, content: token, body: ${REASON} }`) },
+    { what: 'a body beside what is the body itself', from: { setup: "await apiCall('POST', '/api/members', { role: 'clerk' });" }, to: { setup: "await apiCall('POST', '/api/members', { role: 'clerk', body: { city: 'Bergen' } });" }, calls: [claimRefused({ city: 'string' }, 'a city is missing', 'CITY_MISSING', 'POST /api/members')] },
+    { what: 'one argument more after an object from elsewhere', from: { ...reject(', opts'), fixtures: '{ opts }' }, to: { ...reject(`, opts, ${REASON}`), fixtures: '{ opts }' }, problem: /its arguments changed/ },
+    { what: 'a body that the case leaves out', from: reject(', { token }'), to: reject(`, { token, body: ${REASON} }`), testCase: claimCaseWith({ action: 'a claim was sent back without a reason' }), problem: /the case speaks of reason/ },
+    { what: 'a body whose answer the outcome looks at', from: { setup: "const sentBack = await apiCall('POST', '/api/claims/c-9/reject', { token });", subject: 'sentBack.body.counted' }, to: { setup: `const sentBack = await apiCall('POST', '/api/claims/c-9/reject', { token, body: ${REASON} });`, subject: 'sentBack.body.counted' } },
+  ], [REASON_TOO_SHORT]));
+});
+
+test('setup payload: one of two values that do not go together may change, and a value that is refused alone may not', (t) => {
+  const paid = (amount: string | number, category = "'meals'", more = ''): Partial<ClaimParts> => ({ created: `{ body: { vendor: 'Corner cafe', amountCents: ${amount}, category: ${category}${more} } }` });
+  const alone = claimRefused(null, 'the value is not allowed', 'VALIDATION_FAILED');
+  const listed = { ...alone, validation_fields: ['category', 'amountCents'].map((field) => ({ field, message: 'the value is not allowed' })) };
+  const amount = [UNEXPLAINED('amountCents'), SPOKEN_OF('amountCents')];
+  claimsPass(judgeClaims(t, [
+    { what: 'a smaller amount', from: paid(400000), to: paid(40000), notes: amount },
+    { what: 'another category', from: paid(400000), to: paid(400000, "'travel'"), notes: [UNEXPLAINED('category'), SPOKEN_OF('category')] },
+    { what: 'a second fix after the refusal is gone', first: paid(400000, "'meals'", ", memo: 'x'"), from: paid(40000, "'meals'", ", memo: 'x'"), to: paid(40000, "'meals'", ", memo: 'Lunch with a customer'"), calls: [claimRefused({ memo: 'string' })], notes: [...amount, UNEXPLAINED('memo')] },
+  ], [OVER_CAP]));
+  claimsFail(judgeClaims(t, [
+    { what: 'both of them', from: paid(400000), to: paid(40000, "'travel'"), problem: /is about amountCents and category together, and only one of them may change/ },
+    { what: 'both of them in two fixes', first: paid(400000), from: paid(40000), to: paid(40000, "'travel'"), problem: /only one of them may change/ },
+    { what: 'a field that the refusal does not name', from: paid(400000, "'meals'", ", memo: 'x'"), to: paid(400000, "'meals'", ", memo: 'y'"), problem: /does not name memo/ },
+    { what: 'a value that breaks its own rule', from: paid(400000), to: paid(0), problem: /0 does not keep every documented rule/ },
+    { what: 'a word that the list does not know', from: paid(400000), to: paid(400000, "'other'"), problem: /does not keep every documented rule/ },
+    { what: 'a value that only a run tells', from: paid(400000), to: paid('Date.now() % 1000'), problem: /only become another value that the documents allow/ },
+    { what: 'an amount that the case states', from: paid(400000), to: paid(40000), testCase: claimCaseWith({ action: 'a claim over 400000 cents waits' }), problem: /the case states "?400000/ },
+    { what: 'an amount that an expectation states', from: paid(400000), to: paid(40000), testCase: { ...CLAIM_CASE, steps: [CLAIM_CASE.steps[0], step('check', 'hand it in and send GET /api/budgets', [item('claim-001.2.a', 'expectation', 'the budget counts 400000', { expected_value: 1 })])] }, problem: /the case states "?400000/ },
+    { what: 'a field that the setup of the case names', from: paid(400000), to: paid(40000), testCase: claimCaseWith({ items: [item('claim-001.1.a', 'setup', 'the amountCents is close to the cap', { expected_value: 201 })] }), problem: /the case speaks of amountCents/ },
+    { what: 'a field that the title of the case names', from: paid(400000), to: paid(400000, "'travel'"), testCase: { ...CLAIM_CASE, title: 'A category has a cap' }, problem: /the case speaks of category/ },
+    { what: 'a field that the data of the outcome name', from: paid(400000), to: paid(40000), testCase: { ...CLAIM_CASE, stimulus_contract: { ...CLAIM_CASE.stimulus_contract!, discriminating_data: 'The amountCents fits into what is left' } }, problem: /the case speaks of amountCents/ },
+    { what: 'a value although the refusal names one field alone', from: paid(400000), to: paid(40000), calls: [claimRefused({ amountCents: 'number', capCents: 'number' })], problem: /the documents allow 400000/ },
+    { what: 'a value of two fields that have an error each', from: paid(400000), to: paid(40000), calls: [listed], problem: /the documents allow 400000/ },
+    { what: 'a good value beside one that explains the refusal', from: paid(400000, "'food'"), to: paid(40000, "'food'"), problem: /the documents allow 400000/ },
+    { what: 'a value that the application took', from: paid(400000), to: paid(40000), calls: [callOf(2, 'POST /api/claims', 201)], problem: /the documents allow 400000/ },
+    { what: 'a value of the event', from: { inEvent: `await apiCall('POST', '/api/claims', { body: { vendor: 'Corner cafe', amountCents: 400000, category: 'meals' } });` }, to: { inEvent: `await apiCall('POST', '/api/claims', { body: { vendor: 'Corner cafe', amountCents: 40000, category: 'meals' } });` } },
+    { what: 'a value that is sent and expected', from: { setup: 'const cents = 400000;', ...paid('cents'), expected: 'cents' }, to: { setup: 'const cents = 40000;', ...paid('cents'), expected: 'cents' }, problem: /expected value/ },
+  ], [OVER_CAP]));
+});
+
+test('setup helper: what its caller hands it counts as a value of its request, and as nothing else', (t) => {
+  const FILLER = "async function addFiller(month: string, chunk: number, category = 'meals') {\n  const answer = await apiCall('POST', '/api/claims', { body: { vendor: `Filler ${month}`, amountCents: chunk, category } });\n  expect(answer.status, 'a filler is taken').toBe(201);\n  return answer.body.id;\n}";
+  const filler = (args: string, top = FILLER, over: Partial<ClaimParts> = {}): Partial<ClaimParts> => ({ top, setup: `await addFiller(${args});`, ...over });
+  /** The function with another body, and the call of it with 400000 before and 40000 after the fix. */
+  const doing = (what: string, body: string, over: Partial<ClaimPatch> = {}, more: Partial<ClaimParts> = {}): ClaimPatch => {
+    const top = `async function addFiller(month: string, chunk: number) {\n  ${body}\n}`;
+    return { what, from: filler("'2026-03', 400000", top, more), to: filler("'2026-03', 40000", top, more), ...over };
+  };
+  const SEND = "await apiCall('POST', '/api/claims', { body: { vendor: 'Filler', amountCents: chunk, category: 'meals' } });";
+  const object = (args: string, sent = '{ ...over }', signature = 'over: Record<string, unknown>'): Partial<ClaimParts> => ({ top: `const make = async (${signature}) => apiCall('POST', '/api/claims', { token: 't', body: ${sent} });`, setup: `const made = await make(${args});\n  await apiCall('GET', \`/api/claims/\${made.body.id}\`);` });
+  const amount = [UNEXPLAINED('amountCents'), SPOKEN_OF('amountCents')];
+  claimsPass(judgeClaims(t, [
+    { what: 'an amount for a field', from: filler("'2026-03', 400000"), to: filler("'2026-03', 40000"), notes: amount },
+    { what: 'the same under a name', from: filler("'2026-03', CHUNK", `const CHUNK = 400000;\n${FILLER}`), to: filler("'2026-03', CHUNK", `const CHUNK = 40000;\n${FILLER}`), notes: amount },
+    { what: 'another category', from: filler("'2026-03', 400000, 'meals'"), to: filler("'2026-03', 400000, 'travel'"), notes: [UNEXPLAINED('category'), SPOKEN_OF('category')] },
+    { what: 'a value that breaks its rule', from: filler("'2026-03', 600000"), to: filler("'2026-03', 40000"), calls: [claimRefused(null)], notes: [SPOKEN_OF('amountCents')] },
+    doing('through another name', `const cents = chunk;\n  ${SEND.replace('chunk', 'cents')}`, { notes: amount }),
+    { what: 'through a second function', from: filler("'2026-03', 400000", `${FILLER.replace('addFiller', 'addOne')}\nasync function addFiller(month: string, cents: number) { return addOne(month, cents); }`), to: filler("'2026-03', 40000", `${FILLER.replace('addFiller', 'addOne')}\nasync function addFiller(month: string, cents: number) { return addOne(month, cents); }`), notes: amount },
+    { what: 'a field of an object that is spread', from: object("{ vendor: 'Corner cafe', amountCents: 400000, category: 'meals' }"), to: object("{ vendor: 'Corner cafe', amountCents: 40000, category: 'meals' }"), notes: amount },
+    { what: 'a field of an object that is the body', from: object("{ vendor: 'Corner cafe', amountCents: 400000, category: 'meals' }", 'over'), to: object("{ vendor: 'Corner cafe', amountCents: 40000, category: 'meals' }", 'over'), notes: amount },
+    { what: 'a required field that an object lacks', from: object("{ amountCents: 4200, category: 'meals' }", 'over'), to: object("{ vendor: 'Corner cafe', amountCents: 4200, category: 'meals' }", 'over'), calls: [claimRefused({ vendor: 'string' })] },
+    { what: 'a field of an object that is taken apart', from: object('{ cents: 400000 }', "{ vendor: 'Corner cafe', amountCents: cents, category: 'meals' }", '{ cents }: { cents: number }'), to: object('{ cents: 40000 }', "{ vendor: 'Corner cafe', amountCents: cents, category: 'meals' }", '{ cents }: { cents: number }'), notes: amount },
+    { what: 'a second fix after the refusal is gone', first: filler("'2026-03', 400000", FILLER, { created: "{ body: { amountCents: 4200, category: 'meals' } }" }), from: filler("'2026-03', 40000", FILLER, { created: "{ body: { amountCents: 4200, category: 'meals' } }" }), to: filler("'2026-03', 40000"), calls: [callOf(2, 'POST /api/claims', 201), { ...claimRefused({ vendor: 'string' }), index: 3 }], notes: amount },
+  ], [OVER_CAP]));
+  const called = (source: Partial<ClaimParts>): Partial<ClaimParts> => ({ ...source, inEvent: source.setup!, setup: '' });
+  claimsFail(judgeClaims(t, [
+    { what: 'a function that only the event calls', from: called(filler("'2026-03', 400000")), to: called(filler("'2026-03', 40000")), problem: /./ },
+    { what: 'a function that the event calls, too', from: filler("'2026-03', 400000", FILLER, { inEvent: "await addFiller('2026-04', 1);" }), to: filler("'2026-03', 40000", FILLER, { inEvent: "await addFiller('2026-04', 1);" }), problem: /its arguments changed: 400000 became 40000/ },
+    { what: 'a function whose answer the outcome expects', from: { ...filler("'2026-03', 400000"), setup: "const filled = await addFiller('2026-03', 400000);", expected: 'filled' }, to: { ...filler("'2026-03', 40000"), setup: "const filled = await addFiller('2026-03', 40000);", expected: 'filled' } },
+    doing('a value that the function also hands back', `${SEND}\n  return chunk;`),
+    doing('a value that the function also checks', `${SEND}\n  expect(chunk).toBeGreaterThan(0);`),
+    doing('a value that decides what the function does', `if (chunk > 1) ${SEND}`),
+    doing('a value that is a part of the address', "await apiCall('POST', `/api/claims/${chunk}/reject`, { body: { reason: 'The receipt cannot be read' } });"),
+    doing('a value that is worked with first', SEND.replace('chunk,', 'chunk * 2,')),
+    doing('a value that another file gets, too', `${SEND}\n  await tokenOf(String(chunk));`),
+    doing('a value that gets another one', `chunk += 1;\n  ${SEND}`),
+    doing('a value that is read without its name', `console.log(arguments[1]);\n  ${SEND}`),
+    doing('a function that also acts on the page', `await page.goto('/claims');\n  ${SEND}`, {}, { fixtures: '{ page }' }),
+    { what: 'a value of a request that nobody refused', from: filler("'2026-03', 400000"), to: filler("'2026-03', 40000"), calls: [callOf(2, 'POST /api/claims', 201)], problem: /the application did not refuse POST \/api\/claims/ },
+    { what: 'a value that is refused alone', from: filler("'2026-03', 400000"), to: filler("'2026-03', 40000"), calls: [claimRefused({ amountCents: 'number' })], problem: /what addFiller gets for amountCents changed: the documents allow 400000/ },
+    { what: 'a value that the case states', from: filler("'2026-03', 400000"), to: filler("'2026-03', 40000"), testCase: claimCaseWith({ action: 'claims over 400000 cents were taken' }), problem: /the case states "?400000/ },
+    { what: 'a value that keeps no rule', from: filler("'2026-03', 400000"), to: filler("'2026-03', 0"), problem: /0 does not keep every documented rule/ },
+    { what: 'both values that do not go together', from: filler("'2026-03', 400000, 'meals'"), to: filler("'2026-03', 40000, 'travel'"), problem: /only one of them may change/ },
+    { what: 'one value of the caller and the other one inside', from: filler("'2026-03', 400000", FILLER.replace(', category }', ", category: 'meals' }")), to: filler("'2026-03', 40000", FILLER.replace(', category }', ", category: 'travel' }")), problem: /only one of them may change/ },
+    { what: 'a value that is no field', from: filler("'2026-03', 400000"), to: filler("'2026-04', 400000"), problem: /'2026-03' became '2026-04'/ },
+    { what: 'one argument more', from: filler("'2026-03', 400000"), to: filler("'2026-03', 400000, 'travel'"), problem: /its arguments changed/ },
+    { what: 'a new field over a value of the function', from: object("{ vendor: 'Corner cafe' }", "{ amountCents: 4200, category: 'meals', ...over }"), to: object("{ vendor: 'Corner cafe', category: 'travel' }", "{ amountCents: 4200, category: 'meals', ...over }") },
+    { what: 'a new field that nobody asks for', from: object(CLAIM, 'over'), to: object("{ vendor: 'Corner cafe', amountCents: 4200, category: 'meals', urgent: false }", 'over'), problem: /no document says that urgent is required/ },
+    { what: 'a helper of another file', from: { setup: 'await tokenOf(400000);' }, to: { setup: 'await tokenOf(40000);' } },
+    { what: 'a value that an outcome uses, too', from: { ...filler("'2026-03', CHUNK", `const CHUNK = 400000;\n${FILLER}`), expected: 'CHUNK' }, to: { ...filler("'2026-03', CHUNK", `const CHUNK = 40000;\n${FILLER}`), expected: 'CHUNK' }, problem: /expected value/ },
+  ], [OVER_CAP]));
+});
+
+test('setup helper: a value that leaves its request inside of an object, or that has a default behind it, is no input of the setup alone', (t) => {
+  /** The function with a payload under a name of its own, and the call of it with 400000 before and 40000 after the fix. */
+  const holding = (what: string, lines: string[], over: Partial<ClaimParts> = {}, outer = ''): ClaimPatch => {
+    const top = `${outer}async function addFiller(month: string, chunk: number) {\n  const payload: any = { vendor: 'Filler', amountCents: chunk, category: 'meals' };\n${lines.map((line) => `  ${line}\n`).join('')}}`;
+    const calling = (cents: number): Partial<ClaimParts> => ({ top, setup: `const filled: any = await addFiller('2026-03', ${cents});`, ...over });
+    return { what, from: calling(400000), to: calling(40000) };
+  };
+  const SEND = "await apiCall('POST', '/api/claims', { body: payload });";
+  const amount = [UNEXPLAINED('amountCents'), SPOKEN_OF('amountCents')];
+  claimsPass(judgeClaims(t, [
+    { ...holding('a payload that is only sent', [SEND]), notes: amount },
+    { ...holding('a payload that is sent as text', ["await apiCall('POST', '/api/claims', { body: JSON.stringify(payload) });"]), notes: amount },
+    { ...holding('a payload in named options', ['const options = { body: payload };', "await apiCall('POST', '/api/claims', options);"]), notes: amount },
+    { ...holding('a payload under a second name', ['const body = payload;', "await apiCall('POST', '/api/claims', { body });"]), notes: amount },
+  ], [OVER_CAP]));
+  claimsFail(judgeClaims(t, [
+    // The check then compares the application with the very value that was repaired.
+    { ...holding('a payload that a name outside keeps', ['sentPayload = payload;', SEND], { subject: 'budgets.body.used', expected: 'sentPayload.amountCents' }, 'let sentPayload: any;\n'), problem: /its arguments changed: 400000 became 40000/ },
+    holding('the same without a check that reads it', ['sentPayload = payload;', SEND], {}, 'let sentPayload: any;\n'),
+    holding('a payload that a list outside keeps', ['sent.push(payload);', SEND], { expected: 'sent[0].amountCents' }, 'const sent: any[] = [];\n'),
+    holding('a payload that is handed back', [SEND, 'return payload;'], { expected: 'filled.amountCents' }),
+    holding('a payload that is handed back in an object', [SEND, 'return { payload };'], { expected: 'filled.payload.amountCents' }),
+    holding('a payload that decides what is sent', [`if (payload.amountCents > 1) ${SEND}`]),
+    holding('a payload that a check reads', [SEND, 'expect(payload.amountCents).toBeGreaterThan(0);']),
+    holding('a payload that another function gets', [SEND, 'await tokenOf(payload);']),
+    holding('a payload that is a header, too', ["await apiCall('POST', '/api/claims', { body: payload, headers: payload });"]),
+    holding('options that are handed back', ['const options = { body: payload };', "await apiCall('POST', '/api/claims', options);", 'return options;'], { expected: 'filled.body.amountCents' }),
+    holding('a text of the payload that is handed back', ['const text = JSON.stringify(payload);', "await apiCall('POST', '/api/claims', { body: text });", 'return text;'], { expected: 'filled' }),
+    holding('a copy of the payload that is handed back', [SEND, 'return { ...payload };'], { expected: 'filled.amountCents' }),
+    holding('a second name that is handed back', ['const body = payload;', "await apiCall('POST', '/api/claims', { body });", 'return body;'], { expected: 'filled.amountCents' }),
+  ], [OVER_CAP]));
+
+  // A caller that says nothing sends the default. Nobody would ask whether the case states that one or a document allows it.
+  const taken = (args: string): Partial<ClaimParts> => ({ top: "async function addFiller({ vendor, cents = 500 }: { vendor: string; cents?: number }) {\n  await apiCall('POST', '/api/claims', { body: { vendor, amountCents: cents, category: 'meals' } });\n}", setup: `await addFiller(${args});` });
+  const placed = (args: string): Partial<ClaimParts> => ({ top: "async function addFiller(month: string, chunk = 500) {\n  await apiCall('POST', '/api/claims', { body: { vendor: `Filler ${month}`, amountCents: chunk, category: 'meals' } });\n}", setup: `await addFiller(${args});` });
+  const states500 = claimCaseWith({ action: 'a claim over 500 cents was taken' });
+  claimsPass(judgeClaims(t, [{ what: 'a value in the place of another one, whatever the default is', from: placed("'2026-03', 400000"), to: placed("'2026-03', 40000"), notes: amount }], [OVER_CAP]));
+  for (const testCase of [CLAIM_CASE, states500]) claimsFail(judgeClaims(t, [
+    { what: 'the default of a part', from: taken("{ vendor: 'Filler' }"), to: taken("{ vendor: 'Filler', cents: 40000 }"), testCase },
+    { what: 'the default of a part in the place of undefined', from: taken("{ vendor: 'Filler', cents: undefined }"), to: taken("{ vendor: 'Filler', cents: 40000 }"), testCase },
+    { what: 'the default of an argument in the place of undefined', from: placed("'2026-03', undefined"), to: placed("'2026-03', 40000"), testCase },
+    { what: 'the default of an argument behind a name', from: { ...placed("'2026-03', none"), setup: "const none = undefined;\n  await addFiller('2026-03', none);" }, to: placed("'2026-03', 40000"), testCase },
+    { what: 'the default of an argument that is left out', from: placed("'2026-03'"), to: placed("'2026-03', 40000"), testCase },
+    { what: 'a default instead of a value', from: placed("'2026-03', 400000"), to: placed("'2026-03', undefined"), testCase },
+  ], [OVER_CAP]));
+});
+
+test('setup helper: one that checks its own answer may be called once more, and what it expects stays', (t) => {
+  const SEND = "async function send(path: string, body: any, status = 201) {\n  const answer = await apiCall('POST', path, { body });\n  expect(answer.status, 'it answers').toBe(status);\n  return answer;\n}\nasync function addClaim(cents: number, status: number) { return send('/api/claims', { vendor: 'Filler', amountCents: cents, category: 'meals' }, status); }";
+  const claim = (cents: number): string => `{ vendor: 'Filler', amountCents: ${cents}, category: 'meals' }`;
+  const doing = (setup: string): Partial<ClaimParts> => ({ top: SEND, setup });
+  claimsPass(judgeClaims(t, [
+    { what: 'one call more before the old one', from: doing(`await send('/api/claims', ${claim(1)}, 201);`), to: doing(`await send('/api/claims', ${claim(2)}, 201);\n  await send('/api/claims', ${claim(1)}, 201);`) },
+    { what: 'one call more through a second function', from: doing('await addClaim(1, 201);'), to: doing('await addClaim(1, 201);\n  await addClaim(2, 201);') },
+  ], [OVER_CAP]));
+  claimsFail(judgeClaims(t, [
+    { what: 'another status', from: doing(`await send('/api/claims', ${claim(1)}, 201);`), to: doing(`await send('/api/claims', ${claim(1)}, 400);`), problem: /201 became 400/ },
+    { what: 'another status two functions away', from: doing('await addClaim(1, 201);'), to: doing('await addClaim(1, 400);'), problem: /201 became 400/ },
+    { what: 'a status in the place of the default', from: doing(`await send('/api/claims', ${claim(1)});`), to: doing(`await send('/api/claims', ${claim(1)}, 400);`), problem: /status gets another value from its caller/ },
+  ], [OVER_CAP]));
+});
+
+test('setup payload: one error code with the name of two places does not say that the two do not go together', (t) => {
+  const documented = new Set(['shipping.postalCode', 'billing.postalCode', 'amountCents', 'totalAmountCents', 'expenseDate', 'category']);
+  const together = (code: string | null, message: string | null = null, details: Record<string, unknown> | null = null): string[] => {
+    const read = refusedFields({ response_shape: details === null ? null : { error: { details } } as never, error_code: code, validation_fields: [{ field: null, message }] }, documented, new Set(['category']));
+    return [...read.together].sort();
+  };
+  const both = ['billing.postalCode', 'shipping.postalCode'];
+  assert.deepEqual(together('INVALID_POSTAL_CODE'), []);
+  assert.deepEqual(together('POSTAL_CODE_INVALID', 'The postal code is not known.'), [], 'the code and the message say it twice');
+  assert.deepEqual(together(null, 'the total amount cents are too much'), [], 'one name inside of the other');
+  assert.deepEqual([...refusedFields({ response_shape: null, error_code: 'INVALID_POSTAL_CODE', validation_fields: [] }, documented, new Set()).named].sort(), both, 'both are still named');
+  // Two names, or two places that the answer itself tells apart, are two.
+  assert.deepEqual(together('POSTAL_CODE_AFTER_EXPENSE_DATE'), [...both, 'expenseDate'].sort());
+  assert.deepEqual(together(null, null, { shipping: { postalCode: 'string' }, billing: { postalCode: 'string' } }), both);
+  assert.deepEqual(together('INVALID_POSTAL_CODE', null, { shipping: { postalCode: 'string' } }), [], 'a place and its own name');
+  assert.deepEqual(together('INVALID_POSTAL_CODE', null, { category: 'string' }), [...both, 'category'].sort());
+
+  // In the guard: a good value stays, because nothing says that the other one is in its way.
+  const ws = tempDir(t);
+  put(ws, 'inputs/docs/API.md', `# Orders\n\n### POST /api/orders\n\n**Request body**\n\n| Field | Type | Required | Rules |\n|---|---|---|---|\n| \`shipping.postalCode\` | string | yes | 4-10 characters |\n| \`billing.postalCode\` | string | yes | 4-10 characters |\n\n**Response** \`201\`\n\n${FENCE}json\n{ "id": "o-1", "state": "open" }\n${FENCE}\n\n### POST /api/orders/:id/submit\n\n**Response** \`200\`\n\n${FENCE}json\n{ "id": "o-1" }\n${FENCE}\n`);
+  const contractSlice = buildContractSlice(loadContractIndex(ws), [CLAIM_CASE], { indexAlone: true })!;
+  const spec = (shipping: string): string => claimSpec().replaceAll('/api/claims', '/api/orders').replace(CLAIM, `{ shipping: { postalCode: '${shipping}' }, billing: { postalCode: '5003' } }`);
+  const judged = (code: string, message: string | null = null): DraftFixVerdict => checkDraftFix({
+    beforeSource: spec('4001'), afterSource: spec('5003'), testCase: CLAIM_CASE, specPath: 'e2e/web/claim-001.spec.ts', contractSlice,
+    diagnosticTrace: runOf([callOf(2, 'POST /api/orders', 400, { error_code: code, response_shape: null, validation_fields: [{ field: null, message }] })]).trace,
+  });
+  assert.equal(judged('INVALID_POSTAL_CODE').ok, false);
+  assert.match(judged('INVALID_POSTAL_CODE').problems.join('\n'), /the documents allow "4001"/);
+});
+
+test('setup payload: a helper that is given what an unknown function makes sends a body already', (t) => {
+  // A new body would stand next to the one that is sent, so nobody may call it the forgotten one.
+  const calling = (rest: string): Partial<ClaimParts> => ({ top: "const makeUser = (x: string) => ({ vendor: x }) as any;\nconst opaquePayload: any = makeUser('Corner cafe');", setup: `await apiCall('POST', '/api/claims'${rest});` });
+  claimsPass(judgeClaims(t, [{ what: 'nothing but a token', from: calling(', { token }'), to: calling(`, { token, body: ${CLAIM} }`) }], [claimRefused(null, 'a body is missing', 'BODY_REQUIRED')]));
+  claimsFail(judgeClaims(t, [
+    { what: 'what a function makes', from: calling(", makeUser('x')"), to: calling(`, makeUser('x'), { body: ${CLAIM} }`) },
+    { what: 'an option that nobody knows', from: calling(', { newUser: opaquePayload }'), to: calling(`, { newUser: opaquePayload, body: ${CLAIM} }`) },
+  ], [claimRefused(null, 'a body is missing', 'BODY_REQUIRED')]));
+});
+
+test('classify: only the event itself can be refused in the way of its own outcome, and not over what the case states', () => {
+  const verdictOf = (source: string, calls: DiagnosticCall[], over: Partial<TestCase> = {}): FailureVerdict => {
+    const testCase = { ...API_CASE, ...over } as TestCase;
+    const message = wrongValue('jobs-001.3.a');
+    return classifyFailure({ error: [message], attempt_failed: 1, spec_source: source, test_case: testCase, contract_slice: null, diagnostic: runOf(calls), step: failedStepInfo([{ message, line: null }], source, testCase) } as FailureInput);
+  };
+  // The check reads the answer of the event.
+  const own = swap(swap(swap(API_SPEC, 'after.body.job.state', 'finished.body.job.state'), "    await apiCall('PATCH'", "    finished = await apiCall('PATCH'"), '  await test.step(', '  let finished: any;\n  await test.step(');
+  const refused = (over: Partial<DiagnosticCall> = {}): DiagnosticCall => ({ ...FINISHED, status: 403, response_shape: { error: 'string' }, ...over });
+  const way = [ME_AS_READ, CREATED];
+
+  // The event worked, and the application refuses the one who looks at its outcome: a finding and no slip of the draft.
+  for (const status of [400, 403]) {
+    const after = verdictOf(API_SPEC, [...way, FINISHED, { ...READ, status, response_shape: { error: 'string' } }]);
+    assert.deepEqual([after.zone, after.class, after.eventRefused], ['oracle', 'app-suspect', undefined], `the read after the event answers ${status}`);
+  }
+  // The event is refused over the very field that the case is about, with and without a word of its value.
+  for (const status of [400, 403, 422]) {
+    const stated = verdictOf(own, [...way, refusing(3, 'PATCH /api/jobs/{id}', 'state', status), READ]);
+    assert.deepEqual([stated.zone, stated.class, stated.eventRefused], ['oracle', 'app-suspect', undefined], `the event answers ${status} and names the state`);
+  }
+  const speaks = { steps: [...API_CASE.steps.slice(0, 2), { ...API_CASE.steps[2], action: 'finish the job, which makes it done' }] };
+  assert.equal(verdictOf(own, [...way, refusing(3, 'PATCH /api/jobs/{id}', 'state', 400), READ], speaks).zone, 'oracle');
+
+  // Without a word about the reason the draft may have sent it wrongly: it gets its fix, and the verdict remembers why.
+  for (const status of [400, 403]) {
+    const plain = verdictOf(own, [...way, refused({ status }), READ]);
+    assert.deepEqual([plain.zone, plain.class, plain.eventRefused], ['reach', 'script', true], String(status));
+    assert.match(plain.reason, /the check reads an answer that is a refusal: PATCH/);
+  }
+  // What went wrong before the event is a slip of the draft, and then the refusal of the event proves nothing.
+  const broken = verdictOf(own, [ME_AS_READ, refusing(2, 'POST /api/jobs', null), refused(), READ]);
+  assert.deepEqual([broken.zone, broken.eventRefused], ['reach', undefined]);
+  assert.match(broken.reason, /an earlier call was refused: POST \/api\/jobs/);
+});
+
+test('classify: a 401 between the sign-ins of two people counts, and a token of a project signs nobody in', () => {
+  const verdictOf = (calls: DiagnosticCall[]): string => {
+    const message = wrongValue('jobs-001.3.a');
+    const { zone, reason } = classifyFailure({ error: [message], attempt_failed: 1, spec_source: API_SPEC, test_case: API_CASE, contract_slice: null, diagnostic: runOf(calls.map((call, i) => ({ ...call, index: i + 1 }))), step: failedStepInfo([{ message, line: null }], API_SPEC, API_CASE) } as FailureInput);
+    return `${zone}: ${reason}`;
+  };
+  const nobody: DiagnosticCall = { ...ME_AS_READ, status: 401, response_shape: { error: 'string' } };
+  const signIn = (target = 'POST /api/auth/login'): DiagnosticCall => callOf(0, target, 200, { response_shape: { token: 'string' } });
+  const rest = [ME_AS_READ, CREATED, FINISHED, READ];
+  const REFUSED = /^reach: .*an earlier call was refused: GET \/api\/me/;
+  assert.match(verdictOf([nobody, signIn(), signIn(), ...rest]), /^oracle/, 'before the first of two');
+  assert.match(verdictOf([signIn(), nobody, signIn(), ...rest]), REFUSED, 'between the two');
+  assert.match(verdictOf([nobody, signIn(), nobody, signIn(), ...rest]), REFUSED, 'before the first one and between the two');
+  assert.match(verdictOf([signIn(), signIn(), nobody, ...rest]), REFUSED, 'after both');
+  for (const target of ['POST /api/projects/1/tokens', 'POST /api/projects/{id}/tokens', 'POST /api/users/{id}/sessions', 'POST /api/devices/{id}/token', 'POST /api/training/sessions']) assert.match(verdictOf([nobody, signIn(target), ...rest]), REFUSED, target);
+  for (const target of ['POST /api/sessions', 'POST /api/v1/session', 'POST /token', 'POST /connect/token', 'POST /oauth/token', 'POST /api/auth/tokens']) assert.match(verdictOf([nobody, signIn(target), ...rest]), /^oracle/, target);
+});
+
+test('classify: a page that asks who is signed in before anybody is, and a check that reads its value from a refusal', () => {
+  const zoneOf = (source: string, calls: DiagnosticCall[], over: Partial<TestCase> = {}, message = wrongValue('jobs-001.3.a'), line: number | null = null): string => {
+    const testCase = { ...API_CASE, ...over } as TestCase;
+    const verdict = classifyFailure({ error: [message], attempt_failed: 1, spec_source: source, test_case: testCase, contract_slice: null, diagnostic: runOf(calls), step: failedStepInfo([{ message, line }], source, testCase) } as FailureInput);
+    return `${verdict.zone}: ${verdict.reason}`;
+  };
+  // The page and the spec ask the same address. The page did it before the sign-in.
+  const early = (over: Partial<DiagnosticCall> = {}): DiagnosticCall => ({ ...ME_AS_READ, index: 1, status: 401, response_shape: { error: 'string' }, ...over });
+  const signIn = (target: string, status = 200, index = 2): DiagnosticCall => callOf(index, target, status, { response_shape: { token: 'string' } });
+  const rest = [ME_AS_READ, CREATED, FINISHED, READ].map((call, i) => ({ ...call, index: i + 3 }));
+  for (const target of ['POST /api/auth/login', 'POST /api/session', 'POST /oauth/token', 'POST /sign-in']) assert.match(zoneOf(API_SPEC, [early(), signIn(target), ...rest]), /^oracle/, target);
+  for (const [what, calls] of [
+    ['nobody signs in', [early(), ...rest]],
+    ['the sign-in is refused', [early(), signIn('POST /api/auth/login', 401), ...rest]],
+    ['another call works', [early(), signIn('POST /api/visits'), ...rest]],
+    ['somebody signs out', [early(), signIn('POST /api/auth/logout'), ...rest]],
+    ['the sign-in came first', [signIn('POST /api/auth/login', 200, 1), early({ index: 2 }), ...rest]],
+    ['a missing right', [early({ status: 403 }), signIn('POST /api/auth/login'), ...rest]],
+  ] as Array<[string, DiagnosticCall[]]>) assert.match(zoneOf(API_SPEC, calls), /^reach: .*an earlier call was refused: GET \/api\/me/, what);
+  // Only a read: something that was to be changed without a sign-in did not happen.
+  assert.match(zoneOf(API_SPEC, [ME_AS_READ, { ...CREATED, status: 401 }, signIn('POST /api/auth/login', 200, 3), { ...FINISHED, index: 4 }, { ...READ, index: 5 }]), /^reach: .*an earlier call was refused: POST \/api\/jobs/);
+
+  // The outcome is read from the answer of the event: under a name that gets its value inside of the step, handed out by the step or by a function, or directly.
+  const read = swap(API_SPEC, 'after.body.job.state', 'finished.body.job.state');
+  const named = swap(swap(read, "    await apiCall('PATCH'", "    finished = await apiCall('PATCH'"), '  await test.step(', '  let finished: any;\n  await test.step(');
+  const handedOut = swap(swap(read, "    await apiCall('PATCH'", "    return apiCall('PATCH'"), '  await test.step(', '  const finished = await test.step(');
+  const byFunction = swap(swap(swap(read, "    await apiCall('PATCH', address, { state: 'done' });", '    finished = await finish(address);'), '  await test.step(', '  let finished: any;\n  await test.step('), "test('jobs-001'", "const finish = async (at: string) => apiCall('PATCH', `/api/jobs/${at}`, { state: 'done' });\ntest('jobs-001'");
+  const direct = (place: string): string => swap(API_SPEC, "expect(after.body.job.state, 'jobs-001.3.a')", `expect((await apiCall('PATCH', address, { state: 'done' })).${place}, 'jobs-001.3.a')`).replace("    await apiCall('PATCH', address, { state: 'done' });\n", '');
+  const refused = (status: number): DiagnosticCall[] => [ME_AS_READ, CREATED, { ...FINISHED, status, response_shape: { error: 'string' } }, READ];
+  for (const source of [named, handedOut, byFunction, direct('body.job.state')]) for (const status of [400, 403]) {
+    assert.match(zoneOf(source, refused(status)), new RegExp(`^reach: .*the check reads an answer that is a refusal: PATCH \\S+ answered with status ${status}`), String(status));
+  }
+  for (const source of [named, handedOut, byFunction]) {
+    assert.match(zoneOf(source, [ME_AS_READ, CREATED, FINISHED, READ]), /^oracle/, 'the event worked');
+    // A refusal has no job, so most checks of it end with an error that names no item, only the line.
+    assert.match(zoneOf(source, refused(403), {}, "TypeError: Cannot read properties of undefined (reading 'state')", lineOf(source, "'jobs-001.3.a'")), /^reach: .*the check reads an answer that is a refusal: PATCH/);
+  }
+  // A step with two answers may hand out, and a name may hold, either of them.
+  assert.match(zoneOf(swap(handedOut, "{ state: 'done' });\n  });", "{ state: 'done' });\n    return apiCall('GET', address);\n  });").replace('    return apiCall(', '    if (address) return apiCall('), refused(403)), /^oracle/);
+  assert.match(zoneOf(swap(named, '  const after = ', "  finished = await apiCall('GET', address);\n  const after = "), refused(403)), /^oracle/);
+  for (const [what, source, calls, over] of [
+    ['another answer', API_SPEC, refused(403), {}],
+    ['its status', direct('status'), refused(403), {}],
+    ['the error in it', direct('body.error.code'), refused(403), {}],
+    ['a missing record', direct('body.job.state'), refused(404), {}],
+    ['a wrong state', direct('body.job.state'), refused(409), {}],
+    ['a call that worked', direct('body.job.state'), [ME_AS_READ, CREATED, FINISHED, READ], {}],
+    ['a case about the refusal', direct('body.job.state'), refused(403), { steps: [...API_CASE.steps.slice(0, 2), { ...API_CASE.steps[2], expected: 'a visitor gets 403' }] }],
+    ['a case about a refusal without a status', direct('body.job.state'), refused(403), { steps: [...API_CASE.steps.slice(0, 2), { ...API_CASE.steps[2], is_refusal: true }] }],
+  ] as Array<[string, string, DiagnosticCall[], Partial<TestCase>]>) assert.match(zoneOf(source, calls, over), /^oracle/, what);
+  // Of two answers to one address the check reads its own.
+  const twice = direct('body.job.state').replace('  const after = ', "  await apiCall('PATCH', address, { state: 'open' });\n  const after = ");
+  const second = { ...FINISHED, index: 5, status: 403 };
+  assert.match(zoneOf(twice, [ME_AS_READ, CREATED, FINISHED, READ, second]), /^reach: .*the check reads an answer that is a refusal: PATCH/, 'the first call worked, and the check reads the second one');
+  assert.match(zoneOf(twice, [ME_AS_READ, CREATED, FINISHED, READ, { ...FINISHED, index: 5 }, { ...second, index: 6 }]), /^oracle/, 'nobody can tell which of three answers it reads');
+});
+
 test('setup name: it may read the place that the document states, and nothing that a check of an outcome or the event needs', (t) => {
   const grant = 'await apiCall(\'PATCH\', `/api/people/${managerId}`, {});';
   const send = "await apiCall('POST', '/api/expenses', { merchant: 'Corner cafe', amountCents: 1, approverId: managerId });";
@@ -1453,6 +2026,65 @@ test('engine: a setup that no fix gets past leaves the case unverified, and tria
     assert.ok(byteLength(prompt) <= MAX_DRAFT_FIX_PROMPT_BYTES);
   }
   assert.match(r.evidence('jobs-001').errors[0].message, /Kim Novak/);
+});
+
+test('engine: a refused event that no fix gets past stays a failure for triage, with the draft of its author', async (t) => {
+  const answerCase = caseOf('jobs-001', { type: 'api', steps: [step('check', 'create the job "Boiler repair" and look at the answer', [item('jobs-001.1.a', 'expectation', 'the answer shows the new job', { expected_value: 'Boiler repair' })])] });
+  const spec = (testCase: TestCase, setup = ''): string => [
+    ...headOf(testCase), "import { apiCall } from './support.ts';", `test('${testCase.id}', async () => {`, ...(setup ? [`  ${setup}`] : []),
+    "  const made = await apiCall('POST', '/api/jobs', { title: 'Boiler repair' });", `  expect(made.body.title, '${testCase.id}.1.a').toBe('Boiler repair');`, '});', '',
+  ].join('\n');
+  const refusal = (index: number): DiagnosticCall => callOf(index, 'POST /api/jobs', 403, { response_shape: { error: 'string' } });
+  const made = (over: { rounds?: number; fixed?: boolean; before?: DiagnosticCall[] } = {}): Rig => {
+    const r = rig(t, [answerCase], over.rounds === undefined ? {} : { automation: { max_draft_fix_rounds: over.rounds } });
+    r.answers.author = (testCase) => spec(testCase);
+    r.world = (caseId, source) => (over.fixed && source.includes('/api/health-') ? passed(caseId) : failedWith(caseId, `Error: ${caseId}.1.a\n\nexpect(received).toBe(expected) // Object.is equality\n\nExpected: "Boiler repair"\nReceived: undefined`));
+    r.recorder = async () => runOf([...(over.before ?? []), refusal((over.before ?? []).length + 1)]);
+    let round = 0;
+    r.answers.fix = (testCase) => ({ result: 'patched', spec_source: spec(testCase, `await apiCall('GET', '/api/health-${(round += 1)}');`) });
+    return r;
+  };
+  const REFUSED = /the application refused the event of the case, and no fix got past that/;
+  /** The case is a failed one for whoever comes next, and its spec is the one the author wrote. */
+  const isLeftToTriage = (r: Rig, outcome: EngineOutcome, rounds: number, what: string): void => {
+    const entry = r.entry('jobs-001');
+    assert.deepEqual([entry.status, entry.accepted_once, entry.unverified_reason ?? null, r.fixes().length], ['failed', false, null, rounds], what);
+    assert.equal(r.read(r.specPath('jobs-001')), spec(r.area.cases[0]), `${what}: the draft of the author is back`);
+    assert.match(entry.evidence_refs.join('\n'), REFUSED, what);
+    assert.notEqual(r.manifest('api').specs.find((one) => one.case_id === 'jobs-001')!.state, 'unverified', what);
+    const { executionSummary } = outcome.state;
+    if (executionSummary) assert.deepEqual([executionSummary.failingCases, executionSummary.unverifiedCases ?? []], [['jobs-001'], []], what);
+  };
+
+  const spent = made();
+  isLeftToTriage(spent, await spent.run({ toStage: undefined }), 2, 'both rounds fail');
+  assert.ok(spent.calls.some((req) => req.role.id === 'triage-drafter'), 'triage is asked about it');
+  assert.equal(fs.existsSync(path.join(spent.ws, NOT_REACHED_FILE)), false, 'the case ran, so no list says that it did not');
+
+  const off = made({ rounds: 0 });
+  isLeftToTriage(off, await off.run(), 0, 'the draft fix is turned off');
+
+  const refusing2 = made();
+  refusing2.answers.fix = (testCase) => ({ result: 'patched', spec_source: spec(testCase).replace("toBe('Boiler repair')", "toBe('x')") });
+  isLeftToTriage(refusing2, await refusing2.run(), 2, 'the guard refuses every fix');
+
+  // A fix that passes and whose check comes to no result says nothing about the refusal.
+  const unproven = made({ fixed: true });
+  const world = unproven.world;
+  unproven.world = (caseId, source, nth) => {
+    if (source.includes('/api/health-')) fs.appendFileSync(path.join(unproven.ws, unproven.specPath(caseId)), '// changed by somebody else\n');
+    return world(caseId, source, nth);
+  };
+  isLeftToTriage(unproven, await unproven.run(), 1, 'a fix that proves nothing');
+  const proven = made({ fixed: true });
+  await proven.run();
+  assert.deepEqual([proven.entry('jobs-001').status, proven.fixes().length], ['verified-shared', 1], 'a real repair is still taken');
+
+  // Something before the event was refused, too. Then the event proves nothing, and the case has no result.
+  const dirty = made({ before: [callOf(1, 'POST /api/sites', 403, { response_shape: { error: 'string' } })] });
+  await dirty.run();
+  assert.deepEqual([dirty.entry('jobs-001').status, dirty.fixes().length], ['unverified', 2]);
+  assert.match(dirty.entry('jobs-001').unverified_reason!, /no accepted run after 2 round\(s\) of the draft fix/);
 });
 
 test('engine: when no draft reached its check, nothing runs, and the file, the state and the report say why', async (t) => {

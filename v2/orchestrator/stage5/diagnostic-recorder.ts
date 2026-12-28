@@ -761,7 +761,8 @@ export function formatDiagnosticSummary(run: DiagnosticRun, opts: { maxBytes?: n
     ...(call.refused === null ? {} : { not_recorded: call.refused }),
     ...(call.error_code === null ? {} : { error_code: call.error_code }),
     ...(call.validation_fields.length === 0 ? {} : { fields: call.validation_fields.map(({ field, message }) => (messages && message !== null ? { field, message } : { field })) }),
-    ...(call.response_shape === null || depth === 0 || (isBad(call) && call.validation_fields.length > 0) ? {} : { answer_shape: flatShape(call.response_shape, depth) }),
+    // A refusal that names its fields needs no shape. Of another one the keys of its details may be all that says what it is about.
+    ...(call.response_shape === null || depth === 0 || (isBad(call) && call.validation_fields.some(({ field }) => field !== null)) ? {} : { answer_shape: flatShape(call.response_shape, depth) }),
     ...(call.response_shape === null && call.content_type !== null && !isJson(call.content_type) ? { content_type: call.content_type } : {}),
     ...(call.truncated ? { truncated: true } : {}),
   });

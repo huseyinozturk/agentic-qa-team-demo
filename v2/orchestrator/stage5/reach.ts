@@ -3,8 +3,9 @@
 //
 // Two answers count. `broken`: the application breaks itself or its own document, so
 // the failure goes to triage whatever the script did. `reach`: the event that the
-// failing check is about never happened, because an earlier call was refused or the
-// draft read a field that no answer has. Without either the check itself is the news.
+// failing check is about never happened, because an earlier call was refused, the
+// answer that the check reads is a refusal itself, or the draft read a field that no
+// answer has. Without any of them the check itself is the news.
 //
 // The trace holds no value, and it is a hint only: a run that passed this time says
 // nothing about why the draft failed before.
@@ -16,7 +17,7 @@ import { expectCallNodes } from '../repair.ts';
 import { documentedResponsePaths, endpointsIn, normalizedPath, type ContractSlice } from './contract-slice.ts';
 import type { DiagnosticCall, DiagnosticTrace } from './diagnostic-recorder.ts';
 import { isDocumentedValid, isStated, namesField, plainField, refusalsOf, rulesOfField } from './doc-bound.ts';
-import { answerRead, constantOf, httpCallsIn, isMutating, jsonPathsOf, payloadFields, recordedCallsOf, shapeAt, type SpecHttpCall } from './spec-calls.ts';
+import { answerRead, BASE_SEGMENT_RE, constantOf, httpCallsIn, isMutating, jsonPathsOf, payloadFields, readsBody, recordedCallsOf, shapeAt, type AnswerRead, type SpecHttpCall } from './spec-calls.ts';
 import { specFacts, type SpecFacts } from './spec-compare.ts';
 import { stimulusSteps } from './spec-events.ts';
 
@@ -31,7 +32,12 @@ export type UpstreamInput = {
   line: number | null;
 };
 
-export type Upstream = { broken: string | null; reach: string | null };
+export type Upstream = {
+  broken: string | null;
+  reach: string | null;
+  /** The way was clean, and the application refused the event itself with 400 or 403. When no fix gets past that, it is a finding and no missing result. */
+  event_refused?: true;
+};
 
 const is4xx = (call: DiagnosticCall): boolean => call.status !== null && call.status >= 400 && call.status < 500;
 const is2xx = (call: DiagnosticCall): boolean => call.status !== null && call.status >= 200 && call.status < 300;
@@ -96,15 +102,51 @@ function missingReads(sf: ts.SourceFile, facts: SpecFacts, calls: readonly Diagn
   return out;
 }
 
+/** A part of an address that signs somebody in. Signing out stands under the same names and proves nothing. */
+const SIGN_IN_RE = /^(?:auth|authenticate|authentication|login|log-in|signin|sign-in|oauth2?|sso)$/i;
+/** A session and a token are also records of other things: `/api/session` signs somebody in, `/api/projects/{id}/tokens` does not. */
+const SIGN_IN_RECORD_RE = /^(?:sessions?|tokens?)$/i;
+const SIGN_OUT_RE = /^(?:logout|log-out|signout|sign-out|revoke)$/i;
+const signsIn = (call: DiagnosticCall): boolean => {
+  const segments = call.path.replace(/\?.*$/, '').split('/').filter(Boolean);
+  const isOwnRecord = SIGN_IN_RECORD_RE.test(segments.at(-1) ?? '') && segments.slice(0, -1).every((segment) => BASE_SEGMENT_RE.test(segment) || /^(?:connect|identity)$/i.test(segment));
+  return call.method === 'POST' && is2xx(call) && (isOwnRecord || segments.some((segment) => SIGN_IN_RE.test(segment))) && !segments.some((segment) => SIGN_OUT_RE.test(segment));
+};
+
 /**
  * Refusals that a draft may have to answer for. A page asks for much on its own, such
  * as who is signed in, and a refusal of that is a normal answer. So a call that the
- * spec does not make itself counts only when it changes something and never worked.
+ * spec does not make itself counts only when it changes something and never worked,
+ * and a read that got a 401 before anybody signed in is the question of a page that
+ * did not know yet, also when the spec asks the same address later. Between the
+ * sign-ins of two people it is none: there somebody was signed in, and was refused.
  */
 function ownRefusals(calls: readonly DiagnosticCall[], sent: readonly SpecHttpCall[], isExpected: (status: number) => boolean): DiagnosticCall[] {
   const isSent = (call: DiagnosticCall): boolean => sent.some((entry) => recordedCallsOf([call], entry).length > 0);
   const workedLater = (call: DiagnosticCall): boolean => calls.some((other) => other.index > call.index && other.method === call.method && other.path === call.path && is2xx(other));
-  return calls.filter((call) => is4xx(call) && !isExpected(call.status!) && (isSent(call) || (isMutating(call.method) && !workedLater(call))));
+  const firstSignIn = Math.min(...calls.filter(signsIn).map((call) => call.index));
+  const isBeforeSignIn = (call: DiagnosticCall): boolean => call.method === 'GET' && call.status === 401 && Number.isFinite(firstSignIn) && call.index < firstSignIn;
+  return calls.filter((call) => is4xx(call) && !isExpected(call.status!) && !isBeforeSignIn(call) && (isSent(call) || (isMutating(call.method) && !workedLater(call))));
+}
+
+/** Parts of an answer that only a refusal has. A check of one of them is about the refusal. */
+const ERROR_PLACE_RE = /^(?:errors?|error_?codes?|codes?|messages?|details?)$/i;
+
+/**
+ * The refusal that a failing check reads its value from: `expect(approved.body.status)`,
+ * where the call behind `approved` answered 400 or 403. Such an answer has no value to
+ * look at, wherever the author put the call, also in the step of the event. Null when
+ * the case is about a refusal, when the check reads the error itself, and when nobody
+ * can tell which of several answers it reads and one of them was no refusal. Whether
+ * the refusal stands in the way of the event is for the caller to say.
+ */
+function refusedAnswer(about: AnswerRead | null, calls: readonly DiagnosticCall[], sent: readonly SpecHttpCall[], testCase: TestCase): DiagnosticCall | null {
+  if (about === null || !readsBody(about) || refusalsOf(testCase).is_about_one || about.path.some((key) => ERROR_PLACE_RE.test(key))) return null;
+  const answers = recordedCallsOf(calls, about.call);
+  const alike = sent.filter((entry) => entry.method === about.call.method && entry.path === about.call.path);
+  const own = alike.length === answers.length ? answers[alike.findIndex((entry) => entry.node === about.call.node)] : undefined;
+  const read = own === undefined ? answers : [own];
+  return read.length > 0 && read.every(({ status }) => status === 400 || status === 403) ? read[0] : null;
 }
 
 /** What the trace of a failing draft says about the way to its failing check. */
@@ -117,10 +159,12 @@ export function readUpstream(input: UpstreamInput): Upstream {
   const sent = httpCallsIn(sf, facts);
   const failing = assertionOf(sf, itemId);
   const subject = failing && subjectOf(failing);
-  const about = subject && answerRead(subject, facts);
+  const about = subject && answerRead(subject, facts, 0, true);
   const at = eventIndex(calls, sf, facts, testCase, about?.call ?? null);
 
   let reach: string | null = null;
+  /** Nothing before the event went wrong, and what the event was refused over is nothing that the case speaks of. */
+  let [isCleanWay, isStatedRefusal] = [true, false];
   for (const call of ownRefusals(calls, sent, expectedRefusals(testCase))) {
     const matching = sent.filter((entry) => recordedCallsOf([call], entry).length > 0);
     for (const { field: named } of call.validation_fields) {
@@ -133,12 +177,23 @@ export function readUpstream(input: UpstreamInput): Upstream {
       }
       // The event itself was refused. That is the news of the check when the case names the field or states the value,
       // and always when no input was at fault: a missing right, a missing record and a wrong state are answers of the application.
+      // A check that reads a value from the refusal is another matter (`refusedAnswer`).
       const isAboutInput = call.status === 400 || call.status === 422;
       const isStatedField = namesField(testCase, field) || values.some((value) => value !== undefined && isStated(testCase, value));
+      if (call.index === at && isStatedField) isStatedRefusal = true;
       if (call.index === at && isAboutInput && !isStatedField) reach ??= `${nameOf(call)} refuses ${field} with status ${call.status}, and the case says nothing about that field`;
     }
-    if (call.index < at) reach ??= `an earlier call was refused: ${nameOf(call)} answered with status ${call.status}`;
+    if (call.index < at) {
+      reach ??= `an earlier call was refused: ${nameOf(call)} answered with status ${call.status}`;
+      isCleanWay = false;
+    }
   }
+
+  // Only the event itself can be refused in the way of its own outcome. What is refused after it is an answer of the
+  // application to a test that did its part, and so is a refusal of the very thing that the case states.
+  const refused = refusedAnswer(about, calls, sent, testCase);
+  const isEventRefused = refused !== null && refused.index === at && !isStatedRefusal;
+  if (isEventRefused) reach ??= `the check reads an answer that is a refusal: ${nameOf(refused)} answered with status ${refused.status}`;
 
   // Where the draft failed: in the assertion, or at the line the error names.
   const starts = sf.getLineStarts();
@@ -149,5 +204,5 @@ export function readUpstream(input: UpstreamInput): Upstream {
   const moved = [...own, ...earlier].find((read) => read.documented !== null);
   if (moved) return { broken: `the answer has no ${moved.documented}, which its document states: ${moved.text}`, reach: null };
   if (earlier.length > 0) reach ??= `the draft reads a field that the answer does not have: ${earlier[0].text}`;
-  return { broken: null, reach };
+  return { broken: null, reach, ...(isEventRefused && isCleanWay && earlier.length === 0 ? { event_refused: true } : {}) };
 }

@@ -30,6 +30,11 @@ export type FailureVerdict = {
   zone?: FailureZone;
   /** The draft fix may see none of the values that the application gave, also not on the page. */
   valueBlind?: boolean;
+  /**
+   * The only thing in the way is that the application refused the event itself. A draft may
+   * have sent it wrongly, so it gets its fix, but without one the refusal is a question for triage.
+   */
+  eventRefused?: true;
 };
 
 /** Whether a verdict may open a draft fix. Everything else belongs to triage. */
@@ -187,7 +192,8 @@ function upstreamOf(input: FailureInput): Upstream | null {
  * 3. Passed once and then failed: a real bug of a repeated submission looks the same, so nobody fixes the test.
  * 4. An error that proves itself is the fault of the script.
  * 5. Before the first check of an outcome the draft did not reach what it is about.
- * 6. Neither did it when an earlier call was refused, or lacked a field that the draft reads.
+ * 6. Neither did it when an earlier call was refused, or lacked a field that the draft reads, or when the check reads its value from a refusal of the event
+ *    (`eventRefused`: when no fix gets past that one, triage hears of it all the same).
  * 7. Nor when the event was refused over a field of which neither the case nor a document says anything.
  * 8. Any other failed check is a question about the application.
  */
@@ -221,7 +227,9 @@ export function classifyFailure(input: FailureInput): FailureVerdict {
   const { phase = 'unknown', itemKind = null } = input.step ?? {};
   if (phase === 'before-oracle') return reached(`it failed before the first check of an outcome: ${byError.reason}`);
   if (byError.class === 'script') return byError;
-  if (upstream?.reach && (itemKind === 'expectation' || phase === 'in-stimulus')) return reached(`the draft never reached what it checks: ${upstream.reach}`);
+  if (upstream?.reach && (itemKind === 'expectation' || phase === 'in-stimulus')) {
+    return { ...reached(`the draft never reached what it checks: ${upstream.reach}`), ...(upstream.event_refused ? { eventRefused: true } : {}) };
+  }
   return byError;
 }
 

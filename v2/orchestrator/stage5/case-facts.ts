@@ -2,7 +2,8 @@
 //
 // Used by the plan (which cases belong together) and the atlas (which pages a
 // packet needs). No word of any language is a hint here: a case that states
-// neither an actor nor a route simply has none.
+// neither an actor nor a route simply has none. One exception decides nothing but
+// which pages stand in a prompt: `pageFocusOf` also reads the names of the actors.
 import { signInActors, type TargetProfile } from '../../profile.ts';
 import type { AtomicRule, TestCase } from '../../schemas.ts';
 import type { RbacDesign } from '../../schemas-v3.ts';
@@ -24,6 +25,18 @@ function profileActor(name: unknown, profile: TargetProfile): string | null {
   return (actors.find(([id]) => id.toLowerCase() === wanted) ?? actors.find(([, actor]) => actor.role?.toLowerCase() === wanted))?.[0] ?? null;
 }
 
+/** The actors of the permission rules of a case: those its design targets name, then those that a rule it covers allows. */
+function permittedActors(testCase: TestCase, rules: ReadonlyMap<string, AtomicRule>, profile: TargetProfile): { targeted: string[]; all: string[] } {
+  const permission = (ruleId: string): RbacDesign | null => {
+    const rule = rules.get(ruleId);
+    return rule?.rule_kind === 'rbac' && rule.design ? rule.design as RbacDesign : null;
+  };
+  const targeted = (testCase.design_targets ?? []).filter((target) => permission(target.rule_id)).map((target) => profileActor(target.point, profile));
+  const allowed = (testCase.covers_rules ?? []).flatMap((id) => permission(id)?.allowed_actors ?? []).map((name) => profileActor(name, profile));
+  const known = (names: ReadonlyArray<string | null>): string[] => [...new Set(names)].filter((name): name is string => name !== null);
+  return { targeted: known(targeted), all: known([...targeted, ...allowed]) };
+}
+
 /**
  * Who acts in a case, in this order: the actor its design targets name in a
  * permission rule, the actors that a permission rule it covers allows, the
@@ -31,19 +44,60 @@ function profileActor(name: unknown, profile: TargetProfile): string | null {
  * field for its actor, and nothing here guesses one from its text.
  */
 export function actorsOf(testCase: TestCase, rules: ReadonlyMap<string, AtomicRule>, profile: TargetProfile): { primary: string | null; shown: string[] } {
-  const permission = (ruleId: string): RbacDesign | null => {
-    const rule = rules.get(ruleId);
-    return rule?.rule_kind === 'rbac' && rule.design ? rule.design as RbacDesign : null;
-  };
-  const targeted = (testCase.design_targets ?? []).filter((target) => permission(target.rule_id)).map((target) => profileActor(target.point, profile));
-  const allowed = (testCase.covers_rules ?? []).flatMap((id) => permission(id)?.allowed_actors ?? []).map((name) => profileActor(name, profile));
-  const evidence = [...new Set([...targeted, ...allowed])].filter((name): name is string => name !== null);
+  const evidence = permittedActors(testCase, rules, profile).all;
   const known = signInActors(profile);
   const fallback = profile.auth?.default_actor ?? (known.length === 1 ? known[0] : null);
   const primary = evidence[0] ?? fallback;
   // Without evidence any of them may be the one, so an author sees them all. An actor that cannot sign in is a visitor.
   const shown = [...new Set([...(primary === null ? [] : [primary]), ...(evidence.length > 0 ? evidence : known)])];
   return { primary, shown: shown.filter((name) => known.includes(name)) };
+}
+
+const escaped = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** The actors that can sign in and whose name or role stands in a text as words: "a finance manager approves". The longest name takes its words. */
+function actorsNamedIn(text: string, profile: TargetProfile): string[] {
+  const names = signInActors(profile).flatMap((actor) => [actor, profile.actors[actor].role ?? ''].map((name) => ({ actor, words: name.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').split(/[^\p{L}\p{N}]+/u).filter(Boolean) })))
+    .filter(({ words }) => words.join('').length > 1).sort((a, b) => b.words.join('').length - a.words.join('').length);
+  const found = new Map<string, number>();
+  let rest = text;
+  for (const { words } of names) {
+    const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${words.map(escaped).join('[\\s_-]*')}s?(?![\\p{L}\\p{N}_])`, 'giu');
+    const at = rest.search(pattern);
+    if (at < 0) continue;
+    // One role can belong to several actors.
+    for (const same of names) if (same.words.join(' ').toLowerCase() === words.join(' ').toLowerCase()) found.set(same.actor, Math.min(found.get(same.actor) ?? at, at));
+    rest = rest.replace(pattern, (match) => ' '.repeat(match.length));
+  }
+  return [...found].sort((a, b) => a[1] - b[1]).map(([actor]) => actor);
+}
+
+/** Whose pages, and which, help to write one case. */
+export type PageFocus = {
+  /** Who acts in the case, as far as a rule, its text or the profile says; the most likely first. */
+  actors: string[];
+  /** Who else may act, because nothing in the case says who does. Empty when something does. */
+  others: string[];
+  routes: string[];
+};
+
+/**
+ * The pages one case is about. Here the text of a case may name an actor, because
+ * a wrong guess costs one page of a prompt. It decides neither which cases belong
+ * together nor which pages are captured, compared or reported.
+ */
+export function pageFocusOf(testCase: TestCase, text: string, rules: ReadonlyMap<string, AtomicRule>, profile: TargetProfile): PageFocus {
+  const { targeted, all } = permittedActors(testCase, rules, profile);
+  const { primary, shown } = actorsOf(testCase, rules, profile);
+  const known = signInActors(profile);
+  const named = actorsNamedIn(text, profile);
+  const permitted = all.filter((actor) => named.includes(actor));
+  const lead = targeted.length > 0 ? targeted : permitted.length > 0 ? permitted : all.slice(0, 1);
+  const actors = [...new Set([...lead, ...named])].filter((actor) => known.includes(actor));
+  const routes = screensOf(testCase, profile).routes;
+  if (actors.length > 0) return { actors, others: [], routes };
+  const first = primary !== null && known.includes(primary) ? [primary] : shown;
+  return { actors: first, others: shown.filter((actor) => !first.includes(actor)), routes };
 }
 
 const withoutQuery = (route: string): string => route.replace(/\?[^#]*/g, '').replace(/(?<=[^/#])\/+$/, '');
@@ -59,8 +113,6 @@ export function knownRoute(raw: string, declared: readonly string[]): string | n
   if (same.length === 1) return same[0];
   return text.startsWith('#') ? `/${text}` : text;
 }
-
-const escaped = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** The declared routes a text names, in the order it names them. `/` alone is too short to mean the start page. */
 function routesInText(text: string, declared: readonly string[]): string[] {
