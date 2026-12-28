@@ -8,7 +8,7 @@ export type AutomationMode = (typeof AUTOMATION_MODES)[number];
 export type TargetProfileAutomation = {
   /** Left out, Stage 5 works per area as it always did. It never follows `test_design.enforce`. */
   mode?: AutomationMode;
-  /** 1 to 20, default 5. */
+  /** 1 to 20, default 5. A web packet never holds more than 3 (`MAX_WEB_CASES_PER_PACKET`). */
   max_cases_per_packet?: number;
   /** The context window of the authoring model, at least 16,000. The first turn of a packet is planned from it. */
   context_window_tokens?: number;

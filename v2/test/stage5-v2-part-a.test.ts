@@ -21,7 +21,7 @@ import { initProjectWorkspace } from '../orchestrator/project-init.ts';
 import type { RunRecord } from '../orchestrator/runner.ts';
 import { loadRunState } from '../orchestrator/state.ts';
 import {
-  buildContractSlice, contractCovers, contractSliceForCases, documentedBodyFields, documentedBodyRules, documentedConstraints, documentedResponsePaths, jsonExampleShape, loadContractIndex, MAX_CONTRACT_SLICE_TOKENS, MAX_ENDPOINT_INDEX_TOKENS, normalizedPath,
+  buildContractSlice, contractCovers, contractSliceForCases, documentedBodyFields, documentedBodyRules, documentedConstraints, documentedResponsePaths, jsonExampleShape, loadContractIndex, MAX_CONTRACT_SLICE_TOKENS, MAX_ENDPOINT_INDEX_TOKENS, MAX_ERROR_ANSWER_TOKENS, normalizedPath,
   type ContractConstraint, type ContractSlice,
 } from '../orchestrator/stage5/contract-slice.ts';
 import {
@@ -296,6 +296,159 @@ test('contract slice: every document edit asks for new work, and a file that no 
   const packet = { kind: 'api' as const, area: 'jobs', cases: [CREATE], spec_paths: { 'jobs-001': 'e2e/web/jobs-001.spec.ts' } };
   const hash = (contractSliceSha256: string | null): string => packetInputSha256(packet, { atlasSliceSha256: null, helperSha256: null, contractSliceSha256 });
   assert.equal(new Set([hash(null), hash(first.sha256), hash(edited.sha256)]).size, 3);
+});
+
+// What a refused request answers, said once for all endpoints.
+
+const ERROR_EXAMPLE = '{ "error": "VALIDATION_FAILED", "message": "The title is too short.", "details": { "field": "title" } }';
+const ERROR_SECTION = `## Error format\n\nEvery refusal has the same body:\n\n${FENCE}json\n${ERROR_EXAMPLE}\n${FENCE}\n\n`;
+/** The document of the jobs with one more part before its endpoints. */
+const withPart = (part: string): string => JOBS_MD.replace('## Jobs\n', () => `${part}## Jobs\n`);
+const SHARED_ANSWER = /^\[(\S+)\] ([^\n]+): what a refused request answers, unless its own section shows something else$/m;
+/** The part of a slice about the shared error answer, or null. */
+const errorPartOf = (slice: ContractSlice | null): string | null => slice?.text.split('\n\n').find((part) => SHARED_ANSWER.test(part)) ?? null;
+
+test('error answer: a part of a Markdown document that says it once reaches every slice of an API case, whatever its heading', (t) => {
+  const table = '| Field | Type | Meaning |\n|---|---|---|\n| `error` | string | a code |\n| `message` | string | for people |\n\n';
+  for (const [what, part, title, shows, hides] of [
+    ['an example', ERROR_SECTION, 'Error format', /"error": "VALIDATION_FAILED", "message"/, null],
+    ['one word', `## Errors\n\n${FENCE}json\n${ERROR_EXAMPLE}\n${FENCE}\n\n`, 'Errors', /"error": "VALIDATION_FAILED"/, null],
+    ['a number in front', `### 1.3 Error responses\n\n${FENCE}\nHTTP/1.1 422 Unprocessable Entity\nContent-Type: application/json\n\n${ERROR_EXAMPLE}\n${FENCE}\n\n`, '1.3 Error responses', /"error": "VALIDATION_FAILED"/, null],
+    ['an example inside of a line', '## Error handling\n\nA refusal answers `{ "error": "…", "message": "…" }` with the status.\n\n', 'Error handling', /`\{ "error": "…", "message": "…" \}`/, null],
+    ['a table of its fields', `## Error envelope\n\n${table}`, 'Error envelope', /\| `message` \| string \| for people \|/, null],
+    ['a list of its fields', '## Error body\n\n- `error` (string): a code\n- `message` (string): for people\n\n', 'Error body', /- `message` \(string\): for people/, null],
+    ['a heading below', `## Errors\n\nThere are some.\n\n### Format\n\n${FENCE}json\n${ERROR_EXAMPLE}\n${FENCE}\n\n`, 'Format', /"error": "VALIDATION_FAILED"/, null],
+    ['the names of RFC 9457', `## Problem details\n\n${FENCE}json\n{ "type": "about:blank", "title": "Bad title", "status": 422, "detail": "Too short" }\n${FENCE}\n\n`, 'Problem details', /"title": "Bad title", "status": 422/, null],
+    ['a part about many things', `## Conventions\n\nTimes are UTC.\n\n${FENCE}json\n{ "id": "v-1", "at": "2026-12-28T10:00:00Z" }\n${FENCE}\n\nRefusals look like this:\n\n${FENCE}json\n${ERROR_EXAMPLE}\n${FENCE}\n\n`, 'Conventions', /Refusals look like this:[\s\S]*"VALIDATION_FAILED"/, /v-1|Times are UTC/],
+  ] as Array<[string, string, string, RegExp, RegExp | null]>) {
+    const ws = workspaceWith(t, { 'inputs/docs/API.md': withPart(part) });
+    for (const testCase of [CREATE, READ]) {
+      const slice = contractSliceForCases(ws, [testCase])!;
+      const text = errorPartOf(slice);
+      assert.ok(text, `${what}: ${slice.text}`);
+      assert.deepEqual(SHARED_ANSWER.exec(text)!.slice(1), ['inputs/docs/API.md', title], what);
+      assert.match(slice.text, shows, what);
+      if (hides) assert.doesNotMatch(slice.text, hides, what);
+      assert.ok(estimateTokens(text) <= MAX_ERROR_ANSWER_TOKENS, what);
+      // It stands beside the sections and changes nothing in what they say about an endpoint.
+      const plain = contractSliceForCases(workspaceWith(t, { 'inputs/docs/API.md': JOBS_MD }), [testCase])!;
+      assert.deepEqual([slice.sections.map((section) => section.text), documentedResponsePaths(slice, 'POST', '/api/jobs')], [plain.sections.map((section) => section.text), documentedResponsePaths(plain, 'POST', '/api/jobs')], what);
+      assert.deepEqual(documentedConstraints(slice).map(({ field, kind, value }) => [field, kind, value]), documentedConstraints(plain).map(({ field, kind, value }) => [field, kind, value]), what);
+    }
+  }
+});
+
+test('error answer: nothing is taken for it that is not, and a document without one gives the slice it always gave', (t) => {
+  const plain = contractSliceForCases(workspaceWith(t, { 'inputs/docs/API.md': JOBS_MD }), [CREATE])!;
+  assert.equal(errorPartOf(plain), null);
+  for (const [what, part] of [
+    ['a list of codes', '## Error codes\n\n| Code | Status |\n|---|---|\n| `VALIDATION_FAILED` | 422 |\n| `NOT_FOUND` | 404 |\n\n'],
+    ['words alone', '## Error handling\n\nEvery error has a message for people. Try again later.\n\n'],
+    ['an answer that is none', `## Conventions\n\n${FENCE}json\n{ "items": [], "total": 0, "status": "ok" }\n${FENCE}\n\n`],
+    ['a record that has an error', `## Webhooks\n\n${FENCE}json\n{ "id": "w-1", "url": "x", "attempts": 3, "last_error": "refused" }\n${FENCE}\n\n`],
+    ['a word that only contains one', `## Terror alerts\n\n${FENCE}json\n{ "level": 3 }\n${FENCE}\n\n`],
+  ] as const) {
+    const slice = contractSliceForCases(workspaceWith(t, { 'inputs/docs/API.md': withPart(part) }), [CREATE])!;
+    assert.equal(errorPartOf(slice), null, what);
+    assert.equal(slice.text.replaceAll(/API\.md:\d+/g, 'API.md'), plain.text.replaceAll(/API\.md:\d+/g, 'API.md'), what);
+  }
+  // What stands below an endpoint is the answer of that endpoint alone.
+  const own = JOBS_MD.replace('### GET /api/invoices\n', () => `#### Errors\n\n${FENCE}json\n{ "error": "ONLY-OF-ONE-JOB" }\n${FENCE}\n\n### GET /api/invoices\n`);
+  assert.doesNotMatch(contractSliceForCases(workspaceWith(t, { 'inputs/docs/API.md': own }), [CREATE])!.text, /ONLY-OF-ONE-JOB/);
+  // A slice of a web case that asks no API has no use for it.
+  const index = loadContractIndex(workspaceWith(t, { 'inputs/docs/API.md': withPart(ERROR_SECTION) }))!;
+  const look = caseOf('jobs-001', { step: { action: 'open /calendar and press the button "Today"', route: '/calendar' } });
+  assert.equal(errorPartOf(buildContractSlice(index, [look], { indexAlone: true })), null);
+  // It has one for a case that speaks of a status, also when no document describes its address.
+  for (const action of ['send GET /api/customers', 'the save is refused with status 422']) assert.ok(errorPartOf(buildContractSlice(index, [caseOf('jobs-001', { step: { action } })], { indexAlone: true })), action);
+});
+
+test('error answer: OpenAPI and Swagger name it as the body of their refusals or as a schema', (t) => {
+  const body = { type: 'object', required: ['error', 'message'], properties: { error: { type: 'string' }, message: { type: 'string' }, details: { type: 'object', properties: { field: { type: 'string' } } } } };
+  type Doc = { paths: Record<string, Record<string, { responses: Record<string, unknown> }>>; components: { schemas: Record<string, unknown> } };
+  const docWith = (edit: (doc: Doc) => void): string => { const doc = structuredClone(OPENAPI) as unknown as Doc; edit(doc); return JSON.stringify(doc); };
+  const sliceOf = (text: string, file = 'inputs/openapi.json'): ContractSlice => contractSliceForCases(workspaceWith(t, { [file]: text }), [READ])!;
+  const FIELDS = '- error: string, required\n- message: string, required\n- details: object\n- details.field: string';
+  for (const name of ['Error', 'ErrorResponse', 'ApiError', 'ProblemDetails', 'HTTPValidationError', 'error_response']) {
+    assert.equal(errorPartOf(sliceOf(docWith((doc) => { doc.components.schemas[name] = body; })))?.split('\n').slice(1).join('\n'), FIELDS, name);
+  }
+  for (const name of ['TerrorAlert', 'ErrorReportJob', 'Problematic']) assert.equal(errorPartOf(sliceOf(docWith((doc) => { doc.components.schemas[name] = body; }))), null, name);
+  // The outer one of two is what an answer really holds.
+  const nested = errorPartOf(sliceOf(docWith((doc) => {
+    doc.components.schemas.Error = { type: 'object', properties: { code: { type: 'string' } } };
+    doc.components.schemas.ErrorResponse = { type: 'object', properties: { error: { $ref: '#/components/schemas/Error' } } };
+  })));
+  assert.match(nested!, /Error body \(ErrorResponse\)[\s\S]*- error\.code: string/);
+  // What the operations themselves answer wins over a name, and it needs none.
+  const used = errorPartOf(sliceOf(docWith((doc) => {
+    doc.components.schemas.Error = { type: 'object', properties: { unused: { type: 'string' } } };
+    doc.components.schemas.Refusal = body;
+    const refusal = { description: 'refused', content: { 'application/json': { schema: { $ref: '#/components/schemas/Refusal' } } } };
+    Object.assign(doc.paths['/jobs'].post.responses, { 422: refusal });
+    Object.assign(doc.paths['/invoices'].get.responses, { default: refusal });
+  })));
+  assert.equal(used?.split('\n').slice(1).join('\n'), FIELDS);
+  const swagger = { swagger: '2.0', info: { title: 'x', version: '1' }, basePath: '/api', paths: { '/jobs/{id}': { get: { responses: { 200: { description: 'ok', schema: { type: 'object', properties: { id: { type: 'string' } } } } } } } }, definitions: { Error: body } };
+  assert.equal(errorPartOf(sliceOf(YAML.stringify(swagger), 'inputs/docs/api.yaml'))?.split('\n').slice(1).join('\n'), FIELDS);
+});
+
+test('error answer: it stays inside its share and the budget of the slice, is never cut in half, and is part of the hash', (t) => {
+  const long = `## Error format\n\n${'Some words about errors that nobody needs. '.repeat(60)}\n\n${FENCE}json\n${ERROR_EXAMPLE}\n${FENCE}\n\n${FENCE}json\n{ "error": "SECOND", "message": "${'x'.repeat(900)}" }\n${FENCE}\n\n`;
+  const index = loadContractIndex(workspaceWith(t, { 'inputs/docs/API.md': withPart(long) }))!;
+  let [whole, names] = [0, 0];
+  for (let maxTokens = 60; maxTokens <= 3_000; maxTokens += maxTokens < 700 ? 20 : 400) {
+    const slice = buildContractSlice(index, [CREATE], { maxTokens })!;
+    assert.ok(slice.tokens <= maxTokens, `${slice.tokens} of ${maxTokens}`);
+    const part = errorPartOf(slice);
+    if (part === null) continue;
+    assert.ok(estimateTokens(part) <= Math.min(MAX_ERROR_ANSWER_TOKENS, Math.ceil(maxTokens / 4)), `${maxTokens}: ${estimateTokens(part)} tokens`);
+    assert.doesNotMatch(part, /SECOND/);
+    if (part.includes(ERROR_EXAMPLE)) whole += 1;
+    else {
+      // Without room for the example, its names.
+      assert.match(part, /\nIts fields: details\{field\}, error, message$|\nIts fields: error, message, details\{field\}$/);
+      names += 1;
+    }
+  }
+  assert.ok(whole > 0 && names > 0, `${whole} times whole, ${names} times its names`);
+
+  // An edit of it asks for new work; one of a file that says nothing about the case does not, also when the answer stands in a file of its own.
+  const ws = workspaceWith(t, { 'inputs/docs/API.md': JOBS_MD, 'inputs/docs/errors.md': `Some words.\n\n${ERROR_SECTION}`, 'inputs/docs/other.md': '### GET /api/visits\n\nThe visits.\n' });
+  const first = contractSliceForCases(ws, [CREATE])!;
+  assert.match(errorPartOf(first)!, /^\[inputs\/docs\/errors\.md\] Error format/);
+  put(ws, 'inputs/docs/other.md', '### GET /api/visits\n\nAll visits.\n');
+  put(ws, 'inputs/docs/errors.md', `Some more words.\nAnd a line.\n\n${ERROR_SECTION}`);
+  assert.equal(contractSliceForCases(ws, [CREATE])!.sha256, first.sha256, 'unrelated words');
+  put(ws, 'inputs/docs/errors.md', ERROR_SECTION.replace('"message"', '"text"'));
+  assert.notEqual(contractSliceForCases(ws, [CREATE])!.sha256, first.sha256);
+  // The document of the endpoint itself wins over another one.
+  put(ws, 'inputs/docs/API.md', withPart(ERROR_SECTION.replace('VALIDATION_FAILED', 'FROM-ITS-OWN-DOCUMENT')));
+  assert.match(errorPartOf(contractSliceForCases(ws, [CREATE]))!, /^\[inputs\/docs\/API\.md\] Error format[\s\S]*FROM-ITS-OWN-DOCUMENT/);
+});
+
+test('error answer: a document that is odd or hostile costs neither the slice nor much time', (t) => {
+  const isRead = (files: Record<string, string>, testCase = CREATE): string | null => {
+    const slice = contractSliceForCases(workspaceWith(t, files), [testCase]);
+    assert.ok(slice, Object.keys(files).join());
+    return errorPartOf(slice);
+  };
+  // Heads without a body, a fence that never ends, and names that repeat what a pattern looks for: each could keep a careless pattern busy for ever.
+  assert.equal(isRead({ 'inputs/docs/API.md': withPart(`## Errors\n\n${FENCE}\nHTTP/1.1 400 Bad Request\n${`X-Header: ${'a '.repeat(100)}\n`.repeat(200)}${FENCE}\n\n`) }), null);
+  assert.equal(isRead({ 'inputs/docs/API.md': `${JOBS_MD}\n## Errors\n\n${FENCE}json\n{ "error":\n${'x '.repeat(5_000)}` }), null);
+  const withSchemas = (schemas: Record<string, unknown>): Record<string, string> => ({ 'inputs/openapi.json': JSON.stringify({ ...OPENAPI, components: { schemas: { ...OPENAPI.components.schemas, ...schemas } } }) });
+  assert.equal(isRead(withSchemas({ [`Error${'Details'.repeat(500)}X`]: { type: 'object', properties: { error: { type: 'string' } } } })), null);
+  // Two schemas that hold each other: neither is the outer one, and one of them still helps.
+  assert.match(isRead(withSchemas({
+    Error: { type: 'object', properties: { code: { type: 'string' }, cause: { $ref: '#/components/schemas/ErrorDetail' } } },
+    ErrorDetail: { type: 'object', properties: { error: { $ref: '#/components/schemas/Error' } } },
+  }))!, /Error body \(Error\)[\s\S]*- code: string/);
+});
+
+test('error answer: a credential in its example reaches no prompt', (t) => {
+  const token = ['ghp', 'abcdefghij'.repeat(4).slice(0, 36)].join('_');
+  const slice = contractSliceForCases(workspaceWith(t, { 'inputs/docs/API.md': withPart(ERROR_SECTION.replace('The title is too short.', token)) }), [CREATE])!;
+  assert.ok(errorPartOf(slice));
+  assert.doesNotMatch(slice.text, new RegExp(token));
 });
 
 test('contract slice: words in the entry of a list never move the fields after it to the other side', (t) => {
@@ -606,7 +759,7 @@ test('atlas pages: a page that is an error or a redirect hides no whole view of 
   for (const over of [{ health: 'unreachable' }, { alias_of: '/help' }] as Array<Partial<AtlasState>>) assert.deepEqual(pagesFor(orders, 128_000, damaged(over, ['clerk', 'manager', 'auditor'])).shown, ['manager /orders']);
 });
 
-test('author prompt: a web author learns to look up paraphrased texts and to guess no sign, class or status, and an API author does not', () => {
+test('author prompt: a web author learns to look up paraphrased texts, to guess no sign, class or status, and what CSS does to casing, and an API author does not', () => {
   const profile = profileOf();
   const promptOf = (kind: 'api' | 'web', testCase: TestCase): string => {
     const [packet] = planAreaPackets({ area: areaOf([testCase]), kind, profile }).packets;
@@ -616,6 +769,7 @@ test('author prompt: a web author learns to look up paraphrased texts and to gue
   const rules = [
     /A text that a case quotes is asserted as it stands there\. When the case only paraphrases a text, look up in "observed" how the screen words it and assert that wording/,
     /visual or passing cue without its markup .*guess none: no Unicode sign for an icon, no CSS class, and not role="status" alone/,
+    /CSS `text-transform` changes the casing that `innerText` returns: read labels and table headers with `textContent`, or compare them without regard to case, unless the case states the exact visual casing/,
   ];
   for (const rule of rules) {
     assert.match(web, rule);

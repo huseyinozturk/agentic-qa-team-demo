@@ -23,9 +23,16 @@ import ts from 'typescript';
 import { LOOPBACK_RULE, loopbackOrigins } from '../orchestrator/loopback-origin.ts';
 import { positionalPicks } from './positional-locators.ts';
 
+/** The rule of a spec that asks for more time than a run has. */
+export const WAIT_LIMIT_RULE = 'wait-limit';
+/** The longest limit that a spec may give a test. */
+const MAX_TEST_TIMEOUT_MS = 60_000;
+/** The longest fixed pause in a spec. */
+const MAX_PAUSE_MS = 10_000;
+
 export type SpecPolicyFinding = {
   line: number;
-  rule: 'credential-env' | 'locator' | 'testid' | typeof LOOPBACK_RULE;
+  rule: 'credential-env' | 'locator' | 'testid' | typeof WAIT_LIMIT_RULE | typeof LOOPBACK_RULE;
   message: string;
 };
 
@@ -475,6 +482,90 @@ function isRuntimeUrlDefault(node: ts.Node, enabledRuntimeUrls: ReadonlySet<stri
     (parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken || parent.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
     runtimeUrl(parent.left) !== null
   );
+}
+
+/** The declaration of a `const` that this name reads, unless a parameter or another binding in between has the same name. */
+function constantInitializer(ident: ts.Identifier): ts.Expression | null {
+  const decl = findInnermostBinding(ident);
+  if (!decl?.initializer || !ts.isVariableDeclarationList(decl.parent) || (decl.parent.flags & ts.NodeFlags.Const) === 0) return null;
+  const binds = (name: ts.BindingName): boolean =>
+    ts.isIdentifier(name) ? name.text === ident.text : name.elements.some((element) => !ts.isOmittedExpression(element) && binds(element.name));
+  const scope = ts.isVariableStatement(decl.parent.parent) ? decl.parent.parent.parent : decl.parent.parent;
+  for (let current: ts.Node = ident.parent; current && current !== scope; current = current.parent) {
+    if (ts.isFunctionLike(current) && current.parameters.some((parameter) => binds(parameter.name))) return null;
+    if (ts.isCatchClause(current) && current.variableDeclaration && binds(current.variableDeclaration.name)) return null;
+    if ((ts.isForOfStatement(current) || ts.isForInStatement(current)) && ts.isVariableDeclarationList(current.initializer) && current.initializer.declarations.some(({ name }) => binds(name))) return null;
+  }
+  return decl.initializer;
+}
+
+/** The number that an expression always has, as in `26 * 60 * 60 * 1000`, or null when the text does not say. */
+function constantNumber(node: ts.Expression | undefined, seen: ReadonlySet<ts.Node> = new Set()): number | null {
+  if (node === undefined) return null;
+  const bare = bareExpression(node);
+  if (seen.has(bare)) return null;
+  const inside = new Set([...seen, bare]);
+  // The parser has already read `60_000`, `6e4` and `0xEA60` as numbers.
+  if (ts.isNumericLiteral(bare)) return Number(bare.text);
+  if (ts.isIdentifier(bare)) {
+    if (bare.text === 'Infinity' && !isShadowedIdentifier(bare)) return Infinity;
+    return constantNumber(constantInitializer(bare) ?? undefined, inside);
+  }
+  if (ts.isPropertyAccessExpression(bare) && ts.isIdentifier(bare.expression) && bare.expression.text === 'Number' && !isShadowedIdentifier(bare.expression)) {
+    return bare.name.text === 'POSITIVE_INFINITY' ? Infinity : bare.name.text === 'MAX_SAFE_INTEGER' ? Number.MAX_SAFE_INTEGER : bare.name.text === 'MAX_VALUE' ? Number.MAX_VALUE : null;
+  }
+  if (ts.isPrefixUnaryExpression(bare)) {
+    const value = constantNumber(bare.operand, inside);
+    return value === null ? null : bare.operator === ts.SyntaxKind.MinusToken ? -value : bare.operator === ts.SyntaxKind.PlusToken ? value : null;
+  }
+  if (!ts.isBinaryExpression(bare)) return null;
+  const left = constantNumber(bare.left, inside);
+  const right = left === null ? null : constantNumber(bare.right, inside);
+  if (left === null || right === null) return null;
+  switch (bare.operatorToken.kind) {
+    case ts.SyntaxKind.PlusToken: return left + right;
+    case ts.SyntaxKind.MinusToken: return left - right;
+    case ts.SyntaxKind.AsteriskToken: return left * right;
+    case ts.SyntaxKind.SlashToken: return left / right;
+    case ts.SyntaxKind.PercentToken: return left % right;
+    case ts.SyntaxKind.AsteriskAsteriskToken: return left ** right;
+    default: return null;
+  }
+}
+
+/**
+ * Limits and pauses that outlast the run itself. A test with a limit of hours never
+ * fails: it hangs until the runner is killed, and a killed run says nothing about the
+ * application. A number that the text does not settle is left to the limit of the run.
+ */
+export function specWaitLimitFindings(sourceText: string, fileName = 'spec.ts'): SpecPolicyFinding[] {
+  const sourceFile = parse(sourceText, fileName);
+  const findings: SpecPolicyFinding[] = [];
+  const pause = (node: ts.Node, call: string, ms: number | null): void => {
+    if (ms === null || !(ms > MAX_PAUSE_MS)) return;
+    findings.push({ line: lineOf(sourceFile, node), rule: WAIT_LIMIT_RULE, message: `${call} pauses for ${ms} ms, and the most is ${MAX_PAUSE_MS} ms; leave the pause out and wait for the element or the answer with an assertion` });
+  };
+  const visit = (node: ts.Node): void => {
+    ts.forEachChild(node, visit);
+    if (!ts.isCallExpression(node)) return;
+    const callee = bareExpression(node.expression);
+    const [first, second] = node.arguments;
+    if (ts.isIdentifier(callee)) {
+      if (callee.text === 'setTimeout' && !isShadowedIdentifier(callee)) pause(node, 'setTimeout(..., ms)', constantNumber(second));
+      return;
+    }
+    const method = ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isElementAccessExpression(callee) ? literalText(callee.argumentExpression) : null;
+    if (method === 'waitForTimeout') pause(node, 'waitForTimeout(ms)', constantNumber(first));
+    if (method !== 'setTimeout') return;
+    // `window.setTimeout(callback, ms)` is a pause. `test.setTimeout(ms)` and the same of `testInfo` are the limit of a test.
+    if (second !== undefined) return pause(node, 'setTimeout(..., ms)', constantNumber(second));
+    const ms = constantNumber(first);
+    // For Playwright, 0 is no limit at all.
+    if (ms === null || (ms !== 0 && !(ms > MAX_TEST_TIMEOUT_MS))) return;
+    findings.push({ line: lineOf(sourceFile, node), rule: WAIT_LIMIT_RULE, message: `setTimeout(ms) gives the test ${ms === 0 ? 'no limit at all' : `a limit of ${ms} ms`}, and the most is ${MAX_TEST_TIMEOUT_MS} ms; leave the call out, because the limit of the runner is enough for one case` });
+  };
+  visit(sourceFile);
+  return findings;
 }
 
 /** A pattern as the text it matches, as far as its escapes say: `127\.0`, `\x31`, `1`. */

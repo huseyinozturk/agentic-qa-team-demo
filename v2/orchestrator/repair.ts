@@ -20,6 +20,7 @@ import { assertNoWorkspaceSymlinkEscape, PROTECTED_WEB_HARNESS_FILES } from '../
 import { collectCaseItems } from './mapping.ts';
 import { extractRelativeModuleSpecifiersAst, analyzeSpecFile, isExpectFactory, relativeImportCandidates, type AstFinding } from './mapping-ast.ts';
 import { executeIsolatedWebCase, type RunRecord } from './runner.ts';
+import { WAIT_LIMIT_RULE } from '../broker/spec-policy.ts';
 import { lintSpecFile } from '../broker/tools.ts';
 import { mappingHelperPaths } from '../roles.ts';
 import type { TargetProfile } from '../profile.ts';
@@ -960,7 +961,7 @@ function knownAppId(id: string, app: RepairCtx['appTestIds']): boolean {
 const PRE_TRIAL_LINT_RULES = new Set([
   'header', 'case-id', 'filename', 'tickets', 'name', 'tags', 'tag', 'tag-allowlist', 'config',
   'forbidden-construct', 'payment-mode', 'shipping-mode', 'sellers-mode', 'file-exists',
-  'credential-env', 'locator', LOOPBACK_RULE,
+  'credential-env', 'locator', WAIT_LIMIT_RULE, LOOPBACK_RULE,
 ]);
 
 type LintProblem = ReturnType<typeof lintSpecFile>['problems'][number];

@@ -8,7 +8,8 @@
 // draft that passes once and then fails (`state-dependent`) looks exactly like an
 // application that breaks on the second try. Both go to triage and never to a fix:
 // a wrong "script" could teach a test to accept a bug, while a wrong "app-suspect"
-// only costs somebody a look. `infra` needs a failure around the test.
+// only costs somebody a look. `infra` needs a failure around the test, and a spec that
+// is still running when its time is up is none: it fails alone, and the stage goes on.
 //
 // Messages of the application can stand inside an error, so only the first line
 // of an error and the lines Playwright itself writes are read as a statement.
@@ -18,7 +19,7 @@ import { namedNodes, printedErrorStatus, type AriaNode } from './aria-page.ts';
 import type { ContractSlice } from './contract-slice.ts';
 import type { DiagnosticRun } from './diagnostic-recorder.ts';
 import { readUpstream, type Upstream } from './reach.ts';
-import { byText, safeLine, scrubbed } from './shared.ts';
+import { byText, RUN_TIMED_OUT, RUN_TIMED_OUT_WHY, safeLine, scrubbed } from './shared.ts';
 import type { FailedStepInfo } from './verify.ts';
 
 export type FailureClass = 'script' | 'state-dependent' | 'app-suspect' | 'infra';
@@ -82,10 +83,15 @@ const RECEIVED = /^\s*Received(?: \w+)?:\s+(?!<element\(s\) not found>)/m;
 /** A call of the browser API that failed: its method and what Playwright says about it. */
 const API_CALL = /^(?:TimeoutError|Error): (?:locator|page|frame|frameLocator|elementHandle)\.(\w+): ([^\n]*)/;
 const TIMED_OUT = /^(?:Timeout|Test timeout of) \d+ ?ms exceeded/;
-/** Calls that operate a control. Waiting for something or reading it may be the check of an outcome, so those are not here. */
+/**
+ * Calls that need the element they name: they operate it or read it, and without one they
+ * have checked nothing yet. Waiting for something may be the check of an outcome itself,
+ * so `waitFor` and `waitForURL` are not here.
+ */
 const ACTIONS: ReadonlySet<string> = new Set([
   'blur', 'check', 'clear', 'click', 'dblclick', 'dispatchEvent', 'dragAndDrop', 'dragTo', 'fill', 'focus', 'hover', 'press',
   'pressSequentially', 'scrollIntoViewIfNeeded', 'selectOption', 'selectText', 'setChecked', 'setInputFiles', 'tap', 'type', 'uncheck',
+  'allInnerTexts', 'allTextContents', 'boundingBox', 'getAttribute', 'innerHTML', 'innerText', 'inputValue', 'textContent',
 ]);
 const BAD_SELECTOR = /while parsing (?:css )?selector|is not a valid selector|^Unknown engine\b|^Unexpected token\b.*\bselector\b/;
 
@@ -108,6 +114,9 @@ const AROUND_THE_TEST: readonly RegExp[] = [
   /^(?:Error: )?browserType\.\w+: /,
   /^playwright (?:driver failed|driver wrote|timed out after|reported no test results)\b/i,
 ];
+
+/** What the runner writes in front of the output of a run that it killed. */
+const KILLED = /^(?:playwright (?:timed out after \d+ ?ms|driver failed)|spec run timed out)(?::\s*|$)/i;
 
 /** The locator an error is about, as Playwright prints it. */
 function locatorOf(message: string): string | null {
@@ -134,9 +143,13 @@ const reached = (reason: string): FailureVerdict => ({ class: 'script', reason: 
 /** A `script` verdict that rests on the error alone: broken code, a selector that is none, or more than one element. */
 const provesItself = (message: string): boolean =>
   BROKEN_CODE.some((pattern) => pattern.test(message)) || isAmbiguous(message) || BAD_SELECTOR.test(API_CALL.exec(message)?.[2] ?? '');
+/** A call outside of every assertion found more than one element, so it neither did nor read anything. */
+const isAmbiguousCall = (message: string): boolean => !ASSERTION.test(message) && /^Error: strict mode violation: /.test(API_CALL.exec(message)?.[2] ?? '');
 /** Playwright found more than one element. A value next to it would mean that one of them was read after all. */
 const isAmbiguous = (message: string): boolean =>
-  ASSERTION.test(message) ? STRICT_IN_ASSERTION.test(message) && !RECEIVED.test(message) : /^Error: strict mode violation: /.test(API_CALL.exec(message)?.[2] ?? '');
+  ASSERTION.test(message) ? STRICT_IN_ASSERTION.test(message) && !RECEIVED.test(message) : isAmbiguousCall(message);
+/** An error that the spec itself ran into. The end of a killed run also leaves errors of calls that somebody cut off. */
+const isOfTheSpec = (message: string): boolean => ASSERTION.test(message) || TIMED_OUT.test(API_CALL.exec(message)?.[2] ?? '') || provesItself(message);
 
 function classifyMessage(message: string, input: FailureInput): FailureVerdict {
   const [first = ''] = message.split('\n');
@@ -188,8 +201,10 @@ function upstreamOf(input: FailureInput): Upstream | null {
  * The class of one failed case. The order matters, and the first rule that fits decides:
  *
  * 1. A spec that never ran says nothing about the application, a broken environment nothing about the spec.
+ *    A run that was killed because its time was up is the fault of its spec, unless one of its errors says something else.
  * 2. A 5xx or an answer against its document is a finding, whatever the draft did next.
  * 3. Passed once and then failed: a real bug of a repeated submission looks the same, so nobody fixes the test.
+ *    Only a call that found more than one element is still the fault of its locator, because no outcome was checked with it.
  * 4. An error that proves itself is the fault of the script.
  * 5. Before the first check of an outcome the draft did not reach what it is about.
  * 6. Neither did it when an earlier call was refused, or lacked a field that the draft reads, or when the check reads its value from a refusal of the event
@@ -201,7 +216,13 @@ export function classifyFailure(input: FailureInput): FailureVerdict {
   const [finding] = input.static_findings ?? [];
   if (finding !== undefined) return verdict('script', `a static check refuses the spec: ${finding}`);
   const infra = input.infra_error;
-  if (infra) {
+  const messages = messagesOf(input.error);
+  const isKilled = infra?.code === 'run_timeout';
+  if (isKilled) {
+    // The runner calls it a timeout, too, when the browser or the connection never came up.
+    const around = [infra.message, ...messages].map((message) => messageOf(message).replace(KILLED, '')).find((message) => AROUND_THE_TEST.some((pattern) => pattern.test(message)));
+    if (around !== undefined) return verdict('infra', `${infra.code}: ${around}`);
+  } else if (infra) {
     if (infra.code === 'spec_refused') return verdict('script', infra.message);
     // A spec that does not compile leaves no test result, and the runner calls that a driver failure.
     if (infra.code === 'driver' && BROKEN_CODE.some((pattern) => pattern.test(messageOf(infra.message)))) return verdict('script', `the spec cannot run: ${infra.message}`);
@@ -210,10 +231,9 @@ export function classifyFailure(input: FailureInput): FailureVerdict {
   const wrong = input.responses?.find((answer) => answer.off_contract === true || !(answer.status < 500));
   if (wrong) return verdict('app-suspect', `the application answered with status ${wrong.status}${wrong.off_contract ? ', which its contract does not allow' : ''}`);
 
-  const messages = messagesOf(input.error);
-  const verdicts = messages.map((message) => classifyMessage(message, input));
+  const verdicts = (isKilled ? messages.filter(isOfTheSpec) : messages).map((message) => classifyMessage(message, input));
   // One open question is enough: every error has to be proven before the whole failure is.
-  const byError = messages.length === 0 ? verdict('app-suspect', 'the run failed without an error that names a cause')
+  const byError = verdicts.length === 0 ? (isKilled ? verdict('script', `${RUN_TIMED_OUT}: ${RUN_TIMED_OUT_WHY}`) : verdict('app-suspect', 'the run failed without an error that names a cause'))
     : verdicts.find((entry) => entry.class === 'app-suspect') ?? verdicts.find((entry) => entry.class === 'infra') ?? verdicts[0];
   if (byError.class === 'infra') return byError;
 
@@ -221,7 +241,7 @@ export function classifyFailure(input: FailureInput): FailureVerdict {
   if (upstream?.broken) return verdict('app-suspect', upstream.broken);
   const status = printedErrorStatus(input.aria_excerpt ?? '');
   if (status !== null && Number(status) >= 500) return byError.class === 'app-suspect' ? byError : verdict('app-suspect', `the page says status ${status}`);
-  if (input.attempt_failed === 2) return verdict('state-dependent', `the first run passed and the second one failed: ${byError.reason}`);
+  if (input.attempt_failed === 2 && !(messages.length > 0 && messages.every(isAmbiguousCall))) return verdict('state-dependent', `the first run passed and the second one failed: ${byError.reason}`);
   if (byError.class === 'script' && messages.some(provesItself)) return byError;
 
   const { phase = 'unknown', itemKind = null } = input.step ?? {};

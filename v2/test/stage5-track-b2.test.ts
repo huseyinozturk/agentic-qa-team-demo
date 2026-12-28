@@ -31,7 +31,7 @@ import { buildAutomationPrompt } from '../prompts.ts';
 import { buildOpenCodePermissions, loadRolesManifest, resolveRoleReads, resolveShardReadScope, resolveShardWriteScope, type RoleSpec } from '../roles.ts';
 import { DECISION_BLOCKING_POLICIES, EXIT_CODES, resolvePipelineExitCode } from '../exit-codes.ts';
 import { runPipeline, runPool, type EngineOptions, type EngineOutcome } from '../orchestrator/engine.ts';
-import { isInfraError } from '../orchestrator/infra-error.ts';
+import { InfraError, isInfraError } from '../orchestrator/infra-error.ts';
 import { initProjectWorkspace } from '../orchestrator/project-init.ts';
 import { applyApprovedRepairProposal } from '../orchestrator/repair.ts';
 import type { RunRecord, SuiteSelectionContext } from '../orchestrator/runner.ts';
@@ -1366,20 +1366,24 @@ function instances(t: Cleanup, over: (request: FreshInstanceRequest, n: number) 
   };
 }
 
-test('fresh instance: both runs of a case share one that nobody else uses, and the case is verified; without a provider it is verified-shared', async (t) => {
+test('fresh instance: each run of a case gets one that nobody else uses, and the case is verified; without a provider both share the target and it is verified-shared', async (t) => {
   const r = rig(t, { jobs: [caseOf('jobs-001'), apiCase('jobs-002')] });
   const { provider, requests, stopped } = instances(t);
   const used: string[] = [];
   const outcome = await r.run({ ...authoring, ephemeralTargetProvider: provider, packetSpecRunner: (request) => { used.push(`${request.caseId} ${request.webUrl}`); return runIn(() => r.world)(request); } });
   assert.equal(outcome.status, 'completed', outcome.message);
-  assert.deepEqual(requests, [{ case_id: 'jobs-002', area: 'jobs', kind: 'api', purpose: 'verify' }, { case_id: 'jobs-001', area: 'jobs', kind: 'web', purpose: 'verify' }]);
-  assert.deepEqual(used, [0, 0, 1, 1].map((n) => `${requests[n].case_id} ${['http:', '', `127.0.0.1:${5_001 + n}`].join('/')}`));
-  assert.equal(stopped.length, 2);
+  const [api, web] = (['api', 'web'] as const).map((kind) => ({ case_id: kind === 'api' ? 'jobs-002' : 'jobs-001', area: 'jobs', kind, purpose: 'verify' }));
+  assert.deepEqual(requests, [api, api, web, web]);
+  const urls = [1, 2, 3, 4].map((n) => ['http:', '', `127.0.0.1:${5_000 + n}`].join('/'));
+  assert.deepEqual(used, urls.map((url, n) => `${requests[n].case_id} ${url}`));
+  assert.deepEqual(stopped, urls, 'and each is stopped');
   assert.deepEqual([r.entry('jobs-001')!.status, r.entry('jobs-001')!.verification_mode], ['verified', 'fresh+repeat']);
   assert.equal(r.manifest('web', 'jobs').specs[0].verification_mode, 'fresh+repeat');
 
   const shared = rig(t, { jobs: [caseOf('jobs-001')] });
-  await shared.run(authoring);
+  const addresses: Array<string | undefined> = [];
+  await shared.run({ ...authoring, packetSpecRunner: (request) => { addresses.push(request.webUrl); return runIn(() => shared.world)(request); } });
+  assert.deepEqual(addresses, [undefined, undefined], 'two runs, and none has an address of its own');
   assert.deepEqual([shared.entry('jobs-001')!.status, shared.entry('jobs-001')!.verification_mode], ['verified-shared', 'shared-repeat']);
   assert.equal(shared.manifest('web', 'jobs').specs[0].verification_mode, 'shared-repeat');
 });
@@ -1506,9 +1510,9 @@ test('fresh instance: the deletion check hands the address of its own instance t
   const outcome = await r.run({ ...options, ephemeralTargetProvider: provider });
   assert.equal(outcome.status, 'completed', outcome.message);
   assert.deepEqual([r.entry('jobs-001')!.status, r.entry('jobs-001')!.deletion_verdict], ['verified', 'sensitive']);
-  assert.deepEqual(requests.map(({ purpose }) => purpose), ['verify', 'stimulus-deletion', 'stimulus-deletion']);
+  assert.deepEqual(requests.map(({ purpose }) => purpose), ['verify', 'verify', 'stimulus-deletion', 'stimulus-deletion']);
   const urlOf = (n: number): string => ['http:', '', `127.0.0.1:${5_000 + n}`].join('/');
-  assert.deepEqual(targets, [2, 3].map((n) => ({ apiUrl: urlOf(n), webUrl: urlOf(n) })));
+  assert.deepEqual(targets, [3, 4].map((n) => ({ apiUrl: urlOf(n), webUrl: urlOf(n) })));
 
   const shared = enforcedRig(t, [stimulusCase('jobs-001')], 'http://127.0.0.1:4010');
   shared.answers.author = (testCase) => stimulusSpec(testCase, false);
@@ -1567,12 +1571,12 @@ test('repair: a fix that leads nowhere after a repair goes back to the text of t
   assert.deepEqual([r.read(r.specPath('jobs-001')), r.entry('jobs-001')!.spec_sha256, r.entry('jobs-001')!.status], [repaired, sha256(repaired), 'failed']);
 });
 
-test('fresh instance: a spec that passes only once is no accepted spec, and its instance is stopped', async (t) => {
+test('fresh instance: a spec that passes only once is no accepted spec, and both of its instances are stopped', async (t) => {
   const r = rig(t, { jobs: [caseOf('jobs-001')] }, { automation: { max_draft_fix_rounds: 0 } });
   const { provider, stopped } = instances(t);
   let run = 0;
   await r.run({ ...authoring, ephemeralTargetProvider: provider, packetSpecRunner: async ({ caseId }) => ((run += 1) === 1 ? passed(caseId) : failedWith(caseId, wrongText(caseId))) });
-  assert.deepEqual([run, stopped.length], [2, 1]);
+  assert.deepEqual([run, stopped.length], [2, 2]);
   const entry = r.entry('jobs-001')!;
   assert.deepEqual([entry.status, entry.run_ids.length, entry.accepted_once], ['failed', 2, false]);
 });
@@ -1583,6 +1587,8 @@ test('infra: an instance that does not start, an address outside the allowlist, 
     ['a foreign address', { ephemeralTargetProvider: instances(t, () => ({ webUrl: ['https:', '', 'other.example.test'].join('/') })).provider }, 'preflight_failed'],
     ['a broken browser', { packetSpecRunner: (async ({ caseId }) => failedWith(caseId, 'browser closed', { infraError: { code: 'driver', message: 'browser closed' } })) as PacketSpecRunner }, 'driver'],
     ['a lost connection', { packetSpecRunner: (async ({ caseId }) => failedWith(caseId, 'Error: page.goto: net::ERR_CONNECTION_REFUSED at /jobs')) as PacketSpecRunner }, 'server_crash'],
+    ['a server that the runner could not start', { packetSpecRunner: (async () => { throw new InfraError({ code: 'server_start', message: 'the server did not answer', case_id: 'jobs-001' }); }) as PacketSpecRunner }, 'server_start'],
+    ['a browser that never came up', { packetSpecRunner: (async ({ caseId }) => failedWith(caseId, 'gone', { infraError: { code: 'run_timeout', message: 'playwright driver failed: browserType.launch: Timeout 180000ms exceeded.' } })) as PacketSpecRunner }, 'run_timeout'],
   ] as Array<[string, Partial<EngineOptions>, string]>) {
     const r = rig(t, { jobs: [caseOf('jobs-001')], visits: [caseOf('visits-001')] });
     await assert.rejects(r.run({ ...authoring, ...options }), (error) => {
@@ -1597,6 +1603,36 @@ test('infra: an instance that does not start, an address outside the allowlist, 
     assert.equal(r.authors().filter((req) => caseOfJob(req) === 'jobs-001').length, 1, `${what}: the draft is still there`);
     assert.ok(r.authors().length <= authors + 1);
     assert.equal(r.entry('jobs-001')!.status, 'verified-shared');
+  }
+});
+
+test('timeout: a spec that hangs fails alone; its draft gets a fix that hears why, and every other case and area goes on', async (t) => {
+  const HANGS = 'await page.waitForEvent';
+  const message = 'playwright timed out after 180012ms: Running 1 test using 1 worker';
+  for (const [what, hung] of [
+    ['as a record', async (caseId) => failedWith(caseId, message, { infraError: { code: 'run_timeout', message, case_id: caseId } })],
+    ['thrown', async (caseId) => { throw new InfraError({ code: 'run_timeout', message, case_id: caseId }); }],
+  ] as Array<[string, (caseId: string) => Promise<RunRecord>]>) {
+    for (const repaired of [true, false]) {
+      const r = rig(t, { jobs: [caseOf('jobs-001'), caseOf('jobs-002')], visits: [caseOf('visits-001')] }, { automation: { max_draft_fix_rounds: 1 } });
+      r.answers.author = (testCase) => (testCase.id === 'jobs-001' ? specOf(testCase, { more: [`  ${HANGS}('dialog', { timeout: 0 });`] }) : specOf(testCase));
+      if (repaired) r.answers.fix = (testCase) => ({ result: 'patched', spec_source: specOf(testCase) });
+      let looked = 0;
+      const outcome = await r.run({
+        ...authoring,
+        packetDiagnosticRunner: async () => { looked += 1; return null; },
+        packetSpecRunner: (request) => { r.runs.push(request.caseId); return specSource(request.workspaceDir, request.caseId).includes(HANGS) ? hung(request.caseId) : runIn(() => r.world)(request); },
+      });
+      assert.equal(outcome.status, 'completed', `${what}: ${outcome.message}`);
+      assert.deepEqual([statesOf(r.manifest('web', 'jobs')), statesOf(r.manifest('web', 'visits'))], [{ 'jobs-001': repaired ? 'verified' : 'failed', 'jobs-002': 'verified' }, { 'visits-001': 'verified' }], what);
+      assert.equal(r.fixes().length, 1, what);
+      assert.match(r.fixes()[0].prompt, /spec run timed out: it was still running when its time was up/, what);
+      assert.equal(looked, 0, 'nobody lets it hang once more only to look at it');
+      const evidence = JSON.parse(fs.readFileSync(path.join(r.control, 'stage5-evidence', 'jobs-001.json'), 'utf8')) as { verdict: { class: string; reason: string }; errors: Array<{ message: string }>; attempt_failed: number };
+      assert.deepEqual([evidence.verdict.class, evidence.attempt_failed], ['script', 1], what);
+      assert.match(evidence.verdict.reason, /^spec run timed out: /);
+      assert.match(evidence.errors[0].message, /^spec run timed out: /);
+    }
   }
 });
 
@@ -1989,9 +2025,10 @@ test('live: fresh instances, a real strict mode error that the draft fix repairs
   assert.deepEqual([r.entry('jobs-001')!.status, r.entry('jobs-001')!.draft_fix_rounds, r.entry('jobs-002')!.status, r.entry('jobs-003')!.status], ['verified', 1, 'verified', 'failed']);
   assert.deepEqual(r.manifest('web', 'jobs').specs.map((entry) => [entry.state, entry.verification_mode]), [['verified', 'fresh+repeat']]);
 
-  // An instance is used by one check, twice at most, and is gone afterwards. A draft that failed got one more, for the recorder.
+  // An instance is used by one run and is gone afterwards. A draft that failed got one more, for the recorder.
   assert.deepEqual(fresh.map((app) => [app.request.case_id, app.request.purpose, app.created()]).sort(), [
-    ['jobs-001', 'diagnostic', 0], ['jobs-001', 'verify', 0], ['jobs-001', 'verify', 2], ['jobs-002', 'verify', 0], ['jobs-003', 'diagnostic', 0], ['jobs-003', 'verify', 0],
+    ['jobs-001', 'diagnostic', 0], ['jobs-001', 'verify', 0], ['jobs-001', 'verify', 1], ['jobs-001', 'verify', 1], ['jobs-002', 'verify', 0], ['jobs-002', 'verify', 0],
+    ['jobs-003', 'diagnostic', 0], ['jobs-003', 'verify', 0],
   ]);
   for (const app of fresh) await assert.rejects(fetch(`${app.url}/health`));
 
@@ -2085,10 +2122,10 @@ test('live: a spec that does not notice that its stimulus is gone is not accepte
   assert.deepEqual([r.entry('jobs-002')!.status, r.entry('jobs-002')!.deletion_verdict, r.entry('jobs-002')!.accepted_once], ['unverified', 'blind', false]);
   assert.match(r.entry('jobs-002')!.unverified_reason!, /Deleting stimulus `create-job` still passed/);
   assert.equal(r.fixes().length, 0, 'a fix may not touch what a spec asserts');
-  // Two runs on one instance; then the copy without the stimulus, and the control run that has to pass.
+  // Two runs, each on its own instance; then the copy without the stimulus, and the control run that has to pass.
   assert.deepEqual(fresh.map(({ app, request }) => [request.case_id, request.purpose, app.created()]), [
-    ['jobs-001', 'verify', 2], ['jobs-001', 'stimulus-deletion', 0], ['jobs-001', 'stimulus-deletion', 1],
-    ['jobs-002', 'verify', 2], ['jobs-002', 'stimulus-deletion', 0],
+    ['jobs-001', 'verify', 1], ['jobs-001', 'verify', 1], ['jobs-001', 'stimulus-deletion', 0], ['jobs-001', 'stimulus-deletion', 1],
+    ['jobs-002', 'verify', 1], ['jobs-002', 'verify', 1], ['jobs-002', 'stimulus-deletion', 0],
   ]);
   assert.equal(shared.created(), 0);
 });

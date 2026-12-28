@@ -30,6 +30,10 @@ export function canonicalJson(value: unknown): string {
 
 export const hashOf = (value: unknown): string => sha256(canonicalJson(value));
 
+/** How a spec that outlasted its run is named in every text about it. */
+export const RUN_TIMED_OUT = 'spec run timed out';
+export const RUN_TIMED_OUT_WHY = 'it was still running when its time was up, so the runner stopped it before the test had a result';
+
 export const byteLength = (text: string): number => Buffer.byteLength(text, 'utf8');
 
 /** UTF-8 bytes that count as one token. Models differ; English and code take about four, other scripts fewer. */

@@ -2,11 +2,11 @@
 // (docs/adr/stage5-packet-decomposition.md). No model is called.
 //
 // The static gates come first, because a spec that breaks them must not reach the
-// application. Then the spec runs twice: on a fresh instance and again on the same
-// one when the target offers that (`EphemeralTargetProvider`), or twice on the
-// shared target. Last, the stimulus is taken out of a copy. The result of a case
-// says what was seen; whether that is the fault of the spec or of the application
-// is decided in step 5.4a (classify.ts).
+// application. Then the spec runs twice: each time on a fresh instance of its own
+// when the target offers that (`EphemeralTargetProvider`), or twice on the shared
+// target. Last, the stimulus is taken out of a copy. The result of a case says what
+// was seen; whether that is the fault of the spec or of the application is decided
+// in step 5.4a (classify.ts).
 import ts from 'typescript';
 import type { TargetProfile } from '../../profile.ts';
 import type { AutomationAreaOutput, CaseCheckItem, CaseStep, TestCase, VerificationMode, WarningOptOut } from '../../schemas.ts';
@@ -27,7 +27,7 @@ import { DELETION_KINDS } from '../stimulus-gate.ts';
 import { caseSha256 } from './case-facts.ts';
 import { isDiagnosticRun, type DiagnosticRun } from './diagnostic-recorder.ts';
 import type { LedgerHashes } from './ledger.ts';
-import { byText, hashOf, isPlainObject, safeLine, scrubbed, sha256, SHA256_RE } from './shared.ts';
+import { byText, hashOf, isPlainObject, RUN_TIMED_OUT, RUN_TIMED_OUT_WHY, safeLine, scrubbed, sha256, SHA256_RE } from './shared.ts';
 import { callsOf, stimulusSteps } from './spec-events.ts';
 
 // ---------------------------------------------------------------- where a spec runs
@@ -36,7 +36,7 @@ export type FreshInstanceRequest = {
   case_id: string;
   area: string;
   kind: 'api' | 'web';
-  /** Both runs of `verify` share one instance; every run of `stimulus-deletion` and the one of `diagnostic` get their own. */
+  /** Every run gets an instance of its own, so `verify` asks for two. */
   purpose: 'verify' | 'stimulus-deletion' | 'diagnostic';
 };
 
@@ -121,7 +121,7 @@ export type CaseCheck = {
   verification_mode: VerificationMode | null;
   deletion_verdict: StimulusDeletionStatus | null;
   last_failed_step_index: number | null;
-  /** Which of the two runs failed. A failure of the second one alone comes from what the first one left behind. */
+  /** Which of the two runs failed. A failure of the second one alone comes from what the first one left on a shared target, or from chance. */
   attempt_failed: 1 | 2 | null;
 } & (
   | { result: 'accepted' }
@@ -346,7 +346,9 @@ export const failedStepIndex = (errors: readonly RunFailure[], source: string, t
 function failureOf(record: RunRecord, secrets: readonly string[]): CaseFailure {
   const errors: RunFailure[] = record.errors && record.errors.length > 0 ? record.errors
     : typeof record.error === 'string' && record.error.trim() !== '' ? [{ message: record.error, line: null }] : [];
-  const clean = errors.map(({ message, line }) => ({ message: scrubbed(message, secrets), line }));
+  // The runner only knows that it killed a process. Whoever repairs the draft has to know why.
+  const killed: RunFailure[] = record.infraError?.code === 'run_timeout' ? [{ message: `${RUN_TIMED_OUT}: ${RUN_TIMED_OUT_WHY}`, line: null }] : [];
+  const clean = [...killed, ...errors].map(({ message, line }) => ({ message: scrubbed(message, secrets), line }));
   return {
     static_findings: [],
     errors: clean,
@@ -370,6 +372,19 @@ export function instanceAddressProblems(target: Pick<EphemeralTarget, 'apiUrl' |
     return isAddress ? [] : [`its ${field} is no web address`];
   });
 }
+
+/**
+ * A spec that was still running when its time was up is a failed run of that one spec,
+ * also when the runner throws it. Everything else that a runner throws ends the stage.
+ */
+const isolated = (run: PacketSpecRunner): PacketSpecRunner => async (request) => {
+  try {
+    return await run(request);
+  } catch (error) {
+    if (!isInfraError(error) || error.record.code !== 'run_timeout') throw error;
+    return { caseId: request.caseId, ok: false, error: error.record.message, infraError: { ...error.record, case_id: request.caseId } };
+  }
+};
 
 /** Runs `use` with a fresh instance and stops it afterwards, whatever happens. */
 async function withInstance<T>(ctx: VerifyContext, request: FreshInstanceRequest, use: (target: Pick<EphemeralTarget, 'apiUrl' | 'webUrl'>) => Promise<T>): Promise<T> {
@@ -411,16 +426,16 @@ export async function verifyCase(ctx: VerifyContext, input: CaseInput): Promise<
   const contract = testCase.stimulus_contract;
   const shared = { workspaceDir: ctx.workspaceDir, caseId: testCase.id };
   const runIds: string[] = [];
-  const failed = await withInstance(ctx, { case_id: testCase.id, area, kind, purpose: 'verify' }, async (target): Promise<{ record: RunRecord; attempt: 1 | 2 } | null> => {
-    for (const attempt of [1, 2] as const) {
-      const record = await ctx.runSpec({ ...shared, ...target });
-      // The ids of the project runner count seconds, and two runs of one spec can start in the same one.
-      const id = `${record.runId ?? `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}_${testCase.id}`}#${attempt}`;
-      runIds.push(id);
-      if (!record.ok) return { record, attempt };
-    }
-    return null;
-  });
+  let failed: { record: RunRecord; attempt: 1 | 2 } | null = null;
+  for (const attempt of [1, 2] as const) {
+    // What the first run leaves behind is no fault of the second one, so with a provider each has an instance of its own.
+    const record = await withInstance(ctx, { case_id: testCase.id, area, kind, purpose: 'verify' }, (target) => isolated(ctx.runSpec)({ ...shared, ...target }));
+    // The ids of the project runner count seconds, and two runs of one spec can start in the same one.
+    runIds.push(`${record.runId ?? `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}_${testCase.id}`}#${attempt}`);
+    if (record.ok) continue;
+    failed = { record, attempt };
+    break;
+  }
   const after = currentHashes(ctx, input);
   if (after.spec_sha256 !== hashes.spec_sha256 || after.helper_sha256 !== hashes.helper_sha256) {
     return { ...base, run_ids: runIds, result: 'unusable', reason: 'the spec or a helper of it changed while it was checked', misnamed: false };
@@ -435,7 +450,7 @@ export async function verifyCase(ctx: VerifyContext, input: CaseInput): Promise<
   if (contract && (ctx.enforceDesign || (input.afterFix === true && DELETION_KINDS.has(contract.kind)))) {
     if (!DELETION_KINDS.has(contract.kind)) verdict = 'not-applicable';
     else {
-      const run = ctx.runDeletion ?? ctx.runSpec;
+      const run = isolated(ctx.runDeletion ?? ctx.runSpec);
       const broken: InfraError[] = [];
       const deletion = await runStimulusDeletionCheck({
         workspaceDir: ctx.workspaceDir,

@@ -836,11 +836,12 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
      * evidence, and judges the same failure again with it: an earlier call that was
      * refused says that the draft never reached its check. The failure is written down by
      * now, and it stays one even when the draft passes here. An accepted spec is not
-     * looked at, because only the owner changes it, and neither is a draft that never ran.
+     * looked at, because only the owner changes it, and neither is a draft that never ran
+     * or one whose time was up, because it would only hang again.
      */
     const withDiagnostic = async (item: Failing): Promise<Failing> => {
       const { planned, planned: { testCase }, input, check, verdict } = item;
-      if (verdict.class === 'infra' || check.failure.static_findings.length > 0 || !verifyContext.recordDiagnostic || isAcceptedOnce(item)) return item;
+      if (verdict.class === 'infra' || check.failure.infra?.code === 'run_timeout' || check.failure.static_findings.length > 0 || !verifyContext.recordDiagnostic || isAcceptedOnce(item)) return item;
       const key = diagnosticKey(check.hashes, run.buildFingerprint);
       const recorded = savedDiagnostic(controlDir, testCase.id, key) ?? await diagnoseFailure(verifyContext, input);
       return recorded === null ? item : judge(planned, input, check, { key, run: recorded });

@@ -38,7 +38,7 @@ import {
 } from '../orchestrator/stage5/ledger.ts';
 import { AUTOMATION_DEFAULTS, resolveAutomationConfig } from '../orchestrator/stage5/limits.ts';
 import {
-  CaseExceedsContextBudgetError, packetInputSha256, pinnedSpecPaths, planAreaPackets, TURN1_WINDOW_SHARE, type AreaPacketPlan, type Packet, type PlanInput,
+  CaseExceedsContextBudgetError, MAX_WEB_CASES_PER_PACKET, packetInputSha256, pinnedSpecPaths, planAreaPackets, TURN1_WINDOW_SHARE, type AreaPacketPlan, type Packet, type PlanInput,
 } from '../orchestrator/stage5/plan.ts';
 import { buildDraftFixPrompt, buildPacketAuthorPrompt, MAX_DRAFT_FIX_PROMPT_BYTES, packetPromptOverheadTokens, type DraftFixPromptInput } from '../orchestrator/stage5/prompts.ts';
 import { byteLength, estimateTokens, sha256 } from '../orchestrator/stage5/shared.ts';
@@ -191,12 +191,20 @@ test('plan: the same cases give the same packets, in whatever order they arrive'
   assert.deepEqual(planOf([]).packets, []);
 });
 
-test('plan: a packet holds at most max_cases_per_packet cases', () => {
-  const cases = Array.from({ length: 12 }, (_, i) => caseOf(`jobs-${String(i + 1).padStart(3, '0')}`, { step: { route: '/jobs' } }));
-  assert.deepEqual(idsOf(planOf(cases)).map((ids) => ids.length), [5, 5, 2], 'the default is 5');
-  const three = planOf(cases, { profile: profileWith((raw) => { raw.automation = { max_cases_per_packet: 3 }; }) });
-  assert.deepEqual(idsOf(three).map((ids) => ids.length), [3, 3, 3, 3]);
-  assert.deepEqual(idsOf(three).flat(), cases.map((testCase) => testCase.id), 'every case once');
+test('plan: a packet holds at most max_cases_per_packet cases, and a web packet never more than three', () => {
+  const numbered = (over: Parameters<typeof caseOf>[1]): TestCase[] => Array.from({ length: 12 }, (_, i) => caseOf(`jobs-${String(i + 1).padStart(3, '0')}`, over));
+  const web = numbered({ step: { route: '/jobs' } });
+  const api = numbered({ type: 'api', step: { action: 'GET /api/jobs/17' } });
+  assert.equal(MAX_WEB_CASES_PER_PACKET, 3);
+  for (const [asked, ofWeb, ofApi] of [[undefined, [3, 3, 3, 3], [5, 5, 2]], [20, [3, 3, 3, 3], [12]], [4, [3, 3, 3, 3], [4, 4, 4]], [2, [2, 2, 2, 2, 2, 2], [2, 2, 2, 2, 2, 2]]] as const) {
+    // A window without a limit of its own, so only the number of cases decides.
+    const profile = profileWith((raw) => { raw.automation = { context_window_tokens: 1_000_000, ...(asked === undefined ? {} : { max_cases_per_packet: asked }) }; });
+    for (const [kind, cases, sizes] of [['web', web, ofWeb], ['api', api, ofApi]] as const) {
+      const plan = planOf(cases, { kind, profile });
+      assert.deepEqual(idsOf(plan).map((ids) => ids.length), sizes, `${kind}, max_cases_per_packet ${asked ?? 'left out'}`);
+      assert.deepEqual(idsOf(plan).flat(), cases.map((testCase) => testCase.id), 'every case once');
+    }
+  }
 });
 
 test('plan: the actor of a permission rule separates cases on one screen', () => {
@@ -218,8 +226,8 @@ test('plan: no word of any language is a hint; only fields, declared routes and 
   const words = ['open the settings modal', 'click the drawer in the invoices dialog', 'ayarlar penceresini aç', '請求書のダイアログを開く'];
   const cases = words.map((action, i) => caseOf(`jobs-00${i + 1}`, { title: action, step: { action } }));
   const plan = planOf(cases);
-  assert.deepEqual(idsOf(plan), [cases.map((testCase) => testCase.id)], 'one group: none of the cases names a screen');
-  assert.equal(plan.packets[0].primary_screen, null);
+  assert.deepEqual(idsOf(plan), [['jobs-001', 'jobs-002', 'jobs-003'], ['jobs-004']], 'one group, cut only by the size of a packet: none of the cases names a screen');
+  assert.deepEqual(plan.packets.map((packet) => packet.primary_screen), [null, null]);
   // The same address in a sentence of any language is the same screen.
   const addressed = ['Open /invoices and look', '/invoices sayfasını aç', '「/invoices」を開く'].map((action, i) => caseOf(`inv-00${i + 1}`, { step: { action } }));
   assert.deepEqual(planOf(addressed).packets.map((packet) => [packet.primary_screen, packet.cases.length]), [['/invoices', 3]]);
@@ -737,10 +745,46 @@ test('classify: without a proof every failure is app-suspect', () => {
     ['a wrong text', { error: `Error: expect(locator).toHaveText(expected) failed\n\nLocator:  ${NO_BUTTON}\nExpected: "6"\nReceived: "5"\nTimeout:  300ms` }],
     ['an element that an assertion misses', { error: NOT_THERE }], ['an answer that is no JSON', { error: 'SyntaxError: Unexpected token \'<\', "<html>" is not valid JSON' }],
     ['a value that is missing', { error: "TypeError: Cannot read properties of undefined (reading 'id')" }], ['a wait for an outcome', { error: waiting('waitFor', "getByText('Tamam') to be visible") }],
-    ['reading an outcome', { error: waiting('textContent', "getByText('Tamam')") }], ['a page that never came', { error: 'TimeoutError: page.waitForURL: Timeout 300ms exceeded.\n=== logs ===\nwaiting for navigation to "**/x"' }],
+    ['a page that never came', { error: 'TimeoutError: page.waitForURL: Timeout 300ms exceeded.\n=== logs ===\nwaiting for navigation to "**/x"' }],
     ['a disabled control', { error: waiting('click', NO_BUTTON, '    - locator resolved to <button disabled>Kaydet</button>\n  - attempting click action\n    2 × waiting for element to be visible, enabled and stable\n') }],
     ['the test ran out of time and says no more', { error: 'Test timeout of 30000ms exceeded.' }],
   ] as Array<[string, Partial<FailureInput>]>) assert.equal(classOf(input), 'app-suspect', what);
+});
+
+test('classify: a call that reads an element and finds none is the fault of its locator, unlike a check that finds none', () => {
+  const asTest = (error: string): string[] => ['Test timeout of 30000ms exceeded.', error.replace('TimeoutError', 'Error').replace('Timeout 5000ms', 'Test timeout of 30000ms')];
+  for (const method of ['textContent', 'innerText', 'getAttribute', 'inputValue', 'innerHTML', 'allInnerTexts', 'allTextContents', 'boundingBox', 'scrollIntoViewIfNeeded']) {
+    const missing = waiting(method, "getByRole('cell', { name: 'Tutar' })");
+    assert.deepEqual([classOf({ error: missing }), classOf({ error: asTest(missing) })], ['script', 'script'], method);
+    assert.match(classifyFailure({ error: missing }).reason, new RegExp(`${method} found no control`));
+    // What takes the verdict away from a click takes it away here, too.
+    assert.equal(classOf({ error: waiting(method, "getByRole('cell', { name: 'Tutar' })", '    - locator resolved to <td>5</td>\n') }), 'app-suspect', `${method}: the element was there`);
+    assert.equal(classOf({ error: missing, aria_excerpt: '- cell "Tutar"' }), 'app-suspect', `${method}: the page shows it`);
+    assert.equal(classOf({ error: missing, responses: [{ status: 503 }] }), 'app-suspect', `${method}: the application broke`);
+    assert.equal(classOf({ error: [missing, NOT_THERE] }), 'app-suspect', `${method}: a check failed as well`);
+  }
+  for (const method of ['waitFor', 'waitForURL']) assert.equal(classOf({ error: waiting(method, "getByText('Tamam') to be visible") }), 'app-suspect', `${method} may be the check of an outcome itself`);
+});
+
+test('classify: a spec that was killed because its time was up is the fault of that spec, and a browser that never came up is not', () => {
+  const killed = (message = 'playwright timed out after 180012ms: Running 1 test using 1 worker'): Partial<FailureInput> => ({ infra_error: { code: 'run_timeout', message } });
+  for (const [what, input] of [
+    ['the words of the runner', { ...killed(), error: 'playwright timed out after 180012ms: Running 1 test using 1 worker' }], ['no word at all', killed('gone')],
+    ['a report that was cut off', { ...killed('Test was interrupted.'), error: ['Test was interrupted.', 'Error: page.waitForEvent: Target page, context or browser has been closed'] }],
+    ['the bench runner', killed('playwright driver failed: exited with null')], ['a control it never found', { ...killed(), error: waiting('click', NO_BUTTON) }],
+  ] as Array<[string, Partial<FailureInput>]>) assert.equal(classOf(input), 'script', what);
+  assert.match(classifyFailure({ error: null, ...killed() }).reason, /^spec run timed out: /);
+  // One error that is a question about the application still decides, and so does the first run that passed.
+  assert.equal(classOf({ ...killed(), error: NOT_THERE }), 'app-suspect');
+  assert.equal(classOf({ ...killed(), error: waiting('click', NO_BUTTON, '    - locator resolved to <button disabled>Kaydet</button>\n') }), 'app-suspect');
+  assert.equal(classOf({ ...killed(), responses: [{ status: 500 }] }), 'app-suspect');
+  assert.equal(classOf({ ...killed(), attempt_failed: 2 }), 'state-dependent');
+  // The same code for an environment that never answered, and every other code, still ends the stage.
+  for (const [what, input] of [
+    ['a browser that did not start', killed('playwright driver failed: browserType.launch: Timeout 180000ms exceeded.')], ['a connection that never opened', killed('playwright driver failed: Error: connect ETIMEDOUT 10.0.0.5:443')],
+    ['the same in the errors', { ...killed(), error: ['spec run timed out: it was stopped', 'Error: page.goto: net::ERR_CONNECTION_REFUSED at /jobs'] }],
+    ...(['server_start', 'server_crash', 'broker', 'driver', 'preflight_failed', 'bundle_drift'] as const).map((code) => [code, { infra_error: { code, message: 'playwright timed out after 180012ms' } }]),
+  ] as Array<[string, Partial<FailureInput>]>) assert.equal(classOf(input), 'infra', what);
 });
 
 test('classify: an answer of the application that is wrong by itself is app-suspect, whatever the script did', () => {

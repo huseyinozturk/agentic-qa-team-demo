@@ -24,7 +24,7 @@ import { checkStimulusContracts } from '../orchestrator/stimulus-gate.ts';
 import { loopbackTestData } from '../orchestrator/loopback-origin.ts';
 import { REREAD_FLAG, rereadFeedback, rereadFlags, rereadWarnings } from '../orchestrator/warning-routing.ts';
 import { specEnvelopeGuessFindings } from './envelope-guess.ts';
-import { specCredentialAccessFindings, specLocatorPolicyFindings, specLoopbackFindings } from './spec-policy.ts';
+import { specCredentialAccessFindings, specLocatorPolicyFindings, specLoopbackFindings, specWaitLimitFindings } from './spec-policy.ts';
 
 export { assertNoWorkspaceSymlinkEscape };
 
@@ -898,6 +898,7 @@ export function lintSpecFile(
         add(1, 'credential-env', where(`could not parse the source for the credential check: ${(error as Error).message}`));
       }
     }
+    for (const finding of specWaitLimitFindings(sourceText, sourceFile)) add(finding.line, finding.rule, where(finding.message));
     if (loopbackInputs !== null) {
       const enabledRuntimeUrls = new Set<string>();
       if (profile?.surfaces.api.enabled !== false) enabledRuntimeUrls.add('API_URL');

@@ -24,6 +24,11 @@ export const TURN1_WINDOW_SHARE = 0.25;
 const ATLAS_SHARE = { group: 0.3, solo: 0.1 } as const;
 /** More pages than this do not help an author, however large the window is: two of the largest, and usually one or two small ones. */
 const MAX_ATLAS_TOKENS = 8_000;
+/**
+ * A web case costs its author pages to read and several lint rounds, so more than three
+ * in one packet outlast a call of a slow model. A profile can ask for fewer, not for more.
+ */
+export const MAX_WEB_CASES_PER_PACKET = 3;
 /** The part of the first turn that the documents of the endpoints may take: 1,200 tokens of a window of 32,000. */
 const CONTRACT_SHARE = 0.15;
 
@@ -237,6 +242,7 @@ export function planAreaPackets(input: PlanInput): AreaPacketPlan {
     packets.push(packet);
   };
 
+  const maxCases = kind === 'web' ? Math.min(config.maxCasesPerPacket, MAX_WEB_CASES_PER_PACKET) : config.maxCasesPerPacket;
   for (const key of [...groups.keys()].sort(byText)) {
     let open: Fact[] = [];
     let used = 0;
@@ -252,7 +258,7 @@ export function planAreaPackets(input: PlanInput): AreaPacketPlan {
       }
       // One more case may bring one more endpoint, and its document needs a place, too.
       const documents = (): number => fitContractSlice(input.contract, [...open, fact].map((member) => member.testCase), Infinity, ceiling).tokens;
-      if (open.length >= config.maxCasesPerPacket || used + fact.tokens > groupRoom || (open.length > 0 && used + fact.tokens + documents() > groupRoom)) flush();
+      if (open.length >= maxCases || used + fact.tokens > groupRoom || (open.length > 0 && used + fact.tokens + documents() > groupRoom)) flush();
       open.push(fact);
       used += fact.tokens;
     }

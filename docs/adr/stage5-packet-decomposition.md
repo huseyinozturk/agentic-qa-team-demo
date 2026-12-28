@@ -121,7 +121,7 @@ The optional profile field `automation.mode` is `area` (the default, unchanged) 
 | Field of `automation` | Allowed | Default |
 | --- | --- | --- |
 | `mode` | `area`, `packets` | `area` |
-| `max_cases_per_packet` | 1 to 20 | 5 |
+| `max_cases_per_packet` | 1 to 20; a web packet never holds more than 3 | 5 |
 | `context_window_tokens` | at least 16,000 | 128,000 |
 | `max_packet_attempts` | 1 to 5 | 2 |
 | `max_draft_fix_rounds` | 0 to 3, plus one when the failure moves to a later step | 2 |
@@ -132,7 +132,7 @@ as one token, which is cautious for English and about right for other scripts.
 
 | Step | Done by | Unit | What it does |
 | --- | --- | --- | --- |
-| 5.0 Plan | code | area | Groups the ready cases by kind, actor and screen into packets and fixes the exact spec path of every case. A packet has at most 5 cases **and** a first turn that fits a limit derived from the context window of the target model. A large case gets its own packet. One that does not fit alone fails here, before any call |
+| 5.0 Plan | code | area | Groups the ready cases by kind, actor and screen into packets and fixes the exact spec path of every case. A packet has at most 5 API cases or 3 web cases **and** a first turn that fits a limit derived from the context window of the target model. A large case gets its own packet. One that does not fit alone fails here, before any call |
 | 5.1 Atlas | code | actor and route | Takes the signed-in `aria_snapshot` and records what was designed, what was observed and the drift between them. Cached by build hash, about 12 KB per state. Detects an error page, a redirect to the sign-in, two routes that show a role the same page, and two elements with the same role and name |
 | 5.2 Author | model | packet, in parallel | Reads only its cases in compact form, its part of the atlas and the signatures of the helpers. Writes the fixed spec files and a small JSON file. It may call `spec_lint`, not `spec_run` |
 | 5.3 Verify | code | case | Runs the static gates, the spec twice, and the stimulus deletion. Keeps the result per case under the hash of its inputs |
@@ -224,7 +224,7 @@ A test that passes once may depend on what an earlier test left behind.
 
 | Target | How 5.3 runs a spec | Result |
 | --- | --- | --- |
-| offers a hook that starts a fresh instance | once on a fresh instance, then again on the same one | `verified` |
+| offers a hook that starts a fresh instance | twice, each time on a fresh instance of its own | `verified` |
 | shared staging without a reset, the normal case at a company | twice on the shared system | `verified-shared` |
 
 `verified-shared` counts as accepted. It proves less, because data of other people may hide
@@ -234,15 +234,16 @@ The hook is `EngineOptions.ephemeralTargetProvider`:
 
 ```ts
 type EphemeralTargetProvider = (request: {
-  case_id: string; area: string; kind: 'api' | 'web'; purpose: 'verify' | 'stimulus-deletion';
+  case_id: string; area: string; kind: 'api' | 'web'; purpose: 'verify' | 'stimulus-deletion' | 'diagnostic';
 }) => Promise<{ apiUrl?: string; webUrl?: string; stop: () => Promise<void> }>;
 ```
 
 - **Who implements it.** A bench, a test, or a customer with a container of their own. The
   core contains no implementation and knows no application. It is trusted code on the host,
   and no profile and no model can name one. The command line has no option for it yet.
-- **What the engine asks for.** One instance per case for both runs, and another one for
-  every run of the stimulus deletion. An area checks one case at a time, so requests overlap only when
+- **What the engine asks for.** One instance for every run: two for the check of a case, one
+  for each run of the stimulus deletion and one for the diagnostic run of a failed draft. An
+  area checks one case at a time, so requests overlap only when
   several areas are worked on.
 - **What the engine checks.** The egress rules of the profile, and that the instance serves
   the web bundle of the pre-flight. An application that builds its API address into the bundle
@@ -355,8 +356,9 @@ and the stimulus deletion. No model was called, and no packet has been written b
 - The rule of A.3 reads the source. An address that a spec computes in another way passes.
 - Whether 5.4a can tell a script error from an application error often enough to be useful
   is open. When it cannot, more cases go to triage, which costs time and hides nothing.
-- A case that passes only on fresh data fails its second run at an assertion, so it goes to
-  triage as a possible fault of the application. Nothing tells the two apart yet.
+- On a shared target a case that passes only on fresh data fails its second run at an
+  assertion, so it goes to triage as a possible fault of the application. Nothing tells the
+  two apart yet.
 - The area cap stops new calls. Calls that are already running finish, so an area can pass its
   cap by what up to `concurrency - 1` of them spend.
 - `accepted_once` belongs to the case id and stays when the text of the case changes. The new
@@ -387,7 +389,7 @@ and the stimulus deletion. No model was called, and no packet has been written b
 3. **5.4a Reach vs Oracle Zones & Stricter Anti-Self-Healing (real):**
    - **Reach (goes to 5.4b):** (a) failure before the first `expectation` item (including setup items, helper throws, unlabelled setup assertions), (b) expectation failure whose trace shows an earlier unexpected 4xx/throw/missing field (value-blind), (c) stimulus refused over a field NOT stated by the case AND NOT declared valid by the contract.
    - **Oracle (`app-suspect` → Triage, never 5.4b):** 5xx, broken documented contract, or expectation failure with clean upstream.
-   - **Pass-then-fail (`state-dependent`):** Always goes to Triage, never 5.4b (a real repeat-submission bug looks identical).
+   - **Pass-then-fail (`state-dependent`):** Always goes to Triage, never 5.4b (a real repeat-submission bug looks identical). One exception since the third Gate 1A slice: a call outside of every assertion that found more than one element (see "What the third Gate 1A slice changed").
    - **Doc-bound payload guard:** Case-stated literals are frozen. Changing a setup/stimulus payload literal is accepted ONLY when deterministically bound to a constraint in the bounded contract slice; undocumented payload rewrites are **refused** (never accepted with just a warning).
    - **Setup-item path correction:** Allowed ONLY when all 6 conditions hold: (1) contract documents the new path (if silent/absent, file drift; if old path is documented, `app-suspect`), (2) positive exact equality against case's literal `expected_value`, (3) 2xx non-truncated JSON tied to the exact call, (4) no array index, (5) every item id on assertion is `setup` in a `setup` step before stimulus, (6) not in `derived_from_items` and only assertion subject changes.
    - **Exhausted `reach` rounds:** Rollback to original author draft, keep `unverified` (counted as failure, never exported as a bug test) AND attach a triage finding note so real setup bugs are never hidden.
@@ -551,3 +553,68 @@ Limits:
   wrongly. The drift finding is what tells triage about it.
 - A window of 32,000 tokens leaves about 2,400 tokens for pages, less of a single long page
   than before.
+
+### What the third Gate 1A slice changed (real, implemented)
+
+The third short live slice stopped as a whole because one spec hung, and it lost cases to
+guesses about error bodies and to failures that were sent to the wrong side. The changes
+follow. None of them knows an application, and none touches the guard of a draft fix
+(`draft-guard.ts`, `doc-bound.ts`, `setup-call.ts`, `setup-argument.ts`).
+
+- **The error answer that all endpoints share.** Most documents say once what a refused
+  request answers, far from the endpoints: under a heading such as "Error format", "Errors" or
+  "Conventions", or as a schema such as `Error` or `ProblemDetails`. The contract slice now
+  brings that part along when a case names an endpoint, a refusal or a status of 400 and up.
+  In Markdown it needs a JSON example or a list of its fields; a heading that does not speak of
+  errors counts only with an object that can be nothing but an error, and a list of error codes
+  alone is none. In an OpenAPI file it is the body that most refusals of the operations share,
+  else the schema with such a name. What stands below an endpoint is about that endpoint alone.
+  It takes at most 250 tokens (`MAX_ERROR_ANSWER_TOKENS`) and a quarter of a small slice, inside
+  the budget of the slice. The example is never cut: without room for it only the names of its
+  fields stand there. The text is a part of `slice.sha256`; other edits of a file that only
+  holds this part ask for no new work. It is a help for the author and no rule: no
+  classification and no guard reads it.
+- **A spec cannot ask for more time than a run has.** `spec_lint` refuses, for every target, a
+  `setTimeout(ms)` of a test above 60,000 ms and a pause above 10,000 ms (`waitForTimeout(ms)`,
+  `setTimeout(callback, ms)`), also when the number is calculated from constants. It refuses `0`
+  for a test, too, which Playwright reads as no limit. The rule is `wait-limit` in
+  `v2/broker/spec-policy.ts`. A number that only a run could tell is left to the next point.
+- **A spec that hangs fails alone.** When the runner stops a spec because its time is up
+  (`run_timeout`), that is a failure of this one case with the text "spec run timed out", and
+  the area and the stage go on. Its draft gets a fix like any other script error, unless one of
+  its errors is a question about the application. Nobody runs it once more for the recorder.
+  A run of the stimulus deletion that hangs is `inconclusive`. A server that does not start, a
+  browser that does not come up and a connection that breaks still end the stage.
+- **Reading needs an element as much as clicking does.** `textContent`, `innerText`,
+  `getAttribute`, `inputValue`, `innerHTML` and the like that time out without an element are
+  script errors now, as `click` always was. When the element was there, when the page shows it or
+  when the page says that the application broke, the failure stays `app-suspect`. An
+  `expect(...)`, a `waitFor` and a `waitForURL` may be the check of an outcome itself, so nothing
+  changed for them.
+- **Two elements in the second run.** A call outside of every assertion that finds more than one
+  element did nothing and checked nothing, so it is the fault of its locator in the second run as
+  in the first. Every assertion that fails only in the second run stays `state-dependent`.
+- **A fresh instance for each run.** With `ephemeralTargetProvider` the two runs of a check no
+  longer share an instance. The second one is there to find chance, not what the first one left
+  behind. Without a provider both still run on the shared target (`verified-shared`).
+- **At most three cases in a web packet** (`MAX_WEB_CASES_PER_PACKET` in
+  `v2/orchestrator/stage5/plan.ts`). A web case costs its author pages to read and several lint
+  rounds. A profile can ask for fewer with `max_cases_per_packet`, not for more. API packets keep
+  their size.
+- **One more rule for authors of web cases.** CSS `text-transform` changes the casing that
+  `innerText` returns, so labels and table headers are read with `textContent` or compared
+  without regard to case, unless the case states the exact casing.
+
+Limits:
+
+- On fresh instances nobody sees any more that a spec fails on what its own first run left
+  behind. Stage 6 still runs it on the target of the run, where data of earlier runs may be.
+- When the environment hangs for every spec without an error of the network or the browser, the
+  stage no longer stops at the first one. Each case costs its time and fails alone.
+- An element that the application fails to show, and that a draft reads before it checks it, now
+  costs up to two fix rounds. The guard lets no fix look for something else in a check, so such a
+  case can end as `unverified` instead of `failed`. It counts as a failure either way.
+- An application that answers so slowly that a spec outlasts its run looks like a spec that hangs.
+- A document that has its error answer under a heading in another language is found only when the
+  example itself says `error` or the like.
+- What these changes do to stability, bug kills and cost is `[not measured: pending owner approval]`.

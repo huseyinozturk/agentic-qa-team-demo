@@ -5,7 +5,9 @@
 // the sections of the endpoints its cases name: headed sections of a Markdown or
 // text file, or the operations of an OpenAPI 3 or Swagger 2 file. A case seldom
 // names the calls that only set it up, so every other documented endpoint has one
-// short line with the names of its fields. A workspace without such documents has
+// short line with the names of its fields. What a refused request answers stands in
+// most documents once, far from the endpoints, so that part comes along, too. A
+// workspace without such documents has
 // no slice, and nobody asks the running application instead: an address that is
 // tried out may change data.
 //
@@ -41,6 +43,10 @@ const MAX_SCHEMA_FIELDS = 200;
 const MAX_SHAPES_PER_SECTION = 2;
 /** Endpoints that a draft calls and that get a section of their own. */
 const MAX_CALLED_ENDPOINTS = 8;
+/** The most that the error answer all endpoints share takes of a slice, its title included. */
+export const MAX_ERROR_ANSWER_TOKENS = 250;
+/** The part of a small slice that it may take. */
+const ERROR_ANSWER_SHARE = 0.25;
 
 export type ConstraintKind =
   | 'required' | 'min-length' | 'max-length' | 'minimum' | 'maximum' | 'exclusive-minimum' | 'exclusive-maximum'
@@ -76,7 +82,7 @@ export type ContractSection = {
 
 export type ContractSlice = {
   text: string;
-  /** Covers the text and the whole files it comes from, so any edit of them asks for new work. */
+  /** Covers the text and the whole files of its sections, so any edit of them asks for new work. Of the shared error answer and the index only the text counts. */
   sha256: string;
   tokens: number;
   truncated: boolean;
@@ -173,6 +179,8 @@ export type ContractIndex = ContractDocuments & {
   /** Changes with every document, the statement inventory included. */
   sha256: string;
   statements: ReadonlyMap<string, { file: string; line: number }>;
+  /** What a refused request answers, where a document says it once for all its endpoints. At most one per file. */
+  errors: readonly ErrorAnswer[];
   /** Files that could not be used, in words for a warning. */
   problems: string[];
 };
@@ -594,7 +602,7 @@ function shapeName(heading: string): string | null {
   return /^[\p{L}][\p{L}\p{N}_]{2,60}$/u.test(name) ? name : null;
 }
 
-function markdownContract(text: string, file: string): { endpoints: Endpoint[]; shapes: Shape[] } {
+function markdownContract(text: string, file: string): { endpoints: Endpoint[]; shapes: Shape[]; error: ErrorAnswer | null } {
   const lines = markdownLines(text);
   type Start = { at: number; level: number; refs: EndpointRef[] };
   const starts: Start[] = [];
@@ -623,12 +631,25 @@ function markdownContract(text: string, file: string): { endpoints: Endpoint[]; 
   };
 
   const shapes: Shape[] = [];
+  const errors: ErrorAnswer[] = [];
+  /** The level of the heading about errors that the text stands under. */
+  let underErrors: number | null = null;
   for (const [i, line] of lines.entries()) {
-    const name = line.heading === null || starts.some((start) => start.at === i) ? null : shapeName(line.heading.text);
-    if (name === null || starts.some((start) => start.at < i && endOf(start.at, start.level) > i)) continue;
+    if (line.heading === null) continue;
+    const { level, text: title } = line.heading;
+    const isAboutErrors = ERROR_HEADING_RE.test(withoutMarkup(title));
+    if (underErrors !== null && level <= underErrors) underErrors = null;
+    if (isAboutErrors) underErrors ??= level;
+    // What stands below an endpoint is about that endpoint alone.
+    if (starts.some((start) => start.at === i || (start.at < i && endOf(start.at, start.level) > i))) continue;
     let end = i + 1;
     while (end < lines.length && lines[end].heading === null && !starts.some((start) => start.at === end)) end += 1;
-    const { blocks, object } = sectionBlocks(lines.slice(i, end), file, '', true);
+    const own = lines.slice(i, end);
+    const error = markdownErrorAnswer(own, file, isAboutErrors ? 'named' : underErrors !== null ? 'below' : 'other');
+    if (error !== null) errors.push(error);
+    const name = shapeName(title);
+    if (name === null) continue;
+    const { blocks, object } = sectionBlocks(own, file, '', true);
     if (object !== null) shapes.push({ name, file, line: line.number, blocks, ...object });
   }
 
@@ -640,7 +661,7 @@ function markdownContract(text: string, file: string): { endpoints: Endpoint[]; 
       endpoints.push({ ...ref, file, line: lines[start.at].number, lastLine: lines[end - 1].number, format: 'markdown', prefixes: [], blocks });
     }
   }
-  return { endpoints, shapes };
+  return { endpoints, shapes, error: bestOf(errors) };
 }
 
 /** The pieces of one section. `whole`: the section describes one object, so its first JSON block is that object. */
@@ -738,6 +759,104 @@ function sectionBlocks(lines: readonly MarkdownLine[], file: string, method: str
   }
   return { blocks, object };
 }
+
+// ---------------------------------------------------------------- what a refused request answers
+
+/**
+ * The error answer that a document describes once for all its endpoints. Without it an
+ * author guesses, for example `{ error: { code, message } }` where the application sends
+ * `{ error, message }`, and every check of a refusal fails.
+ */
+type ErrorAnswer = {
+  file: string;
+  /** The line of its heading; null in an OpenAPI file. */
+  line: number | null;
+  title: string;
+  /** How sure the place is. The lowest of a file counts. */
+  rank: number;
+  blocks: Block[];
+  /** The names of its fields in one line, for a slice without room for the example. */
+  names: string;
+};
+
+const ERROR_PART = { heading: 0, body: 1, label: 2, rest: 3, hidden: 4 } as const;
+const bestOf = (found: readonly ErrorAnswer[]): ErrorAnswer | null => found.reduce<ErrorAnswer | null>((best, next) => (best === null || next.rank < best.rank ? next : best), null);
+
+const ERROR_HEADING_RE = /(?<![\p{L}\p{N}_])(?:errors?|failures?|faults?|problem details?)(?![\p{L}\p{N}_])/iu;
+/** `Errors` alone or the form of an error, unlike `Validation errors` or `Error codes`. */
+const ERROR_FORMAT_RE = /^[\d.\s]*(?:api\s+)?errors?$|\b(?:formats?|envelopes?|shape|structure|body|object|model|schema|payload|responses?|handling|details?)\b/i;
+const ERROR_KEY_RE = /^(?:err|faults?|problems?|exceptions?|messages?|msg|details?)$|error/i;
+/** Fields that an error answer has beside the error itself. A record with an `error` field of its own has others, such as an id. */
+const BESIDE_ERROR_RE = /^(?:code|title|reason|status|status_?code|type|instance|path|timestamp|(?:request|trace|correlation)_?id|success|ok|fields|description|data|meta|result|help|documentation_?url)$/i;
+/** The first name of a row or a list item that describes an error body. An error code such as `VALIDATION_ERROR` is none. */
+const ERROR_FIELD_RE = /^(?:err|errors?|messages?|msg|code|details?|title|reason|status)(?:$|[.[])/;
+
+/** The keys of the JSON that a block shows: in its fence, also behind the head of an HTTP answer, or in its line. */
+function exampleOf(text: string): { keys: string[]; paths: string[] } | null {
+  const fence = /^ {0,3}(`{3,}|~{3,})[^\n]*\n([\s\S]*)\n {0,3}\1[`~]*\s*$/.exec(text);
+  const body = fence === null ? /`(\{[^`]{2,900}\})`/.exec(text.slice(0, MAX_LINE_CHARS))?.[1] : fence[2].replace(/^\s*HTTP\/\d[^\n]*(?:\n[^\S\n]*\S[^\n]*)*\n[^\S\n]*\n/, '');
+  const shape = body === undefined ? null : jsonExampleShape(body);
+  const object = shape?.kind === 'array' ? shape.item : shape;
+  return shape === null || object?.kind !== 'object' || object.fields.size === 0 ? null : { keys: [...object.fields.keys()], paths: shapePaths(shape) };
+}
+
+const looksLikeError = (keys: readonly string[]): boolean => keys.some((key) => ERROR_KEY_RE.test(key)) || (keys.includes('title') && keys.includes('status'));
+
+/**
+ * The error answer in the text of one heading that belongs to no endpoint. `named`: the
+ * heading speaks of errors; `below`: one above it does; `other`: neither, as in
+ * "Conventions", and then only an object that can be nothing but an error counts.
+ */
+function markdownErrorAnswer(lines: readonly MarkdownLine[], file: string, place: 'named' | 'below' | 'other'): ErrorAnswer | null {
+  const { blocks } = sectionBlocks(lines, file, '', false);
+  const examples = new Map(blocks.slice(1).flatMap((entry) => {
+    const example = exampleOf(entry.text);
+    return example === null ? [] : [[entry, example] as const];
+  }));
+  const bodiesWhere = (fits: (keys: string[], entry: Block) => boolean): Block[] => [...examples].filter(([entry, { keys }]) => fits(keys, entry)).map(([entry]) => entry);
+  let kind = 0;
+  let bodies = place === 'other'
+    ? bodiesWhere((keys) => keys.some((key) => /^err$|error|^(?:faults?|problems?)$/i.test(key)) && keys.every((key) => ERROR_KEY_RE.test(key) || BESIDE_ERROR_RE.test(key)))
+    : bodiesWhere(looksLikeError);
+  if (bodies.length === 0 && place === 'named') {
+    // Names that nobody foresaw, in another language for example, under a heading that says what they are.
+    [kind, bodies] = [1, bodiesWhere((_keys, { responsePaths, requestFields }) => responsePaths.length === 0 && requestFields.length === 0)];
+  }
+  const names = bodies.length > 0 ? namesText(namedFields(examples.get(bodies[0])!.paths), 12, 2) : '';
+  if (bodies.length === 0 && place !== 'other') {
+    // No example, but a table or a list of the fields.
+    const nameIn = ({ text }: Block): string => (text.includes('\n') ? '' : fieldName(isTableRow(text) ? cellsOf(text)[0] ?? '' : /^\s{0,12}[-*+]\s{1,4}`([^`]{1,100})`/.exec(text)?.[1] ?? '') ?? '');
+    const rows = blocks.slice(1).filter((entry) => isTableRow(entry.text.split('\n', 1)[0]) || nameIn(entry) !== '');
+    if (rows.some((entry) => ERROR_FIELD_RE.test(nameIn(entry)))) [kind, bodies] = [2, rows];
+  }
+  if (bodies.length === 0) return null;
+  const label = blocks[blocks.indexOf(bodies[0]) - 1];
+  const title = withoutMarkup(lines[0].heading!.text).trim();
+  return {
+    file, line: lines[0].number, title, names, rank: (place === 'other' ? 3 : kind) * 2 + (ERROR_FORMAT_RE.test(title) ? 0 : 1),
+    blocks: blocks.map((entry, i) => ({ ...entry, priority: i === 0 ? ERROR_PART.heading : bodies.includes(entry) ? ERROR_PART.body : entry === label ? ERROR_PART.label : place === 'other' ? ERROR_PART.hidden : ERROR_PART.rest })),
+  };
+}
+
+/** The error answer in at most `maxBytes`, its example before everything else and never cut. Null when not even its names fit. */
+function errorAnswerText({ file, title, blocks, names }: ErrorAnswer, maxBytes: number): string | null {
+  const head = safeLine(`[${file}] ${title}: what a refused request answers, unless its own section shows something else`, MAX_LINE_CHARS);
+  const shown = new Set<Block>();
+  const text = (): string => `${head}\n${rendered(blocks, shown).text}`;
+  for (const part of [ERROR_PART.heading, ERROR_PART.body, ERROR_PART.label, ERROR_PART.rest]) {
+    for (const entry of blocks.filter(({ priority }) => priority === part).slice(0, 40)) {
+      shown.add(entry);
+      if (byteLength(text()) > maxBytes) shown.delete(entry);
+    }
+  }
+  if ([...shown].some(({ priority }) => priority === ERROR_PART.body)) return text();
+  const short = `${head}\nIts fields: ${names}`;
+  return names !== '' && byteLength(short) <= maxBytes ? short : null;
+}
+
+/** Whether a case is about answers of the API at all, also when no document describes the address it names. */
+const asksTheApi = (testCase: TestCase): boolean =>
+  testCase.type === 'api' || textsOf(testCase).some((text) => endpointsIn(text).length > 0 || statusCodesOf(text).some((code) => code >= 400) || /\berror (?:code|body|format|response|envelope)s?\b/i.test(text));
 
 // ---------------------------------------------------------------- OpenAPI and Swagger
 
@@ -864,11 +983,39 @@ function fieldBlock(field: SchemaField, where: Location, file: string, pointer: 
   return block(where === 'response' ? PRIORITY.answer : PRIORITY.rule, text, null, { ...more, ...(where === 'body' ? { requestFields: [field.path] } : {}), constraints: rules.map((rule) => ({ in: where, field: field.path, ...rule, source })) });
 }
 
-function openApiContract(root: Fields, file: string): { endpoints: Endpoint[]; problem: string | null } {
+/** Schemas with such a name that are looked at. */
+const MAX_ERROR_SCHEMAS = 40;
+/** A schema that is named after the error answer: `Error`, `ApiErrorResponse`, `ProblemDetails`, `HTTPValidationError`. */
+const ERROR_SCHEMA_RE = /^(?:api|http|rest|app|common|shared|standard|generic|base|default|validation){0,3}(?:error|problem)s?(?:details?|responses?|body|envelope|model|payload|object|schema|dto|info|result){0,3}$/i;
+
+/**
+ * The error answer of an OpenAPI file: the body that most refusals of its operations
+ * have, whatever its name, else the schema that is named after it. Of two such schemas
+ * it is the outer one: `ErrorResponse` holds an `Error`, and not the other way round.
+ */
+function openApiErrorAnswer(doc: SchemaDocument, file: string, refusals: ReadonlyMap<string, { count: number; lines: Block[] }>): ErrorAnswer | null {
+  const answer = (title: string, lines: readonly Block[], paths: string[]): ErrorAnswer =>
+    ({ file, line: null, title, rank: 0, names: namesText(namedFields(paths), 12, 2), blocks: lines.map((line) => block(ERROR_PART.body, line.text, null)) });
+  const [common] = [...refusals.values()].sort((a, b) => b.count - a.count);
+  const pathIn = ({ text }: Block): string => /^- ([^:,\s]+)/.exec(text)?.[1] ?? '';
+  if (common !== undefined && common.count > 1) return answer('Error body', common.lines, common.lines.map(pathIn));
+  const [holder, at] = [own(own(doc.root, 'components'), 'schemas'), '#/components/schemas/'] as const;
+  const [schemas, prefix] = isPlainObject(holder) ? [holder, at] : [own(doc.root, 'definitions'), '#/definitions/'];
+  const named = (isPlainObject(schemas) ? Object.entries(schemas) : []).filter(([name]) => ERROR_SCHEMA_RE.test(name.replace(/[^\p{L}]/gu, ''))).slice(0, MAX_ERROR_SCHEMAS)
+    .map(([name, schema]) => ({ name, schema, text: JSON.stringify(schema) ?? '' }));
+  const isPart = (name: string): boolean => named.some((other) => other.name !== name && other.text.includes(JSON.stringify(`${prefix}${escapedPointer(name)}`)));
+  for (const { name, schema } of [...named.filter((entry) => !isPart(entry.name)), ...named]) {
+    const fields = schemaFields(doc, schema);
+    if (fields.length > 0) return answer(`Error body (${oneLine(name, 60)})`, fields.map((field) => fieldBlock(field, 'response', file, '')), fields.map(({ path }) => path));
+  }
+  return null;
+}
+
+function openApiContract(root: Fields, file: string): { endpoints: Endpoint[]; error: ErrorAnswer | null; problem: string | null } {
   const doc = new SchemaDocument(root);
   const swagger = own(root, 'swagger') !== undefined;
   const pathsOf = own(root, 'paths');
-  if (!isPlainObject(pathsOf)) return { endpoints: [], problem: 'has no paths' };
+  if (!isPlainObject(pathsOf)) return { endpoints: [], error: null, problem: 'has no paths' };
   const prefixes = swagger
     ? [own(root, 'basePath')].filter((entry): entry is string => typeof entry === 'string')
     : (Array.isArray(own(root, 'servers')) ? own(root, 'servers') as unknown[] : []).map((server) => own(server, 'url')).filter((entry): entry is string => typeof entry === 'string').map((url) => url.replace(/^(?:[a-z][a-z0-9+.-]*:)?\/\/[^/]*/i, ''));
@@ -895,6 +1042,8 @@ function openApiContract(root: Fields, file: string): { endpoints: Endpoint[]; p
   };
 
   const endpoints: Endpoint[] = [];
+  /** The bodies of the documented refusals, and how many operations have each. */
+  const refusals = new Map<string, { count: number; lines: Block[] }>();
   for (const [address, entry] of Object.entries(pathsOf)) {
     const item = address.startsWith('/') ? doc.resolve(entry)?.node : undefined;
     if (item === undefined) continue;
@@ -927,6 +1076,7 @@ function openApiContract(root: Fields, file: string): { endpoints: Endpoint[]; p
       if (request !== undefined) bodyBlocks.push(...content(request, 'body', `${pointer}/requestBody`));
       if (bodyBlocks.length > 0) blocks.push(block(PRIORITY.answer, 'Request body', null), ...bodyBlocks);
       const responses = own(operation, 'responses');
+      const ofOperation = new Set<string>();
       for (const [code, raw] of isPlainObject(responses) ? Object.entries(responses).filter(([key]) => /^(?:[1-5]\d\d|[1-5]XX|default)$/i.test(key)) : []) {
         const response = doc.resolve(raw)?.node ?? {};
         const description = own(response, 'description');
@@ -935,13 +1085,20 @@ function openApiContract(root: Fields, file: string): { endpoints: Endpoint[]; p
         const success = /^2/.test(code);
         const source = { file, line: null, pointer: at, quote: text };
         blocks.push(block(success ? PRIORITY.answer : PRIORITY.rule, text, null, { constraints: /^\d{3}$/.test(code) ? [{ in: 'response', field: null, kind: 'status', value: Number(code), source }] : [] }));
+        const lines = content(response, 'response', at);
         // The body of an error helps, but the names of a 2xx answer are what an author asserts.
-        for (const line of content(response, 'response', at)) blocks.push(success ? line : { ...line, priority: PRIORITY.detail, responsePaths: [], constraints: [] });
+        for (const line of lines) blocks.push(success ? line : { ...line, priority: PRIORITY.detail, responsePaths: [], constraints: [] });
+        // `default` is the answer to a refusal only where another one is the good answer.
+        const isRefusal = /^[45]/.test(code) || (/^default$/i.test(code) && Object.keys(responses as Fields).some((other) => /^2/.test(other)));
+        const body = lines.map((line) => line.text).join('\n');
+        if (!isRefusal || body === '' || ofOperation.has(body)) continue;
+        ofOperation.add(body);
+        refusals.set(body, { count: (refusals.get(body)?.count ?? 0) + 1, lines });
       }
       endpoints.push({ method, path: address, file, line: null, lastLine: null, format: 'openapi', prefixes: bases, blocks });
     }
   }
-  return { endpoints, problem: endpoints.length === 0 ? 'declares no operation' : null };
+  return { endpoints, error: openApiErrorAnswer(doc, file, refusals), problem: endpoints.length === 0 ? 'declares no operation' : null };
 }
 
 // ---------------------------------------------------------------- the workspace
@@ -1008,24 +1165,27 @@ export function loadContractIndex(workspaceDir: string, previous: ContractIndex 
 
   const endpoints: Endpoint[] = [];
   const shapes: Shape[] = [];
+  const errors: ErrorAnswer[] = [];
   for (const { file, text, schema } of texts) {
     if (!schema) {
       // Before anything is cut or quoted: a prompt shows no credential, also not one of an example.
       const found = markdownContract(scrubbed(text), file);
       endpoints.push(...found.endpoints);
       shapes.push(...found.shapes);
+      if (found.error !== null) errors.push(found.error);
       continue;
     }
     const root = parseSchema(text, file);
     if (typeof root !== 'string' && own(root, 'openapi') === undefined && own(root, 'swagger') === undefined) continue; // Some other data.
-    const found = typeof root === 'string' ? { endpoints: [], problem: root } : openApiContract(root, file);
+    const found = typeof root === 'string' ? { endpoints: [], error: null, problem: root } : openApiContract(root, file);
     // An address is a key of the file, so it can hold anything: a credential of a webhook, or lines that read like an instruction.
     endpoints.push(...found.endpoints.map((endpoint) => ({ ...endpoint, path: safeLine(endpoint.path), blocks: endpoint.blocks.map((entry) => ({ ...entry, ...scrubbedBlock(entry) })) })));
+    if (found.error !== null) errors.push({ ...found.error, names: safeLine(found.error.names), blocks: found.error.blocks.map((entry) => ({ ...entry, ...scrubbedBlock(entry) })) });
     if (found.problem !== null) problems.push(`${file} ${found.problem}`);
   }
   if (endpoints.length > MAX_ENDPOINTS) problems.push(`only the first ${MAX_ENDPOINTS} of ${endpoints.length} documented endpoints are used`);
   if (endpoints.length === 0 && problems.length === 0) return null;
-  return { files, sha256: hash, endpoints: endpoints.slice(0, MAX_ENDPOINTS), shapes, statements, problems };
+  return { files, sha256: hash, endpoints: endpoints.slice(0, MAX_ENDPOINTS), shapes, statements, errors, problems };
 }
 
 /** A rendered line and its citations stay equal, whatever the scrubbing took out. */
@@ -1238,10 +1398,28 @@ export type ContractSliceOptions = {
 };
 
 /**
+ * The error answers that the documents of these files share, in at most `maxBytes`. A
+ * customer may keep them in a file of their own, so without one there the surest of the
+ * others counts.
+ */
+function sharedErrorAnswers(index: ContractIndex, files: ReadonlySet<string>, maxBytes: number): Array<{ of: ErrorAnswer; text: string }> {
+  const near = index.errors.filter(({ file }) => files.has(file));
+  const elsewhere = near.length > 0 ? null : bestOf(index.errors);
+  let left = maxBytes;
+  return (elsewhere === null ? near : [elsewhere]).flatMap((of) => {
+    const text = errorAnswerText(of, left);
+    if (text === null) return [];
+    left -= byteLength(text) + 2;
+    return [{ of, text }];
+  });
+}
+
+/**
  * The documents of these cases in at most `maxTokens`; null when none of their
  * endpoints is documented or nothing useful fits. Every endpoint gets its answer
  * and rules before any gets its prose, and a block is never cut in half. What the
- * sections do not show whole stands in the index of all endpoints below them.
+ * sections do not show whole stands in the index of all endpoints below them. For cases
+ * that ask the API, the error answer that all endpoints share has its place before that.
  */
 export function buildContractSlice(index: ContractIndex | null, cases: readonly TestCase[], opts: ContractSliceOptions = {}): ContractSlice | null {
   const maxTokens = Math.min(MAX_CONTRACT_SLICE_TOKENS, Math.floor(opts.maxTokens ?? MAX_CONTRACT_SLICE_TOKENS));
@@ -1260,9 +1438,14 @@ export function buildContractSlice(index: ContractIndex | null, cases: readonly 
     const own = index.shapes.filter((shape) => shape.file === endpoint.file);
     return own.filter((shape) => new RegExp(`(?<![\\p{L}\\p{N}_])${shape.name}(?![\\p{L}\\p{N}_])`, 'u').test(text)).slice(0, MAX_SHAPES_PER_SECTION);
   };
-  for (const shape of new Set([...users.keys()].flatMap(shapesOf))) parts.push({ title: titleOf(shape.file, shape.line, shape.name), blocks: shape.blocks, shown: new Set(), endpoint: null, shape });
-
   const maxBytes = maxTokens * BYTES_PER_TOKEN;
+  const errorAnswers = users.size > 0 || cases.some(asksTheApi) ? sharedErrorAnswers(index, new Set([...users.keys()].map(({ file }) => file)), Math.min(MAX_ERROR_ANSWER_TOKENS * BYTES_PER_TOKEN, Math.floor(maxBytes * ERROR_ANSWER_SHARE))) : [];
+  /** The room of the sections and the index. */
+  const budget = maxBytes - errorAnswers.reduce((sum, { text }) => sum + byteLength(text) + 2, 0);
+  /** An object of that heading would say the same again. */
+  const isErrorAnswer = (shape: Shape): boolean => errorAnswers.some(({ of }) => of.file === shape.file && of.line === shape.line) && ![...users.keys()].some(({ file, blocks }) => file === shape.file && blocks.some((entry) => entry.responseShape === shape.name));
+  for (const shape of new Set([...users.keys()].flatMap(shapesOf))) if (!isErrorAnswer(shape)) parts.push({ title: titleOf(shape.file, shape.line, shape.name), blocks: shape.blocks, shown: new Set(), endpoint: null, shape });
+
   const textOf = (part: Part): string => `${part.title}\n${rendered(part.blocks, part.shown).text}`;
   let used = 0;
   const costOf = (part: Part): number => byteLength(textOf(part)) + 2;
@@ -1275,14 +1458,14 @@ export function buildContractSlice(index: ContractIndex | null, cases: readonly 
   const indexLimit = MAX_ENDPOINT_INDEX_TOKENS * BYTES_PER_TOKEN;
   /** What the sections leave to the index: no more than it needs. */
   const reserve = users.size === 0 || entries.every(({ endpoints }) => endpoints.some((endpoint) => users.has(endpoint))) ? 0
-    : Math.min(byteLength(endpointIndex(entries, rankOf, indexLimit) ?? '') + 2, Math.floor(maxBytes * ENDPOINT_INDEX_SHARE));
+    : Math.min(byteLength(endpointIndex(entries, rankOf, indexLimit) ?? '') + 2, Math.floor(budget * ENDPOINT_INDEX_SHARE));
   let lines: string | null = null;
   for (const priority of Object.values(PRIORITY)) {
     if (priority === PRIORITY.detail && entries.some(({ endpoints }) => !endpoints.some(isWhole))) {
-      lines = endpointIndex(entries, rankOf, Math.min(indexLimit, maxBytes - used - 2));
+      lines = endpointIndex(entries, rankOf, Math.min(indexLimit, budget - used - 2));
       if (lines !== null) used += byteLength(lines) + 2;
     }
-    const room = priority < PRIORITY.detail ? maxBytes - reserve : maxBytes;
+    const room = priority < PRIORITY.detail ? budget - reserve : budget;
     // One block of every part in turn, so a long section does not take the room of the next one.
     const waiting = parts.map((part) => part.blocks.filter((entry) => entry.priority === priority));
     for (let round = 0; waiting.some((blocks) => round < blocks.length); round += 1) {
@@ -1316,7 +1499,7 @@ export function buildContractSlice(index: ContractIndex | null, cases: readonly 
     }];
   });
   if (sections.length === 0 && (opts.indexAlone !== true || lines === null)) return null;
-  const text = [...parts.filter((part) => part.shown.size > 0).map(textOf), ...(lines === null ? [] : [lines])].join('\n\n');
+  const text = [...parts.filter((part) => part.shown.size > 0).map(textOf), ...errorAnswers.map((entry) => entry.text), ...(lines === null ? [] : [lines])].join('\n\n');
   const names = new Set(parts.filter((part) => part.shown.size > 0).map((part) => (part.endpoint ?? part.shape)!.file));
   const sources = index.files.filter(({ file }) => names.has(file));
   return {

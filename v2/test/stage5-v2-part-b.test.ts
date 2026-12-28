@@ -21,6 +21,8 @@ import { ROOT } from '../../control/lib.ts';
 import { appTreeSha256 } from '../evals/clearledger/overlay.ts';
 import { createClearLedgerEphemeralTargetProvider } from '../evals/clearledger/ephemeral-target.ts';
 import { runPipeline, type EngineOptions, type EngineOutcome } from '../orchestrator/engine.ts';
+import { specWaitLimitFindings } from '../broker/spec-policy.ts';
+import { lintSpecFile } from '../broker/tools.ts';
 import { parse } from '../orchestrator/audit-rework.ts';
 import { InfraError } from '../orchestrator/infra-error.ts';
 import { initProjectWorkspace } from '../orchestrator/project-init.ts';
@@ -239,10 +241,10 @@ const passed = (caseId: string): RunRecord => ({ caseId, ok: true });
 const failedWith = (caseId: string, message: string, more: Partial<RunRecord> = {}): RunRecord => ({ caseId, ok: false, error: message, errors: [{ message, line: null }], failureClass: null, ...more });
 
 /** A workspace with one spec, and the check of 5.3 on it. */
-function checkOf(t: Cleanup, runSpec: PacketSpecRunner, over: { deletion?: PacketSpecRunner; afterFix?: boolean; enforceDesign?: boolean } = {}): { result: ReturnType<typeof verifyCase>; warnings: string[] } {
+function checkOf(t: Cleanup, runSpec: PacketSpecRunner, over: { deletion?: PacketSpecRunner; afterFix?: boolean; enforceDesign?: boolean; source?: string } = {}): { result: ReturnType<typeof verifyCase>; warnings: string[] } {
   const ws = tempDir(t);
   put(ws, 'e2e/web/support.ts', SUPPORT);
-  put(ws, API_SPEC_PATH, API_SPEC);
+  put(ws, API_SPEC_PATH, over.source ?? API_SPEC);
   const warnings: string[] = [];
   const context: VerifyContext = {
     workspaceDir: ws, controlDir: tempDir(t), profile: profileOf(), appBuildSha256: null, enforceDesign: over.enforceDesign ?? true, runSpec, ...(over.deletion ? { runDeletion: over.deletion } : {}), secrets: [], warn: (message) => void warnings.push(message),
@@ -284,6 +286,70 @@ test('verify: the check says which of the two runs failed', async (t) => {
   }
   const good = await checkOf(t, async ({ caseId }) => passed(caseId), { deletion: async ({ workspaceDir, caseId }) => (fs.readFileSync(path.join(workspaceDir, API_SPEC_PATH), 'utf8').includes('PATCH') ? passed(caseId) : failedWith(caseId, 'Error: jobs-001.3.a\n\nexpect(received).toBe(expected) // Object.is equality\n\nExpected: "done"\nReceived: "open"')) }).result;
   assert.deepEqual([good.result, good.attempt_failed, good.deletion_verdict], ['accepted', null, 'sensitive']);
+});
+
+test('lint: a limit or a pause that outlasts the run is refused, however the code writes the number', (t) => {
+  const findings = (code: string): string[] => specWaitLimitFindings(code).map(({ line, rule, message }) => `${line} ${rule} ${/no limit at all|[\d.e+]+ ms|Infinity ms/.exec(message)![0]}`);
+  for (const [code, found] of [
+    ['test.setTimeout(26 * 60 * 60 * 1000);', '93600000 ms'], ['test.setTimeout(300000);', '300000 ms'], ['test.setTimeout(60_001);', '60001 ms'], ['test.setTimeout((9e5) as number);', '900000 ms'],
+    ['const HOUR = 60 * 60 * 1000;\ntest.setTimeout(HOUR * 26);', '93600000 ms'], ['testInfo.setTimeout(90_000);', '90000 ms'], ['test.info().setTimeout(90_000);', '90000 ms'], ["test['setTimeout'](90_000);", '90000 ms'],
+    ['test.setTimeout(Infinity);', 'Infinity ms'], ['test.setTimeout(0);', 'no limit at all'],
+    ['await page.waitForTimeout(10_001);', '10001 ms'], ['await new Promise((resolve) => setTimeout(resolve, 30 * 1000));', '30000 ms'], ['window.setTimeout(() => {}, 60000);', '60000 ms'],
+  ] as Array<[string, string]>) {
+    assert.deepEqual(findings(code), [`${code.split('\n').length} wait-limit ${found}`], code);
+  }
+  for (const code of [
+    'test.setTimeout(60_000);', 'test.setTimeout(30 * 1000);', 'await page.waitForTimeout(10_000);', 'await new Promise((resolve) => setTimeout(resolve, 300));', 'setTimeout(resolve, 0);',
+    // Nothing in the text says how long these are, so the limit of the run decides.
+    'test.setTimeout(limitOf(page));', 'let limit = 900000;\ntest.setTimeout(limit);', 'const limit = 900000;\nconst set = (limit: number) => test.setTimeout(limit);', 'const a = b;\nconst b = a;\ntest.setTimeout(a);',
+    // Neither a timer nor a limit of a test.
+    'const setTimeout = (a: unknown, b: number) => b;\nsetTimeout(1, 99999);', '// test.setTimeout(300000)\nconst text = "test.setTimeout(300000)";', 'const hours = 26 * 60 * 60 * 1000;',
+  ]) assert.deepEqual(findings(code), [], code);
+
+  // `spec_lint` says so for every target, also in a helper that the spec imports, and says what to do instead.
+  const ws = tempDir(t);
+  put(ws, 'e2e/web/support.ts', SUPPORT);
+  put(ws, 'e2e/web/slow.ts', 'import { test } from \'@playwright/test\';\nexport const slow = (): void => test.setTimeout(5 * 60_000);\n');
+  put(ws, API_SPEC_PATH, swap(swap(API_SPEC, "import { apiCall } from './support.ts';", "import { apiCall } from './support.ts';\nimport { slow } from './slow.ts';"), "  const me = await", '  slow();\n  test.setTimeout(26 * 60 * 60 * 1000);\n  const me = await'));
+  for (const profile of [profileOf(), undefined]) {
+    const problems = lintSpecFile(ws, API_SPEC_PATH, [API_CASE], null, { profile }).problems.filter(({ rule }) => rule === 'wait-limit').map(({ message }) => message);
+    assert.equal(problems.length, 2, problems.join('\n'));
+    assert.match(problems[0], /a limit of 93600000 ms, and the most is 60000 ms; leave the call out/);
+    assert.match(problems[1], /a limit of 300000 ms.*\(imported helper e2e\/web\/slow\.ts\)/);
+  }
+});
+
+test('verify: a draft with a limit of hours never runs, and a fix may take the limit out but not put one in', async (t) => {
+  const slow = swap(API_SPEC, '  const me = await', '  test.setTimeout(26 * 60 * 60 * 1000);\n  const me = await');
+  let runs = 0;
+  const check = await checkOf(t, async ({ caseId }) => { runs += 1; return passed(caseId); }, { source: slow }).result;
+  assert.deepEqual([check.result, runs], ['failed', 0]);
+  assert.match(check.result === 'failed' ? check.failure.static_findings.join('\n') : '', /wait-limit|a limit of 93600000 ms/);
+  const guard = (beforeSource: string, afterSource: string): DraftFixVerdict => checkDraftFix({ beforeSource, afterSource, testCase: API_CASE, specPath: API_SPEC_PATH });
+  assert.equal(guard(slow, API_SPEC).ok, true);
+  assert.equal(guard(API_SPEC, slow).ok, false);
+});
+
+test('verify: a run that was killed is a failure of its one spec, returned or thrown, and everything else that is thrown still stops the stage', async (t) => {
+  const message = 'playwright timed out after 180012ms';
+  const thrown = (code: 'run_timeout' | 'server_start' | 'server_crash'): PacketSpecRunner => async ({ caseId }) => { throw new InfraError({ code, message, case_id: caseId }); };
+  const record: PacketSpecRunner = async ({ caseId }) => ({ ...failedWith(caseId, message), infraError: { code: 'run_timeout', message, case_id: caseId } });
+  for (const run of [record, thrown('run_timeout')]) {
+    for (const failing of [1, 2] as const) {
+      let count = 0;
+      const check = await checkOf(t, async (request) => ((count += 1) === failing ? run(request) : passed(request.caseId))).result;
+      assert.equal(check.result, 'failed');
+      assert.deepEqual([check.attempt_failed, check.run_ids.length, check.result === 'failed' && check.failure.infra?.code], [failing, failing, 'run_timeout']);
+      assert.match(check.result === 'failed' ? check.failure.errors[0].message : '', /^spec run timed out: /);
+    }
+    // The copy without its event may hang where the spec itself does not. That is no answer, and no broken environment either.
+    const hung = await checkOf(t, async ({ caseId }) => passed(caseId), { deletion: run }).result;
+    assert.deepEqual([hung.result, hung.deletion_verdict], ['accepted', 'inconclusive']);
+  }
+  for (const code of ['server_start', 'server_crash'] as const) {
+    await assert.rejects(checkOf(t, thrown(code)).result, (error) => error instanceof InfraError && error.record.code === code);
+    await assert.rejects(checkOf(t, async ({ caseId }) => passed(caseId), { deletion: thrown(code) }).result, (error) => error instanceof InfraError && error.record.code === code);
+  }
 });
 
 test('verify: after a draft fix only a sensitive deletion check accepts a spec', async (t) => {
@@ -354,7 +420,13 @@ test('classify: the zones, and which of them may open a draft fix', (t) => {
     // 3. Passed once, failed the second time.
     ['a second run that fails', 'state-dependent/state-dependent', { error: OUTCOME, attempt_failed: 2 }],
     ['the same in the setup', 'state-dependent/state-dependent', { error: SETUP, attempt_failed: 2 }],
-    ['the same with two elements', 'state-dependent/state-dependent', { error: strictMode('Save'), attempt_failed: 2 }],
+    ['the same with a control that is gone', 'state-dependent/state-dependent', { error: noControl('Save'), attempt_failed: 2 }],
+    ['a check that finds two elements in the second run', 'state-dependent/state-dependent', { error: `Error: jobs-001.3.a\n\nexpect(locator).toBeVisible() failed\n\nLocator: getByText('Done')\nExpected: visible\nError: strict mode violation: getByText('Done') resolved to 2 elements:\n    1) <p>Done</p>\n`, attempt_failed: 2 }],
+    ['a check that fails beside a call with two targets', 'state-dependent/state-dependent', { error: [strictMode('Save'), OUTCOME], attempt_failed: 2 }],
+    // The one exception: a call that found two targets did nothing and checked nothing, in whatever run.
+    ['a call that finds two targets in the second run', 'script/script', { error: strictMode('Save'), attempt_failed: 2 }],
+    ['the same while a text is read', 'script/script', { error: strictMode('Save').replace('locator.click', 'locator.textContent'), attempt_failed: 2 }],
+    ['the same with a 5xx', 'app-suspect/oracle', { error: strictMode('Save'), attempt_failed: 2, responses: [{ status: 500 }] }],
     ['the same with a refused call', 'state-dependent/state-dependent', { error: OUTCOME, attempt_failed: 2, calls: [ME_AS_READ, refusing(2, 'POST /api/jobs', 'title', 409)] }],
     ['a 5xx in the second run', 'app-suspect/oracle', { error: OUTCOME, attempt_failed: 2, responses: [{ status: 500 }] }],
     // 4. An error that proves itself.
