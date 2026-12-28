@@ -3,10 +3,14 @@
 // old one (docs/adr/stage5-packet-decomposition.md, "Doc-bound payload guard").
 //
 // A rule this module cannot decide, such as a format, never allows a change.
+//
+// A call that only prepares the test (setup-call.ts) has a second way, because its
+// values are seldom constants: the application refused the call, and the documents say
+// what the field is. What the case states, or names, stays the same on both ways.
 import { nestedRegexProblem } from '../../profile.ts';
 import type { TestCase } from '../../schemas.ts';
 import { collectCaseItems } from '../mapping.ts';
-import { documentedBodyRules, textsOf, type ContractConstraint, type ContractSlice } from './contract-slice.ts';
+import { documentedBodyFields, documentedBodyRules, textsOf, type ContractConstraint, type ContractSlice } from './contract-slice.ts';
 import type { Constant } from './spec-calls.ts';
 
 const MAX_PATTERN_TEXT = 2_000;
@@ -51,6 +55,10 @@ export function isDocumentedValid(rules: readonly ContractConstraint[], value: C
   const bounds = rules.filter((rule) => rule.kind !== 'required');
   return bounds.length > 0 && bounds.every((rule) => keepsRule(rule, value) === true);
 }
+
+/** One spelling of a field name: `/items/0/title`, `body.items[0].title` and `items[].title` are one field. */
+export const plainField = (field: string): string =>
+  field.replace(/^(?:\$|#)?\/?/, '').replaceAll('/', '.').replace(/^\.?(?:body|data|payload|request)\.(?=.)/i, '').replace(/\[\d*\]|(?<=\.|^)\d+(?=\.|$)/g, '[]').replaceAll('.[]', '[]');
 
 const flat = (text: string): string => text.replace(/\s+/g, ' ').trim().toLowerCase();
 const escaped = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -122,4 +130,58 @@ export function payloadChangeProblem(contract: ContractSlice | null, call: { met
   if (before === undefined) return documented.some((rule) => rule.kind === 'required') ? null : `no document says that ${field} is required`;
   if (typeof before !== typeof after && !documented.some((rule) => rule.kind === 'enum')) return `${field} became a value of another kind`;
   return documented.some((rule) => keepsRule(rule, before) === false) ? null : `the documents allow ${JSON.stringify(before)} for ${field}`;
+}
+
+// ---------------------------------------------------------------- a call that only prepares the test
+
+/** What a spec sends for a field, as far as its text tells. */
+export type SentValue = {
+  /** The value, when no run could change it. */
+  constant: Constant | undefined;
+  /** The certain texts and numbers it is made of; null when only a run would tell which ones. */
+  pieces: readonly string[] | null;
+  /** Whether nothing in it does more than make a value: no function, no request, nothing unknown. */
+  is_plain: boolean;
+};
+
+/** One change of what a setup call sends. `before` is null for a new field; `renamed_from` is the old name of a field that got another one. */
+export type SetupChange = { field: string; renamed_from: string | null; before: SentValue | null; after: SentValue };
+
+/** Whether the refusal of the application names a field. */
+export type NamesRefused = (field: string) => boolean;
+
+/** What a setup change may not touch: a value the case states, in any piece of it. */
+const statedPiece = (testCase: TestCase, value: SentValue): string | undefined => value.pieces?.find((piece) => /[\p{L}\p{N}]/u.test(piece) && isStated(testCase, piece.trim()));
+
+/**
+ * Why a setup call that the application refused may not send something else; null when
+ * the documents allow it. Three changes are repairs: a required field that the draft
+ * forgot, a name that no document knows and that became a required one, and another
+ * value for a field that the refusal names or whose rule the old value breaks.
+ */
+export function setupChangeProblem(contract: ContractSlice | null, call: { method: string; path: string }, change: SetupChange, isRefused: NamesRefused, testCase: TestCase): string | null {
+  const { field, renamed_from: oldName, before, after } = change;
+  const endpoint = `${call.method} ${call.path}`;
+  const rules = rulesOfField(contract, call, field);
+  const fields = documentedBodyFields(contract, call.method, call.path);
+  const isRequired = rules.some((rule) => rule.kind === 'required' && rule.value === true);
+  const named = [field, ...(oldName === null ? [] : [oldName])].find((name) => namesField(testCase, name));
+  if (named !== undefined) return `the case speaks of ${named}, so what the setup sends for it stays`;
+  if (before !== null) {
+    if (before.pieces === null) return `only a run would tell what ${oldName ?? field} was sent with, and the case may state it`;
+    const stated = statedPiece(testCase, before);
+    if (stated !== undefined) return `the case states ${JSON.stringify(stated.trim())}, so ${oldName ?? field} keeps it`;
+  }
+  if (!fields.has(field)) return `no document of ${endpoint} knows a field ${field}`;
+  if (oldName !== null && fields.has(oldName)) return `a document of ${endpoint} knows ${oldName}, so it keeps its name`;
+  if ((before === null || oldName !== null) && !isRequired) return `no document says that ${field} is required`;
+  if (!after.is_plain) return `${field} gets a value that only a run would tell`;
+  if (after.constant === '') return `an empty ${field} is no value`;
+  const broken = after.constant === undefined ? rules.find((rule) => rule.kind === 'enum') : rules.find((rule) => keepsRule(rule, after.constant!) === false);
+  if (broken !== undefined) return after.constant === undefined ? `the documents list the values of ${field}, so it has to be one of them` : `${JSON.stringify(after.constant)} does not keep every documented rule of ${field}`;
+  if (before === null || oldName !== null) return null;
+  const was = before.constant;
+  if (was !== undefined && isDocumentedValid(rules, was)) return `the documents allow ${JSON.stringify(was)} for ${field}`;
+  if (was !== undefined && rules.some((rule) => keepsRule(rule, was) === false)) return null;
+  return isRefused(field) ? null : `the refusal of ${endpoint} does not name ${field}, and its old value breaks no documented rule`;
 }

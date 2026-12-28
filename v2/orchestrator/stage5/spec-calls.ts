@@ -6,11 +6,13 @@
 // that an expression reads. Everything is read from the syntax tree. What only a
 // run would tell is `null`, and a caller treats that as "not known".
 import ts from 'typescript';
-import { memberOf, propertyKey, unwrapped } from '../mapping-ast.ts';
-import { normalizedPath } from './contract-slice.ts';
+import { parse } from '../audit-rework.ts';
+import { callbackCall, memberOf, propertyKey, unwrapped } from '../mapping-ast.ts';
+import { normalizedPath, type EndpointRef } from './contract-slice.ts';
 import type { DiagnosticCall, ValueShape } from './diagnostic-recorder.ts';
 import { isPlainObject } from './shared.ts';
-import { valuesOf, type SpecFacts } from './spec-compare.ts';
+import { isReference, specFacts, valuesOf, type SpecFacts } from './spec-compare.ts';
+import { callsOf } from './spec-events.ts';
 
 const METHOD_RE = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/;
 /** Methods of Playwright's HTTP client that name their HTTP method. */
@@ -65,8 +67,71 @@ function textWithHoles(expr: ts.Expression, facts: SpecFacts, level = 0): string
   return '{}';
 }
 
+/**
+ * The certain texts and numbers that a value is made of, also those that the callers
+ * of its function pass. What an earlier answer or a call gives is none of them. Null
+ * when a caller cannot be found, so that nobody takes "not known" for "nothing".
+ */
+export function piecesOf(expr: ts.Expression, facts: SpecFacts): string[] | null {
+  const out: string[] = [];
+  const met = new Set<ts.Node>();
+  let isOpen = false;
+  const visit = (node: ts.Node): void => {
+    if (met.has(node) || ts.isFunctionLike(node) || ts.isAwaitExpression(node)) return;
+    met.add(node);
+    const e = ts.isExpression(node) ? unwrapped(node) : node;
+    const known = ts.isExpression(e) ? constantOf(e, facts) : undefined;
+    if (known !== undefined) out.push(String(known));
+    else if (ts.isTemplateHead(e) || ts.isTemplateMiddle(e) || ts.isTemplateTail(e)) out.push(e.text);
+    else if (ts.isIdentifier(e)) {
+      if (isReference(e)) valuesOf(e, facts).forEach(visit);
+    } else if (ts.isParameter(e)) {
+      if (e.initializer) visit(e.initializer);
+      if (callbackCall(e.parent)) return;
+      const uses = callsOf(facts.sf, e.parent);
+      if (uses === null || e.dotDotDotToken) isOpen = true;
+      else for (const use of uses) if (use.arguments[e.parent.parameters.indexOf(e)]) visit(use.arguments[e.parent.parameters.indexOf(e)]);
+    } else if (ts.isBindingElement(e)) {
+      if (e.initializer) visit(e.initializer);
+      const owner = ts.findAncestor(e, (part) => ts.isParameter(part) || ts.isVariableDeclaration(part));
+      if (owner && ts.isParameter(owner)) visit(owner);
+    } else ts.forEachChild(e, visit);
+  };
+  visit(expr);
+  return isOpen ? null : out;
+}
+
+/** Calls that only make a value, by their whole name. */
+const MAKERS: ReadonlySet<string> = new Set(['Date.now', 'crypto.randomUUID', 'randomUUID', 'String', 'Number', 'Math.random', 'Math.floor', 'Math.ceil', 'Math.round', 'Math.min', 'Math.max', 'Math.abs', 'Math.trunc']);
+/** Methods of a text, a number or a date that only make a value. */
+const VALUE_METHODS: ReadonlySet<string> = new Set(['concat', 'padEnd', 'padStart', 'repeat', 'slice', 'substring', 'toFixed', 'toISOString', 'toLowerCase', 'toString', 'toUpperCase', 'trim']);
+const ARITHMETIC: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken, ts.SyntaxKind.SlashToken, ts.SyntaxKind.PercentToken]);
+
+/** Whether a value comes from texts, numbers, the clock, chance and earlier answers alone, so that making it does nothing else. */
+export function isMadeUp(expr: ts.Expression, facts: SpecFacts, level = 0): boolean {
+  const e = unwrapped(expr);
+  const isPlain = (part: ts.Expression): boolean => isMadeUp(part, facts, level + 1);
+  if (level > 12) return false;
+  if (constantOf(e, facts) !== undefined) return true;
+  if (ts.isTemplateExpression(e)) return e.templateSpans.every((span) => isPlain(span.expression));
+  if (ts.isBinaryExpression(e)) return ARITHMETIC.has(e.operatorToken.kind) && isPlain(e.left) && isPlain(e.right);
+  if (ts.isIdentifier(e)) {
+    const feeds = valuesOf(e, facts);
+    // The answer of a call that stands somewhere else is judged there.
+    return feeds.length > 0 && feeds.every((feed) => ts.isParameter(feed) || ts.isBindingElement(feed) || (ts.isExpression(feed) && (ts.isAwaitExpression(unwrapped(feed)) || ts.isArrayLiteralExpression(unwrapped(feed)) || isPlain(feed))));
+  }
+  if (ts.isPropertyAccessExpression(e)) return isPlain(e.expression);
+  if (ts.isNewExpression(e)) return ts.isIdentifier(e.expression) && e.expression.text === 'Date' && (e.arguments ?? []).every(isPlain);
+  if (!ts.isCallExpression(e) || !e.arguments.every(isPlain)) return false;
+  const member = memberOf(e.expression);
+  const name = member === null ? null : ts.isIdentifier(member.object) ? `${member.object.text}.${member.key}` : null;
+  const callee = unwrapped(e.expression);
+  if (member === null) return ts.isIdentifier(callee) && MAKERS.has(callee.text);
+  return (name !== null && MAKERS.has(name)) || (VALUE_METHODS.has(member.key) && isPlain(member.object));
+}
+
 /** The address an argument names, or null when it is no address. A base URL that only a run knows stands before the first slash. */
-function addressOf(expr: ts.Expression | undefined, facts: SpecFacts): string | null {
+export function addressOf(expr: ts.Expression | undefined, facts: SpecFacts): string | null {
   if (!expr || ts.isObjectLiteralExpression(unwrapped(expr))) return null;
   const text = textWithHoles(expr, facts).replace(/^(?:\{\})+(?=\/)/, '');
   return /^(?:https?:\/\/[^/]+)?\/(?!\/)/.test(text) ? normalizedPath(text) : null;
@@ -145,6 +210,18 @@ export function isSameAddress(recorded: string, ofSpec: string): boolean {
 
 export const recordedCallsOf = (calls: readonly DiagnosticCall[], call: Pick<SpecHttpCall, 'method' | 'path'>): DiagnosticCall[] =>
   calls.filter((entry) => entry.method.toUpperCase() === call.method && isSameAddress(entry.path, call.path));
+
+/**
+ * The endpoints that a draft calls, by its text and by the trace of its run: first those
+ * that refused it, then what the text names, then what a page or a helper sent besides,
+ * with the calls that change something before the reads.
+ */
+export function calledEndpoints(source: string, recorded: readonly DiagnosticCall[]): EndpointRef[] {
+  const sf = parse(source);
+  const sent = recorded.map(({ method, path, status }) => ({ method: method.toUpperCase(), path: normalizedPath(path), refused: status !== null && status >= 400 }));
+  const ordered = [...sent.filter(({ refused }) => refused), ...httpCallsIn(sf, specFacts(sf)), ...sent.filter(({ method }) => isMutating(method)), ...sent];
+  return [...new Map(ordered.map(({ method, path }) => [`${method} ${path}`, { method, path }])).values()];
+}
 
 // ---------------------------------------------------------------- what an expression reads from an answer
 

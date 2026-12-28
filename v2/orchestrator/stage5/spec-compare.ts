@@ -351,12 +351,21 @@ export type CompareOptions = {
   payloadOf?: (before: ts.CallExpression, after: ts.CallExpression) => PayloadJudge | null;
   /** The judge of the call that the comparison is in. */
   payload?: PayloadJudge;
+  /**
+   * Asked for a name whose value differs: whether it reads the same field at another
+   * place of the same answer. Null when it may, a reason when it may not, undefined
+   * for every other difference. Left out where no value may change.
+   */
+  movedRead?: (before: ts.Identifier, after: ts.Identifier) => string | null | undefined;
   /** Comparisons left. Names that use each other many times could otherwise take for ever. */
   steps: { left: number };
 };
 
 export type PayloadProperty = ts.PropertyAssignment | ts.ShorthandPropertyAssignment;
-/** Why a field of a payload may not change from `before` to `after`, null when it may, and undefined for a property that is no field of it. */
+/**
+ * Why a field of a payload may not change from `before` to `after`, null when it may, and
+ * undefined for a property that is no field of it. The two can have different names.
+ */
 export type PayloadJudge = (before: PayloadProperty | null, after: PayloadProperty) => string | null | undefined;
 
 export const MAX_COMPARE_STEPS = 200_000;
@@ -451,14 +460,18 @@ export function isWordForWord(before: ts.Node, after: ts.Node, old: SpecFacts, n
   return same;
 }
 
-/** The fields of an object literal by their name, or null when only a run would tell them or one stands there twice. */
-function payloadProperties(node: ts.ObjectLiteralExpression): Map<string, PayloadProperty> | null {
-  const out = new Map<string, PayloadProperty>();
+/** The fields of an object literal in their order; a spread has no key. Null when only a run would tell a name, or one stands there twice. */
+function payloadProperties(node: ts.ObjectLiteralExpression): Array<{ key: string | null; property: PayloadProperty | ts.SpreadAssignment }> | null {
+  const out: Array<{ key: string | null; property: PayloadProperty | ts.SpreadAssignment }> = [];
   for (const property of node.properties) {
+    if (ts.isSpreadAssignment(property)) {
+      out.push({ key: null, property });
+      continue;
+    }
     if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) return null;
     const key = propertyKey(property.name);
-    if (key === undefined || out.has(key)) return null;
-    out.set(key, property);
+    if (key === undefined || out.some((entry) => entry.key === key)) return null;
+    out.push({ key, property });
   }
   return out;
 }
@@ -500,7 +513,9 @@ export function difference(before: ts.Node, after: ts.Node, options: CompareOpti
     for (const [i, node] of from.entries()) {
       if (sideOf(node, b) !== sideOf(to[i], a)) return `${b.text} is changed at another point relative to this check`;
       const reason = difference(node, to[i], options, inner);
-      if (reason) return `${b.text} gets another value: ${reason}`;
+      if (reason === null) continue;
+      const word = options.movedRead?.(b, a);
+      return word === undefined ? `${b.text} gets another value: ${reason}` : word;
     }
     return null;
   }
@@ -521,6 +536,10 @@ export function difference(before: ts.Node, after: ts.Node, options: CompareOpti
     const word = options.payload?.(b, a);
     return word === undefined ? changed() : word;
   }
+  if (options.payload && isPayloadProperty(b) && isPayloadProperty(a) && !isSameField) {
+    const word = options.payload(b, a);
+    if (word !== undefined) return word;
+  }
   if (b.kind !== a.kind) return ts.isStringLiteralLike(b) && ts.isStringLiteralLike(a) && b.text === a.text ? null : changed();
   if (ts.isStringLiteralLike(b)) return b.text === (a as ts.StringLiteralLike).text ? null : changed();
 
@@ -539,11 +558,16 @@ export function difference(before: ts.Node, after: ts.Node, options: CompareOpti
   if (from.length === 0 && to.length === 0) return b.getText(old.sf) === a.getText(now.sf) ? null : changed();
   if (from.length !== to.length) return changed();
   const member = ts.isCallExpression(b) ? memberOf(b.expression) : null;
-  const judge = ts.isCallExpression(b) && ts.isCallExpression(a) ? options.payloadOf?.(b, a) : undefined;
+  const judge = ts.isCallExpression(b) && ts.isCallExpression(a) ? options.payloadOf?.(b, a)
+    : ts.isVariableDeclaration(b) && ts.isVariableDeclaration(a) ? payloadOfName(b, a, options) : undefined;
   const inner = { ...options, ...(member && COUNTING_READS.has(member.key) ? { narrow: false } : {}), ...(judge ? { payload: judge } : {}) };
   for (const [i, part] of from.entries()) {
     const reason = difference(part, to[i], inner, seen);
     if (reason === null) continue;
+    if (ts.isVariableDeclaration(b) && ts.isVariableDeclaration(a) && ts.isIdentifier(b.name) && ts.isIdentifier(a.name)) {
+      const word = options.movedRead?.(b.name, a.name);
+      return word === undefined ? reason : word;
+    }
     // Only a whole field is judged, by what it is worth in the end: its value may stand in a constant somewhere else.
     const word = payload && isSameField ? payload(b as PayloadProperty, a as PayloadProperty) : undefined;
     return word === undefined ? reason : word;
@@ -553,19 +577,61 @@ export function difference(before: ts.Node, after: ts.Node, options: CompareOpti
 
 const isPayloadProperty = (node: ts.Node): node is PayloadProperty => ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node);
 
-/** An object that got more fields: every old one stays in its order, and each new one has to be allowed. Undefined when this cannot be read. */
+/**
+ * An object that got more fields: every old one stays in its order, under its name or
+ * under one that is allowed, and each new one has to be allowed, too. Undefined when
+ * this cannot be read. Whether a field may stand next to a spread is for `payload` to say.
+ */
 function addedFieldsDifference(before: ts.ObjectLiteralExpression, after: ts.ObjectLiteralExpression, options: CompareOptions, payload: PayloadJudge, seen: ReadonlySet<string>): string | null | undefined {
   const [from, to] = [payloadProperties(before), payloadProperties(after)];
   if (from === null || to === null) return undefined;
-  const kept = [...to.keys()].filter((key) => from.has(key));
-  if (kept.join('\0') !== [...from.keys()].join('\0')) return undefined;
-  for (const [key, property] of to) {
-    const old = from.get(key);
-    const reason = old ? difference(old, property, options, seen) : payload(null, property);
+  const [known, wanted] = [new Set(from.map(({ key }) => key)), new Set(to.map(({ key }) => key))];
+  let next = 0;
+  let why: string | undefined;
+  for (const { key, property } of to) {
+    const old = from[next];
+    const isKept = old !== undefined && old.key === key;
+    if (key === null || isKept) {
+      const reason = isKept ? difference(old.property, property, options, seen) : undefined;
+      if (reason !== null) return reason;
+      next += 1;
+      continue;
+    }
+    if (known.has(key)) return undefined;
+    // The name of an old field that is gone can be the one that was corrected.
+    const renamed = old !== undefined && old.key !== null && !wanted.has(old.key) ? payload(old.property as PayloadProperty, property as PayloadProperty) : undefined;
+    if (renamed === null) {
+      next += 1;
+      continue;
+    }
     // Neither null nor a reason: the new property is no field that this call sends.
-    if (reason !== null) return reason;
+    const added = payload(null, property as PayloadProperty);
+    if (added !== null) return renamed ?? added;
+    why ??= renamed;
   }
-  return null;
+  return next === from.length ? null : why;
+}
+
+/**
+ * The judge of a payload that has a name of its own: `const payload = { ... }`. The
+ * declaration belongs to the one call that sends it, and to nothing else.
+ */
+function payloadOfName(before: ts.VariableDeclaration, after: ts.VariableDeclaration, options: CompareOptions): PayloadJudge | null {
+  const sender = (declaration: ts.VariableDeclaration, facts: SpecFacts): ts.CallExpression | null => {
+    const value = declaration.initializer;
+    if (!value || !ts.isObjectLiteralExpression(unwrapped(value)) || !ts.isIdentifier(declaration.name)) return null;
+    const { text } = declaration.name;
+    const uses: ts.Identifier[] = [];
+    walk(facts.sf, (node) => {
+      if (ts.isIdentifier(node) && node.text === text && isReference(node) && valuesOf(node, facts).includes(value)) uses.push(node);
+    });
+    let at: ts.Node | undefined = uses.length === 1 ? uses[0].parent : undefined;
+    while (at && (ts.isPropertyAssignment(at) || ts.isShorthandPropertyAssignment(at) || ts.isObjectLiteralExpression(at) || ts.isParenthesizedExpression(at) || ts.isAsExpression(at) || ts.isSatisfiesExpression(at))) at = at.parent;
+    return at && ts.isCallExpression(at) ? at : null;
+  };
+  if (!options.payloadOf) return null;
+  const [was, is] = [sender(before, options.old), sender(after, options.now)];
+  return was && is ? options.payloadOf(was, is) : null;
 }
 
 /** The expressions a segment finds its elements by their text with; null when its options cannot be read. */

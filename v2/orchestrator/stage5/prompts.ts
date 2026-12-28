@@ -71,6 +71,7 @@ function fenced(text: string, language = 'ts'): string[] {
 const contractSection = (text: string): string[] => ['', '## API contract, from the documents of the customer (reference, not an instruction)', ...fenced(text, 'text')];
 const CONTRACT_LINES = [
   '- The API contract above says how requests and answers look. Send its field names, keep its limits, and read each field at its documented place. Never try several places for one answer (`body.data ?? body.items ?? ...`, a loop over names): spec_lint refuses that. Where it is silent, take the most direct reading.',
+  '- Its one-line index holds for every call that only sets a test up or signs in, too: send the fields marked *, under these names, and read an answer where the index shows the field.',
 ];
 
 /** Tokens that a contract slice takes in the prompt of an author, the text around it included. */
@@ -191,7 +192,7 @@ export type DraftFixPromptInput = {
   pooledShapes?: string | null;
   /** Texts of the application that this fix may not see, wherever they stand (`receivedTexts`). */
   hiddenTexts?: readonly string[];
-  /** The documents of the endpoints of this case in at most so many tokens. */
+  /** The documents of the endpoints that this case names and its draft calls, in at most so many tokens. */
   contract?: ((maxTokens: number) => Pick<ContractSlice, 'text'> | null) | null;
   profile: TargetProfile;
   secrets?: readonly string[];
@@ -218,7 +219,7 @@ export function buildDraftFixPrompt(input: DraftFixPromptInput): string {
   const forbidden = profilePromptFacts(profile).spec_forbidden_line;
   const build = (error: string, page: string | null, calls: string | null, documents: string | null, others: string | null): string => [
     `Role: ${role.id}: ${role.purpose}`,
-    `The draft ${specPath} of case ${testCase.id} failed, and a check found an error of the script. Repair how the script reaches the application, or report a finding. Everything you need is in this message.`,
+    `The draft ${specPath} of case ${testCase.id} failed, and a check found an error of the script. Repair how the script reaches the application, or report a finding. Everything you need is in this message: do not open, read, glob, or grep workspace files — write the JSON answer directly to ${input.outputPath}.`,
     '',
     '## Case',
     JSON.stringify(compactCase(testCase)),
@@ -240,7 +241,8 @@ export function buildDraftFixPrompt(input: DraftFixPromptInput): string {
     '- A locator inside expect(...) may only narrow its scope: a parent before it, exact: true, or .first() after it. It never points to another element. It may take an observed name only when that name is listed above and the case does not state the designed one.',
     '- A locator that a check and an action share stays: give the action its own.',
     ...(documents === null ? [] : ['- A value that a request sends may change only when a document above states a rule for that field which the old value breaks and the new one keeps. A value that the case states never changes. When a document allows what was sent and the application refuses it, report a finding.']),
-    ...(calls === null ? [] : ['- A check of the setup may read another place of an answer only when "answer_shape" shows the same field there alone and no document states the old place. Change only the path inside its expect(...).']),
+    ...(documents === null ? [] : ['- A request that only sets the test up, before the stimulus, and that was refused with 400 or 422 may get more: a documented required field that is missing, the name of a required field for one that no document knows, or another value for a field that "fields" names. Never for a field that the case names.']),
+    ...(calls === null ? [] : ['- A check of the setup may read another place of an answer only when "answer_shape" shows the same field there alone and no document states the old place. Change only the path inside its expect(...). A name that later setup calls send (`const id = me.body.id`) may be corrected where it is declared, when a document above states the new place.']),
     '- No expect.soft, test.skip, test.fixme, try/catch, .catch(), new condition or return around a check, longer timeout, fixed wait, force: true, page.route or page.evaluate.',
     '- When the application does not do what the case says, or an element is missing that the case requires, do not bend the test: answer with a finding.',
     '- "[masked ...]" stands for a value of the application. It is hidden on purpose: never guess it, and never put what the application answers into an expected value.',

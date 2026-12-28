@@ -149,7 +149,10 @@ test('contract slice: a headed Markdown section gives its example, rules and cit
   assert.deepEqual(slice.sections.map(({ method, path: at, file, case_ids: ids }) => [method, at, file, ids]), [['POST', '/api/jobs', 'inputs/docs/API.md', ['jobs-001']]]);
   assert.match(slice.text, /"title": "Boiler repair", "priority": "normal"/, 'the example of the document stands there as it is');
   assert.match(slice.text, /\| `hours` \| number \| yes \| between 1 and 24 \|/);
-  assert.doesNotMatch(slice.text, /MARKER-OF-INVOICES|"state"|\/:id/);
+  assert.doesNotMatch(slice.sections[0].text, /MARKER-OF-INVOICES|"state"|\/:id/);
+  // Of the other endpoints there is one short line, with names and without a sentence of the document.
+  assert.doesNotMatch(slice.text, /MARKER-OF-INVOICES|"state"/);
+  assert.match(slice.text, /\nGET \/api\/jobs\/:id — 2xx: job\{id, state\}\nGET \/api\/invoices$/);
   assert.ok(slice.tokens <= 600, `${slice.tokens} tokens`);
   assert.equal(slice.truncated, false);
 

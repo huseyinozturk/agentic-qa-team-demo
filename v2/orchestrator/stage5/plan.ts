@@ -153,7 +153,8 @@ const contractTextTokens = (ceiling: number): number => Math.min(MAX_CONTRACT_SL
 export function fitContractSlice(contract: ContractIndex | null | undefined, cases: readonly TestCase[], room: number, ceiling: number): { slice: ContractSlice | null; tokens: number } {
   if (!contract) return { slice: null, tokens: 0 };
   for (let maxTokens = Math.min(contractTextTokens(ceiling), Math.floor(room) - contractPromptTokens('')); ;) {
-    const slice = buildContractSlice(contract, cases, { maxTokens });
+    // The index of the endpoints helps every author: hardly any case names the calls that set it up.
+    const slice = buildContractSlice(contract, cases, { maxTokens, indexAlone: true });
     const tokens = slice === null ? 0 : contractPromptTokens(slice.text);
     if (slice === null || tokens <= room) return { slice, tokens };
     // The fence around a document grows with the fences in it.

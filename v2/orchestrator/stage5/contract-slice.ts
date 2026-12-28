@@ -2,10 +2,12 @@
 // (docs/adr/stage5-packet-decomposition.md, amendment of 28 December 2026).
 //
 // An author that sees no document guesses the names of an answer. Here it gets
-// the sections of the endpoints its cases name, and nothing else: headed sections
-// of a Markdown or text file, or the operations of an OpenAPI 3 or Swagger 2
-// file. A workspace without such documents has no slice, and nobody asks the
-// running application instead: an address that is tried out may change data.
+// the sections of the endpoints its cases name: headed sections of a Markdown or
+// text file, or the operations of an OpenAPI 3 or Swagger 2 file. A case seldom
+// names the calls that only set it up, so every other documented endpoint has one
+// short line with the names of its fields. A workspace without such documents has
+// no slice, and nobody asks the running application instead: an address that is
+// tried out may change data.
 //
 // Pure apart from reading the workspace, and without a model. The same documents
 // and cases give the same text. What the parsers do not understand gives no
@@ -20,6 +22,10 @@ import { byteLength, BYTES_PER_TOKEN, byText, estimateTokens, hashOf, isPlainObj
 export const MAX_CONTRACT_SLICE_TOKENS = 3_000;
 /** Less room than this shows no section that helps. */
 export const MIN_CONTRACT_SLICE_TOKENS = 60;
+/** The most that the one-line index of all endpoints takes of a slice, its heading included. */
+export const MAX_ENDPOINT_INDEX_TOKENS = 600;
+/** The part of a small slice that the index may take before the sections have their answers and rules. */
+const ENDPOINT_INDEX_SHARE = 0.3;
 
 const DOCS_DIR = 'inputs/docs';
 const TEXT_FILE_RE = /\.(?:md|markdown|mdx|txt)$/i;
@@ -33,6 +39,8 @@ const MAX_LINE_CHARS = 1_000;
 const MAX_SCHEMA_DEPTH = 6;
 const MAX_SCHEMA_FIELDS = 200;
 const MAX_SHAPES_PER_SECTION = 2;
+/** Endpoints that a draft calls and that get a section of their own. */
+const MAX_CALLED_ENDPOINTS = 8;
 
 export type ConstraintKind =
   | 'required' | 'min-length' | 'max-length' | 'minimum' | 'maximum' | 'exclusive-minimum' | 'exclusive-maximum'
@@ -104,7 +112,7 @@ const segmentsOf = (path: string): string[] => path.split('/').filter((segment) 
 /** One spelling of an address, for a key or a comparison: every parameter is `{}`. */
 export const normalizedPath = (path: string): string => `/${segmentsOf(cleanPath(path)).map((segment) => (PARAMETER_RE.test(segment) ? '{}' : segment)).join('/')}`;
 
-type EndpointRef = { method: string; path: string };
+export type EndpointRef = { method: string; path: string };
 
 /** Every `METHOD /address` that a text names. */
 export function endpointsIn(text: string): EndpointRef[] {
@@ -147,6 +155,10 @@ type Block = {
   constraints: Array<Omit<ContractConstraint, 'method' | 'path'>>;
   /** The schema or example that a line names as the 2xx answer. */
   responseShape?: string;
+  /** Dot paths of the request body that the block describes. */
+  requestFields: string[];
+  /** Names that may be fields of the body: nothing says whether they are of the request or the answer. */
+  maybeRequestFields: string[];
 };
 
 type Endpoint = EndpointRef & { file: string; line: number | null; lastLine: number | null; format: 'markdown' | 'openapi'; prefixes: string[]; blocks: Block[] };
@@ -167,7 +179,7 @@ export type ContractIndex = ContractDocuments & {
 
 const PRIORITY = { heading: 0, answer: 1, rule: 2, detail: 3, prose: 4 } as const;
 
-const block = (priority: number, text: string, line: number | null, more: Partial<Block> = {}): Block => ({ priority, text, line, responsePaths: [], constraints: [], ...more });
+const block = (priority: number, text: string, line: number | null, more: Partial<Block> = {}): Block => ({ priority, text, line, responsePaths: [], constraints: [], requestFields: [], maybeRequestFields: [], ...more });
 
 // ---------------------------------------------------------------- JSON as documents write it
 
@@ -411,6 +423,10 @@ function labelLocation(line: string, next: string | null): Location | null {
   return next === null ? null : locationOf(wordsOf(plain).slice(0, 4).join(' '));
 }
 
+/** The names of a table or a list as fields of the request, as far as their place says so. A label that is missing leaves it to `isField`. */
+const requestNames = (names: string[], where: Location, isField: boolean): Partial<Block> =>
+  where === 'body' || (where === 'unknown' && isField) ? { requestFields: names } : where === 'unknown' ? { maybeRequestFields: names } : {};
+
 function tableBlocks(rows: readonly Line[], file: string, location: Location): Block[] {
   const [head, rule] = rows;
   const separated = rule !== undefined && /^[\s|:-]+$/.test(rule.text) && rule.text.includes('-');
@@ -433,6 +449,8 @@ function tableBlocks(rows: readonly Line[], file: string, location: Location): B
         if (required >= 0 && /^(?:yes|y|true|required|✓|✔|✅|x)$/i.test(withoutMarkup(cells[required] ?? '').trim())) rules.push({ kind: 'required', value: true });
         const seen = new Map<string, Rule>(rules.map((entry) => [`${entry.kind} ${JSON.stringify(entry.value)}`, entry]));
         for (const entry of seen.values()) constraints.push({ in: where, field: name, ...entry, source });
+        // A column of code words under another heading can also be a list of error codes.
+        return block(PRIORITY.rule, row.text, row.number, { constraints, ...requestNames([name], where, named >= 0) });
       }
       return block(PRIORITY.rule, row.text, row.number, { constraints });
     }),
@@ -450,30 +468,33 @@ function lineBlock(line: Line, file: string, location: Location, knownFields: Re
   };
   const item = /^\s{0,12}(?:[-*+]|\d{1,3}[.)])\s{1,4}(?:`([^`]{1,100})`|\*\*`?([^*`]{1,100})`?\*\*|([A-Za-z_$][\w$.[\]-]{0,99})(?=\s{0,2}(?:\(|:)))(.*)$/.exec(text);
   const listed = item === null ? null : fieldName(item[1] ?? item[2] ?? item[3]);
+  let names: Partial<Block> = {};
   if (item !== null && listed !== null) {
     // `title` (string, required): 3-80 characters
     const rest = item[4].replace(/^\s*[:–—-]\s*/, '');
     const type = /^\s*\(([^()]{0,200})\)\s*[:–—-]?\s*(.*)$/.exec(rest);
     const parts = type === null ? [rest] : [...type[1].split(','), type[2]];
-    add(listed, [...new Map(parts.flatMap(rulesOfText).map((rule) => [`${rule.kind} ${JSON.stringify(rule.value)}`, rule])).values()]);
+    const rules = [...new Map(parts.flatMap(rulesOfText).map((rule) => [`${rule.kind} ${JSON.stringify(rule.value)}`, rule])).values()];
+    add(listed, rules);
+    names = requestNames([listed], location, type !== null || rules.length > 0);
   } else {
     for (const clause of clausesOf(text)) {
       const names = [...clause.matchAll(/`([^`]{1,100})`/g)].map((match) => match[1]).filter((name) => knownFields.has(name));
       if (new Set(names).size === 1) add(names[0], rulesOfText(clause.replace(`\`${names[0]}\``, '')).filter(({ kind }) => kind !== 'enum'));
     }
   }
-  return block(constraints.some(({ kind }) => kind !== 'status') ? PRIORITY.rule : /[`\d]/.test(text) ? PRIORITY.detail : PRIORITY.prose, text, line.number, { constraints });
+  return block(constraints.some(({ kind }) => kind !== 'status') ? PRIORITY.rule : /[`\d]/.test(text) ? PRIORITY.detail : PRIORITY.prose, text, line.number, { constraints, ...names });
 }
 
-type FenceMeaning = { answer: 'success' | 'error' | 'none'; json: string | null };
+type FenceMeaning = { answer: 'success' | 'error' | 'request' | 'none'; json: string | null };
 
-/** Whether a fence is a 2xx answer, by its own first line, else by its label. A block nobody labels is an answer only of a GET. */
+/** Whether a fence is a 2xx answer or a request, by its own first line, else by its label. A block nobody labels is an answer only of a GET. */
 function fenceMeaning(content: string, info: string, label: string, method: string): FenceMeaning {
   const first = content.trimStart().split('\n', 1)[0].slice(0, MAX_LINE_CHARS);
   const afterHead = (): string => /\n\s*\n([\s\S]*)$/.exec(content)?.[1] ?? '';
   const status = /^HTTP\/\d(?:\.\d)?\s+([1-5])\d\d\b/.exec(first);
   if (status !== null) return { answer: status[1] === '2' ? 'success' : 'error', json: afterHead() };
-  if (new RegExp(`^${METHOD}\\s`).test(first)) return { answer: 'none', json: afterHead() };
+  if (new RegExp(`^${METHOD}\\s`).test(first)) return { answer: 'request', json: afterHead() };
   if (/^(?:json[5c]?|jsonc|javascript|js|typescript|ts|http)?$/i.test(info) === false) return { answer: 'none', json: null };
   const plain = withoutMarkup(label);
   const codes = [...plain.matchAll(/(?<![\p{L}\p{N}.,-])([1-5])\d\d(?![\p{L}\p{N}]|[.,]\d)/gu)].map((match) => match[1]);
@@ -482,7 +503,7 @@ function fenceMeaning(content: string, info: string, label: string, method: stri
   if (codes.length > 0 && (answer || !request)) return { answer: codes.every((code) => code === '2') ? 'success' : codes.every((code) => code !== '2') ? 'error' : 'none', json: content };
   if (/\berrors?\b/i.test(plain)) return { answer: 'error', json: content };
   if (answer) return { answer: 'success', json: content };
-  if (request) return { answer: 'none', json: content };
+  if (request) return { answer: 'request', json: content };
   return { answer: method === 'GET' ? 'success' : 'none', json: content };
 }
 
@@ -610,8 +631,9 @@ function sectionBlocks(lines: readonly MarkdownLine[], file: string, method: str
       const meaning = fenceMeaning(content, info, label || heading, method);
       if (new RegExp(`^\\s*${METHOD}\\s`).test(content)) location = 'body'; // What follows an example of the request explains its fields.
       const shape = meaning.json === null ? null : jsonExampleShape(meaning.json);
-      const answers = shape !== null && !whole && meaning.answer === 'success' ? shapePaths(shape) : [];
-      blocks.push(block(shape !== null || i === 0 ? PRIORITY.answer : PRIORITY.detail, inside.map(({ text }) => text).join('\n') + (closed ? '' : '\n```'), line.number, { responsePaths: answers }));
+      const paths = shape === null || whole ? [] : shapePaths(shape);
+      const answers = meaning.answer === 'success' ? paths : [];
+      blocks.push(block(shape !== null || i === 0 ? PRIORITY.answer : PRIORITY.detail, inside.map(({ text }) => text).join('\n') + (closed ? '' : '\n```'), line.number, { responsePaths: answers, ...(meaning.answer === 'request' ? { requestFields: paths } : meaning.answer === 'none' ? { maybeRequestFields: paths } : {}) }));
       if (whole && shape !== null) object ??= { paths: shapePaths(shape), json: blocks.at(-1)! };
       i = end - 1;
       continue;
@@ -633,7 +655,9 @@ function sectionBlocks(lines: readonly MarkdownLine[], file: string, method: str
     const shape = inline === undefined ? null : jsonExampleShape(inline);
     if (shape !== null) {
       entry.priority = PRIORITY.answer;
-      if (fenceMeaning(inline!, '', label.replace(inline!, ''), method).answer === 'success' && !whole) entry.responsePaths = shapePaths(shape);
+      const { answer } = fenceMeaning(inline!, '', label.replace(inline!, ''), method);
+      if (answer === 'success' && !whole) entry.responsePaths = shapePaths(shape);
+      else if (answer !== 'error' && !whole) entry[answer === 'request' ? 'requestFields' : 'maybeRequestFields'] = shapePaths(shape);
       if (whole) object ??= { paths: shapePaths(shape), json: entry };
     }
     const plain = withoutMarkup(label);
@@ -767,7 +791,7 @@ function fieldBlock(field: SchemaField, where: Location, file: string, pointer: 
   const rules: Rule[] = [...(field.required ? [{ kind: 'required' as const, value: true }] : []), ...field.rules];
   const text = [`- ${field.path}: ${field.type}`, ...rules.map(({ kind, value }) => (kind === 'required' ? 'required' : `${RULE_WORDS[kind]} ${Array.isArray(value) ? JSON.stringify(value) : value}`))].join(', ');
   const source = { file, line: null, pointer, quote: text };
-  return block(where === 'response' ? PRIORITY.answer : PRIORITY.rule, text, null, { ...more, constraints: rules.map((rule) => ({ in: where, field: field.path, ...rule, source })) });
+  return block(where === 'response' ? PRIORITY.answer : PRIORITY.rule, text, null, { ...more, ...(where === 'body' ? { requestFields: [field.path] } : {}), constraints: rules.map((rule) => ({ in: where, field: field.path, ...rule, source })) });
 }
 
 function openApiContract(root: Fields, file: string): { endpoints: Endpoint[]; problem: string | null } {
@@ -797,7 +821,7 @@ function openApiContract(root: Fields, file: string): { endpoints: Endpoint[]; p
     const named = isPlainObject(examples) ? (json === undefined ? own(examples, 'application/json') : own(doc.resolve(Object.values(examples)[0])?.node, 'value')) : undefined;
     const example = own(body, 'example') ?? named;
     const shape = example === undefined || example === null || typeof example !== 'object' ? null : jsonExampleShape(JSON.stringify(example));
-    return shape === null ? [] : shapePaths(shape).map((path) => block(PRIORITY.answer, `- ${path}`, null, answers && isJson ? { responsePaths: [path] } : {}));
+    return shape === null ? [] : shapePaths(shape).map((path) => block(PRIORITY.answer, `- ${path}`, null, where === 'body' ? { requestFields: [path] } : isJson ? { responsePaths: [path] } : {}));
   };
 
   const endpoints: Endpoint[] = [];
@@ -963,6 +987,17 @@ function bestMatches(index: ContractDocuments, method: string | null, path: stri
   return found;
 }
 
+const BODY_METHODS: readonly string[] = ['POST', 'PUT', 'PATCH'];
+
+/** The dot paths of the 2xx JSON answer of an endpoint, those of an object that a document only calls by name included. */
+const answerPaths = (documents: ContractDocuments, endpoint: Endpoint): string[] => endpoint.blocks.flatMap((entry) =>
+  [...entry.responsePaths, ...documents.shapes.filter((shape) => shape.name === entry.responseShape && shape.file === endpoint.file).flatMap((shape) => shape.paths)]);
+
+/** The rules about fields of the request body, those without a stated place included. */
+const bodyConstraints = (endpoint: Endpoint): ContractConstraint[] => endpoint.blocks.flatMap((entry) => entry.constraints)
+  .filter((constraint) => constraint.field !== null && (constraint.in === 'body' || constraint.in === 'unknown'))
+  .map((constraint) => ({ method: endpoint.method, path: endpoint.path, ...constraint }));
+
 /** The documented endpoints of a case in the order it names them, then those its sources stand in. */
 function endpointsOf(index: ContractIndex, testCase: TestCase): Endpoint[] {
   const texts = textsOf(testCase);
@@ -987,7 +1022,7 @@ function endpointsOf(index: ContractIndex, testCase: TestCase): Endpoint[] {
   return [...new Set(found)];
 }
 
-// ---------------------------------------------------------------- the slice
+// ---------------------------------------------------------------- the pieces of a section
 
 const GAP = '[...]';
 
@@ -1005,17 +1040,140 @@ function rendered(blocks: readonly Block[], shown: ReadonlySet<Block>): { text: 
   return { text: out.join('\n'), truncated };
 }
 
+// ---------------------------------------------------------------- one line per endpoint
+
+type NamedField = { required: boolean; list: boolean; fields: Map<string, NamedField> };
+/** One address with what all its documents together say about it. */
+type IndexEntry = { ref: EndpointRef; endpoints: Endpoint[]; request: Map<string, NamedField>; answer: Map<string, NamedField>; /** By level. */ lines: string[] };
+
+/** A name that can stand in a line without a word of prose beside it. */
+const INDEX_NAME_RE = /^[\p{L}_$][\p{L}\p{N}_$-]{0,59}$/u;
+const MAX_INDEX_LINE_CHARS = 400;
+const INDEX_HEAD = 'Every documented endpoint in one line: req = fields of the request body (* required), 2xx = fields of the answer, {...} = inside of the field, [] = a list';
+/** From the poorest line to the richest: how many names, how deep, and whether optional ones and the answer count. */
+const INDEX_LEVELS = [
+  { names: 8, request: 0, answer: -1, optional: false },
+  { names: 8, request: 0, answer: 0, optional: false },
+  { names: 10, request: 0, answer: 1, optional: true },
+  { names: 20, request: 1, answer: 2, optional: true },
+] as const;
+
+function namedFields(paths: Iterable<string>, required: ReadonlySet<string> = new Set()): Map<string, NamedField> {
+  const root = new Map<string, NamedField>();
+  for (const path of paths) {
+    let fields = root;
+    const parts = path.split('.');
+    for (const [i, part] of parts.entries()) {
+      const name = part.replace(/(?:\[\])+$/, '');
+      // The answer itself is a list: its fields stand under a name that is empty.
+      if (!INDEX_NAME_RE.test(name) && !(name === '' && i === 0)) break;
+      const field = fields.get(name) ?? { required: false, list: false, fields: new Map() };
+      field.list ||= part !== name;
+      if (i === parts.length - 1) field.required ||= required.has(path);
+      fields.set(name, field);
+      fields = field.fields;
+    }
+  }
+  return root;
+}
+
+function namesText(fields: ReadonlyMap<string, NamedField>, limit: number, depth: number): string {
+  const names = [...fields].slice(0, limit).map(([name, field]) => `${name}${field.required ? '*' : ''}${field.list ? '[]' : ''}${depth > 0 && field.fields.size > 0 ? `{${namesText(field.fields, limit, depth - 1)}}` : ''}`);
+  return [...names, ...(fields.size > limit ? ['...'] : [])].join(', ');
+}
+
+function indexLine({ ref, request, answer, lines }: IndexEntry, at: number): string {
+  const level = INDEX_LEVELS[at];
+  const wanted = level.optional ? request : new Map([...request].filter(([, field]) => field.required));
+  const sent = namesText(wanted, level.names, level.request);
+  const answered = level.answer < 0 ? '' : namesText(answer, level.names, level.answer);
+  return lines[at] ??= safeLine(`${ref.method} ${safeLine(ref.path, 160)}${sent === '' ? '' : ` — req: ${sent}`}${answered === '' ? '' : ` — 2xx: ${answered}`}`, MAX_INDEX_LINE_CHARS);
+}
+
+/** `finish` and `invoices` of an address, in the form in which a sentence and an address meet. */
+const stemsOf = (text: string): string[] =>
+  (text.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').toLowerCase().match(/\p{L}{3,40}/gu) ?? []).map((word) => word.replace(/ies$/, 'y').replace(/(?:(?<=ss|x|ch|sh)es|(?<!s)s)$/, ''));
+
+/** A plan asks about the same documents for every case. */
+const knownEntries = new WeakMap<ContractDocuments, IndexEntry[]>();
+
+/** Every address of the documents once, also when several files describe it. */
+function indexEntries(documents: ContractDocuments): IndexEntry[] {
+  const known = knownEntries.get(documents);
+  if (known !== undefined) return known;
+  const groups = new Map<string, Endpoint[]>();
+  for (const endpoint of documents.endpoints) {
+    const segments = segmentsOf(normalizedPath(endpoint.path));
+    const key = `${endpoint.method} ${segments.slice(Math.max(0, segments.findIndex((segment) => !COMMON_PREFIX_RE.test(segment)))).join('/')}`;
+    groups.set(key, [...(groups.get(key) ?? []), endpoint]);
+  }
+  const entries = [...groups.values()].map((endpoints): IndexEntry => {
+    const [{ method, path }] = endpoints;
+    const hasBody = BODY_METHODS.includes(method);
+    const sent = !hasBody ? [] : endpoints.flatMap((endpoint) => endpoint.blocks.flatMap((entry) => entry.requestFields));
+    const rules = !hasBody ? [] : endpoints.flatMap(bodyConstraints);
+    return {
+      ref: { method, path }, endpoints,
+      request: namedFields(sent, new Set(rules.filter(({ kind, value }) => kind === 'required' && value === true).map(({ field }) => field!))),
+      answer: namedFields(endpoints.flatMap((endpoint) => answerPaths(documents, endpoint))),
+      lines: [],
+    };
+  });
+  knownEntries.set(documents, entries);
+  return entries;
+}
+
+/**
+ * The index in at most `maxBytes`. Every endpoint gets its poorest line before any
+ * gets a richer one; `rankOf` says who comes first, and the lines stand in the order
+ * of the documents. Null when there is no room for a single one.
+ */
+function endpointIndex(entries: readonly IndexEntry[], rankOf: (entry: IndexEntry) => number, maxBytes: number): string | null {
+  const inTurn = entries.map((entry) => ({ entry, rank: rankOf(entry) * 2 + (entry.ref.method === 'POST' ? 0 : 1) })).sort((a, b) => a.rank - b.rank).map(({ entry }) => entry);
+  const lines = new Map<IndexEntry, string>();
+  const note = (count: number): string => `(${count} more documented endpoints have no room here)`;
+  let used = byteLength(INDEX_HEAD);
+  const place = (entry: IndexEntry, line: string, limit: number): boolean => {
+    const before = lines.get(entry);
+    const next = used - (before === undefined ? 0 : byteLength(before) + 1) + byteLength(line) + 1;
+    if (next > limit) return false;
+    lines.set(entry, line);
+    used = next;
+    return true;
+  };
+  const whole = used + inTurn.reduce((sum, entry) => sum + byteLength(indexLine(entry, 0)) + 1, 0) <= maxBytes;
+  const limit = whole ? maxBytes : maxBytes - byteLength(note(entries.length)) - 1;
+  for (const entry of inTurn) place(entry, indexLine(entry, 0), limit);
+  if (lines.size === 0) return null;
+  const listed = inTurn.filter((entry) => lines.has(entry));
+  for (let level = 1; level < INDEX_LEVELS.length; level += 1) for (const entry of listed) place(entry, indexLine(entry, level), limit);
+  const left = entries.length - lines.size;
+  return [INDEX_HEAD, ...entries.flatMap((entry) => lines.get(entry) ?? []), ...(left > 0 ? [note(left)] : [])].join('\n');
+}
+
+// ---------------------------------------------------------------- the slice
+
+export type ContractSliceOptions = {
+  maxTokens?: number;
+  /** Endpoints that a draft of these cases calls, the most important first. Their sections come before those the cases only name. */
+  calls?: readonly EndpointRef[];
+  /** Give the index of the endpoints also when no case names a documented one. */
+  indexAlone?: boolean;
+};
+
 /**
  * The documents of these cases in at most `maxTokens`; null when none of their
  * endpoints is documented or nothing useful fits. Every endpoint gets its answer
- * and rules before any gets its prose, and a block is never cut in half.
+ * and rules before any gets its prose, and a block is never cut in half. What the
+ * sections do not show whole stands in the index of all endpoints below them.
  */
-export function buildContractSlice(index: ContractIndex | null, cases: readonly TestCase[], opts: { maxTokens?: number } = {}): ContractSlice | null {
+export function buildContractSlice(index: ContractIndex | null, cases: readonly TestCase[], opts: ContractSliceOptions = {}): ContractSlice | null {
   const maxTokens = Math.min(MAX_CONTRACT_SLICE_TOKENS, Math.floor(opts.maxTokens ?? MAX_CONTRACT_SLICE_TOKENS));
   if (index === null || maxTokens < MIN_CONTRACT_SLICE_TOKENS) return null;
   const users = new Map<Endpoint, string[]>();
+  for (const { method, path } of opts.calls ?? []) for (const endpoint of bestMatches(index, method.toUpperCase(), cleanPath(path)).slice(0, 2)) if (users.size < MAX_CALLED_ENDPOINTS) users.set(endpoint, []);
   for (const testCase of cases) for (const endpoint of endpointsOf(index, testCase)) users.set(endpoint, [...(users.get(endpoint) ?? []), testCase.id]);
-  if (users.size === 0) return null;
+  if (users.size === 0 && opts.indexAlone !== true) return null;
 
   type Part = { title: string; blocks: Block[]; shown: Set<Block>; endpoint: Endpoint | null; shape: Shape | null };
   const titleOf = (file: string, line: number | null, name: string): string => safeLine(`[${line === null ? file : `${file}:${line}`}] ${name}`, MAX_LINE_CHARS);
@@ -1030,10 +1188,25 @@ export function buildContractSlice(index: ContractIndex | null, cases: readonly 
 
   const maxBytes = maxTokens * BYTES_PER_TOKEN;
   const textOf = (part: Part): string => `${part.title}\n${rendered(part.blocks, part.shown).text}`;
-  const total = (): string => parts.filter((part) => part.shown.size > 0).map(textOf).join('\n\n');
   let used = 0;
   const costOf = (part: Part): number => byteLength(textOf(part)) + 2;
+  const entries = indexEntries(index);
+  /** The names of an endpoint stand in its section already. */
+  const isWhole = (endpoint: Endpoint): boolean => parts.some((part) => part.endpoint === endpoint && part.shown.size > 0 && part.blocks.every((entry) => entry.priority > PRIORITY.rule || part.shown.has(entry)));
+  const words = new Set(cases.flatMap(textsOf).flatMap(stemsOf));
+  const rankOf = ({ ref, endpoints }: IndexEntry): number =>
+    endpoints.some(isWhole) ? 3 : endpoints.some((endpoint) => users.has(endpoint)) ? 0 : segmentsOf(ref.path).filter((segment) => !PARAMETER_RE.test(segment) && !COMMON_PREFIX_RE.test(segment)).flatMap(stemsOf).some((stem) => words.has(stem)) ? 1 : 2;
+  const indexLimit = MAX_ENDPOINT_INDEX_TOKENS * BYTES_PER_TOKEN;
+  /** What the sections leave to the index: no more than it needs. */
+  const reserve = users.size === 0 || entries.every(({ endpoints }) => endpoints.some((endpoint) => users.has(endpoint))) ? 0
+    : Math.min(byteLength(endpointIndex(entries, rankOf, indexLimit) ?? '') + 2, Math.floor(maxBytes * ENDPOINT_INDEX_SHARE));
+  let lines: string | null = null;
   for (const priority of Object.values(PRIORITY)) {
+    if (priority === PRIORITY.detail && entries.some(({ endpoints }) => !endpoints.some(isWhole))) {
+      lines = endpointIndex(entries, rankOf, Math.min(indexLimit, maxBytes - used - 2));
+      if (lines !== null) used += byteLength(lines) + 2;
+    }
+    const room = priority < PRIORITY.detail ? maxBytes - reserve : maxBytes;
     // One block of every part in turn, so a long section does not take the room of the next one.
     const waiting = parts.map((part) => part.blocks.filter((entry) => entry.priority === priority));
     for (let round = 0; waiting.some((blocks) => round < blocks.length); round += 1) {
@@ -1043,7 +1216,7 @@ export function buildContractSlice(index: ContractIndex | null, cases: readonly 
         const before = part.shown.size === 0 ? 0 : costOf(part);
         part.shown.add(entry);
         const next = used - before + costOf(part);
-        if (next > maxBytes) part.shown.delete(entry);
+        if (next > room) part.shown.delete(entry);
         else used = next;
       }
     }
@@ -1066,8 +1239,8 @@ export function buildContractSlice(index: ContractIndex | null, cases: readonly 
       case_ids: users.get(endpoint)!,
     }];
   });
-  if (sections.length === 0) return null;
-  const text = total();
+  if (sections.length === 0 && (opts.indexAlone !== true || lines === null)) return null;
+  const text = [...parts.filter((part) => part.shown.size > 0).map(textOf), ...(lines === null ? [] : [lines])].join('\n\n');
   const names = new Set(parts.filter((part) => part.shown.size > 0).map((part) => (part.endpoint ?? part.shape)!.file));
   const sources = index.files.filter(({ file }) => names.has(file));
   return {
@@ -1090,7 +1263,7 @@ export const contractForChecks = (index: ContractIndex | null, slice: ContractSl
   slice ?? (index === null ? null : { text: '', sha256: index.sha256, tokens: 0, truncated: true, sources: [], sections: [], omitted_endpoints: [], documents: index });
 
 /** The slice of these cases straight from a workspace. */
-export const contractSliceForCases = (workspaceDir: string, cases: readonly TestCase[], opts: { maxTokens?: number } = {}): ContractSlice | null =>
+export const contractSliceForCases = (workspaceDir: string, cases: readonly TestCase[], opts: ContractSliceOptions = {}): ContractSlice | null =>
   buildContractSlice(loadContractIndex(workspaceDir), cases, opts);
 
 // ---------------------------------------------------------------- questions to a slice
@@ -1105,9 +1278,7 @@ export const contractCovers = (slice: ContractSlice | null, caseId: string): boo
 export function documentedResponsePaths(slice: Pick<ContractSlice, 'documents'> | null, method: string, path: string): string[] {
   if (slice === null) return [];
   const { documents } = slice;
-  const pathsOf = (endpoint: Endpoint): string[] => endpoint.blocks.flatMap((entry) =>
-    [...entry.responsePaths, ...documents.shapes.filter((shape) => shape.name === entry.responseShape && shape.file === endpoint.file).flatMap((shape) => shape.paths)]);
-  return [...new Set(bestMatches(documents, method.toUpperCase(), cleanPath(path)).flatMap(pathsOf))].sort(byText);
+  return [...new Set(bestMatches(documents, method.toUpperCase(), cleanPath(path)).flatMap((endpoint) => answerPaths(documents, endpoint)))].sort(byText);
 }
 
 /**
@@ -1117,10 +1288,17 @@ export function documentedResponsePaths(slice: Pick<ContractSlice, 'documents'> 
  * body. That counts for a method that has a body; a rule about an answer never does.
  */
 export const documentedBodyRules = (slice: Pick<ContractSlice, 'documents'> | null, method: string, path: string): ContractConstraint[] =>
-  slice === null || !['POST', 'PUT', 'PATCH'].includes(method.toUpperCase()) ? []
+  slice === null || !BODY_METHODS.includes(method.toUpperCase()) ? [] : bestMatches(slice.documents, method.toUpperCase(), cleanPath(path)).flatMap(bodyConstraints);
+
+/**
+ * Every name that the documents may mean as a field of the request body of one
+ * endpoint, also where they do not say on which side it stands. A name that is
+ * missing here is one that no document knows.
+ */
+export const documentedBodyFields = (slice: Pick<ContractSlice, 'documents'> | null, method: string, path: string): Set<string> =>
+  new Set(slice === null || !BODY_METHODS.includes(method.toUpperCase()) ? []
     : bestMatches(slice.documents, method.toUpperCase(), cleanPath(path))
-      .flatMap((endpoint) => endpoint.blocks.flatMap((entry) => entry.constraints).map((constraint) => ({ method: endpoint.method, path: endpoint.path, ...constraint })))
-      .filter((constraint) => constraint.field !== null && (constraint.in === 'body' || constraint.in === 'unknown'));
+      .flatMap((endpoint) => [...endpoint.blocks.flatMap((entry) => [...entry.requestFields, ...entry.maybeRequestFields]), ...bodyConstraints(endpoint).map(({ field }) => field!)]));
 
 /** Every rule the shown documents state in a form this module understands, each with its citation. */
 export const documentedConstraints = (slice: ContractSlice | null): ContractConstraint[] => (slice === null ? [] : slice.sections.flatMap((section) => section.constraints));

@@ -138,11 +138,18 @@ export function isRateLimitMessage(text: string): boolean {
   return RATE_LIMIT_RE.test(text);
 }
 
+const EMPTY_OUTPUT = 'empty output';
+const NO_JSON_OUTPUT = 'no valid JSON object found in model output';
+
+/** Whether an attempt ended without an answer anybody can read: nothing at all, or a text or file without JSON. */
+export const isMissingAnswer = (error: string | undefined): boolean =>
+  error !== undefined && (error === EMPTY_OUTPUT || error === NO_JSON_OUTPUT || error.startsWith('invalid JSON at '));
+
 // Extracts the first valid JSON object/value from raw model output (plain JSON,
 // ```json fenced block, or JSON embedded inside prose).
 export function extractJsonObject(text: string): { ok: true; value: unknown } | { ok: false; error: string } {
   const trimmed = text.trim();
-  if (!trimmed) return { ok: false, error: 'empty output' };
+  if (!trimmed) return { ok: false, error: EMPTY_OUTPUT };
 
   try {
     return { ok: true, value: JSON.parse(trimmed) };
@@ -171,7 +178,7 @@ export function extractJsonObject(text: string): { ok: true; value: unknown } | 
     }
   }
 
-  return { ok: false, error: 'no valid JSON object found in model output' };
+  return { ok: false, error: NO_JSON_OUTPUT };
 }
 
 export function readJsonIfExists(absPath: string): { exists: boolean; value?: unknown; error?: string } {

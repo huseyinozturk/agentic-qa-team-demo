@@ -15,7 +15,7 @@ import { ITEM_ID_RE } from '../mapping.ts';
 import { expectCallNodes } from '../repair.ts';
 import { documentedResponsePaths, endpointsIn, normalizedPath, type ContractSlice } from './contract-slice.ts';
 import type { DiagnosticCall, DiagnosticTrace } from './diagnostic-recorder.ts';
-import { isDocumentedValid, isStated, namesField, refusalsOf, rulesOfField } from './doc-bound.ts';
+import { isDocumentedValid, isStated, namesField, plainField, refusalsOf, rulesOfField } from './doc-bound.ts';
 import { answerRead, constantOf, httpCallsIn, isMutating, jsonPathsOf, payloadFields, recordedCallsOf, shapeAt, type SpecHttpCall } from './spec-calls.ts';
 import { specFacts, type SpecFacts } from './spec-compare.ts';
 import { stimulusSteps } from './spec-events.ts';
@@ -46,10 +46,6 @@ function expectedRefusals(testCase: TestCase): (status: number) => boolean {
 /** The assertion that names a check item. */
 const assertionOf = (sf: ts.SourceFile, itemId: string | null): ts.CallExpression | null =>
   itemId === null ? null : expectCallNodes(sf).find((node) => [...node.getText(sf).matchAll(ITEM_ID_RE)].some(([, id]) => id === itemId)) ?? null;
-
-/** One spelling of a field name: `/items/0/title`, `body.items[0].title` and `items[].title` are one field. */
-const plainField = (field: string): string =>
-  field.replace(/^(?:\$|#)?\/?/, '').replaceAll('/', '.').replace(/^\.?(?:body|data|payload|request)\.(?=.)/i, '').replace(/\[\d*\]|(?<=\.|^)\d+(?=\.|$)/g, '[]').replaceAll('.[]', '[]');
 
 /** What an assertion is about: the first argument of its `expect`. */
 function subjectOf(assertion: ts.CallExpression): ts.Expression | null {

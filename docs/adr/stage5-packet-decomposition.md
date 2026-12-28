@@ -398,3 +398,54 @@ and the stimulus deletion. No model was called, and no packet has been written b
    - Shared-target hygiene: prompt rule for runtime unique suffixes (`crypto.randomUUID()` / `Date.now()`) on free-text setup data only (never boundary/format/asserted literals).
 5. **ClearLedger Ephemeral Target Provider (bench-only):** Dedicated fresh-instance provider in `v2/evals/clearledger/` strictly outside core `v2/orchestrator/`.
 6. **Non-Regression Proof Gates (bench-only, `v2/EVAL-PROTOCOL.md` §7.11):** Pass **Gate 0 ($0 deterministic)** and **Gate 1 (5-area live slice with a sealed held-out area + intentional-bug self-healing check + per-area non-regression floor)** before any full 32-area run.
+
+### What the first live slice changed (real, implemented)
+
+The first live slice was stopped before its sealed area began. Its drafts failed in the
+same way again and again: a case names the endpoint it is about, and hardly ever the calls
+that sign somebody in or create the data. The author guessed the fields of those calls, and
+the guard refused the repairs. Four changes follow. None of them knows an application, and
+the corpus of cheating patches stays refused as a whole
+(`v2/test/stage5-v2-part-b.test.ts`).
+
+- **Endpoint index.** Behind the sections of a contract slice stands one line for every
+  documented endpoint: its method and path, the fields of its request (`*` = required) and
+  the fields of its answer. It holds names only. It takes at most about 600 tokens, stays
+  within the budget of the slice and is a part of `slice.sha256`. A slice that shows every
+  endpoint whole has none. When there is no room for all of them, the endpoints closest to
+  the words of the cases come first, and the last line says how many are left. The slice of
+  a draft fix also has the sections of the endpoints that the draft calls, those that were
+  refused first. Classification and guard use the same choice (`calledEndpoints` in
+  `v2/orchestrator/stage5/spec-calls.ts`).
+- **Setup calls.** A call that only prepares the test gets one more way to change what it
+  sends. Code decides which calls these are (`v2/orchestrator/stage5/setup-call.ts`):
+  wherever such a call runs, it is over before the event and before the first check of an
+  outcome, no outcome reads its answer, and no check wants it refused. A doubt counts as
+  "this is the event". The recorded trace has to show that the application answered the call
+  with 400 or 422. Then three changes are repairs: a documented required field that is
+  missing, a documented required name in place of one that no document knows, and another
+  value for a field that the refusal names or whose documented rule the old value breaks.
+  The value may hold a time or a random part, because setup data usually does. A field that
+  the case names and a value that the case states stay as they are, also under a corrected
+  name. A value that the documents allow stays, too: its refusal is a finding. When no
+  document explains the refusal, the fix leaves a drift finding (recorded in
+  `work/automation/<kind>-<area>.json` and surfaced in `work/report.md` / `report.json`). For the event nothing
+  changed: there the rules of the doc-bound payload guard hold as before.
+- **Helpers of the setup.** The comparison follows a name to its value, so a corrected
+  payload inside `createExpense()` also shows up in the event that uses what the helper
+  created. Wherever the comparison meets it, the rules of the setup call decide. They never
+  do for an expected value: a helper whose answer a check expects stays word for word.
+- **Names of the setup.** `const managerId = me.body.id` may read `me.body.user.id` when a
+  document states the new place and not the old one, every good recorded answer is whole and
+  shows the field there alone, the call is a setup call, and a later call needs the name. It
+  is refused when an outcome looks at the value or expects it, when an item is derived from
+  its check, or when the event sends it. Silence of the documents is not enough here, unlike
+  for a single check. A name that only checks read is refused as well: there the path inside
+  each `expect(...)` can be corrected, and all conditions of a setup check hold for it.
+- **An empty answer.** The prompt of a draft fix says that everything is in the message and
+  that no file is to be read. An answer that is empty or no JSON is asked for once more
+  within the same round. A timeout, a refused answer or any other error is not.
+
+Limits: a payload that the caller hands to a helper, `createExpense({ ... })`, still gets no
+fix there, only one inside the helper; and a spec that marks no event has to check its setup
+before its calls count as setup calls.

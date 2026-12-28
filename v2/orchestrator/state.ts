@@ -47,6 +47,8 @@ export type JobRecord = {
   warningRoundUsed?: boolean;
   /** 1 when the round rejected an output without any error: that attempt does not count against `max_retries`. */
   warningAttempts?: number;
+  /** 1 when an answer was empty or no JSON and the job asked once more: that attempt does not count against `max_retries`. */
+  emptyAttempts?: number;
   /** Why a job was skipped (e.g. surface-out-of-scope for Stage 4 testability). */
   skipReason?: string;
   /** SHA-256 of every workspace source file the job read when it last completed. */

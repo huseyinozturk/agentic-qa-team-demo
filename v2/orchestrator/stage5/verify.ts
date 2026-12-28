@@ -28,7 +28,7 @@ import { caseSha256 } from './case-facts.ts';
 import { isDiagnosticRun, type DiagnosticRun } from './diagnostic-recorder.ts';
 import type { LedgerHashes } from './ledger.ts';
 import { byText, hashOf, isPlainObject, safeLine, scrubbed, sha256, SHA256_RE } from './shared.ts';
-import { stimulusSteps } from './spec-events.ts';
+import { callsOf, stimulusSteps } from './spec-events.ts';
 
 // ---------------------------------------------------------------- where a spec runs
 
@@ -242,20 +242,6 @@ function itemStatements(sf: ts.SourceFile, ids: ReadonlySet<string>): Array<{ id
 function namedFunctionOf(node: ts.Node): ts.SignatureDeclaration | null {
   for (const fn of ancestors(node)) if (ts.isFunctionLike(fn) && !callbackCall(fn)) return fn;
   return null;
-}
-
-/** The places of a spec from which a named function is called. Null when it is handed around, so nobody can say when it runs. */
-function callsOf(sf: ts.SourceFile, fn: ts.SignatureDeclaration): ts.Node[] | null {
-  const name = fn.name ?? (ts.isVariableDeclaration(fn.parent) ? fn.parent.name : undefined);
-  if (!name || !ts.isIdentifier(name)) return null;
-  const uses: ts.Node[] = [];
-  let isHandedOn = false;
-  walk(sf, (node) => {
-    if (!ts.isIdentifier(node) || node === name || node.text !== name.text) return;
-    if (ts.isCallExpression(node.parent) && node.parent.expression === node) uses.push(node.parent);
-    else isHandedOn = true;
-  });
-  return isHandedOn || uses.length === 0 ? null : uses;
 }
 
 /** Where a node runs, compared with the stimulus and with the first check of an outcome. */

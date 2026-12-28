@@ -40,6 +40,7 @@ import type { AutomationConfig } from './limits.ts';
 import { packetInputSha256, planAreaPackets, type AreaPacketPlan, type Packet } from './plan.ts';
 import { buildDraftFixPrompt, buildPacketAuthorPrompt, PromptTooLargeError } from './prompts.ts';
 import { byteLength, byText, canonicalJson, hashOf, safeLine, scrubbed, sha256 } from './shared.ts';
+import { calledEndpoints } from './spec-calls.ts';
 import { withSupportImport } from './support-import.ts';
 import { currentHashes, diagnoseFailure, diagnosticKey, envelopeFindings, failedStepInfo, gateOutputOf, savedDiagnostic, staticFindings, verifyCase, writeFailureEvidence, type CaseCheck, type CaseFailure, type CaseInput, type KeyedDiagnostic, type VerifyContext } from './verify.ts';
 
@@ -77,6 +78,8 @@ export type Stage5JobRequest = {
   gateContext?: Record<string, unknown>;
   /** What the area may still spend, asked again before every attempt. */
   areaBudget: () => { turnsLeft: number; reason: string | null };
+  /** An answer that is empty or no JSON is asked for once more within the job. */
+  retriesEmptyAnswer?: boolean;
 };
 
 export type PacketStageOptions = {
@@ -200,7 +203,7 @@ export const packetAuthorRole = (base: RoleSpec, area: string, specPaths: readon
     timeout_seconds: cappedTimeout(base, PACKET_TIMEOUT_SECONDS),
   });
 
-/** The fixer of one draft. Its round is the retry, so a call has none of its own. */
+/** The fixer of one draft. Its round is the retry, so a call has none of its own; only an empty answer is asked for once more (`retriesEmptyAnswer`). */
 export const draftFixRole = (base: RoleSpec, area: string, specPath: string, outputPath: string): RoleSpec =>
   confinedRole(base, area, [specPath, outputPath], {
     purpose: 'Repair how one draft of a Playwright spec reaches the application, or report what the application does wrong.',
@@ -303,7 +306,13 @@ type FixResult = { stop: Interruption | null; end: FixEnd };
  * What the documents say about the endpoints of one case, as far as a slice can show
  * it. Neither the window of the model nor the other cases of a packet change it.
  */
-const caseContract = (contract: ContractIndex | null, testCase: TestCase): ContractSlice | null => buildContractSlice(contract, [testCase]);
+const caseContract = (contract: ContractIndex | null, testCase: TestCase): ContractSlice | null => buildContractSlice(contract, [testCase], { indexAlone: true });
+/**
+ * The same for a draft that failed: also the endpoints it calls. A case seldom names
+ * the calls that set it up, and those are the ones a first draft gets wrong.
+ */
+const draftContract = (contract: ContractIndex | null, testCase: TestCase, source: string, diagnostic: KeyedDiagnostic | null, maxTokens?: number): ContractSlice | null =>
+  contract && buildContractSlice(contract, [testCase], { maxTokens, calls: calledEndpoints(source, diagnostic?.run.trace.calls ?? []), indexAlone: true });
 
 const areaOfOutput = (options: PacketStageOptions, area: string): AreaCasesOutput => {
   const found = options.areas.find((entry) => entry.area === area);
@@ -589,7 +598,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     const driftOf = (caseId: string): AutomationDriftFinding[] => drift.filter((entry) => entry.case_ids.includes(caseId));
     const flowCases = new Set(Object.keys(flowOf(planned)));
     const extras = acceptedExtras(kind, areaId);
-    /** What the documents say about the endpoints of one case, for its hashes and its draft fix. Computed once for the area. */
+    /** What the documents say about the endpoints of one case, for its hashes. Computed once for the area. */
     const contracts = new Map(planned.map((entry) => [entry.testCase.id, caseContract(contract, entry.testCase)]));
     /** The cases whose author sees a document of one of their endpoints. */
     const documented = new Set(planned.filter((entry) => contractCovers(entry.packet.contract_slice, entry.testCase.id)).map((entry) => entry.testCase.id));
@@ -639,7 +648,8 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
         specsWillChange();
         const budget: typeof areaBudget = () => {
           const { turnsLeft, reason } = areaBudget();
-          return { turnsLeft: Math.min(turnsLeft, turnCap), reason };
+          const used = state.jobs[request.jobId]?.usage.turns ?? 0;
+          return { turnsLeft: Math.min(turnsLeft, Math.max(0, turnCap - used)), reason };
         };
         return run.runJob({ ...request, area: areaId, areaBudget: budget, contextFiles: options.contextFilesOf(request.role, areaId) });
       }, ({ kind: ended }) => ended === 'paused_budget' || ended === 'paused_rate_limit');
@@ -811,7 +821,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
         responses: failure.responses,
         aria_excerpt: failure.aria?.text ?? null,
         drift: driftOf(testCase.id),
-        attempt_failed: check.attempt_failed, step, diagnostic: diagnostic?.run ?? null, spec_source: source, test_case: testCase, contract_slice: contractForChecks(contract, contracts.get(testCase.id) ?? null),
+        attempt_failed: check.attempt_failed, step, diagnostic: diagnostic?.run ?? null, spec_source: source, test_case: testCase, contract_slice: contractForChecks(contract, draftContract(contract, testCase, source, diagnostic)),
       });
       return { planned: entry, input, check, verdict, step, diagnostic, evidence: verdict.class === 'infra' ? '' : writeFailureEvidence(controlDir, input, check, verdict, diagnostic) };
     };
@@ -1010,10 +1020,10 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     /** The guard with everything the area knows about a case. */
     const guard = (item: Failing, texts: Pick<DraftFixInput, 'beforeSource' | 'afterSource' | 'originalSource'>): DraftFixVerdict => {
       const { testCase, specPath } = item.planned;
-      return checkDraftFix({ ...texts, ...guardContext(testCase, specPath, item) });
+      return checkDraftFix({ ...texts, ...guardContext(testCase, specPath, item, texts.beforeSource) });
     };
-    const guardContext = (testCase: TestCase, specPath: string, item: Failing): Omit<DraftFixInput, 'beforeSource' | 'afterSource' | 'originalSource'> =>
-      ({ testCase, specPath, workspaceDir, profile, drift: driftOf(testCase.id), contractSlice: contractForChecks(contract, contracts.get(testCase.id) ?? null), diagnosticTrace: item.diagnostic?.run.trace ?? null });
+    const guardContext = (testCase: TestCase, specPath: string, item: Failing, before: string): Omit<DraftFixInput, 'beforeSource' | 'afterSource' | 'originalSource'> =>
+      ({ testCase, specPath, workspaceDir, profile, drift: driftOf(testCase.id), contractSlice: contractForChecks(contract, draftContract(contract, testCase, before, item.diagnostic)), diagnosticTrace: item.diagnostic?.run.trace ?? null });
 
     /**
      * Adds an import that the draft of the author forgot, without a model, and checks the
@@ -1095,7 +1105,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
           role, testCase, specPath, specSource: before, profile, secrets: run.secrets, outputPath,
           ...shown, ariaExcerpt: page, hiddenTexts, priorErrors: refusals,
           diagnosticSummary: current.diagnostic && formatDiagnosticSummary(current.diagnostic.run),
-          contract: (maxTokens) => buildContractSlice(contract, [testCase], { maxTokens }),
+          contract: (maxTokens) => draftContract(contract, testCase, before, current.diagnostic, maxTokens),
         });
         const buildPrompt = (priorErrors: string[]): string => {
           try {
@@ -1120,10 +1130,10 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
         // From here on the file may change. This is what it goes back to when nobody can judge the change.
         update({ pending: { round, source: before, shown_sha256: shownSha256 } });
         const outcome = await call({
-          jobId, role, outputPath, buildPrompt, routesWarnings: false, specCases: { [specPath]: testCase },
+          jobId, role, outputPath, buildPrompt, routesWarnings: false, specCases: { [specPath]: testCase }, retriesEmptyAnswer: true,
           ...(current.input.hasContract ? { gateContext: { contract_specs: [specPath] } } : {}),
           hashPrompt: canonicalJson({ step: 'draft-fix', round, build: run.buildFingerprint, case: caseSha256(testCase), spec_path: specPath, before: sha256(before), feedback, shown: shownSha256,
-            contract: contracts.get(caseId)?.sha256, diagnostic: current.diagnostic ? diagnosticSha256(current.diagnostic.run) : undefined }),
+            contract: draftContract(contract, testCase, before, current.diagnostic)?.sha256, diagnostic: current.diagnostic ? diagnosticSha256(current.diagnostic.run) : undefined }),
           gate: (value) => {
             const { problems } = parseDraftFixAnswer(value, caseId);
             return { ok: problems.length === 0, errors: problems };
@@ -1284,7 +1294,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
         }
         const [before, after] = [loadDraft(controlDir, leadId)?.source ?? null, readRegularFile(workspaceDir, specPath)];
         const rewrites = before === null || after === null || before === after ? null
-          : locatorRewrites({ beforeSource: before, afterSource: after, ...guardContext(testCase, specPath, lead) });
+          : locatorRewrites({ beforeSource: before, afterSource: after, ...guardContext(testCase, specPath, lead, before) });
         const left: Failing[] = [];
         for (const item of waiting) {
           const result = rewrites === null || rewrites.length === 0 ? 'own-fix' : await carryOver(item, rewrites, leadId);
@@ -1346,12 +1356,12 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     return { kind: 'done', value: assembled.manifest };
   }
 
-  /** What an accepted fix hides: the draft read one place of an answer, the application has another, and no document says which is right. */
+  /** What an accepted fix hides: the draft read one place of an answer, or sent a value, the application wants another, and no document says which is right. */
   function pathFindings({ testCase: { id: caseId }, specPath, packet }: PlannedCase, result: LedgerEntry | undefined): AutomationDriftFinding[] {
     const draft = loadDraft(controlDir, caseId);
     if (!draft?.drift_notes?.length || result?.accepted_once !== true || readRegularFile(workspaceDir, specPath) === draft.source) return [];
     return draft.drift_notes.map((note) => ({
-      actor: packet.primary_actor ?? 'guest', route: packet.primary_screen ?? '(no route named)', role: 'answer', designed: 'the place that the draft of the author read', observed: safeLine(note), case_ids: [caseId],
+      actor: packet.primary_actor ?? 'guest', route: packet.primary_screen ?? '(no route named)', role: 'answer', designed: 'what the draft of the author read or sent', observed: safeLine(note), case_ids: [caseId],
     }));
   }
 

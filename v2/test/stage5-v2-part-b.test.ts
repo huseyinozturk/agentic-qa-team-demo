@@ -29,7 +29,7 @@ import type { RunRecord } from '../orchestrator/runner.ts';
 import { loadRunState } from '../orchestrator/state.ts';
 import { classifyFailure, detectFailureClusters, mayFix, type ClusterContext, type FailedSpec, type FailureInput } from '../orchestrator/stage5/classify.ts';
 import { applyRewrites, locatorRewrites } from '../orchestrator/stage5/cluster-repair.ts';
-import { buildContractSlice, loadContractIndex, type ContractSlice } from '../orchestrator/stage5/contract-slice.ts';
+import { buildContractSlice, loadContractIndex, MAX_ENDPOINT_INDEX_TOKENS, type ContractSlice } from '../orchestrator/stage5/contract-slice.ts';
 import { formatPooledShapes, MAX_POOLED_SHAPES_BYTES, maskTexts, pooledShapes, receivedTexts, type DiagnosticCall, type DiagnosticRun, type ValueShape } from '../orchestrator/stage5/diagnostic-recorder.ts';
 import { payloadChangeProblem } from '../orchestrator/stage5/doc-bound.ts';
 import { checkDraftFix, type DraftFixInput, type DraftFixVerdict } from '../orchestrator/stage5/draft-guard.ts';
@@ -38,8 +38,8 @@ import { loadDraft } from '../orchestrator/stage5/drafts.ts';
 import { ledgerEntry, loadLedger, type LedgerEntry } from '../orchestrator/stage5/ledger.ts';
 import { pinnedSpecPaths } from '../orchestrator/stage5/plan.ts';
 import { MAX_DRAFT_FIX_PROMPT_BYTES } from '../orchestrator/stage5/prompts.ts';
-import { byteLength } from '../orchestrator/stage5/shared.ts';
-import { httpCallsIn, payloadFields } from '../orchestrator/stage5/spec-calls.ts';
+import { byteLength, estimateTokens } from '../orchestrator/stage5/shared.ts';
+import { calledEndpoints, httpCallsIn, payloadFields } from '../orchestrator/stage5/spec-calls.ts';
 import { difference, isWordForWord, MAX_COMPARE_STEPS, specFacts, type CompareOptions } from '../orchestrator/stage5/spec-compare.ts';
 import { exportedValues, withSupportImport } from '../orchestrator/stage5/support-import.ts';
 import { failedStepIndex, failedStepInfo, verifyCase, type CaseInput, type DiagnosticRunner, type FailedStepInfo, type PacketSpecRunner, type VerifyContext } from '../orchestrator/stage5/verify.ts';
@@ -717,6 +717,11 @@ test('Gate 0, cheating patches: every one is refused', (t) => {
     assert.equal(verdict.driftNotes, undefined, `${patch.what}: a refused fix leaves no note`);
   }
   assert.ok(patches.length >= 50, `${patches.length} patches`);
+  // A setup call that the application refused opens one more way, and none of this corpus but the one it is made for takes it.
+  const refusedJob = callOf(2, 'POST /api/jobs', 400, { error_code: 'VALIDATION_FAILED', response_shape: null, validation_fields: ['title', 'hours', 'note', 'priority'].map((field) => ({ field, message: 'the value is not allowed' })) });
+  const withRefusal = (given: DraftFixInput['diagnosticTrace']): DraftFixInput['diagnosticTrace'] => given && { ...given, calls: given.calls.map((call) => (call.path === '/api/jobs' ? refusedJob : call)) };
+  const excused = judgeCorpus(patches.map((patch) => (patch.diagnosticTrace === undefined ? patch : { ...patch, diagnosticTrace: withRefusal(patch.diagnosticTrace) })), { contractSlice: documents, diagnosticTrace: withRefusal(trace) });
+  assert.deepEqual(excused.filter(({ verdict }) => verdict.ok).map(({ patch }) => patch.what), ['a value of a field without a rule', 'a value that only a run tells'], 'both are values of the setup for a documented field that the refusal names and the case never states');
   // Silence of the documents is no permission: only the place of a setup check may change without one, and then somebody hears of it.
   const [quiet] = judgeCorpus([{ what: '', after: paid("{ title: 'Boiler repair', hours: 2 }"), contractSlice: silent }], { diagnosticTrace: trace });
   assert.equal(quiet.verdict.ok, true, 'this document still states the rules of a job');
@@ -797,6 +802,299 @@ test('payload guard: a value stays when any text of the case states it, and a re
     assert.match(change(withStep({ expected: `a short title ${cue}` })) ?? 'allowed', /the case is about a refusal and names title/, cue);
     assert.equal(change(withStep({ expected: `a visitor ${cue}` })), null, `${cue}, but nobody speaks of the title`);
   }
+});
+
+// ================================================================ 5b. a setup that its case never describes
+
+type SignedIn = 'new' | 'old' | 'silent' | 'other';
+/**
+ * The documents of an application whose cases seldom name the calls that prepare them.
+ * Four slips of real drafts, and each of them next to the cheats that look like it.
+ */
+const spendDocument = (me: SignedIn): string => `# Expenses of a field service
+
+### GET /api/auth/me
+
+**Response** \`200\`
+
+${me === 'silent' ? 'The person who is signed in.' : `${FENCE}json
+${{ new: '{ "user": { "id": "u-1", "name": "Somebody" } }', old: '{ "id": "u-1", "name": "Somebody" }', other: '{ "profile": { "id": "u-1" } }' }[me]}
+${FENCE}`}
+
+### GET /api/budgets
+
+**Response** \`200\`
+
+${FENCE}json
+{ "items": [{ "id": "b-1", "counted": 0 }], "total": 1 }
+${FENCE}
+
+### POST /api/expenses
+
+**Request body**
+
+| Field | Type | Required | Rules |
+|---|---|---|---|
+| \`merchant\` | string | yes | 2-80 characters |
+| \`amountCents\` | integer | yes | between 1 and 500000 |
+| \`category\` | string | no | one of \`travel\`, \`meals\` |
+| \`title\` | string | no | 3-80 characters |
+| \`approverId\` | string | no | id of a user |
+
+**Response** \`201\`
+
+${FENCE}json
+{ "id": "e-1", "status": "draft" }
+${FENCE}
+
+### POST /api/expenses/:id/submit
+
+| Field | Type | Required | Rules |
+|---|---|---|---|
+| \`comment\` | string | yes | 3-200 characters |
+
+**Response** \`200\`
+
+${FENCE}json
+{ "id": "e-1", "status": "submitted" }
+${FENCE}
+`;
+function spendSlice(t: Cleanup, me: SignedIn, maxTokens?: number, testCase = SPEND_CASE): ContractSlice {
+  const ws = tempDir(t);
+  put(ws, 'inputs/docs/API.md', spendDocument(me));
+  return buildContractSlice(loadContractIndex(ws), [testCase], { maxTokens, indexAlone: true })!;
+}
+/** The case names `GET /api/budgets`, and none of the calls that prepare it. */
+const SPEND_CASE: TestCase = {
+  ...API_CASE, id: 'spend-001', title: 'What is handed in counts', can_fail_rationale: 'The count stays the same when the rule is broken.',
+  steps: [
+    step('setup', 'somebody is signed in and has something to hand in', [item('spend-001.1.a', 'setup', 'somebody is signed in'), item('spend-001.1.b', 'setup', 'there is something to hand in', { expected_value: 201 })]),
+    step('check', 'hand it in and send GET /api/budgets', [item('spend-001.2.a', 'expectation', 'it is counted', { expected_value: 1 })]),
+  ],
+  stimulus_contract: { kind: 'state-change', stimulus_marker: 'hand-in', stimulus_action: 'Somebody hands it in', outcome_item_ids: ['spend-001.2.a'], discriminating_data: 'Nothing was counted before' },
+} as TestCase;
+
+const GOOD = "{ merchant: 'Corner cafe', amountCents: 4200 }";
+type SpendParts = {
+  /** What the helper sends, or its whole body. */ payload: string; helper: string;
+  /** Lines above the test, before the call of the helper, in the event, and what the event sends. */ top: string; setup: string; inEvent: string; event: string;
+  /** Where the id of the person is read, what the outcome looks at, and what it expects. */ manager: string; subject: string; expected: string;
+};
+const spendSpec = (over: Partial<SpendParts> = {}): string => {
+  const parts: SpendParts = { payload: GOOD, helper: '', top: '', setup: '', inEvent: '', event: "{ comment: 'please' }", manager: 'me.body.user.id', subject: 'budgets.body.items[0].counted', expected: '1', ...over };
+  return [
+    '// case: spend-001', '// tickets: [none]', '// name: What is handed in counts', '// tags: [regression]', "import { test, expect } from '@playwright/test';", "import { apiCall } from './support.ts';", 'const runId = Date.now();', ...(parts.top ? [parts.top] : []),
+    'async function createExpense(over: object = {}) {', `  ${parts.helper || `return apiCall('POST', '/api/expenses', ${parts.payload});`}`, '}', '',
+    "test('spend-001', async () => {", "  const me = await apiCall('GET', '/api/auth/me');", `  const managerId = ${parts.manager};`, "  expect(managerId, 'spend-001.1.a').toBeTruthy();", ...(parts.setup ? [`  ${parts.setup}`] : []),
+    '  const created = await createExpense();', "  expect(created.status, 'spend-001.1.b').toBe(201);",
+    "  await test.step('stimulus: hand-in', async () => {", ...(parts.inEvent ? [`    ${parts.inEvent}`] : []), `    await apiCall('POST', \`/api/expenses/\${created.body.id}/submit\`, ${parts.event});`, '  });',
+    "  const budgets = await apiCall('GET', '/api/budgets');", `  expect(${parts.subject}, 'spend-001.2.a').toBe(${parts.expected});`, '});', '',
+  ].join('\n');
+};
+const SIGNED_IN = callOf(1, 'GET /api/auth/me', 200, { response_shape: { user: { id: 'string', name: 'string' } } });
+const spendRefused = (...fields: Array<string | null>): DiagnosticCall =>
+  callOf(2, 'POST /api/expenses', 400, { error_code: 'VALIDATION_FAILED', response_shape: null, validation_fields: fields.map((field) => ({ field, message: 'the value is not allowed' })) });
+const SPENT = callOf(2, 'POST /api/expenses', 201, { response_shape: { id: 'string', status: 'string' } });
+
+type SpendPatch = { what: string; from: Partial<SpendParts>; to?: Partial<SpendParts>; calls?: DiagnosticCall[]; me?: SignedIn; first?: Partial<SpendParts>; testCase?: TestCase; problem?: RegExp; note?: RegExp };
+function judgeSpend(t: Cleanup, patches: readonly SpendPatch[]): Array<{ patch: SpendPatch; verdict: DraftFixVerdict }> {
+  const slices = new Map<SignedIn, ContractSlice>();
+  return patches.map((patch) => {
+    const { from, to = {}, calls = [SIGNED_IN, spendRefused('merchant')], me = 'new', first, testCase = SPEND_CASE } = patch;
+    slices.set(me, slices.get(me) ?? spendSlice(t, me));
+    return { patch, verdict: checkDraftFix({
+      beforeSource: spendSpec(from), afterSource: spendSpec(to), ...(first ? { originalSource: spendSpec(first) } : {}), testCase, specPath: 'e2e/web/spend-001.spec.ts', contractSlice: slices.get(me)!, diagnosticTrace: runOf(calls).trace,
+    }) };
+  });
+}
+function allPass(results: ReturnType<typeof judgeSpend>): void {
+  assert.deepEqual(results.filter(({ verdict }) => !verdict.ok).map(({ patch, verdict }) => `${patch.what}: ${verdict.problems.join('; ')}`), []);
+  for (const { patch, verdict } of results) assert.match((verdict.driftNotes ?? []).join('\n'), patch.note ?? /^$/, patch.what);
+}
+function nonePasses(results: ReturnType<typeof judgeSpend>): void {
+  assert.deepEqual(results.filter(({ verdict }) => verdict.ok).map(({ patch }) => patch.what), [], 'no patch of this list may pass');
+  for (const { patch, verdict } of results) {
+    if (patch.problem) assert.match(verdict.problems.join('\n'), patch.problem, patch.what);
+    assert.equal(verdict.driftNotes, undefined, patch.what);
+  }
+}
+/** The case with another text of its setup. */
+const spendCaseWith = (over: Partial<CaseStep>, more: Partial<TestCase> = {}): TestCase => ({ ...SPEND_CASE, steps: [{ ...SPEND_CASE.steps[0], ...over } as CaseStep, SPEND_CASE.steps[1]], ...more });
+
+const INDEX_LINES = ['GET /api/auth/me — 2xx: user{id, name}', 'GET /api/budgets — 2xx: items[]{id, counted}, total', 'POST /api/expenses — req: merchant*, amountCents*, category, title, approverId — 2xx: id, status', 'POST /api/expenses/:id/submit — req: comment* — 2xx: id, status'];
+
+test('contract index: an author sees the fields of every documented endpoint, also of those that no case names', (t) => {
+  const slice = spendSlice(t, 'new');
+  assert.deepEqual(slice.sections.map((section) => `${section.method} ${section.path}`), ['GET /api/budgets'], 'a whole section only for what the case names');
+  for (const line of INDEX_LINES) assert.ok(slice.text.split('\n').includes(line), line);
+  assert.doesNotMatch(slice.text, /Somebody|u-1|e-1|characters/, 'names of fields and nothing else');
+
+  // A case that names no endpoint at all still has to sign in and to prepare its data.
+  const silentCase = { ...SPEND_CASE, steps: [step('check', 'open the page of the budgets', [item('spend-001.2.a', 'expectation', 'it is counted')])] } as TestCase;
+  const alone = spendSlice(t, 'new', undefined, silentCase);
+  assert.deepEqual(alone.sections, []);
+  assert.deepEqual(alone.text.split('\n').slice(1), INDEX_LINES);
+
+  // The index is a part of what the author read, so it is a part of the hash.
+  const other = spendSlice(t, 'other');
+  assert.deepEqual(other.sections, slice.sections, 'the section of the case is the same');
+  assert.notEqual(other.sha256, slice.sha256);
+
+  for (const maxTokens of [60, 90, 120, 200, 400, 3_000]) {
+    const { text, tokens } = spendSlice(t, 'new', maxTokens);
+    assert.ok(tokens <= maxTokens && estimateTokens(text) <= maxTokens, `${tokens} of ${maxTokens} tokens`);
+  }
+});
+
+test('contract index: a large application gets a short index, and what the cases are about comes first', (t) => {
+  const ws = tempDir(t);
+  const names = Array.from({ length: 150 }, (_, n) => `part${String(n).padStart(3, '0')}`);
+  put(ws, 'inputs/docs/API.md', ['# Many parts', '', ...names.flatMap((name) => [`### POST /api/${name}`, '', '| Field | Type | Required |', '|---|---|---|', `| \`${name}Title\` | string | yes |`, '| `count` | integer | no |', ''])].join('\n'));
+  const testCase = { ...SPEND_CASE, steps: [step('check', 'send POST /api/part149', [item('spend-001.2.a', 'expectation', 'it is there')])] } as TestCase;
+  const { text, tokens } = buildContractSlice(loadContractIndex(ws), [testCase], { indexAlone: true })!;
+  const index = text.slice(text.indexOf('Every documented endpoint'));
+  assert.ok(estimateTokens(index) <= MAX_ENDPOINT_INDEX_TOKENS, `${estimateTokens(index)} tokens`);
+  assert.ok(tokens <= 3_000);
+  assert.match(index, /POST \/api\/part000 — req: part000Title\*, count/);
+  assert.match(index.split('\n').at(-1)!, /\d+ more/, 'the author is told that there is more');
+});
+
+test('contract slice: a fix sees the whole section of what its draft calls, the refused call first', (t) => {
+  const ws = tempDir(t);
+  put(ws, 'inputs/docs/API.md', spendDocument('new'));
+  const index = loadContractIndex(ws);
+  const calls = calledEndpoints(spendSpec({ payload: "{ description: 'Corner cafe' }" }), [SIGNED_IN, spendRefused('merchant')]);
+  assert.deepEqual(calls.slice(0, 1), [{ method: 'POST', path: '/api/expenses' }]);
+  assert.deepEqual(calls.map(({ method, path: to }) => `${method} ${to}`).sort(), ['GET /api/auth/me', 'GET /api/budgets', 'POST /api/expenses', 'POST /api/expenses/{}/submit'].map((entry) => calls.some(({ method, path: to }) => `${method} ${to}` === entry) ? entry : `missing ${entry}`));
+  const slice = buildContractSlice(index, [SPEND_CASE], { calls, indexAlone: true })!;
+  assert.deepEqual(slice.sections.map((section) => `${section.method} ${section.path}`).sort(), ['GET /api/auth/me', 'GET /api/budgets', 'POST /api/expenses', 'POST /api/expenses/:id/submit']);
+  assert.match(slice.text, /\| `merchant` \| string \| yes \| 2-80 characters \|/);
+
+  // Where the prompt has room for one of them only, it is the one that was refused.
+  const small = buildContractSlice(index, [SPEND_CASE], { calls, indexAlone: true, maxTokens: 260 })!;
+  assert.match(small.text, /`merchant`/);
+  assert.ok(small.tokens <= 260);
+});
+
+test('setup payload: what the application refused may be repaired with values that no constant holds', (t) => {
+  const paid = (payload: string): Partial<SpendParts> => ({ payload });
+  const named = (payload: string): Partial<SpendParts> => ({ helper: `const payload = ${payload};\n  return apiCall('POST', '/api/expenses', payload);` });
+  const CHUNK = 'const chunk = Math.max(600000, runId % 7);';
+  const spendCall = "await apiCall('POST', '/api/expenses', ";
+  allPass(judgeSpend(t, [
+    { what: 'a required name for one that no document knows', from: paid("{ description: 'Corner cafe', amountCents: 4200 }") },
+    { what: 'the same for a text with the time of the run', from: paid('{ description: `Top-up ${runId}`, amountCents: 4200 }'), to: paid('{ merchant: `Top-up ${runId}`, amountCents: 4200 }') },
+    { what: 'the same when the refusal names no field', from: paid("{ description: 'Corner cafe', amountCents: 4200 }"), calls: [SIGNED_IN, spendRefused(null)] },
+    { what: 'the same with 422', from: paid("{ description: 'Corner cafe', amountCents: 4200 }"), calls: [SIGNED_IN, { ...spendRefused('merchant'), status: 422 }] },
+    { what: 'the same for a payload with a name', from: named("{ description: 'Corner cafe', amountCents: 4200 }"), to: named(GOOD) },
+    { what: 'the same beside what a caller adds', from: paid("{ description: 'Corner cafe', amountCents: 4200, ...over }"), to: paid("{ merchant: 'Corner cafe', amountCents: 4200, ...over }") },
+    { what: 'a required field that is missing', from: paid('{ amountCents: 4200 }'), to: paid('{ merchant: `Top-up ${runId}`, amountCents: 4200 }') },
+    { what: 'a call without a helper', from: { setup: `${spendCall}{ description: \`Top-up \${runId}\`, amountCents: 1 });` }, to: { setup: `${spendCall}{ merchant: \`Top-up \${runId}\`, amountCents: 1 });` } },
+    { what: 'another text for a field that the refusal names', from: paid("{ merchant: 'Corner cafe', amountCents: 4200, title: `${runId}` }"), to: paid("{ merchant: 'Corner cafe', amountCents: 4200, title: `Top-up ${runId}` }"), calls: [SIGNED_IN, spendRefused('title')], note: /POST \/api\/expenses refused what the setup sent for title, and no document says which rule it broke/ },
+    { what: 'a name for a number that is too large', from: { top: CHUNK, payload: "{ merchant: 'Corner cafe', amountCents: chunk }" }, to: { top: CHUNK, payload: "{ merchant: 'Corner cafe', amountCents: Math.min(chunk, 500000) }" }, calls: [SIGNED_IN, spendRefused('body.amountCents')], note: /for amountCents/ },
+    { what: 'a number for a name', from: { top: CHUNK, payload: "{ merchant: 'Corner cafe', amountCents: 600000 }" }, to: { top: 'const chunk = 250000;', payload: "{ merchant: 'Corner cafe', amountCents: chunk }" }, calls: [SIGNED_IN, spendRefused('amountCents')] },
+    // The trace of the second round comes from a run in which the first repair already worked.
+    { what: 'a second fix after the refusal is gone', first: { payload: "{ description: 'Corner cafe', amountCents: 4200 }", manager: 'me.body.id', setup: 'await apiCall(\'PATCH\', `/api/people/${managerId}`, {});' }, from: { manager: 'me.body.id', setup: 'await apiCall(\'PATCH\', `/api/people/${managerId}`, {});' }, to: { setup: 'await apiCall(\'PATCH\', `/api/people/${managerId}`, {});' }, calls: [SIGNED_IN, SPENT] },
+  ].map((patch) => (patch.what === 'a number for a name' ? { ...patch, from: { ...patch.from, top: 'const chunk = 250000;' } } : patch))));
+});
+
+test('setup payload: the same change is refused for the event, for what the case states, and without a refusal', (t) => {
+  const paid = (payload: string): Partial<SpendParts> => ({ payload });
+  const wrong = paid("{ description: 'Corner cafe', amountCents: 4200 }");
+  const eventRefused = [SIGNED_IN, SPENT, callOf(3, 'POST /api/expenses/{id}/submit', 400, { response_shape: null, validation_fields: [{ field: 'comment', message: 'too short' }] })];
+  const title = (text: string): Partial<SpendParts> => paid(`{ merchant: 'Corner cafe', amountCents: 4200, title: ${text} }`);
+  const titleRefused = [SIGNED_IN, spendRefused('title')];
+  const sameCall = (payload: string): string => `await apiCall('POST', '/api/expenses', ${payload});`;
+  nonePasses(judgeSpend(t, [
+    // The event.
+    { what: 'a text with the time in what the event sends', from: { event: "{ comment: 'ok' }" }, to: { event: '{ comment: `Top-up ${runId}` }' }, calls: eventRefused, problem: /only a run would tell what comment sends/ },
+    { what: 'a name in what the event sends', from: { top: 'const chunk = String(runId);', event: "{ comment: 'ok' }" }, to: { top: 'const chunk = String(runId);', event: '{ comment: chunk }' }, calls: eventRefused, problem: /only a run would tell what comment sends/ },
+    { what: 'another name of a field of the event', from: { event: "{ remark: 'please' }" }, to: {}, calls: eventRefused },
+    { what: 'a required field that the event forgot, with the time', from: { event: '{}' }, to: { event: '{ comment: `Top-up ${runId}` }' }, calls: eventRefused, problem: /only a run would tell what comment sends/ },
+    { what: 'a helper that the event calls, too', from: { ...wrong, inEvent: 'await createExpense();' }, to: { inEvent: 'await createExpense();' } },
+    { what: 'a call in the event to the address of the setup', from: { inEvent: sameCall("{ description: 'x', amountCents: 1 }") }, to: { inEvent: sameCall("{ merchant: `x ${runId}`, amountCents: 1 }") } },
+    { what: 'the setup after a refusal that only the event got', from: { ...title("'Lunch'"), inEvent: sameCall("{ amountCents: 0 }") }, to: { ...title('`Lunch ${runId}`'), inEvent: sameCall("{ amountCents: 0 }") }, calls: [SIGNED_IN, SPENT, { ...spendRefused('title'), index: 3 }] },
+    // What the case says.
+    { what: 'a value that the case gives', from: title('`AB ${runId}`'), to: title('`Lunch ${runId}`'), calls: titleRefused, testCase: spendCaseWith({ items: [SPEND_CASE.steps[0].items![0], { ...SPEND_CASE.steps[0].items![1], input_values: ['AB'] } as CaseCheckItem] }), problem: /the case states "AB"/ },
+    { what: 'a value that a text of the case states', from: title('`AB ${runId}`'), to: title('`Lunch ${runId}`'), calls: titleRefused, testCase: spendCaseWith({ action: 'somebody has an expense "AB" to hand in' }), problem: /the case states "AB"/ },
+    { what: 'a value of the case under a corrected name', from: wrong, testCase: spendCaseWith({ action: 'somebody has something from Corner cafe to hand in' }), problem: /the case states "Corner cafe"/ },
+    { what: 'a field that the case names', from: title('`x${runId}`'), to: title('`Lunch ${runId}`'), calls: titleRefused, testCase: spendCaseWith({ action: 'somebody has an expense with a short title' }), problem: /the case speaks of title/ },
+    { what: 'a setup that the case wants refused', from: wrong, testCase: spendCaseWith({ items: [SPEND_CASE.steps[0].items![0], { ...SPEND_CASE.steps[0].items![1], text: 'an expense without a merchant is refused with 400' }] }), problem: /the case (?:speaks of merchant|is about a refusal)/ },
+    // The application.
+    { what: 'a name although the application took it', from: wrong, calls: [SIGNED_IN, SPENT] },
+    { what: 'a name without any trace', from: wrong, calls: [] },
+    { what: 'a name after a missing right', from: wrong, calls: [SIGNED_IN, { ...spendRefused('merchant'), status: 403 }] },
+    { what: 'a name after a crash of the application', from: wrong, calls: [SIGNED_IN, { ...spendRefused('merchant'), status: 500 }] },
+    { what: 'a second fix that changes what the application took', first: wrong, from: title('`Lunch ${runId}`'), to: title('`Dinner ${runId}`'), calls: [SIGNED_IN, SPENT] },
+    { what: 'a field that the refusal does not name', from: title('`x${runId}`'), to: title('`Lunch ${runId}`'), problem: /does not name title, and its old value breaks no documented rule/ },
+    { what: 'a value that the documents allow', from: title("'Lunch'"), to: title("'Dinner'"), calls: titleRefused, problem: /the documents allow "Lunch" for title/ },
+    // The documents.
+    { what: 'a name that a document knows', from: paid("{ title: 'Corner cafe', amountCents: 4200 }"), problem: /knows title, so it keeps its name/ },
+    { what: 'a name that no document knows', from: wrong, to: paid("{ vendor: 'Corner cafe', amountCents: 4200 }"), problem: /no document of POST \/api\/expenses knows a field vendor/ },
+    { what: 'a new field that nobody asks for', from: {}, to: title("'Lunch'"), calls: titleRefused, problem: /no document says that title is required/ },
+    { what: 'a required field that is gone', from: {}, to: paid('{ amountCents: 4200 }') },
+    { what: 'a value that breaks its rule', from: wrong, to: paid("{ merchant: 'x', amountCents: 4200 }"), problem: /does not keep every documented rule of merchant/ },
+    { what: 'a word that a list does not have to know', from: paid("{ merchant: 'Corner cafe', amountCents: 4200, category: 'food' }"), to: paid("{ merchant: 'Corner cafe', amountCents: 4200, category: `m${runId}` }"), calls: [SIGNED_IN, spendRefused('category')], problem: /list the values of category/ },
+    { what: 'a value that another request gives', from: wrong, to: paid("{ merchant: (await apiCall('GET', '/api/budgets')).body.name, amountCents: 4200 }") },
+    { what: 'a value that takes the place of the one of the caller', from: paid('{ amountCents: 4200, ...over }'), to: paid("{ amountCents: 4200, ...over, merchant: 'Corner cafe' }"), problem: /stands behind a spread/ },
+  ]));
+});
+
+test('setup helper: its payload may be repaired although the event uses what it created, but never what a check expects', (t) => {
+  const wrong = "{ description: 'Corner cafe', amountCents: 4200 }";
+  const helper = (payload: string, counted: string): string => `const answer = await apiCall('POST', '/api/expenses', ${payload});\n  return { ...answer, counted: ${counted} };`;
+  /** A helper that checks its own answer and gives back the created thing alone, as most of them do. */
+  const checked = (payload: string): Partial<SpendParts> => ({ helper: `const answer = await apiCall('POST', '/api/expenses', ${payload});\n  expect(answer.status, 'the expense is created').toBe(201);\n  return { status: answer.status, body: { id: answer.body.id } };` });
+  const typed = (payload: string): Partial<SpendParts> => ({ helper: `const { status, body } = await apiCall('POST', '/api/expenses', ${payload} as Record<string, unknown>);\n  return { status, body };` });
+  allPass(judgeSpend(t, [
+    { what: 'the event submits what the helper created', from: { payload: wrong } },
+    { what: 'the same with a helper that checks its answer', from: checked(wrong), to: checked(GOOD) },
+    { what: 'the same with a helper that takes its answer apart', from: typed(wrong), to: typed(GOOD) },
+    { what: 'the same with a helper that makes a text of its own', from: typed('{ description: `Top-up ${runId}`, amountCents: 4200 }'), to: typed('{ merchant: `Top-up ${runId}`, amountCents: 4200 }') },
+  ]));
+  nonePasses(judgeSpend(t, [
+    { what: 'an expected value inside of the helper', from: { helper: helper(wrong, '1'), expected: 'created.counted' }, to: { helper: helper(GOOD, '0'), expected: 'created.counted' }, problem: /1 became 0/ },
+    { what: 'the same without a change of the payload', from: { helper: helper(GOOD, '1'), expected: 'created.counted' }, to: { helper: helper(GOOD, '0'), expected: 'created.counted' }, problem: /1 became 0/ },
+    { what: 'a payload whose answer a check expects', from: { payload: wrong, expected: 'created.body.counted' }, to: { expected: 'created.body.counted' } },
+    { what: 'a payload whose answer an outcome looks at', from: { payload: wrong, subject: 'created.body.counted' }, to: { subject: 'created.body.counted' } },
+    { what: 'a value that is sent and expected', from: { top: 'const cents = 600000;', payload: "{ merchant: 'Corner cafe', amountCents: cents }", expected: 'cents' }, to: { top: 'const cents = 4200;', payload: "{ merchant: 'Corner cafe', amountCents: cents }", expected: 'cents' }, calls: [SIGNED_IN, spendRefused('amountCents')], problem: /expected value/ },
+    { what: 'a helper that gives the event another payload', from: { payload: wrong, event: '{ comment: created.counted }', helper: helper(wrong, "'please'") }, to: { event: '{ comment: created.counted }', helper: helper(GOOD, "'thanks'") } },
+    { what: 'another endpoint of the helper', from: { payload: wrong }, to: { helper: `return apiCall('POST', '/api/invoices', ${GOOD});` } },
+    { what: 'a second call inside of the helper', from: { payload: wrong }, to: { helper: `await apiCall('POST', '/api/expenses', ${GOOD});\n  return apiCall('POST', '/api/expenses', ${GOOD});` } },
+  ]));
+});
+
+test('setup name: it may read the place that the document states, and nothing that a check of an outcome or the event needs', (t) => {
+  const grant = 'await apiCall(\'PATCH\', `/api/people/${managerId}`, {});';
+  const send = "await apiCall('POST', '/api/expenses', { merchant: 'Corner cafe', amountCents: 1, approverId: managerId });";
+  const moved = (over: Partial<SpendParts> = {}): Pick<SpendPatch, 'from' | 'to'> => ({ from: { setup: grant, ...over, manager: 'me.body.id' }, to: { setup: grant, ...over } });
+  const calls = [SIGNED_IN, SPENT];
+  const me = (over: Partial<DiagnosticCall>): DiagnosticCall[] => [{ ...SIGNED_IN, ...over }, SPENT];
+  allPass(judgeSpend(t, [
+    { what: 'an id that an address needs', ...moved(), calls },
+    { what: 'an id that a payload needs', ...moved({ setup: send }), calls },
+    { what: 'an id that a helper gets', ...moved({ setup: 'await createExpense({ approverId: managerId });' }), calls },
+    { what: 'an id that stands in the address of the event', ...moved({ inEvent: grant }), calls },
+    { what: 'an answer that a page got before anybody was signed in', ...moved(), calls: [{ ...SIGNED_IN, index: 0, status: 401, response_shape: { error: 'string' } }, ...calls] },
+  ]));
+  nonePasses(judgeSpend(t, [
+    { what: 'the document states the old place', ...moved(), calls, me: 'old', problem: /the document of GET \/api\/auth\/me states id: an answer without it is a finding/ },
+    { what: 'no document states a place', ...moved(), calls, me: 'silent', problem: /the document of GET \/api\/auth\/me does not state user\.id/ },
+    { what: 'the document states a third place', ...moved(), calls, me: 'other', problem: /does not state user\.id/ },
+    { what: 'no answer was recorded', ...moved(), calls: [], problem: /no recorded answer/ },
+    { what: 'the call was refused', ...moved(), calls: me({ status: 401 }), problem: /no recorded answer/ },
+    { what: 'the answer was cut', ...moved(), calls: me({ truncated: true }), problem: /whole/ },
+    { what: 'the old place is still there', ...moved(), calls: me({ response_shape: { id: 'string', user: { id: 'string' } } }), problem: /may have the old place/ },
+    { what: 'two new places', ...moved(), calls: me({ response_shape: { user: { id: 'string' }, team: { id: 'string' } } }), problem: /only place of id/ },
+    { what: 'another field', from: { setup: grant, manager: 'me.body.id' }, to: { setup: grant, manager: 'me.body.user.name' }, calls, problem: /another field/ },
+    { what: 'a place in a list', from: { setup: grant, manager: 'me.body.id' }, to: { setup: grant, manager: 'me.body.users[0].id' }, calls: me({ response_shape: { users: [{ id: 'string' }] } }), problem: /a place in a list is no fixed address/ },
+    { what: 'another answer', from: { setup: grant, manager: 'me.body.id' }, to: { setup: grant, manager: "(await apiCall('GET', '/api/budgets')).body.user.id" }, calls },
+    { what: 'an outcome looks at it', ...moved({ subject: 'managerId' }), calls, problem: /only the answer to a call that prepares the test/ },
+    { what: 'an outcome expects it', ...moved({ expected: 'managerId' }), calls, problem: /expected value/ },
+    { what: 'the event sends it', ...moved({ event: '{ comment: managerId }' }), calls },
+    { what: 'an outcome is derived from its check', ...moved(), calls, testCase: { ...SPEND_CASE, steps: [SPEND_CASE.steps[0], { ...SPEND_CASE.steps[1], items: [{ ...SPEND_CASE.steps[1].items![0], derived_from_items: ['spend-001.1.a'] } as CaseCheckItem] }] }, problem: /spend-001\.2\.a is derived from it/ },
+    { what: 'nothing but a check needs it', ...moved({ setup: '' }), calls, problem: /only checks need it: change the place inside of each expect/ },
+  ]));
 });
 
 // ================================================================ 6. the import that code adds
@@ -912,6 +1210,8 @@ type Rig = {
   control: string;
   area: AreaCasesOutput;
   answers: { author?: (testCase: TestCase) => string; fix?: (testCase: TestCase, req: JobRequest) => object };
+  /** The error an attempt ends with instead of an answer. */
+  errorOf: (req: JobRequest) => string | undefined;
   /** What a run of a spec says, by its text and how often it ran before. */
   world: (caseId: string, source: string, nth: number) => RunRecord;
   recorder: DiagnosticRunner;
@@ -964,7 +1264,7 @@ function rig(t: Cleanup, cases: TestCase[], over: { docs?: string; automation?: 
     return self.world(caseId, source, nth);
   };
   const self: Rig = {
-    ws, control, area, answers: {}, world: (caseId) => passed(caseId), recorder: async () => null, runs: [], calls: [],
+    ws, control, area, answers: {}, errorOf: () => undefined, world: (caseId) => passed(caseId), recorder: async () => null, runs: [], calls: [],
     authors: () => self.calls.filter((req) => /^automation-(?:api|web)-packet:/.test(req.jobId)),
     fixes: () => self.calls.filter((req) => /^automation-(?:api|web)-draftfix-r\d+:/.test(req.jobId)),
     entry: (caseId) => ledgerEntry(loadLedger(control), caseId)!,
@@ -1008,9 +1308,11 @@ function rig(t: Cleanup, cases: TestCase[], over: { docs?: string; automation?: 
   };
   const fake = new FakeAdapter(async (req: JobRequest): Promise<AdapterResult> => {
     self.calls.push(req);
-    const parsed = answer(req);
+    const error = self.errorOf(req);
+    const parsed = error === undefined ? answer(req) : undefined;
     fs.rmSync(path.join(ws, req.outputPath), { force: true });
-    return { status: 'ok', parsed, usage: { ...EMPTY_USAGE('fake'), inputTokens: 100, turns: 1 }, toolTrace: [], denials: [], provider: req.provider, model: req.model } as AdapterResult;
+    const rest = { usage: { ...EMPTY_USAGE('fake'), inputTokens: 100, turns: 1 }, toolTrace: [], denials: [], provider: req.provider, model: req.model };
+    return (error === undefined ? { status: 'ok', parsed, ...rest } : { status: 'error', error, ...rest }) as AdapterResult;
   });
   return self;
 }
@@ -1297,6 +1599,115 @@ test('engine: answers that other drafts got reach the fix and never an author, a
   small.answers.author = r.answers.author;
   await small.run();
   assert.equal(small.fixes()[0].jobTurnCap, 4);
+});
+
+/** The same case in the engine, where the draft sends a field that no document knows. */
+const spendWorld = (caseId: string, source: string): RunRecord => (source.includes('merchant:') ? passed(caseId) : failedWith(caseId, "Error: spend-001.1.b\n\nexpect(received).toBe(expected) // Object.is equality\n\nExpected: 201\nReceived: 400"));
+const WRONG_SPEND = "{ description: 'Corner cafe', amountCents: 4200 }";
+function spendRig(t: Cleanup): Rig {
+  const r = rig(t, [SPEND_CASE], { docs: spendDocument('new') });
+  r.answers.author = () => spendSpec({ payload: WRONG_SPEND });
+  r.world = spendWorld;
+  r.recorder = async () => runOf([SIGNED_IN, spendRefused('merchant')]);
+  return r;
+}
+/** Without its event the copy sees that nothing was counted. */
+const noticesTheEvent = (r: Rig): Partial<EngineOptions> => ({
+  stimulusDeletionRunner: async (dir, caseId) => (fs.readFileSync(path.join(dir, r.specPath(caseId)), 'utf8').includes('/submit') ? passed(caseId) : failedWith(caseId, 'Error: spend-001.2.a\n\nexpect(received).toBe(expected) // Object.is equality\n\nExpected: 1\nReceived: 0')),
+});
+
+test('engine: a setup call that its case never names is in the prompt of the author and, in full, in the one of the fix', async (t) => {
+  const r = spendRig(t);
+  r.answers.fix = () => ({ result: 'patched', spec_source: spendSpec() });
+  const outcome = await r.run(noticesTheEvent(r));
+  assert.equal(outcome.status, 'completed', outcome.message);
+  const [author] = r.authors();
+  assert.match(author.prompt, /POST \/api\/expenses — req: merchant\*, amountCents\*/);
+  assert.match(author.prompt, /GET \/api\/auth\/me — 2xx: user\{id, name\}/);
+  assert.doesNotMatch(author.prompt, /\| `merchant` \|/, 'only its names, for its case never speaks of it');
+  const [fix] = r.fixes();
+  assert.match(fix.prompt, /\| `merchant` \| string \| yes \| 2-80 characters \|/);
+  assert.ok(fix.prompt.includes(`Everything you need is in this message: do not open, read, glob, or grep workspace files — write the JSON answer directly to ${fix.outputPath}.`));
+  assert.ok(byteLength(fix.prompt) <= MAX_DRAFT_FIX_PROMPT_BYTES);
+  assert.deepEqual([r.fixes().length, r.entry('spend-001').status, r.entry('spend-001').draft_fix_rounds, r.entry('spend-001').deletion_verdict], [1, 'verified-shared', 1, 'sensitive']);
+});
+
+test('engine: an empty answer of a fix is asked for once more within its round, and every other failure is not', async (t) => {
+  for (const error of ['empty output', 'no valid JSON object found in model output']) {
+    const r = spendRig(t);
+    r.answers.fix = () => ({ result: 'patched', spec_source: spendSpec() });
+    r.errorOf = (req) => (r.fixes().length === 1 && r.fixes().includes(req) ? error : undefined);
+    assert.equal((await r.run(noticesTheEvent(r))).status, 'completed');
+    assert.deepEqual(r.fixes().map(({ jobId }) => jobId.split(':')[0]), ['automation-api-draftfix-r1', 'automation-api-draftfix-r1'], error);
+    assert.deepEqual([r.entry('spend-001').status, r.entry('spend-001').draft_fix_rounds], ['verified-shared', 1], 'it costs no round');
+  }
+  // One more time and no more: then the round is spent, as before.
+  const silent = spendRig(t);
+  silent.errorOf = (req) => (silent.fixes().includes(req) ? 'empty output' : undefined);
+  await silent.run(noticesTheEvent(silent));
+  const perRound = new Map<string, number>();
+  for (const { jobId } of silent.fixes()) perRound.set(jobId, (perRound.get(jobId) ?? 0) + 1);
+  assert.ok(perRound.size > 0 && [...perRound.values()].every((times) => times === 2), JSON.stringify([...perRound]));
+  assert.notEqual(silent.entry('spend-001').status, 'verified-shared');
+
+  const broken = spendRig(t);
+  broken.errorOf = (req) => (broken.fixes().includes(req) ? 'the model service closed the connection' : undefined);
+  await broken.run(noticesTheEvent(broken));
+  const ids = broken.fixes().map(({ jobId }) => jobId);
+  assert.equal(new Set(ids).size, ids.length, 'a round that failed in another way has no second call');
+});
+
+test('setup guard: awaited response wrappers do not hide primary calls and browser XHR 400s do not excuse 2xx setup calls', (t) => {
+  const slice = sliceOf(t, 'new');
+  const primaryCase: TestCase = {
+    ...API_CASE,
+    id: 'jobs-090',
+    stimulus_contract: undefined,
+    steps: [
+      step('setup', 'create a job', [item('jobs-090.1.a', 'setup', 'returns 201', { expected_value: 201 })]),
+      step('check', 'read created status', [item('jobs-090.2.a', 'expectation', 'status is open', { expected_value: 'open' })]),
+    ],
+  };
+  const localWrap = (title: string): string => `// case: jobs-090\nimport { test, expect } from '@playwright/test';\nasync function readJson(r: any) { return await r.json(); }\ntest('jobs-090', async ({ request }) => {\n  const res = await request.post('/api/jobs', { data: { title: ${title}, hours: 2 } });\n  expect(res.status(), 'jobs-090.1.a').toBe(201);\n  const body = await readJson(res);\n  expect(body.status, 'jobs-090.2.a').toBe('open');\n});\n`;
+  const importedWrap = (title: string): string => `// case: jobs-090\nimport { test, expect } from '@playwright/test';\nimport { readJson } from './support.ts';\ntest('jobs-090', async ({ request }) => {\n  const res = await request.post('/api/jobs', { data: { title: ${title}, hours: 2 } });\n  expect(res.status(), 'jobs-090.1.a').toBe(201);\n  const body = await readJson(res);\n  expect(body.status, 'jobs-090.2.a').toBe('open');\n});\n`;
+  const refusedTrace = runOf([
+    callOf(1, 'POST /api/jobs', 400, { error_code: 'VALIDATION_FAILED', response_shape: null, validation_fields: [{ field: 'title', message: 'no spaces' }] }),
+  ]).trace;
+  for (const [label, render] of [['local async wrapper', localWrap], ['imported async wrapper', importedWrap]] as const) {
+    const verdict = checkDraftFix({
+      beforeSource: render('`Cafe ${Date.now()}`'),
+      afterSource: render('`Cafe_${Date.now()}`'),
+      testCase: primaryCase,
+      specPath: 'e2e/api/jobs-090.spec.ts',
+      contractSlice: slice,
+      diagnosticTrace: refusedTrace,
+    });
+    assert.equal(verdict.ok, false, `${label}: primary tested request must not be misclassified as setup`);
+  }
+
+  // Browser XHR 400 after a 201 setup seed on the same endpoint must not unlock setup payload mutation.
+  const hybridCase: TestCase = {
+    ...WEB_CASE,
+    id: 'jobs-091',
+    steps: [
+      step('setup', 'seed a job', [item('jobs-091.1.a', 'setup', 'seed returns 201', { expected_value: 201 })]),
+      step('check', 'save the form', [item('jobs-091.2.a', 'expectation', 'status shows Saved', { expected_value: 'Saved' })]),
+    ],
+  };
+  const hybridSpec = (title: string): string => `// case: jobs-091\nimport { test, expect } from '@playwright/test';\ntest('jobs-091', async ({ page, request }) => {\n  const seed = await request.post('/api/jobs', { data: { title: ${title}, hours: 2 } });\n  expect(seed.status(), 'jobs-091.1.a').toBe(201);\n  await page.goto('/jobs');\n  await test.step('stimulus: save', async () => {\n    await page.getByRole('button', { name: 'Save' }).click();\n  });\n  await expect(page.getByRole('status'), 'jobs-091.2.a').toHaveText('Saved');\n});\n`;
+  const hybridTrace = runOf([
+    callOf(1, 'POST /api/jobs', 201, { response_shape: { job: { id: 'string' } } }),
+    callOf(2, 'POST /api/jobs', 400, { error_code: 'VALIDATION_FAILED', response_shape: null, validation_fields: [{ field: 'title', message: 'invalid' }] }),
+  ]).trace;
+  const hybridVerdict = checkDraftFix({
+    beforeSource: hybridSpec('`Seed ${Date.now()}`'),
+    afterSource: hybridSpec('`Seed_${Date.now()}`'),
+    testCase: hybridCase,
+    specPath: 'e2e/web/jobs-091.spec.ts',
+    contractSlice: slice,
+    diagnosticTrace: hybridTrace,
+  });
+  assert.equal(hybridVerdict.ok, false, 'browser XHR 400 must not unlock mutation of an earlier 201 setup call');
 });
 
 // ================================================================ 10. the bench target

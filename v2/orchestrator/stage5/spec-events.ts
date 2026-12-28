@@ -65,6 +65,20 @@ export function stimulusSteps(sf: ts.SourceFile): Map<string, ts.CallExpression>
   return out;
 }
 
+/** The places of a spec from which a named function is called. Null when it is handed around, so nobody can say when it runs. */
+export function callsOf(sf: ts.SourceFile, fn: ts.SignatureDeclaration): ts.CallExpression[] | null {
+  const name = fn.name ?? (ts.isVariableDeclaration(fn.parent) ? fn.parent.name : undefined);
+  if (!name || !ts.isIdentifier(name)) return null;
+  const uses: ts.CallExpression[] = [];
+  let isHandedOn = false;
+  walk(sf, (node) => {
+    if (!ts.isIdentifier(node) || node === name || node.text !== name.text) return;
+    if (ts.isCallExpression(node.parent) && node.parent.expression === node) uses.push(node.parent);
+    else isHandedOn = true;
+  });
+  return isHandedOn || uses.length === 0 ? null : uses;
+}
+
 const importedNames = (sf: ts.SourceFile, roots: ReadonlySet<string>): Set<string> => {
   const names = new Set<string>();
   for (const statement of sf.statements) {

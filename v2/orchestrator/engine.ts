@@ -21,7 +21,7 @@ import {
   resolveRoleReads,
   resolveShardReadScope,
 } from '../roles.ts';
-import { EMPTY_USAGE, resolveAdapter, type AdapterRegistry, type AdapterResult, type JobRequest } from '../adapters/index.ts';
+import { EMPTY_USAGE, isMissingAnswer, resolveAdapter, type AdapterRegistry, type AdapterResult, type JobRequest } from '../adapters/index.ts';
 import {
   buildWatcherPrompt,
   buildStrategistPrompt,
@@ -1098,6 +1098,8 @@ async function runJobWithGate(params: {
   specCases?: Readonly<Record<string, TestCase>>;
   /** A cap that several jobs share, on top of the caps of the job, the role and the run. */
   areaBudget?: () => { turnsLeft: number; reason: string | null };
+  /** Ask once more when the answer is empty or no JSON, on top of `max_retries`. Every other failure ends the attempt as always. */
+  retriesEmptyAnswer?: boolean;
 }): Promise<JobRunOutcome> {
   const {
     jobId,
@@ -1124,6 +1126,7 @@ async function runJobWithGate(params: {
     hashPrompt,
     specCases,
     areaBudget,
+    retriesEmptyAnswer,
   } = params;
   const archive = (attempt: Parameters<typeof archiveAttempt>[0]): void =>
     void archiveAttempt(specCases === undefined ? attempt : { ...attempt, scopedFiles: Object.keys(specCases) });
@@ -1182,6 +1185,7 @@ async function runJobWithGate(params: {
     // One round per input: a rerun of the same input (its output file is gone) gets no second one.
     if (changed) existing.warningRoundUsed = undefined;
     existing.warningAttempts = undefined;
+    existing.emptyAttempts = undefined;
     existing.lastError = undefined;
     existing.startedAt = undefined;
     existing.finishedAt = undefined;
@@ -1218,7 +1222,7 @@ async function runJobWithGate(params: {
 
   // An output rejected for warnings alone was acceptable, so the retries stay
   // available for errors: that round adds one attempt, and happens once.
-  const maxAttempts = (): number => 1 + role.max_retries + (rec.warningAttempts ?? 0);
+  const maxAttempts = (): number => 1 + role.max_retries + (rec.warningAttempts ?? 0) + (rec.emptyAttempts ?? 0);
   let priorErrors = [...(rec.gateErrors ?? [])];
 
   // For automation roles, ensure temporary node_modules link exists while running
@@ -1388,6 +1392,7 @@ async function runJobWithGate(params: {
           saveRunState(meta.controlDir, state);
           return { kind: 'paused_budget', reason: afterUsageReason };
         }
+        if (retriesEmptyAnswer === true && res.status === 'error' && isMissingAnswer(res.error) && (req.jobTurnCap === undefined || rec.usage.turns < req.jobTurnCap)) rec.emptyAttempts = 1;
         saveRunState(meta.controlDir, state);
         continue;
       }

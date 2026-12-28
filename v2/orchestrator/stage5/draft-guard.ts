@@ -12,8 +12,10 @@
 //
 // Two more changes need a proof that is not the word of the model. A value that a
 // request sends may change where a document refuses the old one and allows the new one
-// (doc-bound.ts). A check of the setup may read another place of an answer when the
-// recorded answer shows it (setup-path.ts). Both are for the way to the event only.
+// (doc-bound.ts). A check of the setup, or a name that holds a part of an answer, may
+// read another place of it when the recorded answer shows it (setup-path.ts). Both are
+// for the way to the event only, and a call that only prepares the test (setup-call.ts)
+// may get more than the event: a field or a value that the application asked for.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,9 +31,10 @@ import { readRegularFile } from '../safe-fs.ts';
 import { stimulusFindingText } from '../stimulus-gate.ts';
 import type { ContractSlice } from './contract-slice.ts';
 import type { DiagnosticTrace } from './diagnostic-recorder.ts';
-import { payloadChangeProblem } from './doc-bound.ts';
-import { setupPathVerdict } from './setup-path.ts';
-import { constantOf, httpCallOf, payloadFields } from './spec-calls.ts';
+import { keepsRule, payloadChangeProblem, plainField, rulesOfField, setupChangeProblem, type NamesRefused, type SentValue } from './doc-bound.ts';
+import { setupAnswerLimit, setupCallsOf } from './setup-call.ts';
+import { movedNameProblem, setupPathVerdict } from './setup-path.ts';
+import { constantOf, httpCallOf, httpCallsIn, isMadeUp, payloadFields, piecesOf, recordedCallsOf, type Constant, type SpecHttpCall } from './spec-calls.ts';
 import { difference, folded, isFixture, isReference, isWordForWord, knownText, locatorChain, MAX_COMPARE_STEPS, optionsOf, specFacts, valuesOf, type CompareOptions, type PayloadJudge, type PayloadProperty, type SpecFacts } from './spec-compare.ts';
 import { ACTION_METHODS, HTTP_METHODS, sideOf, stimulusSteps, type SpecCall, type SpecEvent, type SpecSide } from './spec-events.ts';
 
@@ -88,6 +91,12 @@ type Judge = {
   trace: DiagnosticTrace | null;
   steps: CompareOptions['steps'];
   notes: Set<string>;
+  /** The text before this fix, when the comparison begins at an earlier one: what an earlier fix was allowed to send. */
+  allowed: SpecSide | null;
+  /** Whether a call of one side only prepares the test. */
+  isSetup: (side: SpecSide, call: ts.CallExpression) => boolean;
+  /** Names whose new place is being looked at, so that no name asks for itself. */
+  moving: Set<ts.Node>;
 };
 
 const idsIn = (node: ts.Node): string[] => {
@@ -112,16 +121,36 @@ const literalsOf = (nodes: readonly ts.Node[]): string[] => {
   return out;
 };
 
+const valueOf = (property: PayloadProperty): ts.Expression => (ts.isPropertyAssignment(property) ? property.initializer : property.name);
+
+/**
+ * Whether the application refused a setup call, and which fields it named. An earlier
+ * fix that was allowed counts as well: its call works now, so the trace no longer
+ * shows the refusal. Null without one, and then nothing but the documents decides.
+ */
+function refusalOf(call: SpecHttpCall, { now, trace, allowed, isSetup }: Judge): ((sent: ts.Expression) => NamesRefused) | null {
+  const answers = trace === null ? [] : recordedCallsOf(trace.calls, call);
+  const isRefusal = ({ status }: (typeof answers)[number]): boolean => status === 400 || status === 422;
+  const same = (side: SpecSide): SpecHttpCall[] => httpCallsIn(side.facts.sf, side.facts).filter((other) => other.method === call.method && other.path === call.path);
+  // Bound setup refusals to the AST setup calls so a later browser XHR or support-helper stimulus 4xx is never attributed to a 2xx setup call.
+  const limit = setupAnswerLimit(now, same(now), (node) => isSetup(now, node));
+  const refusals = (limit === null ? answers : answers.slice(0, limit)).filter(isRefusal);
+  const named = new Set(refusals.flatMap((answer) => answer.validation_fields).flatMap(({ field }) => (field === null ? [] : [plainField(field)])));
+  const repaired = allowed === null ? [] : same(allowed).filter((other) => isSetup(allowed, other.node)).flatMap((other) => payloadFields(other, allowed.facts));
+  if (refusals.length === 0 && repaired.length === 0) return null;
+  return (sent) => (field) => named.has(field) || repaired.some((entry) => entry.field === field && tokenText(entry.value, allowed!.facts.sf) === tokenText(sent, now.facts.sf));
+}
+
 /**
  * Judges the fields that a request sends, for two calls to the same address. A field
  * is known by its node, so an object that is no payload of this very call is none here.
  */
-function payloadJudgeOf(b: ts.Node, a: ts.Node, { old, now, testCase, contract }: Judge): PayloadJudge | null {
+function payloadJudgeOf(b: ts.Node, a: ts.Node, judge: Judge): PayloadJudge | null {
+  const { old, now, testCase, contract, notes } = judge;
   const [was, is] = [httpCallOf(b, old.facts), httpCallOf(a, now.facts)];
   if (!was || !is || was.method !== is.method || was.path !== is.path || was.by_helper !== is.by_helper) return null;
   const [sent, sends] = [payloadFields(was, old.facts), payloadFields(is, now.facts)];
   const namesOf = (fields: typeof sent, property: PayloadProperty): string[] => [...new Set(fields.filter((entry) => entry.property === property).map((entry) => entry.field))];
-  const valueOf = (property: PayloadProperty): ts.Expression => (ts.isPropertyAssignment(property) ? property.initializer : property.name);
   const isNested = (property: PayloadProperty | null, facts: SpecFacts): boolean => {
     let value = property && unwrapped(valueOf(property));
     for (let level = 0; value && ts.isIdentifier(value) && level < 8; level += 1) {
@@ -130,22 +159,75 @@ function payloadJudgeOf(b: ts.Node, a: ts.Node, { old, now, testCase, contract }
     }
     return value !== null && (ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value));
   };
+  let route: ReturnType<typeof refusalOf> | undefined;
+  /** The way of a call that only prepares the test and that the application refused. Null when this is none. */
+  const setupRoute = (): ReturnType<typeof refusalOf> => (route === undefined ? route = judge.isSetup(old, was.node) && judge.isSetup(now, is.node) ? refusalOf(is, judge) : null : route);
+  const sentValue = (property: PayloadProperty, { facts }: SpecSide): SentValue =>
+    ({ constant: constantOf(valueOf(property), facts), pieces: piecesOf(valueOf(property), facts), is_plain: isMadeUp(valueOf(property), facts) });
+  /** What `{ ...overrides }` gives cannot be told, so nothing new may stand behind it and take the place of a value of the caller. */
+  const spreads = (property: PayloadProperty): ts.ObjectLiteralElementLike[] => property.parent.properties.filter(ts.isSpreadAssignment);
   return (before, after) => {
     const fields = namesOf(sends, after);
-    if (fields.length === 0 || (before && namesOf(sent, before).join() !== fields.join())) return undefined;
+    const names = before === null ? fields : namesOf(sent, before);
+    if (fields.length === 0 || names.length === 0) return undefined;
     // The fields inside are judged one by one, and what is wrong with one of them says more.
     if (isNested(before, old.facts) || isNested(after, now.facts)) return undefined;
+    const isRenamed = names.join() !== fields.join();
     const from = before === null ? undefined : constantOf(valueOf(before), old.facts);
     const to = constantOf(valueOf(after), now.facts);
-    if (to === undefined || (before !== null && from === undefined)) return `only a run would tell what ${fields[0]} sends, so no document can allow the change`;
-    if (from === to) return null;
-    const problem = payloadChangeProblem(contract, is, fields, from, to, testCase);
-    return problem === null ? null : `${from === undefined ? fields[0] : JSON.stringify(from)} became ${from === undefined ? 'a new field' : JSON.stringify(to)}: ${problem}`;
+    const what = `${from === undefined ? fields[0] : JSON.stringify(from)} became ${from === undefined ? 'a new field' : JSON.stringify(to)}`;
+    let problem: string | null = null;
+    if (!isRenamed) {
+      if (to === undefined || (before !== null && from === undefined)) problem = `only a run would tell what ${fields[0]} sends, so no document can allow the change`;
+      else if (from === to) return null;
+      else if (before !== null || spreads(after).length === 0) {
+        const reason = payloadChangeProblem(contract, is, fields, from, to, testCase);
+        if (reason === null) return null;
+        problem = `${what}: ${reason}`;
+      } else problem = `${what}: only a run would tell what the spread beside it sends`;
+    }
+    const isRefused = setupRoute();
+    if (isRefused === null) return problem ?? undefined;
+    const said = before === null ? `${fields[0]} is new` : isRenamed ? `${names[0]} became ${fields[0]}` : `what ${fields[0]} sends in the setup changed`;
+    if (fields.length !== 1 || names.length !== 1) return `${said}: it is sent in more than one place`;
+    const [field, name] = [fields[0], names[0]];
+    if (isRenamed && (sent.some((entry) => entry.field === field) || sends.some((entry) => entry.field === name))) return `${said}: a field of the draft changes places with another one`;
+    if ((before === null || isRenamed) && spreads(after).some((spread) => spread.pos < after.pos)) return `${said}: it stands behind a spread and could take the place of what that one sends`;
+    const sentNow = sentValue(after, now);
+    const change = { field, renamed_from: isRenamed ? name : null, before: before && sentValue(before, old), after: sentNow };
+    const reason = setupChangeProblem(contract, is, change, isRefused(valueOf(after)), testCase);
+    if (reason !== null) return `${said}: ${reason}`;
+    // No document explains this refusal, so somebody should hear of it.
+    if (before !== null && !isRenamed && !breaksRule(contract, is, field, from)) notes.add(`${is.method} ${is.path} refused what the setup sent for ${field}, and no document says which rule it broke`);
+    return null;
   };
 }
 
-const optionsFor = (judge: Judge, more: Partial<CompareOptions>): CompareOptions =>
-  ({ old: judge.old.facts, now: judge.now.facts, narrow: false, drift: judge.drift, steps: judge.steps, payloadOf: (b, a) => payloadJudgeOf(b, a, judge), ...more });
+/** Whether the documents explain why a value was refused. */
+const breaksRule = (contract: ContractSlice | null, call: SpecHttpCall, field: string, value: Constant | undefined): boolean =>
+  value !== undefined && rulesOfField(contract, call, field).some((rule) => keepsRule(rule, value) === false);
+
+/** Judges a name that reads the same field at another place of the same answer. */
+function movedReadOf(b: ts.Identifier, a: ts.Identifier, judge: Judge): string | null | undefined {
+  const { old, now, testCase, contract, trace, moving } = judge;
+  if (b.text !== a.text || moving.has(a)) return undefined;
+  moving.add(a);
+  try {
+    return movedNameProblem({
+      before: b, after: a, old, now, isSetup: judge.isSetup, testCase, contract, trace,
+      isSame: (from, to) => difference(from, to, optionsFor(judge, {})) === null,
+    });
+  } finally {
+    moving.delete(a);
+  }
+}
+
+const optionsFor = (judge: Judge, more: Partial<CompareOptions>): CompareOptions => ({
+  old: judge.old.facts, now: judge.now.facts, narrow: false, drift: judge.drift, steps: judge.steps,
+  payloadOf: (b, a) => payloadJudgeOf(b, a, judge), movedRead: (b, a) => movedReadOf(b, a, judge), ...more,
+});
+/** Where a piece has to stay what it was, whatever a document or an answer says. */
+const STRICT: Partial<CompareOptions> = { payloadOf: undefined, movedRead: undefined };
 
 /** Modifiers between `expect(...)` and the matcher, in order: `not`, `resolves`, `rejects`. */
 function modifiersOf(matcherCall: ts.CallExpression): string[] {
@@ -188,7 +270,7 @@ function assertionDifference(before: SpecEvent, after: SpecEvent, judge: Judge):
   if (was.soft !== is.soft || was.poll !== is.poll) return `expect became ${is.soft ? 'expect.soft' : is.poll ? 'expect.poll' : 'a plain expect'}`;
 
   // What a check expects is never the news of a document, also not through a value that the test sends.
-  const strict = optionsFor(judge, { payloadOf: undefined });
+  const strict = optionsFor(judge, STRICT);
   if (b.arguments.length !== a.arguments.length) return 'the expected value or the options of the matcher changed';
   for (const [i, arg] of b.arguments.entries()) {
     const reason = difference(arg, a.arguments[i], strict);
@@ -224,7 +306,7 @@ function assertionDifference(before: SpecEvent, after: SpecEvent, judge: Judge):
 
 function argumentsDifference(b: SpecCall, a: SpecCall, judge: Judge, narrow = false, isPayload = true): string | null {
   const [from, to] = [b.arguments ?? [], a.arguments ?? []];
-  const sent: Partial<CompareOptions> = isPayload ? { payload: payloadJudgeOf(b, a, judge) ?? undefined } : { payloadOf: undefined };
+  const sent: Partial<CompareOptions> = isPayload ? { payload: payloadJudgeOf(b, a, judge) ?? undefined } : STRICT;
   if (from.length !== to.length) return 'its arguments changed';
   for (const [i, arg] of from.entries()) {
     // What a function of the file does is compared event by event; here only its name counts.
@@ -591,9 +673,17 @@ export function checkDraftFix(input: DraftFixInput): DraftFixVerdict {
 
 function judgeOf(input: DraftFixInput, before: ts.SourceFile, after: ts.SourceFile, helpers: ReadonlySet<string>, notes: Set<string>): Judge {
   const found = foundNames(before, after);
+  const { testCase, beforeSource } = input;
+  const setups = new Map<SpecSide, (call: ts.CallExpression) => boolean>();
+  const isSetup: Judge['isSetup'] = (side, call) => {
+    const known = setups.get(side) ?? setupCallsOf(side, testCase);
+    setups.set(side, known);
+    return known(call);
+  };
   return {
-    old: sideOf(before, helpers, found), now: sideOf(after, helpers, found), testCase: input.testCase, drift: input.drift ?? [],
+    old: sideOf(before, helpers, found), now: sideOf(after, helpers, found), testCase, drift: input.drift ?? [],
     contract: input.contractSlice ?? null, trace: input.diagnosticTrace ?? null, steps: { left: MAX_COMPARE_STEPS }, notes,
+    allowed: before.text === beforeSource ? null : sideOf(parse(beforeSource), helpers), isSetup, moving: new Set(),
   };
 }
 
