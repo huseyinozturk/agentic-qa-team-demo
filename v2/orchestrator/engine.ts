@@ -126,7 +126,7 @@ import {
 } from './test-data.ts';
 import { parseSpecHeader } from '../../runner/src/webflows.ts';
 import { archiveAttempt, snapshotPreAudit } from './archive.ts';
-import { appendRegularFile, readJsonFile, readOptionalRegularFileBytes, removeLinkIfPresent, removeRegularFileIfPresent, resolveRegularFile, unlinkRegularFile, walkRegularFiles, writeRegularFile, writeRegularFileAtomic } from './safe-fs.ts';
+import { appendRegularFile, readJsonFile, readOptionalRegularFileBytes, readRegularFile, removeLinkIfPresent, removeRegularFileIfPresent, resolveRegularFile, unlinkRegularFile, walkRegularFiles, writeRegularFile, writeRegularFileAtomic } from './safe-fs.ts';
 import {
   diffSourceHashes,
   resolveStageRange,
@@ -139,10 +139,11 @@ import {
 import { inspectUnverifiedCases, misnamedDrafts, unverifiedEntries } from './stage5/unverified.ts';
 import type { AtlasCapture } from './stage5/atlas.ts';
 import { ariaSnapshotCapture } from './stage5/atlas-capture.ts';
-import { createPacketStage, PacketPlanError, stage5Notes, type PacketRunOptions } from './stage5/driver.ts';
+import { createPacketStage, NOT_REACHED_FILE, PacketPlanError, stage5Notes, writeNotReached, type PacketRunOptions } from './stage5/driver.ts';
 import { resolveAutomationConfig } from './stage5/limits.ts';
 import { CaseExceedsContextBudgetError } from './stage5/plan.ts';
-import { instanceAddressProblems, type EphemeralTargetProvider, type PacketSpecRunner } from './stage5/verify.ts';
+import { recordableTargets, recordDiagnosticRun } from './stage5/diagnostic-recorder.ts';
+import { instanceAddressProblems, type DiagnosticRunner, type EphemeralTargetProvider, type PacketSpecRunner } from './stage5/verify.ts';
 import { collectCaseItems, hasStepBeforeTestId, writeConsolidatedMapping } from './mapping.ts';
 import { buildWatchPacketViaMcp, writeWatchPacket } from './watch-mcp.ts';
 import { runnerCommand, acquireNodeModules, releaseNodeModules } from '../broker/tools.ts';
@@ -236,6 +237,13 @@ export type EngineOptions = {
    * target, so there packets need this runner or an `ephemeralTargetProvider`.
    */
   packetSpecRunner?: PacketSpecRunner;
+  /**
+   * Runs a failing draft of Stage 5 in packets once more and says what it and the
+   * application said to each other. It only informs a draft fix and never accepts a
+   * draft. Default: an isolated broker run through a recording proxy on this machine;
+   * none when a packetSpecRunner or a suiteExecutor is injected.
+   */
+  packetDiagnosticRunner?: DiagnosticRunner;
   /** Opens the pages for the atlas of Stage 5 in packets. Default: `aria_snapshot`; none when a suiteExecutor is injected. */
   atlasCapture?: AtlasCapture;
   pageTextCollector?: PageTextCollector;
@@ -2397,6 +2405,18 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       });
     const webUrl = preflight?.web_url ?? process.env.WEB_URL;
     const apiUrl = preflight?.api_url ?? process.env.API_URL;
+    const { secrets } = resolveActorEnv(profile);
+    const recordLive: DiagnosticRunner = async ({ workspaceDir, caseId, kind, ...given }) => {
+      const declared = (surface: 'api' | 'web'): string | undefined => (profile.surfaces[surface].enabled ? profile.surfaces[surface].base_url : undefined);
+      const [api, web] = [given.apiUrl ?? apiUrl ?? declared('api'), given.webUrl ?? webUrl ?? declared('web')];
+      const target = { ...(api === undefined ? {} : { apiUrl: api }), ...(web === undefined ? {} : { webUrl: web }) };
+      // The proxy runs outside the jail, so it asks for itself whether it may talk to the target.
+      const egress = planTargetEgress(profile, { allowRemoteTarget: opts.allowRemoteTarget, ...target });
+      if ('errors' in egress) throw new Error(`the target may not be recorded: ${egress.errors.join('; ')}`);
+      const recorded = recordableTargets(kind, target, preflight?.origins);
+      return recorded === null ? null : recordDiagnosticRun({ ...recorded, secrets, run: (proxies) => caseRunner(false)({ workspaceDir, caseId, ...target, ...proxies }) });
+    };
+    const recordDiagnostic = opts.packetDiagnosticRunner ?? (opts.packetSpecRunner || opts.suiteExecutor ? undefined : recordLive);
     const injectedDeletion = opts.stimulusDeletionRunner;
     const servesOtherBuild = async (url: string | null | undefined): Promise<InfraErrorRecord | null> =>
       bundleHash && url ? checkBundleDrift(bundleHash, url, { stage: 'automation' }) : null;
@@ -2409,6 +2429,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         runSpec: opts.packetSpecRunner ?? caseRunner(true),
         runDeletion: injectedDeletion ? ({ workspaceDir, caseId, ...target }) => injectedDeletion(workspaceDir, caseId, target) : opts.packetSpecRunner ?? caseRunner(false),
         ...(opts.ephemeralTargetProvider ? { freshInstance: opts.ephemeralTargetProvider } : {}),
+        ...(recordDiagnostic ? { recordDiagnostic } : {}),
         checkInstance: async (target, request) => {
           const problems = instanceAddressProblems(target, request.kind);
           if (problems.length > 0) return { code: 'preflight_failed', message: `the fresh instance cannot be used: ${problems.join('; ')}` };
@@ -2426,7 +2447,7 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         ...(apiUrl ? { apiUrl } : {}),
       })),
       ...(webUrl ? { webUrl } : {}),
-      secrets: resolveActorEnv(profile).secrets,
+      secrets,
       runJob: ({ gate, ...request }) => runJobWithGate({
         ...request,
         gate: (value, _res, gateOptions) => gate(value, gateOptions),
@@ -2751,6 +2772,14 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     `suite selection for mode "${suiteSelection.mode}" matched zero runnable ready cases; refusing to run an empty suite` +
     (unverifiedCaseIds.size === 0 ? '' : ` (left out as unverified: ${[...unverifiedCaseIds].sort().join(', ')})`),
   );
+  /** Why some unverified cases have no result: for triage in a file, and for a person in the state and the run report. */
+  const stageNotes = (): ReturnType<typeof stage5Notes> =>
+    packetStage ? stage5Notes(meta.controlDir, autoOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AutomationAreaOutput }).value)) : new Map();
+  const recordNotReached = (notes: ReturnType<typeof stage5Notes>, id: string | null): void => {
+    const cases = writeNotReached(meta.workspaceDir, notes, id);
+    if (cases.length === 0) delete state.notReached;
+    else state.notReached = { execution_id: id, cases };
+  };
   /** Whether a saved execution left out the same unverified cases as one would now. */
   const sameUnverifiedCases = (summary: RunState['executionSummary'] | undefined): boolean =>
     JSON.stringify([...(summary?.unverifiedCases ?? [])].sort()) === JSON.stringify([...unverifiedCaseIds].sort());
@@ -2766,7 +2795,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     if (unverified.problems.length > 0) return missingPrerequisite('automation', 'automation', 'work/automation', unverified.problems.join('; '));
     const drafts = misnamedDrafts(meta.workspaceDir, unverified.cases);
     if (drafts.length > 0) return failExecution(`the specs to leave out as unverified are not known, so nothing runs: ${drafts.join('; ')}`);
-    if (suiteSelectionEmpty) return failEmptySuite();
+    if (suiteSelectionEmpty) {
+      // Nothing runs, so this is the only word a person gets on why no case has a result.
+      recordNotReached(stageNotes(), null);
+      const failed = failEmptySuite();
+      if (state.notReached) writeStageReport();
+      return failed;
+    }
     await assertNoBundleDrift('execution');
     opts.onResetPlan?.(testDataPlan);
 
@@ -2814,6 +2849,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       executionId: prior.executionId,
     };
     caseExecutions = { ...prior.caseExecutions };
+    // The list keeps the execution it was written for, so nothing that read it counts as out of date.
+    recordNotReached(stageNotes(), state.notReached?.execution_id ?? prior.executionId);
   } else {
     const newExecutionId = `exec-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     // The pre-audit snapshot and verify stamp described the earlier execution:
@@ -2869,10 +2906,13 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     }
     // Results of a suite that ran against a changed bundle are not evidence.
     await assertNoBundleDrift('execution');
+    const notes = stageNotes();
     execRes = buildEvidencePackets(meta.workspaceDir, records, allCases, inventory, rerunsByCase, {
       executionId: newExecutionId,
-      ...(packetStage ? { notes: stage5Notes(meta.controlDir, autoOutcomes.map((x) => (x.outcome as { kind: 'done'; value: AutomationAreaOutput }).value)) } : {}),
+      ...(packetStage ? { notes } : {}),
     });
+    // A case that has no result has no packet either, so triage would never hear why.
+    recordNotReached(notes, newExecutionId);
     caseExecutions = Object.fromEntries(records.map((record) => [record.caseId, newExecutionId]));
   }
   const aggregatedCaseOutcomes: Record<string, 'passed' | 'failed'> = {};
@@ -3203,7 +3243,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       writeRegularFile(meta.workspaceDir, 'work/triage.json', JSON.stringify(triageOut, null, 2) + '\n');
       saveRunState(meta.controlDir, state);
     } else {
-      const evidencePaths = Object.values(execRes.evidencePackets);
+      const notReached = packetStage && readRegularFile(meta.workspaceDir, NOT_REACHED_FILE) !== null ? [NOT_REACHED_FILE] : [];
+      const evidencePaths = [...Object.values(execRes.evidencePackets), ...notReached];
       const trRes = await runJobWithGate({
         jobId: 'triage-drafter',
         role: manifest.roles['triage-drafter'],

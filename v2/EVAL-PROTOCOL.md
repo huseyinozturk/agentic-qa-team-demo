@@ -1116,6 +1116,27 @@ the model, and planning, running, classifying and assembling in code.
 - **Not measured.** Cost, first-pass rate and kill rate with packets are
   `[not measured: pending owner approval]`.
 
+### 7.11 Amendment of 28 December 2026: Stage 5 Packets v2 (Contract Slice, Diagnostic Recorder, Reach/Oracle Zones) & Two-Gate Non-Regression Proof
+
+Following live ClearLedger apples-to-apples testing of §7.10 packets (`r1` vs `r1-packets`), the owner approved a Stage 5 packets amendment (`docs/adr/stage5-packet-decomposition.md`, Amendment of 28 December 2026) and a mandatory two-gate non-regression protocol before any full 32-area series:
+
+- **Honest denominator rule:** Every clean-stability and coverage ratio counts `unverified`, skipped, and held-back ready cases as failures in the denominator (`stable / total_ready_cases`).
+- **Separate series:** Runs under §7.11 form their own series and are never pooled with `area` mode (§7.8/§7.9) or §7.10 packets v1 runs.
+- **Gate 0 ($0, deterministic, no model calls — required before Gate 1):**
+  1. Replay failing drafts through the diagnostic HTTP recorder: ≥90% must surface a concrete failure cause; diagnostic reruns never accept a draft.
+  2. Cheating-patch corpus (mutated expected values, re-pointed subjects, dropped asserts, moved-field hiding, undocumented payload rewrites, false-reach oracle mutations): **100% refused**.
+  3. Valid-fix corpus (including valid fixes for previously refused drafts): **≥90% admitted**.
+  4. Full `./scripts/ci.sh` exits `0` (`0 fail`, `0 todo`, `20/20` TokenMart parity, privacy/contracts OK).
+- **Gate 1 (5-area live slice, owner-approved before running — required before any full 32-area run):**
+  - **Tuning set (4 areas):** `budgets-api-policy`, `expense-crud-api`, `approval-queue-ui`, `drawer-display-a11y`.
+  - **Sealed held-out area (1 area, run once, never tuned on):** `submission-receipt-lifecycle`. If it regresses, stop and pick a new sealed area.
+  - **Pass criteria (all must hold):**
+    1. Clean stability (`--repeat-clean 3` on fresh instances, `unverified` counted as failure): sealed area **≥ `r1` (`29/29`)**; every tuning area **≥ its own `r1` per-area floor** (no aggregate averaging).
+    2. Causal bug kill (unmodified `kill-matrix.ts --repeat-clean 3`): **4/4** previously missed bugs (`budget-reimbursed`, `patch-submitted`, `web-employee-approve`, `web-finance-banner`) killed + superset of all bugs killed by `r1` within the 5-area slice.
+    3. Self-healing test: author the 4 tuning areas against an intentionally mutated build with those 4 bugs + a moved-field mutant active → **0** witness cases accepted, all 4 bug cases end `failed`/triage with no accepted spec.
+    4. Small-context & efficiency: `budgets-api-policy` at `context_window_tokens: 32000` passes cleanly; `0` fatal timeouts; slice cache ≤ 50% of `r1` slice cache; area turn/token headroom verified.
+- **Not measured:** Gate 1 and full §7.11 live results are `[not measured: pending Gate 0 and owner approval]`.
+
 ## 8. Results status
 
 **No held-out run has been executed at pre-registration time.** Every planned

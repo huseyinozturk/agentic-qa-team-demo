@@ -20,23 +20,28 @@ import { EMPTY_USAGE } from '../../adapters/types.ts';
 import { judgeAutomationArea, type GateResult } from '../gates.ts';
 import { InfraError, isInfraError, type InfraErrorRecord } from '../infra-error.ts';
 import type { EvidenceNotes } from '../runner.ts';
-import { readJsonFile, readRegularFile, removeRegularFileIfPresent, walkRegularFiles } from '../safe-fs.ts';
+import { readJsonFile, readRegularFile, removeRegularFileIfPresent, walkRegularFiles, writeRegularFileAtomic } from '../safe-fs.ts';
 import { snapshotSourceHashes } from '../stages.ts';
 import { spendingJobs, type JobRecord, type RunState } from '../state.ts';
 import { MAX_SPEC_BYTES, parseDraftFixAnswer, parsePacketSidecar } from './answers.ts';
 import { AssembleError, writeAssembledArea, type BlockedCase } from './assemble.ts';
-import { atlasSliceForPacket, buildAtlas, driftFindings, pairsForPackets, type AtlasCapture, type Stage5Atlas } from './atlas.ts';
+import { namedNodes } from './aria-page.ts';
+import { atlasSliceForPacket, buildAtlas, compareWithDesign, driftFindings, pairsForPackets, type AtlasCapture, type Stage5Atlas } from './atlas.ts';
 import { caseKind, caseSha256 } from './case-facts.ts';
-import { classifyFailure, detectFailureClusters, didFailureAdvance, type FailureCluster, type FailureVerdict } from './classify.ts';
-import { checkDraftFix } from './draft-guard.ts';
+import { classifyFailure, detectFailureClusters, didFailureAdvance, mayFix, MIN_CLUSTER_SIZE, type FailureCluster, type FailureInput, type FailureVerdict } from './classify.ts';
+import { applyRewrites, locatorRewrites, type LocatorRewrite } from './cluster-repair.ts';
+import { buildContractSlice, contractCovers, contractForChecks, loadContractIndex, type ContractIndex, type ContractSlice } from './contract-slice.ts';
+import { diagnosticSha256, formatDiagnosticSummary, formatPooledShapes, maskReceivedValues, maskTexts, pooledShapes, receivedTexts } from './diagnostic-recorder.ts';
+import { checkDraftFix, type DraftFixInput, type DraftFixVerdict } from './draft-guard.ts';
 import { loadDraft, restoreSpec, saveDraft, type DraftRecord, type RoundOutcome } from './drafts.ts';
 import { helperSignatures, type HelperSignatures } from './helper-signatures.ts';
 import { isLedgerEntryCurrent, ledgerEntry, loadLedger, mayStartDraftFix, recordResult, type LedgerEntry, type LedgerStatus } from './ledger.ts';
 import type { AutomationConfig } from './limits.ts';
 import { packetInputSha256, planAreaPackets, type AreaPacketPlan, type Packet } from './plan.ts';
 import { buildDraftFixPrompt, buildPacketAuthorPrompt, PromptTooLargeError } from './prompts.ts';
-import { byteLength, byText, canonicalJson, hashOf, safeLine, sha256 } from './shared.ts';
-import { currentHashes, gateOutputOf, staticFindings, verifyCase, writeFailureEvidence, type CaseCheck, type CaseFailure, type CaseInput, type VerifyContext } from './verify.ts';
+import { byteLength, byText, canonicalJson, hashOf, safeLine, scrubbed, sha256 } from './shared.ts';
+import { withSupportImport } from './support-import.ts';
+import { currentHashes, diagnoseFailure, diagnosticKey, envelopeFindings, failedStepInfo, gateOutputOf, savedDiagnostic, staticFindings, verifyCase, writeFailureEvidence, type CaseCheck, type CaseFailure, type CaseInput, type KeyedDiagnostic, type VerifyContext } from './verify.ts';
 
 type Kind = 'api' | 'web';
 
@@ -68,6 +73,8 @@ export type Stage5JobRequest = {
   routesWarnings: boolean;
   /** The only specs the job may write, each with its case. `spec_lint` answers for these alone, and the archive copies no other. */
   specCases: Readonly<Record<string, TestCase>>;
+  /** What `spec_lint` has to know beyond the specs: `contract_specs`, those whose author sees the document of an endpoint. */
+  gateContext?: Record<string, unknown>;
   /** What the area may still spend, asked again before every attempt. */
   areaBudget: () => { turnsLeft: number; reason: string | null };
 };
@@ -96,7 +103,7 @@ export type PacketRunOptions = {
   appBuildSha256: string | null;
   /** The build fingerprint of Stage 6, which always exists. It decides whether a finished area is looked at again. */
   buildFingerprint: string;
-  verify: Pick<VerifyContext, 'runSpec' | 'runDeletion' | 'freshInstance' | 'checkInstance' | 'enforceDesign'>;
+  verify: Pick<VerifyContext, 'runSpec' | 'runDeletion' | 'freshInstance' | 'checkInstance' | 'recordDiagnostic' | 'enforceDesign'>;
   /** Says when the target serves another build than the one the run began with. A result of such a run belongs to no build. */
   confirmBuild?: () => Promise<InfraErrorRecord | null>;
   capture: AtlasCapture | null;
@@ -151,7 +158,15 @@ const HELPER_MODULE = 'e2e/web/support.ts';
 const FINGERPRINT_ATLAS_BYTES = 36_000;
 /** How the ledger names what a draft fix reports instead of a patch. */
 const FIX_FINDING = 'finding of the draft fix, which no check confirms: ';
+/** How the ledger names a case that nobody got as far as its check. The application may be the reason, so triage hears of it. */
+const NOT_REACHED = 'no draft reached the check of this case: ';
+/** Which fix a draft took over without a model. */
+const CARRIED_OVER = 'the locator that repaired another case: ';
+/** Turns of one draft fix. It answers with a file and explores nothing, so one that goes on for longer has lost its way. */
+export const MAX_DRAFT_FIX_TURNS = 12;
 const NOT_CHECKED_YET = 'the author wrote this draft, and nothing has checked it yet';
+/** More imports than this are no slip of the author. */
+const MAX_IMPORTS_ADDED = 5;
 
 // ---------------------------------------------------------------- the two runtime roles
 
@@ -264,9 +279,31 @@ async function settleAll<T, R>(items: readonly T[], worker: (item: T) => Promise
 type PlannedCase = { testCase: TestCase; area: string; kind: Kind; specPath: string; packet: Packet };
 /** A stop that ends the work on an area. */
 type Interruption = Exclude<ShardOutcome, { kind: 'done' }>;
-type Failing = { planned: PlannedCase; input: CaseInput; check: CaseCheck & { result: 'failed' }; verdict: FailureVerdict; evidence: string };
-/** The round of the draft fix that a check belongs to. `log` hears the result before the ledger counts the round; null is an accepted or an unusable spec. */
-type FixRound = { round: number; log: (failed: Failing | null) => void };
+type Failing = {
+  planned: PlannedCase;
+  input: CaseInput;
+  check: CaseCheck & { result: 'failed' };
+  verdict: FailureVerdict;
+  evidence: string;
+  /** What one more run of the same draft through the recorder showed. It says how far the draft came and never that it passes. */
+  diagnostic: KeyedDiagnostic | null;
+  step: NonNullable<FailureInput['step']>;
+};
+/**
+ * The round of the draft fix that a check belongs to. `log` hears the result before the
+ * ledger counts the round; null is an accepted or an unusable spec. `evidence` names what
+ * the text comes from, when that is no answer of a model for this case.
+ */
+type FixRound = { round: number; log: (failed: Failing | null) => void; evidence?: string[] };
+/** How the draft fix of one case ended. `application` is a failure of the fixed draft that belongs to triage. */
+type FixEnd = 'accepted' | 'application' | 'finding' | 'given-up';
+type FixResult = { stop: Interruption | null; end: FixEnd };
+
+/**
+ * What the documents say about the endpoints of one case, as far as a slice can show
+ * it. Neither the window of the model nor the other cases of a packet change it.
+ */
+const caseContract = (contract: ContractIndex | null, testCase: TestCase): ContractSlice | null => buildContractSlice(contract, [testCase]);
 
 const areaOfOutput = (options: PacketStageOptions, area: string): AreaCasesOutput => {
   const found = options.areas.find((entry) => entry.area === area);
@@ -290,18 +327,21 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     const source = readRegularFile(workspaceDir, HELPER_MODULE);
     return source === null ? null : helperSignatures(source);
   };
-  const planOf = (kind: Kind, area: AreaCasesOutput, atlas: Stage5Atlas | null, signatures: HelperSignatures | null): AreaPacketPlan =>
-    planAreaPackets({ area, kind, profile, contextWindowTokens: config.contextWindowTokens, ...(signatures ? { helpers: signatures } : {}), atlas });
+  /** The API documents of the workspace. Every plan reads them again, and parses them only when one of them changed. */
+  let documents: ContractIndex | null = null;
+  const contractIndex = (): ContractIndex | null => (documents = loadContractIndex(workspaceDir, documents));
+  const planOf = (kind: Kind, area: AreaCasesOutput, atlas: Stage5Atlas | null, signatures: HelperSignatures | null, contract: ContractIndex | null): AreaPacketPlan =>
+    planAreaPackets({ area, kind, profile, contextWindowTokens: config.contextWindowTokens, ...(signatures ? { helpers: signatures } : {}), atlas, contract });
 
   /** All plans without an atlas. Which cases share a packet does not depend on it. */
-  function plans(signatures = helpers()): Map<string, AreaPacketPlan> {
+  function plans(signatures = helpers(), contract = contractIndex()): Map<string, AreaPacketPlan> {
     const out = new Map<string, AreaPacketPlan>();
     const problems: string[] = [];
     const users = new Map<string, PlannedCase>();
     const ids = new Map<string, string>();
     for (const area of areas) {
       for (const kind of kinds) {
-        const plan = planOf(kind, area, null, signatures);
+        const plan = planOf(kind, area, null, signatures, contract);
         out.set(planKey(kind, area.area), plan);
         for (const planned of casesOf(plan)) {
           const { id } = planned.testCase;
@@ -327,27 +367,28 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
   /** The packet a case would have alone. Its own actor and routes, so the other cases of its packet do not change its hash. */
   function alone(planned: PlannedCase, signatures: HelperSignatures | null): Packet {
     const area = areaOfOutput(options, planned.area);
-    const [packet] = planOf(planned.kind, { ...area, cases: [planned.testCase] }, null, signatures).packets;
+    const [packet] = planOf(planned.kind, { ...area, cases: [planned.testCase] }, null, signatures, null).packets;
     return { ...packet, spec_paths: { [planned.testCase.id]: planned.specPath } };
   }
 
-  const singlePrompt = (packet: Packet, role: RoleSpec, signatures: HelperSignatures | null): string =>
-    buildPacketAuthorPrompt({ role, packet, profile, atlas: null, helpers: signatures, outputPath: sidecarPath(packet.packet_id) });
+  /** The words around a contract slice are part of the prompt. The slice has a hash of its own, so it stands here without its text. */
+  const singlePrompt = (packet: Packet, role: RoleSpec, signatures: HelperSignatures | null, contract: ContractSlice | null): string =>
+    buildPacketAuthorPrompt({ role, packet, profile, atlas: null, helpers: signatures, contract: contract && { text: '' }, outputPath: sidecarPath(packet.packet_id) });
 
   /**
-   * What decides the work of the author for one case: the case, its page, its prompt
-   * and what its role may do. The hash of a finished area and the hash of a draft both
+   * What decides the work of the author for one case: the case, its page, the documents
+   * of its endpoints, its prompt and what its role may do. The hash of a finished area and the hash of a draft both
    * come from here, so neither can miss a change that the other one sees. How often an
    * author may try is no part of it: one more attempt makes no draft wrong.
    */
-  function authorSha256(entry: PlannedCase, signatures: HelperSignatures | null, atlasSliceSha256: string | null): string {
+  function authorSha256(entry: PlannedCase, signatures: HelperSignatures | null, atlasSliceSha256: string | null, contractSlice: ContractSlice | null): string {
     const single = alone(entry, signatures);
     const role = packetAuthorRole(roles[entry.kind], entry.area, [entry.specPath], sidecarPath(single.packet_id), config.maxPacketAttempts);
     const { purpose, reads, writes, tools, mcp_tools } = role;
     return options.hashInputs(options.contextFilesOf(role, entry.area), canonicalJson({
       version: 1,
-      input: packetInputSha256(single, { atlasSliceSha256, helperSha256: signatures?.sha256 ?? null }),
-      prompt: sha256(singlePrompt(single, role, signatures)),
+      input: packetInputSha256(single, { atlasSliceSha256, helperSha256: signatures?.sha256 ?? null, contractSliceSha256: contractSlice?.sha256 ?? null }),
+      prompt: sha256(singlePrompt(single, role, signatures, contractSlice)),
       role: { purpose, reads, writes, tools, mcp_tools },
     }), role);
   }
@@ -357,6 +398,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
 
   function rollUpInputHash(kind: Kind, area: string, plan: AreaPacketPlan = plans().get(planKey(kind, area))!): string {
     const signatures = helpers();
+    const contract = contractIndex();
     const role = roles[kind];
     const planned = casesOf(plan).sort((a, b) => byText(a.testCase.id, b.testCase.id));
     // Neither the grouping nor a cap that only pauses is here: they do not change what a finished area says.
@@ -365,7 +407,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       version: 1,
       mode: 'packets',
       // No page is here: a skipped stage has none, and a new page alone does not reopen an area.
-      cases: planned.map((entry) => [entry.testCase.id, entry.specPath, caseSha256(entry.testCase), authorSha256(entry, signatures, null)]),
+      cases: planned.map((entry) => [entry.testCase.id, entry.specPath, caseSha256(entry.testCase), authorSha256(entry, signatures, null, caseContract(contract, entry.testCase))]),
       max_packet_attempts: config.maxPacketAttempts,
       max_draft_fix_rounds: config.maxDraftFixRounds,
       enforce_design: profile.test_design.enforce === true,
@@ -383,7 +425,8 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
 
   async function runStage(shards: readonly Stage5Shard[], run: PacketRunOptions): Promise<Array<{ shard: Stage5Shard; jobId: string; outcome: ShardOutcome }>> {
     const signatures = helpers();
-    const planned = plans(signatures);
+    const contract = contractIndex();
+    const planned = plans(signatures, contract);
     const everyCase = new Map([...planned.values()].flatMap(casesOf).map((entry) => [entry.testCase.id, entry]));
     adoptChangedDrafts([...everyCase.values()]);
     recoverPendingDrafts([...everyCase.values()]);
@@ -407,7 +450,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       : null;
 
     // Planned again with the pages, for all areas before the first call: also this plan can fail.
-    const ready = work.map((entry) => ({ ...entry, plan: atlas && entry.shard.kind === 'web' && entry.finished === null ? planOf('web', areaOfOutput(options, entry.shard.area), atlas, signatures) : entry.plan }));
+    const ready = work.map((entry) => ({ ...entry, plan: atlas && entry.shard.kind === 'web' && entry.finished === null ? planOf('web', areaOfOutput(options, entry.shard.area), atlas, signatures, contract) : entry.plan }));
     const calls = new CallGate(run.concurrency);
     // On a shared target two areas would meet as two cases of one area do. With instances of their own they cannot.
     const shared = run.verify.freshInstance ? null : new CheckQueue();
@@ -415,7 +458,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       const jobId = rollUpJobId(shard.kind, shard.area);
       if (finished) return { shard, jobId, outcome: { kind: 'done' as const, value: finished, reused: true } };
       const outcome = calls.stopped ? { kind: 'stopped' as const }
-        : await areaRun({ shard, plan, inputHash, run, calls, checks: shared ?? new CheckQueue(), signatures, atlas: shard.kind === 'web' ? atlas : null }).catch((error: unknown) => {
+        : await areaRun({ shard, plan, inputHash, run, calls, checks: shared ?? new CheckQueue(), signatures, contract, atlas: shard.kind === 'web' ? atlas : null }).catch((error: unknown) => {
             calls.fail();
             throw error;
           });
@@ -438,7 +481,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       if (!draft || draft.pending || draft.source === null || entry?.spec_path !== draft.spec_path || entry.accepted_once) continue;
       const source = readRegularFile(workspaceDir, draft.spec_path);
       if (source === null || source === draft.source || sha256(source) === entry.spec_sha256) continue;
-      saveDraft(controlDir, { ...draft, source, advanced: false, feedback: [], finding: null });
+      saveDraft(controlDir, { ...draft, source, advanced: false, feedback: [], finding: null, drift_notes: undefined, code_fixes: undefined });
     }
   }
 
@@ -534,9 +577,10 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     /** One check at a time. Areas share it when they share the target. */
     checks: CheckQueue;
     signatures: HelperSignatures | null;
+    contract: ContractIndex | null;
     atlas: Stage5Atlas | null;
   }): Promise<ShardOutcome> {
-    const { shard: { kind, area: areaId }, plan, inputHash, run, calls, checks, signatures, atlas } = args;
+    const { shard: { kind, area: areaId }, plan, inputHash, run, calls, checks, signatures, contract, atlas } = args;
     const area = areaOfOutput(options, areaId);
     const base = roles[kind];
     const planned = casesOf(plan);
@@ -545,7 +589,14 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     const driftOf = (caseId: string): AutomationDriftFinding[] => drift.filter((entry) => entry.case_ids.includes(caseId));
     const flowCases = new Set(Object.keys(flowOf(planned)));
     const extras = acceptedExtras(kind, areaId);
-    const warnings: string[] = [];
+    /** What the documents say about the endpoints of one case, for its hashes and its draft fix. Computed once for the area. */
+    const contracts = new Map(planned.map((entry) => [entry.testCase.id, caseContract(contract, entry.testCase)]));
+    /** The cases whose author sees a document of one of their endpoints. */
+    const documented = new Set(planned.filter((entry) => contractCovers(entry.packet.contract_slice, entry.testCase.id)).map((entry) => entry.testCase.id));
+    const warnings: string[] = [
+      ...(contract?.problems ?? []).map((problem) => safeLine(`api-documents: ${problem}`, 300, run.secrets)),
+      ...plan.packets.flatMap(({ packet_id: id, contract_slice: slice }) => (slice && slice.omitted_endpoints.length > 0 ? [safeLine(`api-documents: packet ${id} has no room for ${slice.omitted_endpoints.join(', ')}`, 1_000, run.secrets)] : [])),
+    ];
     const verifyContext: VerifyContext = {
       workspaceDir, controlDir, profile, appBuildSha256: run.appBuildSha256, secrets: run.secrets, ...run.verify,
       warn: (message) => void warnings.push(message),
@@ -579,24 +630,41 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
         reason: turns >= config.areaTurnCap ? `area ${areaId} turn cap reached: ${turns} >= ${config.areaTurnCap} (automation.area_turn_cap)` : null,
       };
     };
-    const call = (request: Omit<Stage5JobRequest, 'area' | 'areaBudget' | 'contextFiles'>): Promise<Stage5JobOutcome | null> =>
+    /** `turnCap` holds for this one call. Reaching it ends the call and never the run, as the cap of the area does. */
+    const call = (request: Omit<Stage5JobRequest, 'area' | 'areaBudget' | 'contextFiles'>, turnCap = Infinity): Promise<Stage5JobOutcome | null> =>
       calls.run(() => {
         const job = state.jobs[request.jobId];
         // Nobody else runs this job, so "running" is what a killed process left behind. Its attempt had no result.
         if (job?.status === 'running') Object.assign(job, { status: 'pending', attempts: Math.max(0, job.attempts - 1) });
         specsWillChange();
-        return run.runJob({ ...request, area: areaId, areaBudget, contextFiles: options.contextFilesOf(request.role, areaId) });
+        const budget: typeof areaBudget = () => {
+          const { turnsLeft, reason } = areaBudget();
+          return { turnsLeft: Math.min(turnsLeft, turnCap), reason };
+        };
+        return run.runJob({ ...request, area: areaId, areaBudget: budget, contextFiles: options.contextFilesOf(request.role, areaId) });
       }, ({ kind: ended }) => ended === 'paused_budget' || ended === 'paused_rate_limit');
 
     // ---------------------------------------------------------- the ledger
 
-    const inputOf = ({ testCase, specPath }: PlannedCase): CaseInput => ({
+    /** Whether a spec is no longer what its author wrote, because a fix changed it: one of a model, or one of code. */
+    const isFixed = ({ testCase: { id: caseId }, specPath }: PlannedCase): boolean => {
+      const draft = loadDraft(controlDir, caseId);
+      if (!draft || draft.source === null) return false;
+      if ((draft.code_fixes ?? 0) > 0) return true;
+      const hadFix = draft.pending !== null || (ledgerEntry(loadLedger(controlDir), caseId)?.draft_fix_rounds ?? 0) > 0;
+      return hadFix && readRegularFile(workspaceDir, specPath) !== draft.source;
+    };
+    const inputOf = (entry: PlannedCase): CaseInput => ({ ...plainInputOf(entry), afterFix: isFixed(entry) });
+    const plainInputOf = ({ testCase, specPath }: PlannedCase): CaseInput => ({
       testCase, area: areaId, kind, areaCases: area.cases, specPath,
       extraSpecPaths: (extras.get(testCase.id) ?? []).filter((file) => readRegularFile(workspaceDir, file) !== null),
       warningOptOuts: loadDraft(controlDir, testCase.id)?.warning_opt_outs ?? [],
       flowVerificationCases: flowCases,
+      // A document that arrives later is no reason to refuse a spec that has passed.
+      hasContract: documented.has(testCase.id) && ledgerEntry(loadLedger(controlDir), testCase.id)?.accepted_once !== true,
     });
-    const recordCase = (entry: PlannedCase, check: Pick<CaseCheck, 'hashes' | 'run_ids' | 'verification_mode' | 'deletion_verdict' | 'last_failed_step_index'>, status: LedgerStatus, more: { reason?: string; rounds?: number; evidence?: string[] } = {}): LedgerEntry => {
+    const isAcceptedOnce = (item: Failing): boolean => ledgerEntry(loadLedger(controlDir), item.planned.testCase.id)?.accepted_once === true;
+    const recordCase = (entry: PlannedCase, check: Pick<CaseCheck, 'hashes' | 'run_ids' | 'verification_mode' | 'deletion_verdict' | 'last_failed_step_index' | 'attempt_failed'>, status: LedgerStatus, more: { reason?: string; rounds?: number; evidence?: string[] } = {}): LedgerEntry => {
       const accepted = status === 'verified' || status === 'verified-shared';
       const caseId = entry.testCase.id;
       return ledgerEntry(recordResult(controlDir, {
@@ -613,7 +681,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       }), caseId)!;
     };
     const unchecked = (entry: PlannedCase): Parameters<typeof recordCase>[1] =>
-      ({ hashes: currentHashes(verifyContext, { testCase: entry.testCase, specPath: entry.specPath }), run_ids: [], verification_mode: null, deletion_verdict: null, last_failed_step_index: null });
+      ({ hashes: currentHashes(verifyContext, { testCase: entry.testCase, specPath: entry.specPath }), run_ids: [], verification_mode: null, deletion_verdict: null, last_failed_step_index: null, attempt_failed: null });
     /** The last word on a case that has no accepted spec. A draft that would run under another case id does not stay in the folder. */
     const giveUp = (entry: PlannedCase, check: Parameters<typeof recordCase>[1], reason: string, more: { rounds?: number; evidence?: string[] } = {}): void => {
       const source = readRegularFile(workspaceDir, entry.specPath);
@@ -627,7 +695,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
 
     /** Without a known build a page may differ for no reason, so it does not count then. */
     const fingerprintOf = (entry: PlannedCase): string =>
-      authorSha256(entry, signatures, atlas && run.appBuildSha256 !== null ? atlasSliceForPacket(atlas, alone(entry, signatures), FINGERPRINT_ATLAS_BYTES).sha256 : null);
+      authorSha256(entry, signatures, atlas && run.appBuildSha256 !== null ? atlasSliceForPacket(atlas, alone(entry, signatures), FINGERPRINT_ATLAS_BYTES).sha256 : null, contracts.get(entry.testCase.id)!);
     const fingerprints = new Map(planned.map((entry) => [entry.testCase.id, fingerprintOf(entry)]));
 
     const needsAuthor = (entry: PlannedCase): boolean => {
@@ -653,7 +721,10 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       const jobId = packetJobId(kind, areaId, packet.packet_id);
       const role = packetAuthorRole(base, areaId, Object.values(specPaths), outputPath, config.maxPacketAttempts);
       const slice = atlas ? atlasSliceForPacket(atlas, narrowed) : null;
-      const buildPrompt = (priorErrors: string[]): string => buildPacketAuthorPrompt({ role, packet: narrowed, profile, atlas: slice, helpers: signatures, outputPath, priorErrors });
+      // The slice that the plan measured. Its budget already counts the fence around it, so fitting once more would cut it a second time.
+      const documents = packet.contract_slice;
+      const contractSpecs = cases.filter((testCase) => contractCovers(documents, testCase.id)).map((testCase) => specPaths[testCase.id]);
+      const buildPrompt = (priorErrors: string[]): string => buildPacketAuthorPrompt({ role, packet: narrowed, profile, atlas: slice, helpers: signatures, contract: documents, outputPath, priorErrors });
       const hashPrompt = canonicalJson({ step: 'author', cases: cases.map((testCase) => [testCase.id, fingerprints.get(testCase.id)]) });
       const accept = (specs: ReadonlyArray<{ case_id: string; spec_path: string | null; missing_need: string | null }>, optOuts: DraftRecord['warning_opt_outs']): void => {
         for (const { case_id: caseId, spec_path: specPath, missing_need: need } of specs) {
@@ -691,6 +762,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       }
       const outcome = await call({
         jobId, role, outputPath, buildPrompt, hashPrompt, routesWarnings: true, specCases: Object.fromEntries(cases.map((testCase) => [specPaths[testCase.id], testCase])),
+        ...(contractSpecs.length > 0 ? { gateContext: { contract_specs: contractSpecs } } : {}),
         gate: (value, { routeWarnings }) => {
           const parsed = parsePacketSidecar(value, narrowed);
           if (parsed.value === null) return { ok: false, errors: parsed.problems };
@@ -698,7 +770,8 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
           const output = gateOutputOf(kind, areaId, specs.map((entry) => ({ testCase: byId.get(entry.case_id)!.testCase, ...entry })), optOuts);
           const judged = judgeAutomationArea(output, cases, workspaceDir, area.cases, { profile, routeWarnings, flowVerificationCases: flowCases }).result;
           const tooLong = specs.flatMap(({ spec_path: file }) => (file !== null && byteLength(readRegularFile(workspaceDir, file) ?? '') > MAX_SPEC_BYTES ? [`${file} is longer than ${MAX_SPEC_BYTES} bytes`] : []));
-          const result = tooLong.length === 0 ? judged : { ...judged, ok: false, errors: [...judged.errors, ...tooLong] };
+          const refused = [...tooLong, ...specs.flatMap(({ spec_path: file }) => (file !== null && contractSpecs.includes(file) ? envelopeFindings(workspaceDir, file) : []))];
+          const result = refused.length === 0 ? judged : { ...judged, ok: false, errors: [...judged.errors, ...refused] };
           const attempt = state.jobs[jobId];
           const last = attempt.attempts > role.max_retries + (attempt.warningAttempts ?? 0);
           const onlyWarnings = result.routed !== undefined && result.routed.length === result.errors.length;
@@ -726,17 +799,35 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     const blocked: BlockedCase[] = [];
     const failing: Failing[] = [];
 
-    const judge = (entry: PlannedCase, input: CaseInput, check: CaseCheck & { result: 'failed' }): Failing => {
+    const judge = (entry: PlannedCase, input: CaseInput, check: CaseCheck & { result: 'failed' }, diagnostic: KeyedDiagnostic | null = null): Failing => {
       const { failure } = check;
+      const { testCase } = entry;
+      const source = readRegularFile(workspaceDir, entry.specPath) ?? '';
+      const step = { ...failedStepInfo(failure.errors, source, testCase), line: failure.errors.find((error) => error.line !== null)?.line ?? null };
       const verdict = classifyFailure({
         error: failure.errors.map((error) => error.message),
         infra_error: failure.infra,
         static_findings: failure.static_findings,
         responses: failure.responses,
         aria_excerpt: failure.aria?.text ?? null,
-        drift: driftOf(entry.testCase.id),
+        drift: driftOf(testCase.id),
+        attempt_failed: check.attempt_failed, step, diagnostic: diagnostic?.run ?? null, spec_source: source, test_case: testCase, contract_slice: contractForChecks(contract, contracts.get(testCase.id) ?? null),
       });
-      return { planned: entry, input, check, verdict, evidence: verdict.class === 'infra' ? '' : writeFailureEvidence(controlDir, input, check, verdict) };
+      return { planned: entry, input, check, verdict, step, diagnostic, evidence: verdict.class === 'infra' ? '' : writeFailureEvidence(controlDir, input, check, verdict, diagnostic) };
+    };
+    /**
+     * Looks at a failing draft once more through the recorder, keeps the trace with its
+     * evidence, and judges the same failure again with it: an earlier call that was
+     * refused says that the draft never reached its check. The failure is written down by
+     * now, and it stays one even when the draft passes here. An accepted spec is not
+     * looked at, because only the owner changes it, and neither is a draft that never ran.
+     */
+    const withDiagnostic = async (item: Failing): Promise<Failing> => {
+      const { planned, planned: { testCase }, input, check, verdict } = item;
+      if (verdict.class === 'infra' || check.failure.static_findings.length > 0 || !verifyContext.recordDiagnostic || isAcceptedOnce(item)) return item;
+      const key = diagnosticKey(check.hashes, run.buildFingerprint);
+      const recorded = savedDiagnostic(controlDir, testCase.id, key) ?? await diagnoseFailure(verifyContext, input);
+      return recorded === null ? item : judge(planned, input, check, { key, run: recorded });
     };
     const infraOf = (item: Failing): Interruption => {
       calls.fail();
@@ -769,7 +860,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
         return { kind: 'infra_error', record: { ...error.record, stage: 'automation' } };
       }
       const rounds = fix?.round;
-      const evidence = rounds === undefined ? [] : [draftFixJobId(kind, areaId, entry.testCase.id, rounds)];
+      const evidence = fix?.evidence ?? (rounds === undefined ? [] : [draftFixJobId(kind, areaId, entry.testCase.id, rounds)]);
       if (check.result !== 'failed') fix?.log(null);
       if (check.result === 'accepted') {
         recordCase(entry, check, check.verification_mode === 'fresh+repeat' ? 'verified' : 'verified-shared', { rounds, evidence });
@@ -779,9 +870,10 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
         giveUp(entry, check, check.reason, { rounds, evidence });
         return null;
       }
-      const item = judge(entry, input, check);
+      const judged = judge(entry, input, check);
       // Nothing is written for it: the case is checked again once the environment works.
-      if (item.verdict.class === 'infra') return infraOf(item);
+      if (judged.verdict.class === 'infra') return infraOf(judged);
+      const item = await withDiagnostic(judged);
       fix?.log(item);
       recordCase(entry, check, 'failed', { rounds, evidence: [item.evidence, ...evidence] });
       return item;
@@ -816,10 +908,25 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     // ---------------------------------------------------------- 5.4a classify, after the last run of the area
 
     const messagesOf = (failure: CaseFailure): string[] => failure.errors.map((error) => error.message);
+    const compared = atlas ? plan.packets.flatMap((packet) => compareWithDesign(atlas, packet)) : [];
     const clusters = detectFailureClusters(failing.filter((item) => item.check.failure.errors.length > 0)
-      .map((item) => ({ case_id: item.planned.testCase.id, spec_path: item.planned.specPath, error: messagesOf(item.check.failure) })));
+      .map((item) => ({ case_id: item.planned.testCase.id, spec_path: item.planned.specPath, error: messagesOf(item.check.failure), step: item.step })), MIN_CLUSTER_SIZE, {
+      // The pages of the atlas, and those on which a run of this area ended: a dialog that one draft opened shows what another one looks for.
+      pages: [
+        ...(atlas?.states ?? []).filter((state) => state.health === 'ok').map((state) => ({ nodes: state.controls, truncated: false })),
+        ...failing.flatMap(({ check: { failure: { aria } } }) => (aria ? [{ nodes: namedNodes(aria.text), truncated: aria.truncated }] : [])),
+      ],
+      not_seen_when_opened: compared.flatMap((entry) => entry.not_seen),
+      renamed: compared.flatMap((entry) => entry.drift.map(({ role, designed }) => ({ role, name: designed }))),
+    });
     const clusterOf = new Map(clusters.flatMap((cluster) => cluster.case_ids.map((caseId) => [caseId, cluster] as const)));
-    const isAcceptedOnce = (item: Failing): boolean => ledgerEntry(loadLedger(controlDir), item.planned.testCase.id)?.accepted_once === true;
+    /** Clusters that triage hears of, unless all their cases pass in the end. One whose drafts can be repaired becomes a finding only when that fails. */
+    const reported = new Set(clusters.filter((cluster) => cluster.cause !== 'repairable'));
+    /** What the ledger keeps of a failure that came before the check of its case. */
+    const notReached = (...items: Failing[]): string[] => {
+      const found = items.find((item) => item.verdict.zone === 'reach');
+      return found ? [`${NOT_REACHED}${safeLine(found.verdict.reason, 500, run.secrets)}`] : [];
+    };
     /** A failure for triage. A spec that a static gate refuses cannot be one, because Stage 6 could not run it. */
     const leaveToTriage = (item: Failing, reason: string, more: { rounds?: number; evidence?: string[] } = {}): void => {
       const { static_findings: findings } = item.check.failure;
@@ -842,19 +949,24 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       if (item.check.hashes.spec_sha256 === original) return item;
       if (first.check.hashes.spec_sha256 === original) {
         // The evidence file of a case holds its last check, and that one was about a fix.
-        writeFailureEvidence(controlDir, first.input, first.check, first.verdict);
+        writeFailureEvidence(controlDir, first.input, first.check, first.verdict, first.diagnostic);
         return first;
       }
       // Its check was in an earlier run. The runs of a fix say nothing about it, but the static gates do.
       const input = inputOf(entry);
       const findings = staticFindings(verifyContext, input).map((line) => safeLine(line, 600, run.secrets));
-      return { ...item, input, check: { ...unchecked(entry), result: 'failed', failure: { static_findings: findings, errors: [], infra: null, aria: null, responses: [] } } };
+      return {
+        ...item, input, diagnostic: null, step: { phase: 'unknown', itemId: null, itemKind: null, line: null },
+        check: { ...unchecked(entry), result: 'failed', failure: { static_findings: findings, errors: [], infra: null, aria: null, responses: [] } },
+      };
     };
     /** What a fix found out about the application, for the text and the build it answers for. That text is the draft of the author, which is what stays. */
     const findingOf = (caseId: string, text: string): NonNullable<DraftRecord['finding']> =>
       ({ spec_sha256: sha256(loadDraft(controlDir, caseId)!.source!), app_build_sha256: run.appBuildSha256, text: safeLine(text, 500, run.secrets) });
-    const appSuspectAfterFix = (item: Failing): string => `with a fixed draft the run failed in the application: ${item.verdict.reason}`;
+    const suspectAfterFix = ({ verdict }: Failing): string =>
+      (verdict.class === 'state-dependent' ? `with a fixed draft ${verdict.reason}` : `with a fixed draft the run failed in the application: ${verdict.reason}`);
 
+    const sameFailure = (cluster: FailureCluster): string => `${cluster.case_ids.length} cases fail at the same ${cluster.kind} (${cluster.signature})`;
     const fixable: Failing[] = [];
     for (const item of failing) {
       const { id: caseId } = item.planned.testCase;
@@ -862,45 +974,91 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       const draft = loadDraft(controlDir, caseId);
       const known = draft?.finding;
       if (isAcceptedOnce(item)) leaveToTriage(item, 'the spec was accepted before, so only the owner may change it');
-      else if (item.verdict.class === 'app-suspect') {
+      else if (!mayFix(item.verdict)) {
         const told = withoutFixes(item);
         if (told === item) leaveToTriage(item, item.verdict.reason);
         else {
           // The run went on with a chain of fixes that an earlier one left open.
-          const finding = findingOf(caseId, appSuspectAfterFix(item));
+          const finding = findingOf(caseId, suspectAfterFix(item));
           leaveToTriage(told, item.verdict.reason, { evidence: [`${FIX_FINDING}${finding.text}`] });
           saveDraft(controlDir, { ...draft!, advanced: false, feedback: [], finding, pending: null });
         }
-      } else if (cluster) {
+      } else if (cluster?.cause === 'drift') {
         const told = withoutFixes(item);
-        giveUp(told.planned, told.check, `${cluster.case_ids.length} cases fail at the same ${cluster.kind} (${cluster.signature}), so the cause is not this draft`, { evidence: [item.evidence] });
+        giveUp(told.planned, told.check, `${sameFailure(cluster)}, so the cause is not this draft`, { evidence: [item.evidence, ...notReached(item)] });
       } else if (known && known.spec_sha256 === item.check.hashes.spec_sha256 && known.app_build_sha256 === item.check.hashes.app_build_sha256) leaveToTriage(item, 'the draft fix reported a finding', { evidence: [`${FIX_FINDING}${known.text}`] });
       else if (config.maxDraftFixRounds < 1) {
         const told = withoutFixes(item);
-        giveUp(told.planned, told.check, `the draft fix is turned off, and the draft has a script error: ${item.verdict.reason}`, { evidence: [item.evidence] });
+        giveUp(told.planned, told.check, `the draft fix is turned off, and the draft has a script error: ${item.verdict.reason}`, { evidence: [item.evidence, ...notReached(item)] });
       } else fixable.push(item);
     }
 
     // ---------------------------------------------------------- 5.4b draft fix
 
     /** The page of the draft itself, or else how another failure of the area showed the same screen. */
-    const pageFor = (item: Failing): { text: string; truncated: boolean; of_case?: string } | null => {
-      if (item.check.failure.aria) return item.check.failure.aria;
+    const pageFor = (item: Failing): { text: string; truncated: boolean; of_case?: string; /** The errors of the run that ended on it. */ errors: string[] } | null => {
+      if (item.check.failure.aria) return { ...item.check.failure.aria, errors: messagesOf(item.check.failure) };
       const { primary_screen: screen, primary_actor: actor } = item.planned.packet;
       const other = kind === 'web' && screen !== null
         ? failing.find((entry) => entry !== item && entry.check.failure.aria !== null && entry.planned.packet.primary_screen === screen && entry.planned.packet.primary_actor === actor)
         : undefined;
-      return other ? { ...other.check.failure.aria!, of_case: other.planned.testCase.id } : null;
+      return other ? { ...other.check.failure.aria!, of_case: other.planned.testCase.id, errors: messagesOf(other.check.failure) } : null;
     };
 
-    async function fixDraft(first: Failing): Promise<Interruption | null> {
+    /** What the endpoints of the area answered to any of its failing drafts, names and types only. It is for the fix of a draft and never for an author. */
+    const pool = pooledShapes(failing.flatMap((item) => (item.diagnostic ? [item.diagnostic.run] : [])));
+    /** The guard with everything the area knows about a case. */
+    const guard = (item: Failing, texts: Pick<DraftFixInput, 'beforeSource' | 'afterSource' | 'originalSource'>): DraftFixVerdict => {
+      const { testCase, specPath } = item.planned;
+      return checkDraftFix({ ...texts, ...guardContext(testCase, specPath, item) });
+    };
+    const guardContext = (testCase: TestCase, specPath: string, item: Failing): Omit<DraftFixInput, 'beforeSource' | 'afterSource' | 'originalSource'> =>
+      ({ testCase, specPath, workspaceDir, profile, drift: driftOf(testCase.id), contractSlice: contractForChecks(contract, contracts.get(testCase.id) ?? null), diagnosticTrace: item.diagnostic?.run.trace ?? null });
+
+    /**
+     * Adds an import that the draft of the author forgot, without a model, and checks the
+     * draft again. The new text takes the place of what the author wrote, because an
+     * import says nothing about the application: whatever the draft finds out next, it
+     * finds out with it. Null when this is not what is wrong with the draft.
+     */
+    async function completeImport(item: Failing): Promise<{ after: Failing | Interruption | null } | null> {
+      const { planned: entry, planned: { testCase, specPath } } = item;
+      const draft = loadDraft(controlDir, testCase.id);
+      const before = readRegularFile(workspaceDir, specPath);
+      const infra = item.check.failure.infra;
+      if (!draft || before === null || calls.stopped) return null;
+      const repaired = withSupportImport(before, [...messagesOf(item.check.failure), ...(infra ? [infra.message] : [])], readRegularFile(workspaceDir, HELPER_MODULE));
+      // A run that was killed at this point has kept the new text and not written it into the folder yet.
+      const isKept = repaired !== null && repaired.source === draft.source;
+      if (repaired === null || (before !== draft.source && !isKept) || !guard(item, { beforeSource: before, afterSource: repaired.source }).ok) return null;
+      warnings.push(safeLine(`support-import: ${specPath} used ${repaired.name} of ${HELPER_MODULE} without an import, and code added it`));
+      if (!isKept) saveDraft(controlDir, { ...draft, source: repaired.source, code_fixes: (draft.code_fixes ?? 0) + 1 });
+      restoreSpec(workspaceDir, specPath, repaired.source);
+      return { after: await settle(entry) };
+    }
+
+    async function fixDraft(broken: Failing): Promise<FixResult> {
+      let first = broken;
+      // One import after the other: a run stops at the first name it does not know.
+      for (let left = MAX_IMPORTS_ADDED; left > 0 && mayFix(first.verdict); left -= 1) {
+        const done = await completeImport(first);
+        if (done === null) break;
+        const { after } = done;
+        if (after === null) return { stop: null, end: isAcceptedOnce(first) ? 'accepted' : 'given-up' };
+        if (isInterruption(after)) return { stop: after, end: 'given-up' };
+        first = after;
+      }
+      if (!mayFix(first.verdict)) {
+        leaveToTriage(first, first.verdict.reason);
+        return { stop: null, end: 'application' };
+      }
       const entry = first.planned;
       const { testCase, specPath } = entry;
       const caseId = testCase.id;
       const found = loadDraft(controlDir, caseId);
       if (!found || found.source === null) {
         giveUp(entry, first.check, 'nothing says what the author wrote, so a fix could not be undone', { evidence: [first.evidence] });
-        return null;
+        return { stop: null, end: 'given-up' };
       }
       const original = found.source;
       let draft: DraftRecord = found;
@@ -926,10 +1084,18 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
         const role = draftFixRole(base, areaId, specPath, outputPath);
         const feedback = draft.feedback;
         const current = item;
+        const page = pageFor(current);
+        const errors = messagesOf(current.check.failure);
+        // What the application answered would only teach the check to accept it. So not even the page may show it, whatever is wrong with the draft: the page can be that of another case.
+        const hiddenTexts = receivedTexts([...errors, ...(page?.errors ?? [])].join('\n'), run.secrets);
+        const seen = new Set(current.diagnostic?.run.trace.calls.map((entry) => `${entry.method} ${entry.path}`));
+        const { static_findings: refusedBy } = current.check.failure;
+        const shown = { error: refusedBy.length > 0 ? refusedBy.join('\n') : maskReceivedValues(errors.join('\n\n'), run.secrets), pooledShapes: formatPooledShapes(pool, seen), drift: driftOf(caseId) };
         const promptWith = (refusals: string[]): string => buildDraftFixPrompt({
           role, testCase, specPath, specSource: before, profile, secrets: run.secrets, outputPath,
-          error: current.check.failure.static_findings.length > 0 ? current.check.failure.static_findings.join('\n') : messagesOf(current.check.failure).join('\n\n'),
-          ariaExcerpt: pageFor(current), drift: driftOf(caseId), priorErrors: refusals,
+          ...shown, ariaExcerpt: page, hiddenTexts, priorErrors: refusals,
+          diagnosticSummary: current.diagnostic && formatDiagnosticSummary(current.diagnostic.run),
+          contract: (maxTokens) => buildContractSlice(contract, [testCase], { maxTokens }),
         });
         const buildPrompt = (priorErrors: string[]): string => {
           try {
@@ -948,22 +1114,27 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
           break;
         }
 
+        // A run that was killed in this round asks what it asked then: the second check of the same text may word its error differently, and the answer is paid for.
+        const asked = draft.pending?.round === round && draft.pending.source === before ? draft.pending.shown_sha256 : undefined;
+        const shownSha256 = asked ?? hashOf({ ...shown, page: page && { text: sha256(maskTexts(scrubbed(page.text, run.secrets), hiddenTexts)), truncated: page.truncated, of_case: page.of_case } });
         // From here on the file may change. This is what it goes back to when nobody can judge the change.
-        update({ pending: { round, source: before } });
+        update({ pending: { round, source: before, shown_sha256: shownSha256 } });
         const outcome = await call({
           jobId, role, outputPath, buildPrompt, routesWarnings: false, specCases: { [specPath]: testCase },
-          hashPrompt: canonicalJson({ step: 'draft-fix', round, build: run.buildFingerprint, case: caseSha256(testCase), spec_path: specPath, before: sha256(before), feedback }),
+          ...(current.input.hasContract ? { gateContext: { contract_specs: [specPath] } } : {}),
+          hashPrompt: canonicalJson({ step: 'draft-fix', round, build: run.buildFingerprint, case: caseSha256(testCase), spec_path: specPath, before: sha256(before), feedback, shown: shownSha256,
+            contract: contracts.get(caseId)?.sha256, diagnostic: current.diagnostic ? diagnosticSha256(current.diagnostic.run) : undefined }),
           gate: (value) => {
             const { problems } = parseDraftFixAnswer(value, caseId);
             return { ok: problems.length === 0, errors: problems };
           },
-        });
+        }, MAX_DRAFT_FIX_TURNS);
         // The answer decides, not what the job did to the file.
         restoreSpec(workspaceDir, specPath, before);
-        if (outcome === null) return { kind: 'stopped' };
+        if (outcome === null) return { stop: { kind: 'stopped' }, end: 'given-up' };
         const paused = outcome.kind === 'paused_budget' || outcome.kind === 'paused_rate_limit' ? outcome : null;
         // A cap can be reached by a job that finished. Its answer is paid for, so it counts before the run pauses.
-        if (paused && state.jobs[jobId]?.status !== 'done') return paused;
+        if (paused && state.jobs[jobId]?.status !== 'done') return { stop: paused, end: 'given-up' };
         if (outcome.kind === 'pending_external') {
           // Nobody waits here for a file from outside, and the next stage must not wait for it either.
           Object.assign(state.jobs[jobId], { status: 'skipped', skipReason: 'external-writer' });
@@ -988,12 +1159,11 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
           log({ advanced: false, feedback: [], finding });
           leaveToTriage(withoutFixes(current, first), `the draft fix reports a finding: ${finding.text}`, { rounds: round, evidence: [...evidence, `${FIX_FINDING}${finding.text}`] });
           close();
-          return paused;
+          return { stop: paused, end: 'finding' };
         } else {
           const after = answer.value.spec_source;
-          const guard = (from: string): string[] => checkDraftFix({ beforeSource: from, afterSource: after, testCase, specPath, workspaceDir, profile, drift: driftOf(caseId) }).problems;
-          // Also against the first draft: two allowed steps must not add up to one that is not.
-          const refused = after === before ? ['the answer changes nothing'] : [...new Set([...guard(before), ...(before === original ? [] : guard(original))])];
+          const judged = after === before ? { problems: ['the answer changes nothing'] } : guard(current, { beforeSource: before, afterSource: after, originalSource: original });
+          const { problems: refused, driftNotes: notes } = judged as DraftFixVerdict;
           if (refused.length > 0) spend(refused);
           else {
             restoreSpec(workspaceDir, specPath, after);
@@ -1002,7 +1172,8 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
               log: (failed) => log({
                 advanced: failed !== null && didFailureAdvance(current.check.last_failed_step_index, failed.check.last_failed_step_index),
                 feedback: [],
-                finding: failed?.verdict.class === 'app-suspect' ? findingOf(caseId, appSuspectAfterFix(failed)) : null,
+                finding: failed !== null && !mayFix(failed.verdict) ? findingOf(caseId, suspectAfterFix(failed)) : null,
+                drift_notes: notes,
               }),
             });
             // The round closes last: as long as it is open, a killed run still goes back to the draft of the author.
@@ -1010,35 +1181,128 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
               const settled = ledgerEntry(loadLedger(controlDir), caseId)!;
               if (settled.status === 'unverified') {
                 restoreSpec(workspaceDir, specPath, original);
-                giveUp(entry, unchecked(entry), settled.unverified_reason!, { rounds: round, evidence: settled.evidence_refs });
+                giveUp(entry, unchecked(entry), settled.unverified_reason!, { rounds: round, evidence: [...settled.evidence_refs, ...notReached(first)] });
               }
               close();
-              return paused;
+              return { stop: paused, end: settled.status === 'unverified' ? 'given-up' : 'accepted' };
             }
-            if (isInterruption(next)) return next;
-            if (next.verdict.class === 'app-suspect') {
+            if (isInterruption(next)) return { stop: next, end: 'given-up' };
+            if (!mayFix(next.verdict)) {
               leaveToTriage(withoutFixes(next, first), next.verdict.reason, { rounds: round, evidence: [...evidence, `${FIX_FINDING}${draft.pending!.outcome!.finding!.text}`] });
               close();
-              return paused;
+              return { stop: paused, end: 'application' };
             }
             close();
             item = next;
             last = next.verdict.reason;
           }
         }
-        if (paused) return paused;
+        if (paused) return { stop: paused, end: 'given-up' };
       }
       // Nothing passed. What stays is the draft of the author, never a half accepted chain of fixes.
       const changed = readRegularFile(workspaceDir, specPath) !== original;
       if (changed) restoreSpec(workspaceDir, specPath, original);
-      update({ pending: null, advanced: false });
+      update({ pending: null, advanced: false, drift_notes: undefined });
       const { draft_fix_rounds: rounds = 0 } = ledgerEntry(loadLedger(controlDir), caseId) ?? {};
       // The last runs were those of a fix. The evidence keeps them, but they say nothing about the text that stays.
-      giveUp(entry, changed ? unchecked(entry) : item.check, `no accepted run after ${rounds} round(s) of the draft fix: ${last}`, { evidence: [item.evidence] });
-      return null;
+      giveUp(entry, changed ? unchecked(entry) : item.check, `no accepted run after ${rounds} round(s) of the draft fix: ${last}`, { evidence: [item.evidence, ...notReached(item, first)] });
+      return { stop: null, end: 'given-up' };
     }
 
-    const fixes = (await settleAll(fixable, fixDraft, () => calls.fail())).filter((entry) => entry !== null);
+    /**
+     * Does to one draft what repaired another one of its cluster, without a model and
+     * without a round. The guard judges it for this case, and the draft goes through its
+     * own whole check. `own-fix` means that this did not help, and the draft is what it was.
+     */
+    async function carryOver(item: Failing, rewrites: readonly LocatorRewrite[], from: string): Promise<Interruption | 'done' | 'own-fix'> {
+      const { planned: entry, planned: { testCase: { id: caseId }, specPath } } = item;
+      const draft = loadDraft(controlDir, caseId);
+      const before = readRegularFile(workspaceDir, specPath);
+      const after = before === null || before !== draft?.source ? null : applyRewrites(before, rewrites);
+      if (!draft || before === null || after === null) return 'own-fix';
+      const { ok, driftNotes: notes } = guard(item, { beforeSource: before, afterSource: after });
+      if (!ok) return 'own-fix';
+      if (calls.stopped) return { kind: 'stopped' };
+      const rounds = ledgerEntry(loadLedger(controlDir), caseId)?.draft_fix_rounds ?? 0;
+      const evidence = [`${CARRIED_OVER}${from}`];
+      // Not counted, but open like a round: a run that is killed now goes back to the draft.
+      let open = saveDraft(controlDir, { ...draft, pending: { round: rounds + 1, source: before } });
+      restoreSpec(workspaceDir, specPath, after);
+      const next = await settle(entry, {
+        round: rounds, evidence,
+        log: (failed) => {
+          const finding = failed !== null && !mayFix(failed.verdict) ? findingOf(caseId, suspectAfterFix(failed)) : null;
+          const outcome: RoundOutcome = { advanced: draft.advanced, feedback: draft.feedback, finding, ...(failed === null ? { drift_notes: notes, code_fixes: (draft.code_fixes ?? 0) + 1 } : {}) };
+          open = saveDraft(controlDir, { ...open, pending: { ...open.pending!, outcome } });
+        },
+      });
+      if (next === null) {
+        const settled = ledgerEntry(loadLedger(controlDir), caseId)!;
+        if (settled.accepted_once) saveDraft(controlDir, { ...open, ...open.pending!.outcome, pending: null });
+        else {
+          restoreSpec(workspaceDir, specPath, before);
+          giveUp(entry, unchecked(entry), settled.unverified_reason ?? 'the check of the fixed draft proves nothing', { evidence: [...evidence, ...notReached(item)] });
+          saveDraft(controlDir, draft);
+        }
+        return 'done';
+      }
+      if (isInterruption(next)) return next;
+      if (!mayFix(next.verdict)) {
+        const finding = findingOf(caseId, suspectAfterFix(next));
+        leaveToTriage(withoutFixes(next, item), next.verdict.reason, { evidence: [...evidence, `${FIX_FINDING}${finding.text}`] });
+        saveDraft(controlDir, { ...draft, finding, pending: null });
+        return 'done';
+      }
+      // The text, the evidence and the result are those of the draft again, which now gets a fix of its own.
+      restoreSpec(workspaceDir, specPath, before);
+      writeFailureEvidence(controlDir, item.input, item.check, item.verdict, item.diagnostic);
+      recordCase(entry, item.check, 'failed', { evidence: [item.evidence] });
+      saveDraft(controlDir, draft);
+      return 'own-fix';
+    }
+
+    /**
+     * Repairs one draft of a cluster with a model and carries that over to the others. A
+     * lead whose fixed draft then failed in the application repaired its locator but
+     * proved nothing, so the next one takes its place. A lead that nobody could repair
+     * speaks for the whole cluster.
+     */
+    async function fixCluster(cluster: FailureCluster, members: readonly Failing[]): Promise<Interruption[]> {
+      const waiting = [...members];
+      for (let lead = waiting.shift(); lead !== undefined; lead = waiting.shift()) {
+        const { planned: { testCase: { id: leadId }, testCase, specPath } } = lead;
+        const { stop: interruption, end } = await fixDraft(lead);
+        if (interruption) return [interruption];
+        if (end === 'application') continue;
+        if (end !== 'accepted') {
+          reported.add(cluster);
+          for (const item of waiting) {
+            const told = withoutFixes(item);
+            giveUp(told.planned, told.check, `${sameFailure(cluster)}, and no fix of ${leadId} repaired it`, { evidence: [item.evidence, ...notReached(item)] });
+          }
+          return [];
+        }
+        const [before, after] = [loadDraft(controlDir, leadId)?.source ?? null, readRegularFile(workspaceDir, specPath)];
+        const rewrites = before === null || after === null || before === after ? null
+          : locatorRewrites({ beforeSource: before, afterSource: after, ...guardContext(testCase, specPath, lead) });
+        const left: Failing[] = [];
+        for (const item of waiting) {
+          const result = rewrites === null || rewrites.length === 0 ? 'own-fix' : await carryOver(item, rewrites, leadId);
+          if (result === 'own-fix') left.push(item);
+          else if (result !== 'done') return [result];
+        }
+        return stopsOf(await settleAll(left, fixDraft, () => calls.fail()));
+      }
+      return [];
+    }
+    const stopsOf = (results: readonly FixResult[]): Interruption[] => results.flatMap(({ stop: interruption }) => (interruption ? [interruption] : []));
+
+    // Drafts that fail at one element are one piece of work, and so is every other draft.
+    const together = Map.groupBy(fixable, (item) => {
+      const cluster = clusterOf.get(item.planned.testCase.id);
+      return cluster?.cause === 'repairable' ? cluster : item;
+    });
+    const fixes = (await settleAll([...together], ([key, items]) => ('case_ids' in key && items.length > 1 ? fixCluster(key, items) : fixDraft(items[0]).then((result) => stopsOf([result]))), () => calls.fail())).flat();
     const fixStop = fixes.find((entry) => entry.kind === 'infra_error') ?? fixes.find((entry) => entry.kind !== 'stopped') ?? fixes[0];
     if (fixStop) return interrupted(fixStop);
 
@@ -1056,7 +1320,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     try {
       assembled = writeAssembledArea({
         workspaceDir, kind, area, ledger: { version: 1, entries: own }, blocked,
-        driftFindings: [...drift, ...clusters.map((cluster) => clusterFinding(cluster, byId))],
+        driftFindings: [...drift, ...clusters.filter((cluster) => reported.has(cluster) && !cluster.case_ids.every((caseId) => own[caseId]?.status.startsWith('verified'))).map((cluster) => clusterFinding(cluster, byId)), ...planned.flatMap((entry) => pathFindings(entry, own[entry.testCase.id]))],
         warningOptOuts: planned.flatMap((entry) => loadDraft(controlDir, entry.testCase.id)?.warning_opt_outs ?? []),
         extraSpecPaths: new Map(planned.map((entry) => [entry.testCase.id, inputOf(entry).extraSpecPaths ?? []])),
       });
@@ -1080,6 +1344,15 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     if (changed) run.onNewOutput();
     run.save();
     return { kind: 'done', value: assembled.manifest };
+  }
+
+  /** What an accepted fix hides: the draft read one place of an answer, the application has another, and no document says which is right. */
+  function pathFindings({ testCase: { id: caseId }, specPath, packet }: PlannedCase, result: LedgerEntry | undefined): AutomationDriftFinding[] {
+    const draft = loadDraft(controlDir, caseId);
+    if (!draft?.drift_notes?.length || result?.accepted_once !== true || readRegularFile(workspaceDir, specPath) === draft.source) return [];
+    return draft.drift_notes.map((note) => ({
+      actor: packet.primary_actor ?? 'guest', route: packet.primary_screen ?? '(no route named)', role: 'answer', designed: 'the place that the draft of the author read', observed: safeLine(note), case_ids: [caseId],
+    }));
   }
 
   // ---------------------------------------------------------------- the record of an area
@@ -1140,13 +1413,43 @@ export function stage5Notes(controlDir: string, manifests: readonly AutomationAr
   for (const { specs, drift_findings: drift = [] } of manifests) {
     for (const { case_id: caseId } of specs) {
       const found = drift.filter((entry) => entry.case_ids.includes(caseId));
-      const finding = ledgerEntry(ledger, caseId)?.evidence_refs.find((ref) => ref.startsWith(FIX_FINDING))?.slice(FIX_FINDING.length);
-      if (found.length > 0 || finding !== undefined) {
-        notes.set(caseId, { untrusted: true, ...(found.length > 0 ? { drift_findings: found } : {}), ...(finding === undefined ? {} : { draft_fix_finding: finding }) });
+      const refs = ledgerEntry(ledger, caseId)?.evidence_refs ?? [];
+      const said = (prefix: string): string | undefined => refs.find((ref) => ref.startsWith(prefix))?.slice(prefix.length);
+      const [finding, notReached] = [said(FIX_FINDING), said(NOT_REACHED)];
+      if (found.length > 0 || finding !== undefined || notReached !== undefined) {
+        notes.set(caseId, {
+          untrusted: true, ...(found.length > 0 ? { drift_findings: found } : {}), ...(finding === undefined ? {} : { draft_fix_finding: finding }),
+          ...(notReached === undefined ? {} : { check_not_reached: notReached }),
+        });
       }
     }
   }
   return notes;
+}
+
+/** The cases that have no result because no draft came as far as their check. It lies beside the evidence of the failures, and is none. */
+export const NOT_REACHED_FILE = 'work/evidence/stage5-not-reached.json';
+const MAX_NOT_REACHED = 50;
+
+/**
+ * Writes that list for triage and for a person, and returns it. Without a case there is
+ * no file, and one that an earlier execution left is removed. `executionId` is null when
+ * every case is unverified, so that nothing could run.
+ */
+export function writeNotReached(workspaceDir: string, notes: ReadonlyMap<string, EvidenceNotes>, executionId: string | null): Array<{ case_id: string; check_not_reached: string }> {
+  const cases = [...notes].flatMap(([caseId, note]) => (note.check_not_reached === undefined ? [] : [{ case_id: caseId, check_not_reached: note.check_not_reached }])).sort((a, b) => byText(a.case_id, b.case_id));
+  if (cases.length === 0) {
+    removeRegularFileIfPresent(workspaceDir, NOT_REACHED_FILE);
+    return cases;
+  }
+  writeRegularFileAtomic(workspaceDir, NOT_REACHED_FILE, `${JSON.stringify({
+    untrusted: true,
+    execution_id: executionId,
+    about: 'These cases did not run: no draft of them came as far as its check, and the reason may be a broken setup of the application. This is no evidence packet. Write no finding and no draft for them and do not cite this file. When a failing case shows the same symptom, name them in its reason.',
+    total: cases.length,
+    cases: cases.slice(0, MAX_NOT_REACHED),
+  }, null, 2)}\n`);
+  return cases;
 }
 
 /** A cluster as a finding for triage: what many specs look for in the same place, and that they do not find it. */

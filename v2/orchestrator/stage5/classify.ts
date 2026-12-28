@@ -1,21 +1,39 @@
 // Step 5.4a: whose fault a failed draft is, decided by code
 // (docs/adr/stage5-packet-decomposition.md).
 //
-// `script` opens the draft fix, so it needs a proof: the error itself says that
-// the spec cannot run or cannot find what it acts on. `infra` needs a failure
-// around the test. Everything else is `app-suspect` and goes to triage, because
-// a wrong "script" could teach a test to accept a bug, while a wrong
-// "app-suspect" only costs somebody a look.
+// The question is how far the draft came. A failure in the `reach` zone lies before
+// the first check of an outcome, or an earlier call was refused, so the test never
+// saw the event it is about: that and an error that proves itself (`script`) open the
+// draft fix. In the `oracle` zone the event happened and the check disagrees, and a
+// draft that passes once and then fails (`state-dependent`) looks exactly like an
+// application that breaks on the second try. Both go to triage and never to a fix:
+// a wrong "script" could teach a test to accept a bug, while a wrong "app-suspect"
+// only costs somebody a look. `infra` needs a failure around the test.
 //
 // Messages of the application can stand inside an error, so only the first line
 // of an error and the lines Playwright itself writes are read as a statement.
 import type { InfraErrorRecord } from '../infra-error.ts';
-import type { AutomationDriftFinding } from '../../schemas.ts';
-import { namedNodes, printedErrorStatus } from './aria-page.ts';
+import type { AutomationDriftFinding, TestCase } from '../../schemas.ts';
+import { namedNodes, printedErrorStatus, type AriaNode } from './aria-page.ts';
+import type { ContractSlice } from './contract-slice.ts';
+import type { DiagnosticRun } from './diagnostic-recorder.ts';
+import { readUpstream, type Upstream } from './reach.ts';
 import { byText, safeLine, scrubbed } from './shared.ts';
+import type { FailedStepInfo } from './verify.ts';
 
-export type FailureClass = 'script' | 'app-suspect' | 'infra';
-export type FailureVerdict = { class: FailureClass; reason: string };
+export type FailureClass = 'script' | 'state-dependent' | 'app-suspect' | 'infra';
+export type FailureZone = 'reach' | 'script' | 'oracle' | 'state-dependent' | 'infra';
+export type FailureVerdict = {
+  class: FailureClass;
+  reason: string;
+  /** Where the failure lies. Only `reach` and `script` ever open a draft fix, and both have the class `script`. */
+  zone?: FailureZone;
+  /** The draft fix may see none of the values that the application gave, also not on the page. */
+  valueBlind?: boolean;
+};
+
+/** Whether a verdict may open a draft fix. Everything else belongs to triage. */
+export const mayFix = (verdict: FailureVerdict): boolean => verdict.class === 'script';
 
 export type FailureInput = {
   /** The error of the run, or all of them in the order of the report. */
@@ -30,6 +48,16 @@ export type FailureInput = {
   aria_excerpt?: string | null;
   /** Drift the atlas recorded for the pages of the case. */
   drift?: ReadonlyArray<Pick<AutomationDriftFinding, 'role' | 'designed' | 'observed'>>;
+  /** Which of the two runs failed, as the check of the case recorded it. */
+  attempt_failed?: 1 | 2 | null;
+  /** Where in the case it failed (`failedStepInfo`). Without it only an error that proves itself opens a fix. */
+  step?: Pick<FailedStepInfo, 'phase' | 'itemId' | 'itemKind'> & { line?: number | null };
+  /** One more run of the same draft through the recorder. It moves a failure between the zones and accepts nothing. */
+  diagnostic?: DiagnosticRun | null;
+  /** The spec, its case and the documents of its endpoints. The trace is read against them. */
+  spec_source?: string;
+  test_case?: TestCase;
+  contract_slice?: ContractSlice | null;
 };
 
 // ---------------------------------------------------------------- reading an error
@@ -93,7 +121,17 @@ const folded = (text: string): string => text.replace(/\s+/g, ' ').trim().toLowe
 
 // ---------------------------------------------------------------- the verdict
 
-const verdict = (kind: FailureClass, reason: string): FailureVerdict => ({ class: kind, reason: safeLine(reason) });
+const ZONE_OF: Readonly<Record<FailureClass, FailureZone>> = { script: 'script', 'state-dependent': 'state-dependent', 'app-suspect': 'oracle', infra: 'infra' };
+const verdict = (kind: FailureClass, reason: string): FailureVerdict => ({ class: kind, reason: safeLine(reason), zone: ZONE_OF[kind] });
+/** The draft never saw its event. What it did see is no help for a fix, only a temptation. */
+const reached = (reason: string): FailureVerdict => ({ class: 'script', reason: safeLine(reason), zone: 'reach', valueBlind: true });
+
+/** A `script` verdict that rests on the error alone: broken code, a selector that is none, or more than one element. */
+const provesItself = (message: string): boolean =>
+  BROKEN_CODE.some((pattern) => pattern.test(message)) || isAmbiguous(message) || BAD_SELECTOR.test(API_CALL.exec(message)?.[2] ?? '');
+/** Playwright found more than one element. A value next to it would mean that one of them was read after all. */
+const isAmbiguous = (message: string): boolean =>
+  ASSERTION.test(message) ? STRICT_IN_ASSERTION.test(message) && !RECEIVED.test(message) : /^Error: strict mode violation: /.test(API_CALL.exec(message)?.[2] ?? '');
 
 function classifyMessage(message: string, input: FailureInput): FailureVerdict {
   const [first = ''] = message.split('\n');
@@ -131,10 +169,27 @@ function classifyMessage(message: string, input: FailureInput): FailureVerdict {
   return suspect(first === '' ? 'the run failed without an error text' : `no proof of a script error: ${first}`);
 }
 
+const messagesOf = (error: FailureInput['error']): string[] =>
+  (typeof error === 'string' ? [error] : [...(error ?? [])]).map((entry) => messageOf(entry).replace(TEST_TIMEOUT_LINE, '').trim()).filter(Boolean);
+
+/** What the trace says. A run that passed this time says nothing about the failure. */
+function upstreamOf(input: FailureInput): Upstream | null {
+  const { diagnostic, spec_source: source, test_case: testCase } = input;
+  if (!diagnostic || diagnostic.passed_on_diagnostic_rerun || source === undefined || testCase === undefined) return null;
+  return readUpstream({ trace: diagnostic.trace, source, testCase, contract: input.contract_slice ?? null, itemId: input.step?.itemId ?? null, line: input.step?.line ?? null });
+}
+
 /**
- * The class of one failed case. The order matters: a spec that never ran says
- * nothing about the application, a broken environment nothing about the spec, and
- * an answer of the server that is wrong by itself outweighs what the spec did next.
+ * The class of one failed case. The order matters, and the first rule that fits decides:
+ *
+ * 1. A spec that never ran says nothing about the application, a broken environment nothing about the spec.
+ * 2. A 5xx or an answer against its document is a finding, whatever the draft did next.
+ * 3. Passed once and then failed: a real bug of a repeated submission looks the same, so nobody fixes the test.
+ * 4. An error that proves itself is the fault of the script.
+ * 5. Before the first check of an outcome the draft did not reach what it is about.
+ * 6. Neither did it when an earlier call was refused, or lacked a field that the draft reads.
+ * 7. Nor when the event was refused over a field of which neither the case nor a document says anything.
+ * 8. Any other failed check is a question about the application.
  */
 export function classifyFailure(input: FailureInput): FailureVerdict {
   const [finding] = input.static_findings ?? [];
@@ -149,11 +204,25 @@ export function classifyFailure(input: FailureInput): FailureVerdict {
   const wrong = input.responses?.find((answer) => answer.off_contract === true || !(answer.status < 500));
   if (wrong) return verdict('app-suspect', `the application answered with status ${wrong.status}${wrong.off_contract ? ', which its contract does not allow' : ''}`);
 
-  const messages = (typeof input.error === 'string' ? [input.error] : [...(input.error ?? [])]).map((error) => messageOf(error).replace(TEST_TIMEOUT_LINE, '').trim()).filter(Boolean);
-  if (messages.length === 0) return verdict('app-suspect', 'the run failed without an error that names a cause');
+  const messages = messagesOf(input.error);
   const verdicts = messages.map((message) => classifyMessage(message, input));
   // One open question is enough: every error has to be proven before the whole failure is.
-  return verdicts.find((entry) => entry.class === 'app-suspect') ?? verdicts.find((entry) => entry.class === 'infra') ?? verdicts[0];
+  const byError = messages.length === 0 ? verdict('app-suspect', 'the run failed without an error that names a cause')
+    : verdicts.find((entry) => entry.class === 'app-suspect') ?? verdicts.find((entry) => entry.class === 'infra') ?? verdicts[0];
+  if (byError.class === 'infra') return byError;
+
+  const upstream = upstreamOf(input);
+  if (upstream?.broken) return verdict('app-suspect', upstream.broken);
+  const status = printedErrorStatus(input.aria_excerpt ?? '');
+  if (status !== null && Number(status) >= 500) return byError.class === 'app-suspect' ? byError : verdict('app-suspect', `the page says status ${status}`);
+  if (input.attempt_failed === 2) return verdict('state-dependent', `the first run passed and the second one failed: ${byError.reason}`);
+  if (byError.class === 'script' && messages.some(provesItself)) return byError;
+
+  const { phase = 'unknown', itemKind = null } = input.step ?? {};
+  if (phase === 'before-oracle') return reached(`it failed before the first check of an outcome: ${byError.reason}`);
+  if (byError.class === 'script') return byError;
+  if (upstream?.reach && (itemKind === 'expectation' || phase === 'in-stimulus')) return reached(`the draft never reached what it checks: ${upstream.reach}`);
+  return byError;
 }
 
 // ---------------------------------------------------------------- one cause behind many failures
@@ -166,7 +235,27 @@ export type FailedSpec = {
   error: string | readonly string[] | null;
   /** The route or endpoint that failed, when the caller knows it. Used only when the error names no element. */
   route?: string | null;
+  /** Where in its case the spec failed (`failedStepInfo`). */
+  step?: Pick<FailedStepInfo, 'phase' | 'itemKind'>;
 };
+
+/** What the area knows about its pages. Without it a cluster has no cause. */
+export type ClusterContext = {
+  /** Every page that somebody saw: those of the atlas, and those on which a failed run ended. */
+  pages: ReadonlyArray<{ nodes: readonly AriaNode[]; /** The page goes on, so a missing element proves nothing. */ truncated: boolean }>;
+  /** Controls that the design names and that no page shows when it opens. A dialog or a menu may hold them. */
+  not_seen_when_opened: readonly AriaNode[];
+  /** Designed names that a page shows in another form. The atlas recorded that, so a fix may use the observed one. */
+  renamed?: readonly AriaNode[];
+};
+
+/**
+ * `drift`: no page of the area has the element, so no draft is worth a fix.
+ * `repairable`: the drafts look for something in the wrong way or too early, and what
+ * repairs one of them may repair all. `symptom`: they met at an element or a route
+ * that is there; the cluster is worth a line for triage, and every case goes its own way.
+ */
+export type ClusterCause = 'drift' | 'repairable' | 'symptom';
 
 export type FailureCluster = {
   kind: 'locator' | 'route';
@@ -174,6 +263,7 @@ export type FailureCluster = {
   signature: string;
   case_ids: string[];
   spec_paths: string[];
+  cause?: ClusterCause;
 };
 
 /** `/orders/17?x=1` and `/orders/18` are one route; so are two addresses that differ in the host. */
@@ -181,36 +271,65 @@ const routeSignature = (route: string): string =>
   route.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, '').replace(/\?[^#]*/g, '')
     .split('/').map((segment) => (/^(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{24,})$/i.test(segment) ? '{id}' : segment)).join('/').replace(/(?<=[^/#])\/+$/, '') || '/';
 
-function signatureOf(failure: FailedSpec): { kind: FailureCluster['kind']; signature: string } | null {
-  const messages = (typeof failure.error === 'string' ? [failure.error] : [...(failure.error ?? [])]).map(messageOf);
+/** What a failure looks for, and the error that says so. */
+type Symptom = { kind: FailureCluster['kind']; signature: string; locator: string | null; message: string };
+
+function symptomOf(failure: FailedSpec): Symptom | null {
+  const messages = messagesOf(failure.error);
   for (const message of messages) {
     const locator = locatorOf(message);
     // `row-17` and `row-18` are the same mistake.
-    if (locator !== null) return { kind: 'locator', signature: safeLine(locator.replace(/\d+/g, '#')) };
+    if (locator !== null) return { kind: 'locator', signature: safeLine(locator.replace(/\d+/g, '#')), locator, message };
   }
-  const address = failure.route ?? messages.map((message) => /^(?:Error: )?(?:page|frame)\.\w+: [^\n]*? at (\S+)/.exec(message)?.[1] ?? /^\s*-\s+→ [A-Z]+ (\S+)$/m.exec(message)?.[1]).find(Boolean);
-  return address ? { kind: 'route', signature: safeLine(routeSignature(address)) } : null;
+  const named = messages.flatMap((message) => {
+    const address = /^(?:Error: )?(?:page|frame)\.\w+: [^\n]*? at (\S+)/.exec(message)?.[1] ?? /^\s*-\s+→ [A-Z]+ (\S+)$/m.exec(message)?.[1];
+    return address ? [{ address, message }] : [];
+  })[0];
+  const address = failure.route ?? named?.address;
+  return address ? { kind: 'route', signature: safeLine(routeSignature(address)), locator: null, message: named?.message ?? messages[0] ?? '' } : null;
+}
+
+type Member = { failure: FailedSpec; symptom: Symptom };
+
+/** Whether a cluster proves that the application lacks something. In doubt it does not: then a fix may be tried. */
+function causeOf(kind: FailureCluster['kind'], members: readonly Member[], { pages, not_seen_when_opened: notSeen, renamed = [] }: ClusterContext): ClusterCause {
+  // A value was read, so the element is there.
+  if (members.some(({ symptom }) => RECEIVED.test(symptom.message))) return 'symptom';
+  const mayBeTheDraft = ({ failure: { step }, symptom }: Member): boolean => isAmbiguous(symptom.message) || step?.phase === 'before-oracle' || step?.itemKind === 'setup';
+  // A route has no locator that could be carried from one draft to the next.
+  if (kind === 'route') return members.some(mayBeTheDraft) ? 'symptom' : 'drift';
+  const isNowhere = ({ symptom }: Member): boolean => {
+    const wanted = roleAndName(symptom.locator!);
+    if (wanted === null || pages.length === 0) return false;
+    const shows = (node: AriaNode): boolean => node.role === wanted.role && folded(node.name).includes(folded(wanted.name));
+    // The case may name it in fewer words than the draft, or in more.
+    const isDesigned = (node: AriaNode): boolean => shows(node) || (node.role === wanted.role && folded(wanted.name).includes(folded(node.name)));
+    return ![...notSeen, ...renamed].some(isDesigned) && pages.every((page) => !page.truncated && !page.nodes.some(shows));
+  };
+  return members.every((member) => !mayBeTheDraft(member) && isNowhere(member)) ? 'drift' : 'repairable';
 }
 
 /**
- * Failures of at least `minClusterSize` specs at the same element or route. Then
- * the atlas, the drift or the application is the finding, and no single spec is
- * worth a fix. Two failures of one spec count once.
+ * Failures of at least `minClusterSize` specs at the same element or route. Two
+ * failures of one spec count once. With a `context` every cluster has a cause, and
+ * only a `drift` is a reason to give up on its drafts before anybody tried a fix.
  */
-export function detectFailureClusters(failures: readonly FailedSpec[], minClusterSize: number = MIN_CLUSTER_SIZE): FailureCluster[] {
-  const clusters = new Map<string, FailureCluster>();
+export function detectFailureClusters(failures: readonly FailedSpec[], minClusterSize: number = MIN_CLUSTER_SIZE, context?: ClusterContext): FailureCluster[] {
+  const clusters = new Map<string, Member[]>();
   for (const failure of failures) {
-    const found = signatureOf(failure);
-    if (!found) continue;
-    const key = `${found.kind}\0${found.signature}`;
-    const cluster = clusters.get(key) ?? { ...found, case_ids: [], spec_paths: [] };
-    cluster.case_ids.push(failure.case_id);
-    cluster.spec_paths.push(failure.spec_path);
-    clusters.set(key, cluster);
+    const symptom = symptomOf(failure);
+    if (!symptom) continue;
+    const key = `${symptom.kind}\0${symptom.signature}`;
+    clusters.set(key, [...(clusters.get(key) ?? []), { failure, symptom }]);
   }
   const unique = (list: string[]): string[] => [...new Set(list)].sort(byText);
-  return [...clusters.values()].map((cluster) => ({ ...cluster, case_ids: unique(cluster.case_ids), spec_paths: unique(cluster.spec_paths) }))
-    .filter((cluster) => cluster.spec_paths.length >= minClusterSize)
+  return [...clusters.values()].map((members): FailureCluster => {
+    const [{ symptom: { kind, signature } }] = members;
+    return {
+      kind, signature, case_ids: unique(members.map(({ failure }) => failure.case_id)), spec_paths: unique(members.map(({ failure }) => failure.spec_path)),
+      ...(context ? { cause: causeOf(kind, members, context) } : {}),
+    };
+  }).filter((cluster) => cluster.spec_paths.length >= minClusterSize)
     .sort((a, b) => b.spec_paths.length - a.spec_paths.length || byText(a.kind, b.kind) || byText(a.signature, b.signature));
 }
 

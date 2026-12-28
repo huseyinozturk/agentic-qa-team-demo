@@ -23,6 +23,7 @@ import { runProjectSpecs } from '../orchestrator/project-runner.ts';
 import { checkStimulusContracts } from '../orchestrator/stimulus-gate.ts';
 import { loopbackTestData } from '../orchestrator/loopback-origin.ts';
 import { REREAD_FLAG, rereadFeedback, rereadFlags, rereadWarnings } from '../orchestrator/warning-routing.ts';
+import { specEnvelopeGuessFindings } from './envelope-guess.ts';
 import { specCredentialAccessFindings, specLocatorPolicyFindings, specLoopbackFindings } from './spec-policy.ts';
 
 export { assertNoWorkspaceSymlinkEscape };
@@ -1070,7 +1071,7 @@ function importedSpecs(workspaceDir: string, relative: string): string[] {
  * a case of somebody else: such a file is refused unread, and the cases come from
  * broker memory and never from `work/cases/`.
  */
-function lintPinnedSpec(workspaceDir: string, file: string, specCases: Readonly<Record<string, TestCase>>, lintOpts: { profile?: TargetProfile; warningOptOuts?: readonly WarningOptOut[]; routeWarnings?: boolean }): ReturnType<typeof lintSpecFile> {
+function lintPinnedSpec(workspaceDir: string, file: string, specCases: Readonly<Record<string, TestCase>>, contractSpecs: ReadonlySet<unknown>, lintOpts: { profile?: TargetProfile; warningOptOuts?: readonly WarningOptOut[]; routeWarnings?: boolean }): ReturnType<typeof lintSpecFile> {
   const refused = (message: string): ReturnType<typeof lintSpecFile> => ({ file, ok: false, problems: [{ line: 1, rule: 'job-scope', message }] });
   if (!Object.hasOwn(specCases, file)) return refused(`this job writes and checks only ${Object.keys(specCases).join(', ')}`);
   const pinned = specCases[file];
@@ -1079,14 +1080,20 @@ function lintPinnedSpec(workspaceDir: string, file: string, specCases: Readonly<
   // The linter reads what a spec imports and quotes from it.
   const foreign = importedSpecs(workspaceDir, file);
   if (foreign.length > 0) return refused(`a spec must not import another spec: ${foreign.join(', ')}`);
-  return lintSpecFile(workspaceDir, file, [pinned], new Set([pinned.id]), lintOpts);
+  const lint = lintSpecFile(workspaceDir, file, [pinned], new Set([pinned.id]), lintOpts);
+  const guesses = source !== null && contractSpecs.has(file) ? specEnvelopeGuessFindings(source, file) : [];
+  return guesses.length === 0 ? lint : { ...lint, ok: false, problems: [...lint.problems, ...guesses] };
 }
 
 export function runSpecLint(ctx: ToolCallContext, files: string[]): unknown {
   const profile = loadBrokerProfile(ctx);
   const lintOpts = { profile, warningOptOuts: outputOptOuts(ctx), routeWarnings: ctx.gateContext?.route_warnings === true };
   const { specCases } = ctx;
-  if (specCases !== undefined) return { results: files.map((file) => lintPinnedSpec(ctx.workspaceDir, file, specCases, lintOpts)) };
+  if (specCases !== undefined) {
+    // The specs whose author was shown the document of an endpoint. Only these may not guess where an answer keeps its data.
+    const { contract_specs: contractSpecs } = ctx.gateContext ?? {};
+    return { results: files.map((file) => lintPinnedSpec(ctx.workspaceDir, file, specCases, new Set(Array.isArray(contractSpecs) ? contractSpecs : []), lintOpts)) };
+  }
   const allCases = casesFor(ctx);
   const allowedIds = areaCaseIds(ctx);
   return { results: files.map((file) => lintSpecFile(ctx.workspaceDir, file, allCases, allowedIds, lintOpts)) };

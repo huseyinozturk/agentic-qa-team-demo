@@ -520,8 +520,8 @@ test('the tool-agnostic decision and the architecture name the core, the four ad
   const cited: Array<[string, string[], number, RegExp]> = [
     ['v2/schemas.ts', schemaLines, 1295, /raw\.spec_file[^\n]*\^e2e\\\/web\\\/\[a-z0-9-\]\+\\\.spec\\\.ts\$/],
     ['v2/schemas.ts', schemaLines, 1322, /locator_after[^\n]*startsWithLocatorCall\(edit\.locator_after, locatorMethods\)/],
-    ['v2/broker/tools.ts', toolLines, 82, /inputSchema[^\n]*pattern: '\^e2e\/web\//],
-    ['v2/broker/tools.ts', toolLines, 98, /inputSchema[^\n]*route: \{ type: 'string', pattern: '\^\//],
+    ['v2/broker/tools.ts', toolLines, 83, /inputSchema[^\n]*pattern: '\^e2e\/web\//],
+    ['v2/broker/tools.ts', toolLines, 99, /inputSchema[^\n]*route: \{ type: 'string', pattern: '\^\//],
   ];
   for (const [file, source, line, pattern] of cited) {
     assert.match(source[line - 1] ?? '', pattern, `${file} line ${line} no longer carries the pattern the decision record cites`);
@@ -529,8 +529,8 @@ test('the tool-agnostic decision and the architecture name the core, the four ad
   }
   for (const line of [1295, 1322]) assert.ok(line - 1 > repairStart && line - 1 < repairEnd, `v2/schemas.ts line ${line} is outside validateRepairProposalsOutput`);
   const toolName = (line: number): string | undefined => toolLines.slice(0, line).reverse().map((text) => /^\s*name: '([a-z_]+)'/.exec(text)?.[1]).find(Boolean);
-  assert.equal(toolName(82), 'spec_lint');
-  assert.equal(toolName(98), 'aria_snapshot');
+  assert.equal(toolName(83), 'spec_lint');
+  assert.equal(toolName(99), 'aria_snapshot');
   assert.match(squash(adr), /upstream core schemas[^.]*surface-free/i, 'the surface-free claim is limited to the upstream core schemas');
   assert.doesNotMatch(squash(adr), /core schemas (?:stay|stayed) clean because they never mention Playwright/i);
 
@@ -543,6 +543,28 @@ test('the tool-agnostic decision and the architecture name the core, the four ad
   for (const text of [architecture, read('v2/BASELINE.md')]) {
     assert.match(squash(text), /Seatbelt on macOS allows any loopback port/);
   }
+});
+
+test('every line the threat model links to is the line that declares what the link names', () => {
+  const links = [...read('v2/THREAT-MODEL.md').matchAll(/\[([^\]]+)\]\(([\w./-]+\.ts)#L(\d+)\)/g)].map(([, label, file, line]) => ({ label, file, line: Number(line) }));
+  const problems = (list: typeof links): string[] => list.flatMap(({ label, file, line }) => {
+    const text = read(`v2/${file}`).split('\n')[line - 1] ?? '';
+    // A link in words names no symbol, so only the ones below are known to mean one.
+    const name = /^`([A-Za-z_]\w*)`$/.exec(label)?.[1] ?? { 'in-job USD and token budget': 'remainingJobBudget', '`manifest budget caps, per-role api-capped usd_cap, and paused_budget`': 'resolveEffectiveBudget' }[label];
+    const isDeclared = name === undefined || new RegExp(`(?:\\b(?:function|const|class|interface|type)\\s+${name}\\b|^\\s*(?:async\\s+)?${name}\\s*[:(<])`).test(text);
+    return isDeclared && text.trim() !== '' ? [] : [`${label}: ${file}#L${line} is ${JSON.stringify(text.trim().slice(0, 80))}`];
+  });
+  assert.ok(links.length > 60, `${links.length} links`);
+  assert.deepEqual(problems(links), []);
+  assert.ok(links.some(({ label }) => label === 'in-job USD and token budget') && links.some(({ label }) => label.includes('usd_cap')), 'both budget links are still there');
+  // The check itself: a link one line off is found.
+  assert.equal(problems([{ ...links.find(({ label }) => label === '`writeNotReached`')!, line: 1 }]).length, 1);
+});
+
+test('the packet decision describes the recorder that the code builds', () => {
+  const decision = squash(read('docs/adr/stage5-packet-decomposition.md'));
+  assert.match(decision, /loopback-bound, strict Host check, pinned upstream target, response-size capped; for web bundles that hardcode a separate API origin, proxies direct spec API calls without proxying webUrl/);
+  assert.doesNotMatch(decision, /auth-protected, target-allowlist enforced|browser response-event fallback/);
 });
 
 test('the commits the documents cite exist when the history is available', (t) => {

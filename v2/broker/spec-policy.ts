@@ -179,7 +179,7 @@ function isAllowedProcessRead(node: ts.Identifier): boolean {
   return ALLOWED_ENV_KEYS.has(keyAccess.name.text);
 }
 
-function literalText(node: ts.Node | undefined): string | null {
+export function literalText(node: ts.Node | undefined): string | null {
   if (!node) return null;
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
   return null;
@@ -190,7 +190,7 @@ function isRelativeModuleSpecifier(spec: string): boolean {
 }
 
 /** Find the innermost lexical variable declaration for an identifier in enclosing scopes. */
-function findInnermostBinding(ident: ts.Identifier): ts.VariableDeclaration | null {
+export function findInnermostBinding(ident: ts.Identifier): ts.VariableDeclaration | null {
   const name = ident.text;
   let current: ts.Node | undefined = ident.parent;
   while (current) {
@@ -272,11 +272,11 @@ function isXpathSelector(selector: string): boolean {
   return /^\s*(?:xpath=|\/\/|\(\/\/|\.\/\/)/i.test(selector) || /xpath=/i.test(selector);
 }
 
-function parse(sourceText: string, fileName: string): ts.SourceFile {
+export function parse(sourceText: string, fileName: string): ts.SourceFile {
   return ts.createSourceFile(fileName || 'spec.ts', sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 }
 
-function lineOf(sourceFile: ts.SourceFile, node: ts.Node): number {
+export function lineOf(sourceFile: ts.SourceFile, node: ts.Node): number {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
 }
 
@@ -394,7 +394,7 @@ export function specCredentialAccessFindings(sourceText: string, fileName = 'spe
 }
 
 /** Text that only names something for a reader: a test or step title, and the message of an `expect`. */
-function isLabel(node: ts.Node): boolean {
+export function isLabel(node: ts.Node): boolean {
   const call = node.parent;
   if (!call || !ts.isCallExpression(call)) return false;
   let callee: ts.Expression = call.expression;
@@ -440,7 +440,7 @@ function isShadowedIdentifier(ident: ts.Identifier): boolean {
 }
 
 /** An expression without its parentheses and type assertions. */
-function bareExpression(node: ts.Expression): ts.Expression {
+export function bareExpression(node: ts.Expression): ts.Expression {
   let current = node;
   while (
     ts.isParenthesizedExpression(current) || ts.isAsExpression(current) || ts.isTypeAssertionExpression(current) ||

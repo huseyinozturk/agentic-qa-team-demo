@@ -1989,15 +1989,25 @@ test('live: fresh instances, a real strict mode error that the draft fix repairs
   assert.deepEqual([r.entry('jobs-001')!.status, r.entry('jobs-001')!.draft_fix_rounds, r.entry('jobs-002')!.status, r.entry('jobs-003')!.status], ['verified', 1, 'verified', 'failed']);
   assert.deepEqual(r.manifest('web', 'jobs').specs.map((entry) => [entry.state, entry.verification_mode]), [['verified', 'fresh+repeat']]);
 
-  // An instance is used by one check, twice at most, and is gone afterwards.
-  assert.deepEqual(fresh.map((app) => [app.request.case_id, app.created()]).sort(), [['jobs-001', 0], ['jobs-001', 2], ['jobs-002', 0], ['jobs-003', 0]]);
+  // An instance is used by one check, twice at most, and is gone afterwards. A draft that failed got one more, for the recorder.
+  assert.deepEqual(fresh.map((app) => [app.request.case_id, app.request.purpose, app.created()]).sort(), [
+    ['jobs-001', 'diagnostic', 0], ['jobs-001', 'verify', 0], ['jobs-001', 'verify', 2], ['jobs-002', 'verify', 0], ['jobs-003', 'diagnostic', 0], ['jobs-003', 'verify', 0],
+  ]);
   for (const app of fresh) await assert.rejects(fetch(`${app.url}/health`));
 
   // Stage 6 runs on the shared target. The server error is a failure of the application, seen twice.
-  const evidence = JSON.parse(fs.readFileSync(path.join(r.control, 'stage5-evidence', 'jobs-003.json'), 'utf8')) as { verdict: { class: string }; errors: Array<{ message: string; line: number | null }>; last_failed_step_index: number };
+  const evidence = JSON.parse(fs.readFileSync(path.join(r.control, 'stage5-evidence', 'jobs-003.json'), 'utf8')) as {
+    verdict: { class: string }; errors: Array<{ message: string; line: number | null }>; last_failed_step_index: number; passed_on_diagnostic_rerun: boolean;
+    diagnostic_trace: { calls: Array<{ method: string; path: string; status: number; response_shape: unknown }> };
+  };
   assert.equal(evidence.verdict.class, 'app-suspect');
   assert.match(evidence.errors[0].message, /jobs-003\.1\.a[\s\S]*Expected: 200\nReceived: 500/);
   assert.deepEqual([evidence.errors[0].line! > 1, evidence.last_failed_step_index], [true, 0]);
+  // The recorder saw the call from inside the real jail, and kept what the answer is made of and not what it says.
+  assert.deepEqual(evidence.diagnostic_trace.calls.map(({ method, path: to, status, response_shape }) => [method, to, status, response_shape]), [['GET', '/api/invoices', 500, { error: 'string' }]]);
+  assert.equal(evidence.passed_on_diagnostic_rerun, false);
+  assert.doesNotMatch(JSON.stringify(evidence.diagnostic_trace), /no such table/);
+  assert.match(fix.prompt, /## Calls of one more run of this draft[^\n]*\n\{"untrusted":true,"passed_on_this_rerun":false,[^\n]*"GET \/jobs","status":200/);
   assert.deepEqual([outcome.state.executionSummary!.passed, outcome.state.executionSummary!.failingCases], [2, ['jobs-003']]);
   assert.ok(shared.created() > 0);
 });

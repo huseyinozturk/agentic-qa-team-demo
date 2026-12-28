@@ -9,6 +9,11 @@
 // an action, waiting, and names that do not exist. A locator inside an assertion may narrow
 // its scope, or take the observed name when the atlas recorded that drift and the
 // case does not state the designed one.
+//
+// Two more changes need a proof that is not the word of the model. A value that a
+// request sends may change where a document refuses the old one and allows the new one
+// (doc-bound.ts). A check of the setup may read another place of an answer when the
+// recorded answer shows it (setup-path.ts). Both are for the way to the event only.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,12 +27,19 @@ import { collectCaseItems, ITEM_ID_RE } from '../mapping.ts';
 import { analyzeSpecText, itemIds, parseErrors, tokenText } from '../repair.ts';
 import { readRegularFile } from '../safe-fs.ts';
 import { stimulusFindingText } from '../stimulus-gate.ts';
-import { difference, folded, isFixture, isReference, knownText, locatorChain, MAX_COMPARE_STEPS, optionsOf, specFacts, valuesOf, type CompareOptions, type SpecFacts } from './spec-compare.ts';
+import type { ContractSlice } from './contract-slice.ts';
+import type { DiagnosticTrace } from './diagnostic-recorder.ts';
+import { payloadChangeProblem } from './doc-bound.ts';
+import { setupPathVerdict } from './setup-path.ts';
+import { constantOf, httpCallOf, payloadFields } from './spec-calls.ts';
+import { difference, folded, isFixture, isReference, isWordForWord, knownText, locatorChain, MAX_COMPARE_STEPS, optionsOf, specFacts, valuesOf, type CompareOptions, type PayloadJudge, type PayloadProperty, type SpecFacts } from './spec-compare.ts';
 import { ACTION_METHODS, HTTP_METHODS, sideOf, stimulusSteps, type SpecCall, type SpecEvent, type SpecSide } from './spec-events.ts';
 
 export type DraftFixInput = {
   beforeSource: string;
   afterSource: string;
+  /** What the author wrote, when it is no longer the text before this fix. Two allowed steps must not add up to one that is not. */
+  originalSource?: string;
   testCase: TestCase;
   specPath: string;
   /** Where the helpers of the spec lie. Without it a stimulus is judged from the spec alone. */
@@ -35,9 +47,18 @@ export type DraftFixInput = {
   profile?: TargetProfile;
   /** What the atlas recorded for the pages of the case. A fix cannot claim drift itself. */
   drift?: ReadonlyArray<Pick<AutomationDriftFinding, 'role' | 'designed' | 'observed'>>;
+  /** What the documents of the customer say about the endpoints of the case. Without it no value that a request sends may change. */
+  contractSlice?: ContractSlice | null;
+  /** What the application answered to the text before this fix. Without it no check may read another place of an answer. */
+  diagnosticTrace?: DiagnosticTrace | null;
 };
 
-export type DraftFixVerdict = { ok: boolean; problems: string[] };
+export type DraftFixVerdict = {
+  ok: boolean;
+  problems: string[];
+  /** Differences between the draft and the application that an allowed fix hides and that no document explains. */
+  driftNotes?: string[];
+};
 
 // ---------------------------------------------------------------- comparing two events
 
@@ -58,7 +79,16 @@ function inputOf(node: ts.CallExpression, facts: SpecFacts): ts.Expression | und
   return node.arguments[onPage && node.arguments.length > 1 ? 1 : 0];
 }
 
-type Judge = { old: SpecSide; now: SpecSide; testCase: TestCase; drift: NonNullable<DraftFixInput['drift']>; steps: CompareOptions['steps'] };
+type Judge = {
+  old: SpecSide;
+  now: SpecSide;
+  testCase: TestCase;
+  drift: NonNullable<DraftFixInput['drift']>;
+  contract: ContractSlice | null;
+  trace: DiagnosticTrace | null;
+  steps: CompareOptions['steps'];
+  notes: Set<string>;
+};
 
 const idsIn = (node: ts.Node): string[] => {
   const ids: string[] = [];
@@ -82,8 +112,40 @@ const literalsOf = (nodes: readonly ts.Node[]): string[] => {
   return out;
 };
 
+/**
+ * Judges the fields that a request sends, for two calls to the same address. A field
+ * is known by its node, so an object that is no payload of this very call is none here.
+ */
+function payloadJudgeOf(b: ts.Node, a: ts.Node, { old, now, testCase, contract }: Judge): PayloadJudge | null {
+  const [was, is] = [httpCallOf(b, old.facts), httpCallOf(a, now.facts)];
+  if (!was || !is || was.method !== is.method || was.path !== is.path || was.by_helper !== is.by_helper) return null;
+  const [sent, sends] = [payloadFields(was, old.facts), payloadFields(is, now.facts)];
+  const namesOf = (fields: typeof sent, property: PayloadProperty): string[] => [...new Set(fields.filter((entry) => entry.property === property).map((entry) => entry.field))];
+  const valueOf = (property: PayloadProperty): ts.Expression => (ts.isPropertyAssignment(property) ? property.initializer : property.name);
+  const isNested = (property: PayloadProperty | null, facts: SpecFacts): boolean => {
+    let value = property && unwrapped(valueOf(property));
+    for (let level = 0; value && ts.isIdentifier(value) && level < 8; level += 1) {
+      const [only, ...more] = valuesOf(value, facts);
+      value = only && more.length === 0 && ts.isExpression(only) ? unwrapped(only) : null;
+    }
+    return value !== null && (ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value));
+  };
+  return (before, after) => {
+    const fields = namesOf(sends, after);
+    if (fields.length === 0 || (before && namesOf(sent, before).join() !== fields.join())) return undefined;
+    // The fields inside are judged one by one, and what is wrong with one of them says more.
+    if (isNested(before, old.facts) || isNested(after, now.facts)) return undefined;
+    const from = before === null ? undefined : constantOf(valueOf(before), old.facts);
+    const to = constantOf(valueOf(after), now.facts);
+    if (to === undefined || (before !== null && from === undefined)) return `only a run would tell what ${fields[0]} sends, so no document can allow the change`;
+    if (from === to) return null;
+    const problem = payloadChangeProblem(contract, is, fields, from, to, testCase);
+    return problem === null ? null : `${from === undefined ? fields[0] : JSON.stringify(from)} became ${from === undefined ? 'a new field' : JSON.stringify(to)}: ${problem}`;
+  };
+}
+
 const optionsFor = (judge: Judge, more: Partial<CompareOptions>): CompareOptions =>
-  ({ old: judge.old.facts, now: judge.now.facts, narrow: false, drift: judge.drift, steps: judge.steps, ...more });
+  ({ old: judge.old.facts, now: judge.now.facts, narrow: false, drift: judge.drift, steps: judge.steps, payloadOf: (b, a) => payloadJudgeOf(b, a, judge), ...more });
 
 /** Modifiers between `expect(...)` and the matcher, in order: `not`, `resolves`, `rejects`. */
 function modifiersOf(matcherCall: ts.CallExpression): string[] {
@@ -125,7 +187,8 @@ function assertionDifference(before: SpecEvent, after: SpecEvent, judge: Judge):
   if (from.join('.') !== to.join('.')) return `"${['expect', ...from].join('.')}" became "${['expect', ...to].join('.')}"`;
   if (was.soft !== is.soft || was.poll !== is.poll) return `expect became ${is.soft ? 'expect.soft' : is.poll ? 'expect.poll' : 'a plain expect'}`;
 
-  const strict = optionsFor(judge, {});
+  // What a check expects is never the news of a document, also not through a value that the test sends.
+  const strict = optionsFor(judge, { payloadOf: undefined });
   if (b.arguments.length !== a.arguments.length) return 'the expected value or the options of the matcher changed';
   for (const [i, arg] of b.arguments.entries()) {
     const reason = difference(arg, a.arguments[i], strict);
@@ -133,6 +196,7 @@ function assertionDifference(before: SpecEvent, after: SpecEvent, judge: Judge):
   }
   const [subject, ...label] = was.expectCall.arguments;
   const [newSubject, ...newLabel] = is.expectCall.arguments;
+  let note: string | null = null;
   if (label.length !== newLabel.length) return 'its check item id or message changed';
   for (const [i, arg] of label.entries()) {
     const reason = difference(arg, newLabel[i], strict);
@@ -145,19 +209,28 @@ function assertionDifference(before: SpecEvent, after: SpecEvent, judge: Judge):
       expected: knownText(b.arguments, judge.old.facts),
     });
     const reason = difference(subject, newSubject, about);
-    if (reason) return reason;
+    const moved = reason === null ? null : setupPathVerdict({
+      before: subject, after: newSubject, old: judge.old.facts, now: judge.now.facts, isSame: (from, to) => difference(from, to, optionsFor(judge, {})) === null,
+      matcher: was.matcher, modifiers: from, expected: [...a.arguments], ids: idsIn(b), isBeforeStimulus: before.phases.every((phase) => phase === 'before'),
+      testCase: judge.testCase, contract: judge.contract, trace: judge.trace,
+    });
+    if (reason !== null && moved?.problem !== null) return moved?.problem ?? reason;
+    note = moved?.note ?? null;
   } else if (subject || newSubject) return 'it checks something else';
-  return placeDifference(before, after);
+  const place = placeDifference(before, after);
+  if (place === null && note !== null) judge.notes.add(note);
+  return place;
 }
 
-function argumentsDifference(b: SpecCall, a: SpecCall, judge: Judge, narrow = false): string | null {
+function argumentsDifference(b: SpecCall, a: SpecCall, judge: Judge, narrow = false, isPayload = true): string | null {
   const [from, to] = [b.arguments ?? [], a.arguments ?? []];
+  const sent: Partial<CompareOptions> = isPayload ? { payload: payloadJudgeOf(b, a, judge) ?? undefined } : { payloadOf: undefined };
   if (from.length !== to.length) return 'its arguments changed';
   for (const [i, arg] of from.entries()) {
     // What a function of the file does is compared event by event; here only its name counts.
     const [was, is] = [unwrapped(arg), unwrapped(to[i])];
     if (ts.isIdentifier(was) && ts.isIdentifier(is) && was.text === is.text && judge.old.acting.has(was.text) && judge.now.acting.has(is.text)) continue;
-    const reason = difference(arg, to[i], optionsFor(judge, { narrow }));
+    const reason = difference(arg, to[i], optionsFor(judge, { narrow, ...sent }));
     if (reason) return `its arguments changed: ${reason}`;
   }
   return null;
@@ -194,9 +267,10 @@ function eventDifference(b: SpecEvent, a: SpecEvent, judge: Judge): string | nul
   }
   // A helper that checks something is out of sight here: it may count, or expect that something is missing. So its locators stay.
   // For the others, who signs in and what is sent are input of the test, and a locator may find its element in a narrower scope.
+  // Of what is sent, only a value that a document refuses may become one that it allows.
   const reason = b.type === 'action' ? inputDifference(from, to, judge)
     : b.type === 'request' ? requestDifference(from, to, judge)
-    : argumentsDifference(from, to, judge, b.type !== 'helper');
+    : argumentsDifference(from, to, judge, b.type !== 'helper', b.type !== 'helper');
   return reason ?? placeDifference(b, a);
 }
 
@@ -255,19 +329,21 @@ function addedActionProblems(judge: Judge, kept: ReadonlySet<SpecEvent>): string
   ];
 }
 
+type Alignment = { problems: string[]; /** Each event of the draft with what became of it, up to the first problem. */ pairs: Array<readonly [SpecEvent, SpecEvent]> };
+
 /** Every old event has to come again, in the old order. New ones may stand between them. */
-function eventProblems(judge: Judge): string[] {
+function alignEvents(judge: Judge): Alignment {
   const { old, now } = judge;
   const words = new Map([...old.events.map((event) => [event, old] as const), ...now.events.map((event) => [event, now] as const)].map(([event, side]) => [event, tokenText(event.node, side.facts.sf)]));
-  const align = (isWanted: (event: SpecEvent, candidate: SpecEvent) => boolean): string[] => {
-    const kept = new Set<SpecEvent>();
+  const align = (isWanted: (event: SpecEvent, candidate: SpecEvent) => boolean): Alignment => {
+    const pairs: Array<readonly [SpecEvent, SpecEvent]> = [];
     let next = 0;
     for (const event of old.events) {
       const fits = (candidate: SpecEvent, i: number): boolean => i >= next && eventDifference(event, candidate, judge) === null;
       const wanted = now.events.findIndex((candidate, i) => isWanted(event, candidate) && fits(candidate, i));
       const found = wanted >= 0 ? wanted : now.events.findIndex(fits);
       if (found >= 0) {
-        kept.add(now.events[found]);
+        pairs.push([event, now.events[found]]);
         next = found + 1;
         continue;
       }
@@ -276,13 +352,60 @@ function eventProblems(judge: Judge): string[] {
       const nextAlike = now.events.find((candidate, i) => i >= next && candidate.type === event.type);
       const alike = now.events.filter((candidate) => candidate.type === event.type && (ids.size > 0 ? idsIn(candidate.node).some((id) => ids.has(id)) : candidate === nextAlike));
       const reasons = alike.map((candidate) => eventDifference(event, candidate, judge)).filter((reason): reason is string => reason !== null);
-      return [`${WHAT[event.type]}: ${shortCode(words.get(event)!)}${reasons.length > 0 ? ` (${reasons[0]})` : alike.length > 0 ? ' (it runs in another order now)' : ''}`];
+      return { pairs, problems: [`${WHAT[event.type]}: ${shortCode(words.get(event)!)}${reasons.length > 0 ? ` (${reasons[0]})` : alike.length > 0 ? ' (it runs in another order now)' : ''}`] };
     }
-    return addedActionProblems(judge, kept);
+    return { pairs, problems: addedActionProblems(judge, new Set(pairs.map(([, event]) => event))) };
   };
   // An action may get another locator, so an added one can pass for the next old one. The one with the same words is the better match.
-  const problems = align((event, candidate) => words.get(event) === words.get(candidate));
-  return problems.length > 0 && align(() => false).length === 0 ? [] : problems;
+  const byWords = align((event, candidate) => words.get(event) === words.get(candidate));
+  if (byWords.problems.length === 0) return byWords;
+  const byOrder = align(() => false);
+  return byOrder.problems.length === 0 ? byOrder : byWords;
+}
+
+/** The checks of an outcome, each with its item ids, modifiers and matcher. A fix can add none, not even a copy. */
+function oracleOf({ events }: SpecSide, testCase: TestCase): string[] {
+  const outcomes = new Set(collectCaseItems(testCase).filter((item) => item.kind === 'expectation').map((item) => item.id));
+  return events.flatMap(({ type, node }) => {
+    const ids = type === 'assertion' ? idsIn(node).filter((id) => outcomes.has(id)) : [];
+    const root = ids.length > 0 ? rootExpectFromExpression(node as ts.CallExpression) : null;
+    return root ? [`${ids.join(', ')} ${[...modifiersOf(node as ts.CallExpression), root.matcher].join('.')}`] : ids;
+  });
+}
+
+function oracleProblems(judge: Judge): string[] {
+  const [was, is] = [oracleOf(judge.old, judge.testCase), oracleOf(judge.now, judge.testCase)];
+  const at = is.findIndex((entry, i) => entry !== was[i]);
+  if (at < 0 && was.length === is.length) return [];
+  return [`the checks of an outcome are not the same ones in the same order: ${at < 0 ? `${was[is.length]} is gone` : `${is[at]} stands where ${was[at] ?? 'nothing'} stood`}`];
+}
+
+/**
+ * A locator under a name that both a check and an action use. Whoever changes it to
+ * reach the control also changes what is checked, and nobody could say which of the two
+ * was meant. Each of them can get a locator of its own instead, which is judged alone.
+ */
+function sharedLocatorProblems({ old, now }: Judge): string[] {
+  /** The names of locators that a piece uses, also those that stand behind another name. */
+  const locatorsIn = (nodes: readonly ts.Node[]): Set<string> => {
+    const found = new Set<string>();
+    const visit = (node: ts.Node): void => {
+      if (ts.isFunctionLike(node)) return;
+      if (ts.isIdentifier(node) && isReference(node) && !found.has(node.text) && locatorChain(node, now.facts).segments.length > 0) {
+        found.add(node.text);
+        valuesOf(node, now.facts).forEach(visit);
+      }
+      ts.forEachChild(node, visit);
+    };
+    nodes.forEach(visit);
+    return found;
+  };
+  const checked = locatorsIn(now.events.filter((event) => event.type === 'assertion' || event.type === 'helper').map((event) => event.node));
+  const acted = locatorsIn(now.events.filter((event) => event.type !== 'assertion' && event.type !== 'helper').map((event) => event.node));
+  return [...checked].filter((name) => {
+    const [from, to] = [old.facts.feeds.get(name), now.facts.feeds.get(name) ?? []];
+    return acted.has(name) && from !== undefined && (from.length !== to.length || !from.every((feed, i) => isWordForWord(feed, to[i], old.facts, now.facts)));
+  }).map((name) => `the locator ${name} is used by a check and by an action, so it stays: give the action a locator of its own`);
 }
 
 // ---------------------------------------------------------------- what weakens a test without touching an assertion
@@ -321,7 +444,7 @@ function weakeners(sf: ts.SourceFile): string[] {
   const text = (node: ts.Node): string => tokenText(node, sf);
   const out: string[] = [];
   // A function that empties what it is given changes the value a check reads, wherever it is called.
-  for (const { node, names } of facts.mutations) if (names.some((name) => feeds.get(name)!.some((feed) => ts.isParameter(feed)))) out.push(text(node));
+  for (const { node, changes_parameter: changesParameter } of facts.mutations) if (changesParameter) out.push(text(node));
   walk(sf, (node) => {
     if (ts.isTryStatement(node)) out.push('try');
     // The tag of a template is a call that looks like a text.
@@ -410,6 +533,16 @@ function importProblems(input: DraftFixInput, before: ts.SourceFile, after: ts.S
   });
 }
 
+/** Names the draft used without a meaning and the fix imports. The calls behind them are no new ones, so both sides are read with these names. */
+function foundNames(before: ts.SourceFile, after: ts.SourceFile): Set<string> {
+  const [known, { feeds }] = [importOrigins(before), specFacts(before)];
+  const used = new Set<string>();
+  walk(before, (node) => {
+    if (ts.isIdentifier(node) && isReference(node)) used.add(node.text);
+  });
+  return new Set([...importOrigins(after)].flatMap(([name, { specifier }]) => (specifier.startsWith('./') && used.has(name) && !known.has(name) && !feeds.has(name) ? [name] : [])));
+}
+
 // ---------------------------------------------------------------- the stimulus
 
 function stimulusProblems(input: DraftFixInput, judge: Judge): string[] {
@@ -447,13 +580,37 @@ function lostInputValues(testCase: TestCase, before: ts.SourceFile, after: ts.So
 
 /** Judges the fix of a draft that was never accepted. Any doubt is a problem, and a fix with a problem is thrown away. */
 export function checkDraftFix(input: DraftFixInput): DraftFixVerdict {
-  const { beforeSource, afterSource, testCase } = input;
-  const refuse = (...problems: string[]): DraftFixVerdict => ({ ok: false, problems });
+  const { beforeSource, afterSource, originalSource } = input;
   const [broken] = parseErrors(afterSource);
-  if (broken !== undefined) return refuse(`the fixed spec does not parse: ${broken}`);
+  if (broken !== undefined) return { ok: false, problems: [`the fixed spec does not parse: ${broken}`] };
+  const notes = new Set<string>();
+  const problems = [beforeSource, ...(originalSource === undefined || originalSource === beforeSource ? [] : [originalSource])].flatMap((from) => problemsSince(input, from, notes));
+  // A note belongs to a fix that stays.
+  return { ok: problems.length === 0, problems: [...new Set(problems)], ...(problems.length === 0 && notes.size > 0 ? { driftNotes: [...notes] } : {}) };
+}
+
+function judgeOf(input: DraftFixInput, before: ts.SourceFile, after: ts.SourceFile, helpers: ReadonlySet<string>, notes: Set<string>): Judge {
+  const found = foundNames(before, after);
+  return {
+    old: sideOf(before, helpers, found), now: sideOf(after, helpers, found), testCase: input.testCase, drift: input.drift ?? [],
+    contract: input.contractSlice ?? null, trace: input.diagnosticTrace ?? null, steps: { left: MAX_COMPARE_STEPS }, notes,
+  };
+}
+
+/** What became of each event of a draft in a fix that the guard allows; null for every other fix. */
+export function fixedEvents(input: DraftFixInput): { old: SpecSide; now: SpecSide; pairs: Alignment['pairs'] } | null {
+  if (!checkDraftFix(input).ok) return null;
+  const before = parse(input.beforeSource);
+  const judge = judgeOf(input, before, parse(input.afterSource), assertingNames(before), new Set());
+  return { old: judge.old, now: judge.now, pairs: alignEvents(judge).pairs };
+}
+
+/** What is wrong with the fixed text, compared with one earlier text of the draft. */
+function problemsSince(input: DraftFixInput, beforeSource: string, notes: Set<string>): string[] {
+  const { afterSource, testCase } = input;
   const before = parse(beforeSource);
   const after = parse(afterSource);
-  if (tokenText(before, before) === tokenText(after, after)) return refuse('the fix changes nothing but comments or formatting');
+  if (tokenText(before, before) === tokenText(after, after)) return ['the fix changes nothing but comments or formatting'];
 
   const problems: string[] = [];
   if (JSON.stringify(parseSpecHeader(beforeSource)) !== JSON.stringify(parseSpecHeader(afterSource))) problems.push('the spec header was changed');
@@ -461,13 +618,13 @@ export function checkDraftFix(input: DraftFixInput): DraftFixVerdict {
   if (lost.length > 0) problems.push(`check item ids were removed: ${lost.join(', ')}`);
 
   const helpers = assertingNames(before);
-  const judge: Judge = { old: sideOf(before, helpers), now: sideOf(after, helpers), testCase, drift: input.drift ?? [], steps: { left: MAX_COMPARE_STEPS } };
-  problems.push(...eventProblems(judge));
+  const judge = judgeOf(input, before, after, helpers, notes);
+  problems.push(...alignEvents(judge).problems, ...oracleProblems(judge), ...sharedLocatorProblems(judge));
   for (const entry of missingFrom(testMachinery(after, helpers), testMachinery(before, helpers))) problems.push(`the meaning of expect or test was changed: ${shortCode(entry)}`);
   for (const entry of new Set(missingFrom(weakeners(after), weakeners(before)))) problems.push(`the fix adds or changes something that can hide a failure: ${shortCode(entry)}`);
   problems.push(...importProblems(input, before, after));
   const values = lostInputValues(testCase, before, after);
   if (values.length > 0) problems.push(`input values of the case are gone: ${values.join(', ')}`);
   problems.push(...stimulusProblems(input, judge));
-  return { ok: problems.length === 0, problems: [...new Set(problems)] };
+  return problems;
 }

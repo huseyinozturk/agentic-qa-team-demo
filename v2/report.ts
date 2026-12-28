@@ -200,6 +200,8 @@ export type RunReport = {
   auditRework?: RunReportAuditRework;
   /** Present only when a case is unverified or could be. It never counts as verified, failed or run. */
   unverified?: RunReportUnverified;
+  /** Unverified cases whose drafts never came as far as their check, whether or not a case failed; present only when there are any. */
+  notReached?: Array<{ case_id: string; reason: string }>;
   /** Verified cases whose two runs shared one application instance; present only when there are any. */
   verifiedShared?: string[];
   /** Names that Stage 5 in packets found different on the page, and elements many specs did not find; present only when there are any. */
@@ -968,6 +970,13 @@ function unverifiedSummary(workspaceDir: string): RunReportUnverified | undefine
   return { cases, ...(problems.length === 0 ? {} : { problem: problems.join('; ') }) };
 }
 
+/** The cases the last execution stage found without a reached check. One that was verified since then is no news any more. */
+function notReachedCases(state: RunState, unverified: RunReportUnverified | undefined): Array<{ case_id: string; reason: string }> {
+  const known = new Set(unverified?.cases.map((entry) => entry.case_id));
+  return plainObjects<{ case_id: unknown; check_not_reached: unknown }>(state.notReached?.cases).flatMap(({ case_id: id, check_not_reached: reason }) =>
+    typeof id === 'string' && typeof reason === 'string' && (known.has(id) || unverified?.problem !== undefined) ? [{ case_id: id, reason }] : []);
+}
+
 /** Cases the orchestrator accepted on a shared application only, by its own mark in the automation manifests. */
 function sharedVerifiedCases(workspaceDir: string): string[] {
   const manifests = listRegularFiles(workspaceDir, 'work/automation', '.json')
@@ -1088,6 +1097,7 @@ export function buildRunReport(
   const performance = inspectPerfProfiles(workspaceDir);
   const auditRework = auditReworkSummary(state);
   const unverified = unverifiedSummary(workspaceDir);
+  const notReached = notReachedCases(state, unverified);
   const drift = driftFindings(workspaceDir);
   const verifiedShared = sharedVerifiedCases(workspaceDir);
   const auditCompleted =
@@ -1117,6 +1127,7 @@ export function buildRunReport(
     ...(stimulusDeletion === undefined ? {} : { stimulusDeletion }),
     ...(auditRework === undefined ? {} : { auditRework }),
     ...(unverified === undefined ? {} : { unverified }),
+    ...(notReached.length === 0 ? {} : { notReached }),
     ...(verifiedShared.length === 0 ? {} : { verifiedShared }),
     ...(drift.length === 0 ? {} : { driftFindings: drift }),
     totals,
@@ -1281,6 +1292,18 @@ export function renderRunReportMarkdown(report: RunReport): string {
   lines.push(report.audit.markdown);
   lines.push('');
   if (report.unverified) lines.push(...unverifiedLines(report.unverified));
+  if (report.notReached) {
+    lines.push(
+      `## Checks that no draft reached: ${report.notReached.length}`,
+      '',
+      'Each of these unverified cases failed before its first check of an outcome. The reason can be the draft or a broken setup of the application, so a person should look at it even when no other case failed.',
+      '',
+      '| Case | Why its check was not reached |',
+      '| --- | --- |',
+      ...report.notReached.map((entry) => `| ${cell(entry.case_id)} | ${cell(entry.reason)} |`),
+      '',
+    );
+  }
   if (report.verifiedShared) {
     lines.push(
       '## Verified on a shared application',

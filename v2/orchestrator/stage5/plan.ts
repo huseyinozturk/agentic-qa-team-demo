@@ -10,9 +10,10 @@ import type { TargetProfile } from '../../profile.ts';
 import type { AreaCasesOutput, TestCase } from '../../schemas.ts';
 import { atlasSliceForPacket, type Stage5Atlas } from './atlas.ts';
 import { actorsOf, caseKind, caseLine, screensOf } from './case-facts.ts';
+import { buildContractSlice, MAX_CONTRACT_SLICE_TOKENS, type ContractIndex, type ContractSlice } from './contract-slice.ts';
 import type { HelperSignatures } from './helper-signatures.ts';
 import { resolveAutomationConfig } from './limits.ts';
-import { packetPromptOverheadTokens } from './prompts.ts';
+import { contractPromptTokens, packetPromptOverheadTokens } from './prompts.ts';
 import { byText, CASE_ID_RE, estimateTokens, hashOf, sha256, SPEC_DIR } from './shared.ts';
 
 // ---------------------------------------------------------------- the budget of the first turn
@@ -23,12 +24,16 @@ export const TURN1_WINDOW_SHARE = 0.25;
 const ATLAS_SHARE = { group: 0.3, solo: 0.1 } as const;
 /** More of a page than this does not help an author, however large the window is. */
 const MAX_ATLAS_TOKENS = 12_000;
+/** The part of the first turn that the documents of the endpoints may take: 1,200 tokens of a window of 32,000. */
+const CONTRACT_SHARE = 0.15;
 
 export type PacketBudget = {
   turn1_ceiling_tokens: number;
   /** Prompt text and helper signatures. */
   overhead_tokens: number;
   case_tokens: number;
+  /** The documents of the endpoints with the text around them. 0 when no document describes one. */
+  contract_tokens: number;
   /** What is left for the atlas slice. 0 for API packets. */
   atlas_tokens: number;
 };
@@ -66,6 +71,8 @@ export type Packet = {
   spec_paths: Record<string, string>;
   /** Whether a single case needed the room that a group shares. */
   solo: boolean;
+  /** What the documents of the customer say about the endpoints these cases name; null when they say nothing. */
+  contract_slice: ContractSlice | null;
   budget: PacketBudget;
   /** Equal inputs, equal hash: a resumed run skips the author of a packet it already has. */
   input_sha256: string;
@@ -92,6 +99,8 @@ export type PlanInput = {
   promptOverheadTokens?: number;
   helpers?: Pick<HelperSignatures, 'text' | 'sha256'>;
   atlas?: Stage5Atlas | null;
+  /** The API documents of the workspace (`loadContractIndex`). Without them no packet has a contract slice. */
+  contract?: ContractIndex | null;
 };
 
 // ---------------------------------------------------------------- file names
@@ -133,6 +142,25 @@ export function pinnedSpecPaths(cases: readonly TestCase[]): Map<string, string>
 
 // ---------------------------------------------------------------- the plan
 
+/** The most text of the documents that a packet of this window shows. */
+const contractTextTokens = (ceiling: number): number => Math.min(MAX_CONTRACT_SLICE_TOKENS, Math.floor(ceiling * CONTRACT_SHARE));
+
+/**
+ * The contract slice of some cases in at most `room` tokens of the prompt. It gets
+ * smaller or is left out when there is no room, because a case comes before its
+ * documents: no case becomes impossible to plan because somebody wrote more of them.
+ */
+export function fitContractSlice(contract: ContractIndex | null | undefined, cases: readonly TestCase[], room: number, ceiling: number): { slice: ContractSlice | null; tokens: number } {
+  if (!contract) return { slice: null, tokens: 0 };
+  for (let maxTokens = Math.min(contractTextTokens(ceiling), Math.floor(room) - contractPromptTokens('')); ;) {
+    const slice = buildContractSlice(contract, cases, { maxTokens });
+    const tokens = slice === null ? 0 : contractPromptTokens(slice.text);
+    if (slice === null || tokens <= room) return { slice, tokens };
+    // The fence around a document grows with the fences in it.
+    maxTokens -= tokens - Math.floor(room);
+  }
+}
+
 /** Plans the packets of one area and kind. Throws before any call when a case cannot fit. */
 export function planAreaPackets(input: PlanInput): AreaPacketPlan {
   const { area, kind, profile } = input;
@@ -173,6 +201,7 @@ export function planAreaPackets(input: PlanInput): AreaPacketPlan {
   const packets: Packet[] = [];
   const close = (members: Fact[], solo: boolean): void => {
     const caseTokens = members.reduce((sum, member) => sum + member.tokens, 0);
+    const contract = fitContractSlice(input.contract, members.map((member) => member.testCase), (solo ? soloRoom : groupRoom) - caseTokens, ceiling);
     const [first] = members;
     const packet: Packet = {
       packet_id: `${kind}-${first.testCase.id}`,
@@ -185,17 +214,20 @@ export function planAreaPackets(input: PlanInput): AreaPacketPlan {
       cases: members.map((member) => member.testCase),
       spec_paths: Object.fromEntries(members.map((member) => [member.testCase.id, member.specPath])),
       solo,
+      contract_slice: contract.slice,
       budget: {
         turn1_ceiling_tokens: ceiling,
         overhead_tokens: overhead,
         case_tokens: caseTokens,
-        atlas_tokens: kind === 'web' ? Math.min(MAX_ATLAS_TOKENS, free - caseTokens) : 0,
+        contract_tokens: contract.tokens,
+        atlas_tokens: kind === 'web' ? Math.min(MAX_ATLAS_TOKENS, free - caseTokens - contract.tokens) : 0,
       },
       input_sha256: '',
     };
     packet.input_sha256 = packetInputSha256(packet, {
       atlasSliceSha256: input.atlas && kind === 'web' ? atlasSliceForPacket(input.atlas, packet).sha256 : null,
       helperSha256: input.helpers?.sha256 ?? null,
+      contractSliceSha256: contract.slice?.sha256 ?? null,
     });
     packets.push(packet);
   };
@@ -213,7 +245,9 @@ export function planAreaPackets(input: PlanInput): AreaPacketPlan {
         close([fact], true);
         continue;
       }
-      if (open.length >= config.maxCasesPerPacket || used + fact.tokens > groupRoom) flush();
+      // One more case may bring one more endpoint, and its document needs a place, too.
+      const documents = (): number => fitContractSlice(input.contract, [...open, fact].map((member) => member.testCase), Infinity, ceiling).tokens;
+      if (open.length >= config.maxCasesPerPacket || used + fact.tokens > groupRoom || (open.length > 0 && used + fact.tokens + documents() > groupRoom)) flush();
       open.push(fact);
       used += fact.tokens;
     }
@@ -229,7 +263,7 @@ export function planAreaPackets(input: PlanInput): AreaPacketPlan {
  */
 export function packetInputSha256(
   packet: Pick<Packet, 'kind' | 'area' | 'cases' | 'spec_paths'>,
-  inputs: { atlasSliceSha256: string | null; helperSha256: string | null },
+  inputs: { atlasSliceSha256: string | null; helperSha256: string | null; contractSliceSha256?: string | null },
 ): string {
   return hashOf({
     version: 1,
@@ -238,5 +272,6 @@ export function packetInputSha256(
     cases: packet.cases.map((testCase) => ({ spec_path: packet.spec_paths[testCase.id], case: testCase })),
     atlas_slice_sha256: inputs.atlasSliceSha256,
     helper_sha256: inputs.helperSha256,
+    contract_slice_sha256: inputs.contractSliceSha256 ?? null,
   });
 }

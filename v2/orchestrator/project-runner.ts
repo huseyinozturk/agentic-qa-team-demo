@@ -131,16 +131,27 @@ function findErrorContext(dir: string): string | null {
   return found[0]?.path ?? null;
 }
 
-type PlaywrightError = { message?: string; location?: { file?: unknown; line?: unknown } };
+type PlaywrightError = { message?: string; stack?: unknown; location?: { file?: unknown; line?: unknown } };
 type PlaywrightReport = {
   suites?: unknown[];
   errors?: PlaywrightError[];
 };
 
-/** The line of the spec an error points to; null for one in a helper, in a package or without a place. */
+/**
+ * The line of the spec an error points to. For one that a helper threw, it is the line
+ * from which the spec called the helper, as the stack says; null when neither names one.
+ */
 function lineInSpec(error: PlaywrightError, specName: string): number | null {
+  const isLine = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
   const { file, line } = error.location ?? {};
-  return typeof file === 'string' && path.basename(file) === specName && Number.isSafeInteger(line) && (line as number) > 0 ? line as number : null;
+  if (typeof file === 'string' && path.basename(file) === specName) return isLine(line) ? line : null;
+  if (typeof error.stack !== 'string') return null;
+  for (const frame of stripAnsi(error.stack).split('\n')) {
+    // `at open (/work/e2e/web/support.ts:12:9)`, `at /work/e2e/web/jobs-001.spec.ts:18:3`
+    const at = /^\s*at (?:.*\()?([^()]+):(\d+):\d+\)?\s*$/.exec(frame);
+    if (at && path.basename(at[1]) === specName && isLine(Number(at[2]))) return Number(at[2]);
+  }
+  return null;
 }
 
 function summarizePlaywrightReport(report: PlaywrightReport, specName: string): {

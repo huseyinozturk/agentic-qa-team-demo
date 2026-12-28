@@ -92,11 +92,14 @@ const callsParameter = (node: ts.Node): boolean => {
     && fn.parameters.some((parameter) => containsNode(parameter.name, (part) => ts.isIdentifier(part) && part.text === callee.text)));
 };
 
-/** `helpers` are the names whose call asserts something; both sides are read with those of the draft. */
-export function sideOf(sf: ts.SourceFile, helpers: ReadonlySet<string>): SpecSide {
+/**
+ * `helpers` are the names whose call asserts something; both sides are read with those
+ * of the draft. `found` are names that stand for an import although this file has none.
+ */
+export function sideOf(sf: ts.SourceFile, helpers: ReadonlySet<string>, found: ReadonlySet<string> = new Set()): SpecSide {
   const facts = specFacts(sf);
   const roots = testRootsOf(sf);
-  const imported = importedNames(sf, roots);
+  const imported = new Set([...importedNames(sf, roots), ...found]);
   const assertions = new Set<ts.Node>(expectCallNodes(sf));
   const helperCalls = new Set<ts.Node>(helperCallNodes(sf, helpers));
   const calls: SpecCall[] = [];

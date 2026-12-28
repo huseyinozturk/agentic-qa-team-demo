@@ -4,35 +4,50 @@
 // in a narrower scope, and only where the caller allows it.
 import ts from 'typescript';
 import type { AutomationDriftFinding } from '../../schemas.ts';
-import { rootName, shortCode, walk } from '../audit-rework.ts';
-import { memberOf, unwrapped } from '../mapping-ast.ts';
+import { shortCode, walk } from '../audit-rework.ts';
+import { memberOf, propertyKey, unwrapped } from '../mapping-ast.ts';
 import { tokenText } from '../repair.ts';
 
 // ---------------------------------------------------------------- what a file gives its names
 
+/** A name as one block, function or file (its `scope`) declares it, with every value it gets. */
+type Binding = { name: string; scope: ts.Node; feeds: ts.Node[] };
+type Bindings = ReadonlyMap<string, readonly Binding[]>;
+
 export type SpecFacts = {
   sf: ts.SourceFile;
-  /** Every value a name of this file gets: its declarations, parameters, later assignments, and changes to what it holds. */
+  /** Every value a name gets anywhere in this file: its declarations, parameters, later assignments, and changes to what it holds. `valuesOf` says which of them count in one place. */
   feeds: ReadonlyMap<string, readonly ts.Node[]>;
-  /** Calls that change a value in place, with the names that hold it. */
-  mutations: ReadonlyArray<{ node: ts.CallExpression; names: readonly string[] }>;
+  bindings: Bindings;
+  /** Calls that change a value in place, and whether a parameter may hold that value. */
+  mutations: ReadonlyArray<{ node: ts.CallExpression; changes_parameter: boolean }>;
 };
 
-/** The function whose parameter gives a name this value; null for a value that is not bound to one function. */
-function parameterOf(feed: ts.Node): ts.Node | null {
-  let node = feed;
-  while (ts.isBindingElement(node) || ts.isObjectBindingPattern(node) || ts.isArrayBindingPattern(node)) node = node.parent;
-  return ts.isParameter(node) ? node.parent : null;
+const isBlockScope = (node: ts.Node): boolean => ts.isSourceFile(node) || ts.isBlock(node) || ts.isCaseBlock(node) || ts.isModuleBlock(node) || ts.isCatchClause(node)
+  || ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node) || ts.isFunctionLike(node);
+/** Where a `var` lives: in the body of its function, or in the file. */
+const isVarScope = (node: ts.Node): boolean => ts.isSourceFile(node) || ts.isModuleBlock(node) || (ts.isBlock(node) && (ts.isFunctionLike(node.parent) || ts.isClassStaticBlockDeclaration(node.parent)));
+
+/** The part of the file in which a declaration gives its name a meaning. */
+function scopeOf(node: ts.Node): ts.Node {
+  if (ts.isParameter(node)) return node.parent;
+  const isVar = ts.isVariableDeclaration(node) && ts.isVariableDeclarationList(node.parent) && (node.parent.flags & ts.NodeFlags.BlockScoped) === 0;
+  return ts.findAncestor(node.parent, isVar ? isVarScope : isBlockScope) ?? node.getSourceFile();
 }
 
-/** What a name can stand for where it is used. A parameter counts only in its own function; every other value counts in the whole file. */
-export function valuesOf(name: ts.Identifier, facts: SpecFacts): readonly ts.Node[] {
-  const feeds = facts.feeds.get(name.text) ?? [];
-  return feeds.filter((feed) => {
-    const fn = parameterOf(feed);
-    return fn === null || (fn.pos <= name.pos && name.end <= fn.end);
-  });
-}
+const isWithin = (node: ts.Node, outer: ts.Node): boolean => outer.pos <= node.pos && node.end <= outer.end;
+
+/** The declarations of a name around the place where it stands, the innermost first. */
+const bindingsOf = (name: ts.Identifier, bindings: Bindings): Binding[] =>
+  (bindings.get(name.text) ?? []).filter(({ scope }) => isWithin(name, scope)).sort((a, b) => (a.scope.end - a.scope.pos) - (b.scope.end - b.scope.pos));
+
+/**
+ * What a name can stand for where it is used. A declaration in another block or
+ * function gives nothing, also when it is spelled the same. The meaning the name has
+ * when the spec runs comes first, and what that one hides comes after it: a name that
+ * is newly hidden, such as `page` by a parameter, has more values than before.
+ */
+export const valuesOf = (name: ts.Identifier, facts: Pick<SpecFacts, 'bindings'>): readonly ts.Node[] => bindingsOf(name, facts.bindings).flatMap((binding) => binding.feeds);
 
 /** Array, Map and Set methods that change the value they are called on. */
 const MUTATORS: ReadonlySet<string> = new Set(['add', 'clear', 'copyWithin', 'delete', 'fill', 'pop', 'push', 'reverse', 'set', 'shift', 'sort', 'splice', 'unshift']);
@@ -41,14 +56,31 @@ const MUTATORS: ReadonlySet<string> = new Set(['add', 'clear', 'copyWithin', 'de
 export const isFixture = (feed: ts.Node): boolean =>
   ts.isBindingElement(feed) && feed.initializer === undefined && ts.isParameter(feed.parent.parent) && feed.parent.parent.initializer === undefined;
 
+/** The name at the start of `a.b[0].c()`, or null. */
+function rootOf(expr: ts.Expression): ts.Identifier | null {
+  let e = unwrapped(expr);
+  while (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isCallExpression(e) || ts.isAwaitExpression(e)) e = unwrapped(e.expression);
+  return ts.isIdentifier(e) ? e : null;
+}
+
 export function specFacts(sf: ts.SourceFile): SpecFacts {
   const feeds = new Map<string, ts.Node[]>();
-  const feed = (name: string | null, node: ts.Node | undefined): void => {
-    if (name !== null && node) feeds.set(name, [...(feeds.get(name) ?? []), node]);
+  const bindings = new Map<string, Binding[]>();
+  const declare = (scope: ts.Node, name: string): Binding => {
+    const known = bindings.get(name) ?? [];
+    const found = known.find((binding) => binding.scope === scope);
+    if (found) return found;
+    const binding: Binding = { name, scope, feeds: [] };
+    bindings.set(name, [...known, binding]);
+    return binding;
   };
-  const bind = (name: ts.BindingName, ...sources: ts.Node[]): void => {
+  const feed = (binding: Binding, node: ts.Node): void => {
+    binding.feeds.push(node);
+    feeds.set(binding.name, [...(feeds.get(binding.name) ?? []), node]);
+  };
+  const bind = (scope: ts.Node, name: ts.BindingName, ...sources: ts.Node[]): void => {
     if (ts.isIdentifier(name)) {
-      for (const source of sources) feed(name.text, source);
+      for (const source of sources) feed(declare(scope, name.text), source);
       return;
     }
     // `const { body } = await ...`: the pattern is part of where the value comes from.
@@ -57,66 +89,129 @@ export function specFacts(sf: ts.SourceFile): SpecFacts {
       walk(element.name, (node) => {
         if (ts.isIdentifier(node)) names.push(node.text);
       });
-      for (const own of names) for (const source of [element, ...sources]) feed(own, source);
+      for (const own of names) for (const source of [element, ...sources]) feed(declare(scope, own), source);
     }
+  };
+  // A later value belongs to the declaration that the name means there. One that the file does not declare, such as an import, belongs to the file.
+  const changes: Array<readonly [ts.Identifier, ts.Node]> = [];
+  const change = (target: ts.Expression, node: ts.Node): void => {
+    const root = rootOf(target);
+    if (root) changes.push([root, node]);
   };
   const calls: ts.CallExpression[] = [];
   walk(sf, (node) => {
     if (ts.isVariableDeclaration(node)) {
       const loop = node.parent.parent;
-      bind(node.name, node.initializer ?? (ts.isForOfStatement(loop) || ts.isForInStatement(loop) ? loop.expression : node));
+      bind(scopeOf(node), node.name, node.initializer ?? (ts.isForOfStatement(loop) || ts.isForInStatement(loop) ? loop.expression : node));
     } else if (ts.isParameter(node)) {
       // A type or an overload gives no name a value. The whole parameter stands for what a caller passes, and it is no constant.
       if (!('body' in node.parent) || !node.parent.body) return;
-      if (ts.isIdentifier(node.name)) feed(node.name.text, node);
-      else bind(node.name, ...(node.initializer ? [node.initializer] : []));
+      if (ts.isIdentifier(node.name)) feed(declare(scopeOf(node), node.name.text), node);
+      else bind(scopeOf(node), node.name, ...(node.initializer ? [node.initializer] : []));
     } else if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isClassLike(node) || ts.isEnumDeclaration(node) || ts.isModuleDeclaration(node) || ts.isImportEqualsDeclaration(node)) {
-      if (node.name && ts.isIdentifier(node.name)) feed(node.name.text, node);
-    } else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) feed(rootName(node.initializer), node.expression);
-    else if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) feed(rootName(node.left), node);
-    else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator)) feed(rootName(node.operand), node);
+      if (node.name && ts.isIdentifier(node.name)) feed(declare(scopeOf(node), node.name.text), node);
+    } else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) change(node.initializer, node.expression);
+    else if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) change(node.left, node);
+    else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator)) change(node.operand, node);
     else if (ts.isCallExpression(node)) {
       calls.push(node);
       const member = memberOf(node.expression);
-      if (member?.key === 'assign' && ts.isIdentifier(member.object) && member.object.text === 'Object' && node.arguments[0]) feed(rootName(node.arguments[0]), node);
+      if (member?.key === 'assign' && ts.isIdentifier(member.object) && member.object.text === 'Object' && node.arguments[0]) change(node.arguments[0], node);
     }
   });
+  for (const [root, node] of changes) feed(bindingsOf(root, bindings)[0] ?? declare(sf, root.text), node);
 
   // What a call changes is read with the declarations of the whole file, since only they tell a list from a locator.
-  const declared: SpecFacts = { sf, feeds: new Map(feeds), mutations: [] };
-  const mutations = calls.flatMap((node) => {
+  const facts: SpecFacts = { sf, feeds, bindings, mutations: [] };
+  const mutating = calls.flatMap((node) => {
     const member = memberOf(node.expression);
-    const names = member && MUTATORS.has(member.key) ? holdersOf(member.object, declared) : [];
-    return names.length > 0 ? [{ node, names }] : [];
+    return member && MUTATORS.has(member.key) ? [{ node, root: rootOf(member.object)?.text, held: holdersOf(member.object, facts, (name) => declare(sf, name)) }] : [];
   });
-  for (const { node, names } of mutations) for (const name of names) feed(name, node);
-  return { sf, feeds, mutations };
+  for (const { node, root, held } of mutating) for (const binding of held) {
+    // A name that the file only borrows, such as an import, does not get a meaning of its own because another name for it changes.
+    if (binding.name === root || feeds.has(binding.name)) feed(binding, node);
+    else binding.feeds.push(node);
+  }
+  const mutations = mutating.flatMap(({ node, held }) => (held.size > 0 ? [{ node, changes_parameter: [...held].some((binding) => binding.feeds.some(ts.isParameter)) }] : []));
+  return { ...facts, mutations };
+}
+
+/** Operators that hand one of their sides on. Every other one makes a new text, number or boolean. */
+const HANDS_ON: ReadonlySet<ts.SyntaxKind> = new Set([
+  ts.SyntaxKind.EqualsToken, ts.SyntaxKind.CommaToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.QuestionQuestionToken,
+  ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken,
+]);
+/** A text, a number or a boolean. Nobody can change another value through one. */
+const isPlainValue = (e: ts.Node): boolean => ts.isLiteralExpression(e) || ts.isTemplateExpression(e) || ts.isPrefixUnaryExpression(e) || ts.isPostfixUnaryExpression(e) || ts.isTypeOfExpression(e)
+  || (ts.isBinaryExpression(e) && !HANDS_ON.has(e.operatorToken.kind));
+
+const HTTP_METHOD_RE = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/;
+
+/** Whether a call asks the page, a fixture or the application. What that answers is a value of its own, whatever the call was given. */
+function isAnswer(call: ts.CallExpression, facts: SpecFacts): boolean {
+  const member = memberOf(call.expression);
+  if (member && locatorChain(member.object, facts).segments.length > 0) return true;
+  const root = rootOf(call.expression);
+  if (root === null) return false;
+  const [from] = bindingsOf(root, facts.bindings);
+  // A function of this file could hand back what it is given. An imported one that sends a request does not.
+  return from && from.feeds.length > 0 ? from.feeds.every(isFixture) : root.text === 'fetch' || call.arguments.some((arg) => HTTP_METHOD_RE.test(literalText(arg) ?? ''));
+}
+
+/** The names whose value an expression may hand on or hold inside of its own: `wanted` in `wanted ?? []`, `[wanted]` and `pick(wanted)`. */
+function sharedNames(root: ts.Node, facts: SpecFacts): ts.Identifier[] {
+  const out: ts.Identifier[] = [];
+  const visit = (node: ts.Node): void => {
+    if (isPlainValue(node) || (ts.isCallExpression(node) && isAnswer(node, facts))) return;
+    if (ts.isIdentifier(node)) {
+      if (isReference(node)) out.push(node);
+    } else if (ts.isFunctionLike(node)) {
+      // A function hands on what it returns.
+      const body = 'body' in node ? node.body : undefined;
+      if (body && !ts.isBlock(body)) visit(body);
+      else if (body) walk(body, (part) => {
+        if ((ts.isReturnStatement(part) || ts.isYieldExpression(part)) && part.expression) visit(part.expression);
+      });
+    } else if (ts.isElementAccessExpression(node)) visit(node.expression);
+    else if (ts.isConditionalExpression(node)) [node.whenTrue, node.whenFalse].forEach(visit);
+    else if (ts.isCallExpression(node) && ts.isIdentifier(unwrapped(node.expression)) && valuesOf(unwrapped(node.expression) as ts.Identifier, facts).length === 0) node.arguments.forEach(visit);
+    else ts.forEachChild(node, visit);
+  };
+  visit(root);
+  return out;
 }
 
 /**
  * The names that hold the value `expr` reaches into: `body` for `body.items`, and
- * `rows` too for a `row` of `for (const row of rows)`. None for the page and for
- * what a locator finds there: `fill` and `clear` type into that.
+ * `rows` too for a `row` of `for (const row of rows)`, or for `const all = rows ?? []`.
+ * None for the page and for what a locator finds there: `fill` and `clear` type into that.
  */
-function holdersOf(expr: ts.Expression, facts: SpecFacts): string[] {
+function holdersOf(expr: ts.Expression, facts: SpecFacts, borrowed: (name: string) => Binding): ReadonlySet<Binding> {
   for (let e = unwrapped(expr); ; e = unwrapped(e.expression)) {
-    if (locatorChain(e, facts).segments.length > 0) return [];
+    if (locatorChain(e, facts).segments.length > 0) return new Set();
     if (!ts.isPropertyAccessExpression(e) && !ts.isElementAccessExpression(e) && !ts.isCallExpression(e) && !ts.isAwaitExpression(e)) break;
   }
-  const names = new Set<string>();
-  const add = (name: string | null): void => {
-    const feeds = name === null ? [] : facts.feeds.get(name) ?? [];
-    if (name === null || names.has(name) || (feeds.length > 0 && feeds.every(isFixture))) return;
-    names.add(name);
-    for (const feed of feeds) {
-      // Another name for the same value; what a call returns is a value of its own.
-      let e = ts.isExpression(feed) ? unwrapped(feed) : feed;
-      while (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) e = unwrapped(e.expression);
-      if (ts.isIdentifier(e)) add(e.text);
+  // A list that is made right here belongs to nobody else: `[...rows].sort()`.
+  const made = unwrapped(expr);
+  if (ts.isArrayLiteralExpression(made) || ts.isObjectLiteralExpression(made) || ts.isNewExpression(made)) return new Set();
+  const holders = new Set<Binding>();
+  const met = new Set<Binding>();
+  const follow = (from: ts.Node): void => {
+    for (const name of sharedNames(from, facts)) {
+      const [known] = bindingsOf(name, facts.bindings);
+      // `Object` or `undefined`: no value of the spec.
+      if (known === undefined && name.text in globalThis) continue;
+      const binding = known ?? borrowed(name.text);
+      if (met.has(binding) || (binding.feeds.length > 0 && binding.feeds.every(isFixture)) || locatorChain(name, facts).segments.length > 0) continue;
+      met.add(binding);
+      // The `row` of a callback is a part of what the callback is given, and a function or a text holds no list.
+      const holdsNone = binding.feeds.length > 0 && binding.feeds.every((feed) => ts.isFunctionLike(feed) || (ts.isExpression(feed) && isPlainValue(unwrapped(feed))));
+      if (!isWithin(binding.scope, from) && !holdsNone) holders.add(binding);
+      binding.feeds.forEach(follow);
     }
   };
-  add(rootName(expr));
-  return [...names];
+  follow(expr);
+  return holders;
 }
 
 // ---------------------------------------------------------------- locators
@@ -248,9 +343,21 @@ export type CompareOptions = {
   stated?: readonly string[];
   /** What the assertion expects. A scope or filter chosen by it would find it whatever else the page shows. Left out where nothing is asserted. */
   expected?: KnownText;
+  /**
+   * Asked for every pair of calls the comparison enters: who judges what these two
+   * send. Null for a call that sends nothing this can read. Left out where no value
+   * may change, such as in what an assertion expects.
+   */
+  payloadOf?: (before: ts.CallExpression, after: ts.CallExpression) => PayloadJudge | null;
+  /** The judge of the call that the comparison is in. */
+  payload?: PayloadJudge;
   /** Comparisons left. Names that use each other many times could otherwise take for ever. */
   steps: { left: number };
 };
+
+export type PayloadProperty = ts.PropertyAssignment | ts.ShorthandPropertyAssignment;
+/** Why a field of a payload may not change from `before` to `after`, null when it may, and undefined for a property that is no field of it. */
+export type PayloadJudge = (before: PayloadProperty | null, after: PayloadProperty) => string | null | undefined;
 
 export const MAX_COMPARE_STEPS = 200_000;
 
@@ -259,17 +366,108 @@ const COUNTING_READS: ReadonlySet<string> = new Set(['all', 'allInnerTexts', 'al
 
 const code = (node: ts.Node, facts: SpecFacts): string => shortCode(tokenText(node, facts.sf));
 
-/** An identifier that stands for a value, not the name of a property or of what is declared. */
+/**
+ * An identifier that stands for a value, not the name of a property or of what is
+ * declared. A default and the body of `() => EXPECTED` are values like any other.
+ */
 export function isReference(node: ts.Identifier): boolean {
   const { parent } = node;
   if (ts.isPropertyAccessExpression(parent)) return parent.expression === node;
-  if (ts.isPropertyAssignment(parent) || ts.isVariableDeclaration(parent) || ts.isParameter(parent)) return parent.name !== node;
-  return !ts.isBindingElement(parent) && !ts.isFunctionLike(parent) && !ts.isClassLike(parent) && !ts.isTypeNode(parent) && !ts.isImportSpecifier(parent);
+  // A computed name such as `{ [KEY]: value }` has a parent of its own, so it stays a reference.
+  if (ts.isBindingElement(parent)) return parent.name !== node && parent.propertyName !== node;
+  if (ts.isPropertyAssignment(parent) || ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isFunctionLike(parent) || ts.isClassLike(parent) || ts.isPropertyDeclaration(parent) || ts.isPropertySignature(parent)) return parent.name !== node;
+  return !ts.isTypeNode(parent) && !ts.isImportSpecifier(parent);
+}
+
+// ---------------------------------------------------------------- the short way for what did not change
+
+/** What a piece of code is made of: its tokens, the tree they form, and the names it uses. */
+type Print = { tokens: string; tree: string; references: ts.Identifier[] };
+const prints = new WeakMap<ts.Node, Print>();
+
+/** The tree stands next to the tokens, because a line break after `return` changes the code and none of its tokens. */
+function printOf(node: ts.Node, sf: ts.SourceFile): Print {
+  const known = prints.get(node);
+  if (known) return known;
+  const kinds: number[] = [];
+  const references: ts.Identifier[] = [];
+  const visit = (at: ts.Node): void => {
+    kinds.push(at.kind);
+    if (ts.isIdentifier(at) && isReference(at)) references.push(at);
+    ts.forEachChild(at, visit);
+    kinds.push(-1);
+  };
+  visit(node);
+  const print = { tokens: tokenText(node, sf), tree: kinds.join(' '), references };
+  prints.set(node, print);
+  return print;
+}
+
+const samePairs = new WeakMap<ts.Node, WeakMap<ts.Node, boolean>>();
+const MAX_SAME_PAIRS = 100_000;
+
+const sideOf = (feed: ts.Node, ref: ts.Identifier): number => (feed.end <= ref.pos ? -1 : feed.pos >= ref.end ? 1 : 0);
+
+/**
+ * Whether two pieces are the same word for word, and every name in them stands for the
+ * same words, too, however far that goes. It says yes only where the long comparison
+ * would find no difference: a declaration, a parameter, an assignment or a change in
+ * place that one side has and the other has not is another number of values, and one
+ * that differs has other words. A no means nothing and leaves the question open.
+ */
+export function isWordForWord(before: ts.Node, after: ts.Node, old: SpecFacts, now: SpecFacts): boolean {
+  const known = samePairs.get(before)?.get(after);
+  if (known !== undefined) return known;
+  const remember = (b: ts.Node, a: ts.Node, same: boolean): void => {
+    const pairs = samePairs.get(b) ?? new WeakMap<ts.Node, boolean>();
+    samePairs.set(b, pairs.set(a, same));
+  };
+  const visited = new Map<ts.Node, Set<ts.Node>>();
+  const pairs: Array<readonly [ts.Node, ts.Node]> = [];
+  const add = (b: ts.Node, a: ts.Node): boolean => {
+    const known = samePairs.get(b)?.get(a);
+    if (known !== undefined) return known;
+    const met = visited.get(b) ?? new Set<ts.Node>();
+    if (met.has(a)) return true;
+    visited.set(b, met.add(a));
+    pairs.push([b, a]);
+    return pairs.length <= MAX_SAME_PAIRS;
+  };
+  const isSame = (b: ts.Node, a: ts.Node): boolean => {
+    const [was, is] = [printOf(b, old.sf), printOf(a, now.sf)];
+    if (was.tokens !== is.tokens || was.tree !== is.tree || was.references.length !== is.references.length) return false;
+    return was.references.every((name, i) => {
+      const [from, to] = [valuesOf(name, old), valuesOf(is.references[i], now)];
+      return name.text === is.references[i].text && from.length === to.length
+        && from.every((feed, n) => sideOf(feed, name) === sideOf(to[n], is.references[i]) && add(feed, to[n]));
+    });
+  };
+  add(before, after);
+  let same = true;
+  // The list grows while it is read: a name leads to its values, and those lead on.
+  for (let i = 0; same && i < pairs.length; i += 1) same = isSame(...pairs[i]);
+  if (same) for (const [b, a] of pairs) remember(b, a, true);
+  else remember(before, after, false);
+  return same;
+}
+
+/** The fields of an object literal by their name, or null when only a run would tell them or one stands there twice. */
+function payloadProperties(node: ts.ObjectLiteralExpression): Map<string, PayloadProperty> | null {
+  const out = new Map<string, PayloadProperty>();
+  for (const property of node.properties) {
+    if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) return null;
+    const key = propertyKey(property.name);
+    if (key === undefined || out.has(key)) return null;
+    out.set(key, property);
+  }
+  return out;
 }
 
 /** Why `after` is not the same as `before`; null when it is. */
 export function difference(before: ts.Node, after: ts.Node, options: CompareOptions, seen: ReadonlySet<string> = new Set()): string | null {
   const { old, now, steps } = options;
+  // Before a step is counted: a long spec of which little changed must not use up the comparison.
+  if (isWordForWord(before, after, old, now)) return null;
   steps.left -= 1;
   if (steps.left < 0) return 'the spec is too tangled to compare';
   const b = ts.isExpression(before) ? unwrapped(before) : before;
@@ -300,6 +498,7 @@ export function difference(before: ts.Node, after: ts.Node, options: CompareOpti
     if (from.length !== to.length) return `${b.text} gets its value in another way`;
     const inner = new Set([...seen, key]);
     for (const [i, node] of from.entries()) {
+      if (sideOf(node, b) !== sideOf(to[i], a)) return `${b.text} is changed at another point relative to this check`;
       const reason = difference(node, to[i], options, inner);
       if (reason) return `${b.text} gets another value: ${reason}`;
     }
@@ -316,6 +515,12 @@ export function difference(before: ts.Node, after: ts.Node, options: CompareOpti
     const right = inlined(a, now) ?? a;
     return left === b && right === a ? changed() : difference(left, right, options, new Set([...seen, `=${(name as ts.Identifier).text}`]));
   }
+  const isSameField = isPayloadProperty(b) && isPayloadProperty(a) && propertyKey(b.name) === propertyKey(a.name);
+  // `{ title }` and `{ title: 'x' }` give the same field.
+  if (isSameField && b.kind !== a.kind) {
+    const word = options.payload?.(b, a);
+    return word === undefined ? changed() : word;
+  }
   if (b.kind !== a.kind) return ts.isStringLiteralLike(b) && ts.isStringLiteralLike(a) && b.text === a.text ? null : changed();
   if (ts.isStringLiteralLike(b)) return b.text === (a as ts.StringLiteralLike).text ? null : changed();
 
@@ -324,15 +529,41 @@ export function difference(before: ts.Node, after: ts.Node, options: CompareOpti
     // A trailing comma is formatting only.
     return list.filter((child, i) => !(child.kind === ts.SyntaxKind.CommaToken && [')', ']', '}', undefined].includes(list[i + 1]?.getText(facts.sf))));
   };
+  const { payload } = options;
+  if (payload && ts.isObjectLiteralExpression(b) && ts.isObjectLiteralExpression(a) && a.properties.length > b.properties.length) {
+    const reason = addedFieldsDifference(b, a, options, payload, seen);
+    return reason === undefined ? changed() : reason;
+  }
   const from = parts(b, old);
   const to = parts(a, now);
   if (from.length === 0 && to.length === 0) return b.getText(old.sf) === a.getText(now.sf) ? null : changed();
   if (from.length !== to.length) return changed();
   const member = ts.isCallExpression(b) ? memberOf(b.expression) : null;
-  const inner = member && COUNTING_READS.has(member.key) ? { ...options, narrow: false } : options;
+  const judge = ts.isCallExpression(b) && ts.isCallExpression(a) ? options.payloadOf?.(b, a) : undefined;
+  const inner = { ...options, ...(member && COUNTING_READS.has(member.key) ? { narrow: false } : {}), ...(judge ? { payload: judge } : {}) };
   for (const [i, part] of from.entries()) {
     const reason = difference(part, to[i], inner, seen);
-    if (reason) return reason;
+    if (reason === null) continue;
+    // Only a whole field is judged, by what it is worth in the end: its value may stand in a constant somewhere else.
+    const word = payload && isSameField ? payload(b as PayloadProperty, a as PayloadProperty) : undefined;
+    return word === undefined ? reason : word;
+  }
+  return null;
+}
+
+const isPayloadProperty = (node: ts.Node): node is PayloadProperty => ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node);
+
+/** An object that got more fields: every old one stays in its order, and each new one has to be allowed. Undefined when this cannot be read. */
+function addedFieldsDifference(before: ts.ObjectLiteralExpression, after: ts.ObjectLiteralExpression, options: CompareOptions, payload: PayloadJudge, seen: ReadonlySet<string>): string | null | undefined {
+  const [from, to] = [payloadProperties(before), payloadProperties(after)];
+  if (from === null || to === null) return undefined;
+  const kept = [...to.keys()].filter((key) => from.has(key));
+  if (kept.join('\0') !== [...from.keys()].join('\0')) return undefined;
+  for (const [key, property] of to) {
+    const old = from.get(key);
+    const reason = old ? difference(old, property, options, seen) : payload(null, property);
+    // Neither null nor a reason: the new property is no field that this call sends.
+    if (reason !== null) return reason;
   }
   return null;
 }

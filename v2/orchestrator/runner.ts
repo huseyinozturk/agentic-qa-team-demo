@@ -89,6 +89,8 @@ export type EvidenceNotes = {
   drift_findings?: AutomationDriftFinding[];
   /** What a draft fix reported instead of a patch. */
   draft_fix_finding?: string;
+  /** Why no draft came as far as the check of its case. The setup of the application may be broken, so this is a question and no result. */
+  check_not_reached?: string;
 };
 
 export type SuiteExecutionResult = {

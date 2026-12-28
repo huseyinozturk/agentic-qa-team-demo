@@ -20,6 +20,10 @@ export type RoundOutcome = {
   feedback: string[];
   /** What the fix found out instead of a patch, for this text and this build. The question is answered, so nobody asks it again. */
   finding: { spec_sha256: string; app_build_sha256: string | null; text: string } | null;
+  /** What the guard allowed although no document explains it (`DraftFixVerdict.driftNotes`). It belongs to the text that the round left. */
+  drift_notes?: string[];
+  /** How often code changed the draft without a round: an import it forgot, or a locator that repaired another draft. */
+  code_fixes?: number;
 };
 
 /** The outcome in it is that of the last closed round. */
@@ -33,14 +37,15 @@ export type DraftRecord = RoundOutcome & {
   author_sha256: string;
   /** The technical need the author named instead of a spec. */
   missing_need: string | null;
-  /** The spec as the author left it; null when there was no file. A fix that leads nowhere goes back to it. */
+  /** The spec as the author left it, with the import it forgot; null when there was no file. A fix that leads nowhere goes back to it. */
   source: string | null;
   warning_opt_outs: WarningOptOut[];
   /**
    * An open round and the spec before it. `outcome` is written before the ledger counts
    * the round and taken over after it, so a run that is killed in between can finish it.
+   * `shown_sha256` is the hash of the error, the page and the answers that its fix was shown.
    */
-  pending: { round: number; source: string; outcome?: RoundOutcome } | null;
+  pending: { round: number; source: string; shown_sha256?: string; outcome?: RoundOutcome } | null;
 };
 
 const fileOf = (caseId: string): string => {
@@ -52,6 +57,7 @@ const isTexts = (value: unknown): value is string[] => Array.isArray(value) && v
 const textOrNull = (value: unknown): boolean => value === null || typeof value === 'string';
 
 const isOutcome = (value: Record<string, unknown>): boolean => typeof value.advanced === 'boolean' && isTexts(value.feedback)
+  && (value.drift_notes === undefined || isTexts(value.drift_notes)) && (value.code_fixes === undefined || Number.isSafeInteger(value.code_fixes))
   && (value.finding === null || (isPlainObject(value.finding) && typeof value.finding.spec_sha256 === 'string' && textOrNull(value.finding.app_build_sha256) && typeof value.finding.text === 'string'));
 
 function isDraft(value: unknown, caseId: string): value is DraftRecord {
@@ -61,6 +67,7 @@ function isDraft(value: unknown, caseId: string): value is DraftRecord {
     && textOrNull(value.missing_need) && textOrNull(value.source) && isOutcome(value)
     && Array.isArray(value.warning_opt_outs) && warningOptOutProblems(value.warning_opt_outs).length === 0
     && (value.pending === null || (isPlainObject(value.pending) && Number.isSafeInteger(value.pending.round) && (value.pending.round as number) > 0 && typeof value.pending.source === 'string'
+      && (value.pending.shown_sha256 === undefined || (typeof value.pending.shown_sha256 === 'string' && SHA256_RE.test(value.pending.shown_sha256)))
       && (value.pending.outcome === undefined || (isPlainObject(value.pending.outcome) && isOutcome(value.pending.outcome)))));
 }
 

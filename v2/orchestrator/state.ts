@@ -214,6 +214,12 @@ export type RunState = {
     ranAt: string;
   };
   /**
+   * Unverified cases whose drafts never came as far as their check, with the reason (Stage 5
+   * in packets); absent when there are none. It stands next to the summary and not in it,
+   * because it also holds when every case is unverified and no suite ran (`execution_id` null).
+   */
+  notReached?: { execution_id: string | null; cases: Array<{ case_id: string; check_not_reached: string }> };
+  /**
    * Repair proposals checked in this workspace run, keyed by case id. A case
    * gets one proposal per run; a later failure of the same case is a finding.
    */

@@ -7,22 +7,28 @@
 // shared target. Last, the stimulus is taken out of a copy. The result of a case
 // says what was seen; whether that is the fault of the spec or of the application
 // is decided in step 5.4a (classify.ts).
+import ts from 'typescript';
 import type { TargetProfile } from '../../profile.ts';
-import type { AutomationAreaOutput, TestCase, VerificationMode, WarningOptOut } from '../../schemas.ts';
+import type { AutomationAreaOutput, CaseCheckItem, CaseStep, TestCase, VerificationMode, WarningOptOut } from '../../schemas.ts';
 import { parseSpecHeader } from '../../../runner/src/webflows.ts';
+import { specEnvelopeGuessFindings } from '../../broker/envelope-guess.ts';
 import { projectSpecPreflightProblems } from '../../broker/tools.ts';
 import { mappingHelperPaths } from '../../roles.ts';
 import type { AriaExcerpt } from '../aria-excerpt.ts';
+import { parse, walk } from '../audit-rework.ts';
 import { judgeAutomationArea } from '../gates.ts';
 import { InfraError, isInfraError, type InfraErrorRecord } from '../infra-error.ts';
-import { collectCaseItems, type StimulusDeletionStatus } from '../mapping.ts';
+import { ancestors, callbackCall, HOOK_NAMES, memberOf } from '../mapping-ast.ts';
+import { collectCaseItems, ITEM_ID_RE, type StimulusDeletionStatus } from '../mapping.ts';
 import { usesBenchRunner, type RunFailure, type RunRecord } from '../runner.ts';
-import { readRegularFile, writeRegularFileAtomic } from '../safe-fs.ts';
+import { readOptionalRegularFileBytes, readRegularFile, writeRegularFileAtomic } from '../safe-fs.ts';
 import { runStimulusDeletionCheck } from '../stimulus-deletion.ts';
 import { DELETION_KINDS } from '../stimulus-gate.ts';
 import { caseSha256 } from './case-facts.ts';
+import { isDiagnosticRun, type DiagnosticRun } from './diagnostic-recorder.ts';
 import type { LedgerHashes } from './ledger.ts';
-import { byText, hashOf, safeLine, scrubbed, sha256 } from './shared.ts';
+import { byText, hashOf, isPlainObject, safeLine, scrubbed, sha256, SHA256_RE } from './shared.ts';
+import { stimulusSteps } from './spec-events.ts';
 
 // ---------------------------------------------------------------- where a spec runs
 
@@ -30,8 +36,8 @@ export type FreshInstanceRequest = {
   case_id: string;
   area: string;
   kind: 'api' | 'web';
-  /** Both runs of `verify` share one instance; every run of `stimulus-deletion` gets its own. */
-  purpose: 'verify' | 'stimulus-deletion';
+  /** Both runs of `verify` share one instance; every run of `stimulus-deletion` and the one of `diagnostic` get their own. */
+  purpose: 'verify' | 'stimulus-deletion' | 'diagnostic';
 };
 
 /**
@@ -52,6 +58,8 @@ export type EphemeralTargetProvider = (request: FreshInstanceRequest) => Promise
 export type SpecRunRequest = { workspaceDir: string; caseId: string; apiUrl?: string; webUrl?: string };
 /** One run of all specs of a case in the runner jail. */
 export type PacketSpecRunner = (request: SpecRunRequest) => Promise<RunRecord>;
+/** One more run of a failing draft through a recording proxy (diagnostic-recorder.ts). Null when there is nothing it could record. */
+export type DiagnosticRunner = (request: SpecRunRequest & { kind: 'api' | 'web' }) => Promise<DiagnosticRun | null>;
 
 export type VerifyContext = {
   workspaceDir: string;
@@ -59,7 +67,7 @@ export type VerifyContext = {
   profile: TargetProfile;
   /** Null when nothing says which build answers. Such a result is never reused. */
   appBuildSha256: string | null;
-  /** `test_design.enforce`: only then a spec has to notice that its stimulus is gone. */
+  /** `test_design.enforce`: only then the text of an author has to notice that its stimulus is gone. A text that a fix changed always has to. */
   enforceDesign: boolean;
   runSpec: PacketSpecRunner;
   /** Runs the shortened copy of the deletion check. Default: `runSpec`. */
@@ -67,6 +75,8 @@ export type VerifyContext = {
   freshInstance?: EphemeralTargetProvider;
   /** Refuses an instance that is not an allowed target or serves another build. */
   checkInstance?: (target: EphemeralTarget, request: FreshInstanceRequest) => Promise<InfraErrorRecord | null>;
+  /** Asked by `diagnoseFailure` alone and never by a check: what runs through a proxy accepts nothing. */
+  recordDiagnostic?: DiagnosticRunner;
   /** Values that may appear in no text: the credentials of the actors. */
   secrets: readonly string[];
   /** Something a reader of the run should know and that changes no result. */
@@ -84,6 +94,14 @@ export type CaseInput = {
   extraSpecPaths?: readonly string[];
   warningOptOuts?: readonly WarningOptOut[];
   flowVerificationCases?: ReadonlySet<string>;
+  /** Whether the author saw the document of an endpoint of this case. Then a spec may not guess where an answer keeps its data. */
+  hasContract?: boolean;
+  /**
+   * Whether this text is no longer what its author wrote, because a draft fix changed
+   * it. Then a deletion check that decides nothing refuses the spec: a fix could have
+   * taken away the very thing that makes the test notice its event.
+   */
+  afterFix?: boolean;
 };
 
 /** What a failed check leaves for the classifier and the draft fix. All texts are scrubbed. */
@@ -103,6 +121,8 @@ export type CaseCheck = {
   verification_mode: VerificationMode | null;
   deletion_verdict: StimulusDeletionStatus | null;
   last_failed_step_index: number | null;
+  /** Which of the two runs failed. A failure of the second one alone comes from what the first one left behind. */
+  attempt_failed: 1 | 2 | null;
 } & (
   | { result: 'accepted' }
   | { result: 'failed'; failure: CaseFailure }
@@ -151,6 +171,12 @@ export function gateOutputOf(
   };
 }
 
+/** Places of an answer that a spec tries one after the other, in the words of the other gates. */
+export function envelopeFindings(workspaceDir: string, specPath: string): string[] {
+  const source = readRegularFile(workspaceDir, specPath);
+  return source === null ? [] : specEnvelopeGuessFindings(source, specPath).map(({ line, rule, message }) => `${specPath}:${line} ${rule}: ${message}`);
+}
+
 /** Everything that is wrong with a spec without running it: lint, item mapping, stimulus contract, and what the runner would refuse. */
 export function staticFindings(ctx: Pick<VerifyContext, 'workspaceDir' | 'profile'>, input: CaseInput): string[] {
   const output = gateOutputOf(input.kind, input.area, [{ testCase: input.testCase, spec_path: input.specPath, missing_need: null }], input.warningOptOuts);
@@ -162,7 +188,7 @@ export function staticFindings(ctx: Pick<VerifyContext, 'workspaceDir' | 'profil
   const refused = usesBenchRunner(ctx.profile) ? [] : projectSpecPreflightProblems(ctx.workspaceDir, input.specPath, ctx.profile);
   // The lint of the gate finds most refusals of the runner, too; the same line twice helps nobody.
   const known = result.errors.join('\n');
-  return [...result.errors, ...refused.map((problem) => `${input.specPath} ${problem}`).filter((problem) => !known.includes(problem.slice(problem.indexOf(': ') + 2)))];
+  return [...result.errors, ...(input.hasContract ? envelopeFindings(ctx.workspaceDir, input.specPath) : []), ...refused.map((problem) => `${input.specPath} ${problem}`).filter((problem) => !known.includes(problem.slice(problem.indexOf(': ') + 2)))];
 }
 
 // ---------------------------------------------------------------- reading a failed run
@@ -172,34 +198,164 @@ function responsesOf(errors: readonly RunFailure[]): Array<{ status: number }> {
   return errors.flatMap(({ message }) => [...message.matchAll(/^\s*-\s*← (\d{3})\b/gm)].map((match) => ({ status: Number(match[1]) })));
 }
 
-/**
- * The step of the case at which a run failed, counted from 0. An assertion names
- * its item. An action does not, so its line is compared with the assertions of the
- * spec: it belongs to the first check that comes after it. Null when neither says.
- */
-export function failedStepIndex(errors: readonly RunFailure[], source: string, testCase: TestCase): number | null {
-  const stepOf = new Map(testCase.steps.flatMap((step, index) => (step.items ?? []).map((item) => [item.id, index] as const)));
-  const ids = collectCaseItems(testCase).map((item) => item.id).filter((id) => stepOf.has(id)).sort((a, b) => b.length - a.length || byText(a, b));
-  const names = (text: string, id: string): boolean => {
-    for (let at = text.indexOf(id); at >= 0; at = text.indexOf(id, at + 1)) {
-      // `jobs-001.1.a` is no part of `jobs-001.1.ab`.
-      if (!/[\w.-]/.test(text[at - 1] ?? '') && !/[\w-]/.test(text[at + id.length] ?? '')) return true;
-    }
-    return false;
-  };
-  const lines = source.split('\n');
-  for (const { message, line } of errors) {
-    // Playwright prints the message of `expect(value, message)` first. What the application said stands below it.
-    const named = ids.find((id) => names(message.split('\n', 1)[0], id));
-    if (named !== undefined) return stepOf.get(named)!;
-    if (line === null) continue;
-    for (let at = line - 1; at < lines.length; at += 1) {
-      const next = ids.find((id) => names(lines[at], id));
-      if (next !== undefined) return stepOf.get(next)!;
-    }
+/** Where a run failed, seen from the first check of an outcome. */
+export type FailurePhase = 'before-oracle' | 'in-stimulus' | 'oracle' | 'unknown';
+
+export type FailedStepInfo = {
+  /** Counted from 0. */
+  stepIndex: number | null;
+  /** The check item whose assertion failed, or in whose statement the error arose. */
+  itemId: string | null;
+  itemKind: CaseCheckItem['kind'] | null;
+  stepKind: CaseStep['kind'] | null;
+  phase: FailurePhase;
+};
+
+/** `jobs-001.1.a` is no part of `jobs-001.1.ab`. */
+function namesItem(text: string, id: string): boolean {
+  for (let at = text.indexOf(id); at >= 0; at = text.indexOf(id, at + 1)) {
+    if (!/[\w.-]/.test(text[at - 1] ?? '') && !/[\w-]/.test(text[at + id.length] ?? '')) return true;
   }
+  return false;
+}
+
+type Span = { from: number; to: number };
+
+/** The statement around a node that stands in a list of statements. */
+function statementOf(node: ts.Node): ts.Node {
+  let current = node;
+  while (current.parent && !ts.isBlock(current.parent) && !ts.isSourceFile(current.parent)) current = current.parent;
+  return current;
+}
+
+/** Every statement of a spec that names one of these check items, in order. */
+function itemStatements(sf: ts.SourceFile, ids: ReadonlySet<string>): Array<{ id: string; node: ts.Node }> {
+  const out: Array<{ id: string; node: ts.Node }> = [];
+  walk(sf, (node) => {
+    if (!ts.isStringLiteralLike(node)) return;
+    for (const [, id] of node.text.matchAll(ITEM_ID_RE)) if (ids.has(id)) out.push({ id, node: statementOf(node) });
+  });
+  return out;
+}
+
+/** The named function a node stands in, or null when it runs where it is written: in the test itself, a step or another callback. */
+function namedFunctionOf(node: ts.Node): ts.SignatureDeclaration | null {
+  for (const fn of ancestors(node)) if (ts.isFunctionLike(fn) && !callbackCall(fn)) return fn;
   return null;
 }
+
+/** The places of a spec from which a named function is called. Null when it is handed around, so nobody can say when it runs. */
+function callsOf(sf: ts.SourceFile, fn: ts.SignatureDeclaration): ts.Node[] | null {
+  const name = fn.name ?? (ts.isVariableDeclaration(fn.parent) ? fn.parent.name : undefined);
+  if (!name || !ts.isIdentifier(name)) return null;
+  const uses: ts.Node[] = [];
+  let isHandedOn = false;
+  walk(sf, (node) => {
+    if (!ts.isIdentifier(node) || node === name || node.text !== name.text) return;
+    if (ts.isCallExpression(node.parent) && node.parent.expression === node) uses.push(node.parent);
+    else isHandedOn = true;
+  });
+  return isHandedOn || uses.length === 0 ? null : uses;
+}
+
+/** Where a node runs, compared with the stimulus and with the first check of an outcome. */
+function phaseOf(sf: ts.SourceFile, node: ts.Node, oracle: ts.Node, stimulus: readonly Span[], level = 0): FailurePhase {
+  // The test, or a step that holds the check, began before it and may have failed anywhere.
+  if (ancestors(oracle).includes(node)) return 'unknown';
+  const hook = ancestors(node).find((entry) => ts.isCallExpression(entry) && HOOK_NAMES.has(memberOf(entry.expression)?.key ?? ''));
+  if (hook) return /^before/.test(memberOf((hook as ts.CallExpression).expression)!.key) ? 'before-oracle' : 'unknown';
+  const fn = namedFunctionOf(node);
+  if (fn !== null) {
+    // A function that also holds the check runs as one piece, so its place in the file still counts.
+    if (!ancestors(oracle).includes(fn)) {
+      const uses = level > 3 ? null : callsOf(sf, fn);
+      const phases = new Set((uses ?? []).map((use) => phaseOf(sf, use, oracle, stimulus, level + 1)));
+      return phases.size === 1 ? [...phases][0] : 'unknown';
+    }
+  } else if (namedFunctionOf(oracle) !== null) {
+    const uses = callsOf(sf, namedFunctionOf(oracle)!);
+    if (uses === null || level > 3) return 'unknown';
+    return phaseOf(sf, node, uses.reduce((a, b) => (b.pos < a.pos ? b : a)), stimulus, level + 1);
+  }
+  const at = node.getStart(sf);
+  if (stimulus.some(({ from, to }) => from <= at && at < to)) return 'in-stimulus';
+  // In a loop around both, the check may have passed before this ran again.
+  const isLoop = (entry: ts.Node): boolean => ts.isIterationStatement(entry, false) || (ts.isCallExpression(entry) && ['forEach', 'map'].includes(memberOf(entry.expression)?.key ?? ''));
+  const shared = new Set(ancestors(oracle).filter(isLoop));
+  if (ancestors(node).some((entry) => shared.has(entry))) return 'unknown';
+  return at < oracle.getStart(sf) ? 'before-oracle' : 'oracle';
+}
+
+/** The outermost node that begins on a line, leaving out what only opens there and goes on below, such as the test itself. */
+function nodeAtLine(sf: ts.SourceFile, line: number): ts.Node | null {
+  const starts = sf.getLineStarts();
+  if (line < 1 || line > starts.length) return null;
+  const [from, to] = [starts[line - 1], starts[line] ?? sf.getEnd() + 1];
+  let found: ts.Node | null = null;
+  walk(sf, (node) => {
+    const at = node.getStart(sf);
+    if (found === null && !ts.isSourceFile(node) && at >= from && at < to && node.getWidth(sf) > 0) found = node;
+  });
+  return found;
+}
+
+/**
+ * Which step and check item of the case a run failed at, and whether that was before
+ * the first check of an outcome. An assertion names its item. An action does not, so
+ * its line is compared with the assertions of the spec: its step is that of the first
+ * check that comes after it. Everything is null or unknown when neither says.
+ */
+export function failedStepInfo(errors: readonly RunFailure[], source: string, testCase: TestCase): FailedStepInfo {
+  const known = new Map(testCase.steps.flatMap((step, index) => (step.items ?? []).map((item) => [item.id, { index, item, step }] as const)));
+  const ids = collectCaseItems(testCase).map((item) => item.id).filter((id) => known.has(id)).sort((a, b) => b.length - a.length || byText(a, b));
+  const lines = source.split('\n');
+  const about = (id: string | null, phase: FailurePhase, stepIndex?: number): FailedStepInfo => {
+    const entry = id === null ? undefined : known.get(id)!;
+    const index = entry?.index ?? stepIndex ?? null;
+    return { stepIndex: index, itemId: id, itemKind: entry?.item.kind ?? null, stepKind: index === null ? null : testCase.steps[index]?.kind ?? null, phase };
+  };
+
+  let tree: { sf: ts.SourceFile; items: ReturnType<typeof itemStatements>; oracle: ts.Node | null; stimulus: Span[] } | null = null;
+  const read = (): NonNullable<typeof tree> => {
+    if (tree) return tree;
+    const sf = parse(source);
+    const items = itemStatements(sf, new Set(ids));
+    const oracle = items.filter(({ id }) => known.get(id)!.item.kind === 'expectation').map(({ node }) => node).sort((a, b) => a.getStart(sf) - b.getStart(sf))[0] ?? null;
+    return (tree = { sf, items, oracle, stimulus: [...stimulusSteps(sf).values()].map((step) => ({ from: step.getStart(sf), to: step.getEnd() })) });
+  };
+  const phaseAt = (node: ts.Node | null): FailurePhase => {
+    const { sf, oracle, stimulus } = read();
+    return node === null || oracle === null ? 'unknown' : phaseOf(sf, node, oracle, stimulus);
+  };
+
+  for (const { message, line } of errors) {
+    // Playwright prints the message of `expect(value, message)` first. What the application said stands below it.
+    const [title] = message.split('\n', 1);
+    const named = ids.find((id) => namesItem(title, id));
+    if (named !== undefined) {
+      // The check of an outcome is one wherever it stands, also inside the stimulus.
+      if (known.get(named)!.item.kind === 'expectation') return about(named, 'oracle');
+      const own = read().items.filter((entry) => entry.id === named).map(({ node }) => node);
+      const phases = new Set(own.map(phaseAt));
+      return about(named, phases.size === 1 ? [...phases][0] : 'unknown');
+    }
+    if (line === null) continue;
+    let next: string | undefined;
+    for (let at = line - 1; at < lines.length && next === undefined; at += 1) next = ids.find((id) => namesItem(lines[at], id));
+    const { sf, items } = read();
+    const node = nodeAtLine(sf, line);
+    // An error inside the statement of a check, for example while its value is read.
+    const inside = node === null ? [] : items.filter((entry) => entry.node.getStart(sf) <= node.getStart(sf) && node.getStart(sf) < entry.node.getEnd());
+    const innermost = inside.sort((a, b) => a.node.getWidth(sf) - b.node.getWidth(sf))[0]?.id ?? null;
+    if (innermost !== null) return about(innermost, known.get(innermost)!.item.kind === 'expectation' ? 'oracle' : phaseAt(node), next === undefined ? undefined : known.get(next)!.index);
+    const phase = phaseAt(node);
+    if (next !== undefined || phase !== 'unknown') return about(null, phase, next === undefined ? undefined : known.get(next)!.index);
+  }
+  return about(null, 'unknown');
+}
+
+/** The step alone, for a caller that only asks whether a fix moved the failure on. */
+export const failedStepIndex = (errors: readonly RunFailure[], source: string, testCase: TestCase): number | null => failedStepInfo(errors, source, testCase).stepIndex;
 
 function failureOf(record: RunRecord, secrets: readonly string[]): CaseFailure {
   const errors: RunFailure[] = record.errors && record.errors.length > 0 ? record.errors
@@ -257,7 +413,7 @@ async function withInstance<T>(ctx: VerifyContext, request: FreshInstanceRequest
 export async function verifyCase(ctx: VerifyContext, input: CaseInput): Promise<CaseCheck> {
   const { testCase, specPath, area, kind } = input;
   const hashes = currentHashes(ctx, input);
-  const base = { hashes, run_ids: [] as string[], verification_mode: null, deletion_verdict: null, last_failed_step_index: null };
+  const base = { hashes, run_ids: [] as string[], verification_mode: null, deletion_verdict: null, last_failed_step_index: null, attempt_failed: null };
   const source = readRegularFile(ctx.workspaceDir, specPath);
   if (source === null) return { ...base, result: 'unusable', reason: `the author left no file at ${specPath}`, misnamed: false };
   const named = parseSpecHeader(source).caseId;
@@ -269,13 +425,13 @@ export async function verifyCase(ctx: VerifyContext, input: CaseInput): Promise<
   const contract = testCase.stimulus_contract;
   const shared = { workspaceDir: ctx.workspaceDir, caseId: testCase.id };
   const runIds: string[] = [];
-  const failed = await withInstance(ctx, { case_id: testCase.id, area, kind, purpose: 'verify' }, async (target): Promise<RunRecord | null> => {
-    for (const attempt of [1, 2]) {
+  const failed = await withInstance(ctx, { case_id: testCase.id, area, kind, purpose: 'verify' }, async (target): Promise<{ record: RunRecord; attempt: 1 | 2 } | null> => {
+    for (const attempt of [1, 2] as const) {
       const record = await ctx.runSpec({ ...shared, ...target });
       // The ids of the project runner count seconds, and two runs of one spec can start in the same one.
       const id = `${record.runId ?? `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}_${testCase.id}`}#${attempt}`;
       runIds.push(id);
-      if (!record.ok) return record;
+      if (!record.ok) return { record, attempt };
     }
     return null;
   });
@@ -284,12 +440,13 @@ export async function verifyCase(ctx: VerifyContext, input: CaseInput): Promise<
     return { ...base, run_ids: runIds, result: 'unusable', reason: 'the spec or a helper of it changed while it was checked', misnamed: false };
   }
   if (failed) {
-    const failure = failureOf(failed, ctx.secrets);
-    return { ...base, run_ids: runIds, last_failed_step_index: failedStepIndex(failure.errors, source, testCase), result: 'failed', failure };
+    const failure = failureOf(failed.record, ctx.secrets);
+    return { ...base, run_ids: runIds, last_failed_step_index: failedStepIndex(failure.errors, source, testCase), attempt_failed: failed.attempt, result: 'failed', failure };
   }
 
   let verdict: StimulusDeletionStatus | null = null;
-  if (ctx.enforceDesign && contract) {
+  // Without the design checks the text of an author is not asked for it, but a fixed text always is.
+  if (contract && (ctx.enforceDesign || (input.afterFix === true && DELETION_KINDS.has(contract.kind)))) {
     if (!DELETION_KINDS.has(contract.kind)) verdict = 'not-applicable';
     else {
       const run = ctx.runDeletion ?? ctx.runSpec;
@@ -309,20 +466,85 @@ export async function verifyCase(ctx: VerifyContext, input: CaseInput): Promise<
       verdict = deletion.status;
       // A fix may not touch what the spec asserts, so a blind spec is a finding about the test and no draft error.
       if (verdict === 'blind') return { ...base, run_ids: runIds, deletion_verdict: verdict, result: 'unusable', reason: safeLine(deletion.detail, 600, ctx.secrets), misnamed: false };
+      // For the text of an author this is a warning. A fixed text has to prove that it still notices its event.
+      if (verdict !== 'sensitive' && input.afterFix === true) {
+        return { ...base, run_ids: runIds, deletion_verdict: verdict, result: 'unusable', reason: safeLine(`after a draft fix only a sensitive deletion check accepts a spec, and this one is ${verdict}: ${deletion.detail}`, 600, ctx.secrets), misnamed: false };
+      }
       if (verdict === 'inconclusive') ctx.warn(safeLine(`stimulus-deletion-inconclusive ${specPath} (case ${testCase.id}): ${deletion.detail}`, 400, ctx.secrets));
     }
   }
   return { ...base, run_ids: runIds, verification_mode: ctx.freshInstance ? 'fresh+repeat' : 'shared-repeat', deletion_verdict: verdict, result: 'accepted' };
 }
 
+// ---------------------------------------------------------------- one more look at a failure
+
+/**
+ * Runs a failing draft once more through the recording proxy. The check is over by
+ * then, and nothing here can change it: a draft that passes this time has still
+ * failed. Null when there is no recorder or when it could not work, which is a
+ * warning, because a failure without a trace is still a failure.
+ */
+export async function diagnoseFailure(ctx: VerifyContext, input: Pick<CaseInput, 'testCase' | 'area' | 'kind'>): Promise<DiagnosticRun | null> {
+  const { recordDiagnostic } = ctx;
+  if (!recordDiagnostic) return null;
+  const { testCase: { id: caseId }, area, kind } = input;
+  try {
+    return await withInstance(ctx, { case_id: caseId, area, kind, purpose: 'diagnostic' }, (target) => recordDiagnostic({ workspaceDir: ctx.workspaceDir, caseId, kind, ...target }));
+  } catch (error) {
+    ctx.warn(safeLine(`no diagnostic trace for case ${caseId}: ${messageOf(error)}`, 400, ctx.secrets));
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------- evidence
 
 export const EVIDENCE_DIR = 'stage5-evidence';
+const MAX_EVIDENCE_BYTES = 8 * 1024 * 1024;
+/** Traces of other texts of the draft that stay beside the last one. A run that goes on may be back at one of them. */
+const MAX_EARLIER_TRACES = 3;
 
-/** Keeps what a failed check showed in the control folder and returns how the ledger names it. */
-export function writeFailureEvidence(controlDir: string, input: Pick<CaseInput, 'testCase' | 'specPath'>, check: CaseCheck, verdict: { class: string; reason: string }): string {
+/** A trace and the draft, case, helpers and build it belongs to. */
+export type KeyedDiagnostic = { key: string; run: DiagnosticRun };
+type SavedTrace = { key: string; trace: DiagnosticRun['trace']; passed_on_diagnostic_rerun: boolean };
+
+/** What a trace belongs to. With another value of any of them it says nothing about the draft. */
+export const diagnosticKey = (hashes: CaseCheck['hashes'], buildFingerprint: string): string =>
+  hashOf({ case: hashes.case_sha256, spec: hashes.spec_sha256, helper: hashes.helper_sha256, build: buildFingerprint });
+
+/** Every trace the evidence of a case still holds, the last one first. A file that is damaged holds none. */
+function savedTraces(controlDir: string, caseId: string): SavedTrace[] {
+  let saved: unknown;
+  try {
+    saved = JSON.parse(readOptionalRegularFileBytes(controlDir, `${EVIDENCE_DIR}/${caseId}.json`, { maxBytes: MAX_EVIDENCE_BYTES })?.toString('utf8') ?? 'null');
+  } catch {
+    return [];
+  }
+  if (!isPlainObject(saved) || saved.case_id !== caseId) return [];
+  const last = { key: saved.diagnostic_key, trace: saved.diagnostic_trace, passed_on_diagnostic_rerun: saved.passed_on_diagnostic_rerun };
+  return [last, ...(Array.isArray(saved.earlier_diagnostic_traces) ? saved.earlier_diagnostic_traces as unknown[] : [])]
+    .filter((entry): entry is SavedTrace => isPlainObject(entry) && typeof entry.key === 'string' && SHA256_RE.test(entry.key) && isDiagnosticRun(entry))
+    .map(({ key, trace, passed_on_diagnostic_rerun }) => ({ key, trace, passed_on_diagnostic_rerun }));
+}
+
+/**
+ * The trace of an earlier run for exactly this draft and build. A resumed run takes
+ * it instead of a new one: a second trace may list parallel calls in another order,
+ * and a draft fix that was paid for would then be asked for again.
+ */
+export function savedDiagnostic(controlDir: string, caseId: string, key: string): DiagnosticRun | null {
+  const found = savedTraces(controlDir, caseId).find((entry) => entry.key === key);
+  return found ? { trace: found.trace, passed_on_diagnostic_rerun: found.passed_on_diagnostic_rerun } : null;
+}
+
+/**
+ * Keeps what a failed check showed in the control folder and returns how the ledger
+ * names it. The errors are the real ones, for a person and the triage. Only the
+ * trace of `diagnostic` holds no value of the application.
+ */
+export function writeFailureEvidence(controlDir: string, input: Pick<CaseInput, 'testCase' | 'specPath'>, check: CaseCheck, verdict: { class: string; reason: string; zone?: string }, diagnostic: KeyedDiagnostic | null = null): string {
   const file = `${EVIDENCE_DIR}/${input.testCase.id}.json`;
   const failure = check.result === 'failed' ? check.failure : null;
+  const earlier = savedTraces(controlDir, input.testCase.id).filter(({ key }) => key !== diagnostic?.key).slice(0, MAX_EARLIER_TRACES);
   writeRegularFileAtomic(controlDir, file, `${JSON.stringify({
     version: 1,
     untrusted: true,
@@ -335,7 +557,12 @@ export function writeFailureEvidence(controlDir: string, input: Pick<CaseInput, 
     errors: failure?.errors.map((error) => ({ ...error, message: error.message.slice(0, 8_000) })) ?? [],
     responses: failure?.responses ?? [],
     last_failed_step_index: check.last_failed_step_index,
+    attempt_failed: check.attempt_failed,
     aria_excerpt: failure?.aria ?? null,
+    diagnostic_key: diagnostic?.key ?? null,
+    diagnostic_trace: diagnostic?.run.trace ?? null,
+    passed_on_diagnostic_rerun: diagnostic?.run.passed_on_diagnostic_rerun ?? null,
+    ...(earlier.length > 0 ? { earlier_diagnostic_traces: earlier } : {}),
   }, null, 2)}\n`);
   return file;
 }

@@ -15,7 +15,9 @@ Load heavier docs **only on demand**:
 
 ## 2. Language & Output
 - Chat with the owner in **Turkish**.
+- In Turkish chat, **keep standard software/QA technical terms in English** — never awkwardly Turkify them (use `stack`, `environment`, `build`/`bundle`, `spec`, `bug kill`, `kill-matrix`, `pipeline`, `gate`, `flaky`, `staging`, `branch`, `commit`, `prompt`, etc. — not "yığın", "ortam", "derleme", "betik", "kapı", "tespit").
 - Write all repository code, docs, decision records, prompts, and commit messages in **English**.
+- **Plain-language reporting to the owner (Owner decision 2026-12-28):** Lead with clear decisions, real-world product impact, and what improved vs regressed in simple, low-jargon Turkish (still keeping standard software/QA terms in English). Put internal file/module names, raw counters, and low-level plumbing only when asked or in a brief footnote.
 - When asked to publish a standalone HTML visual outside chat, use `node ~/artifacts/publish.mjs <file.html>` (supports `--lock`, `--unlisted`, `lock`, `unlock`, `list`).
 
 ## 3. Multi-Model Engineering Workflow (for non-trivial changes)
@@ -34,3 +36,15 @@ Load heavier docs **only on demand**:
 ## 5. Decision Records (project-based, not model-based)
 - Owner decisions are recorded in this repository, so every model and agent working here shares them. Never keep a decision only in one model's private memory; write it to the relevant repo doc (`docs/real-world-adoption.md` for real-world use and CI/CD, or a `docs/adr/<slug>.md`).
 - Label every mechanism as **bench-only** (exists to measure the QA team) or **real** (how the team works at a company).
+
+## 6. Product Positioning (Entologiq — Surface-Agnostic QA)
+- **Never frame Entologiq as a "Web & API test tool."** Entologiq is a **surface-agnostic autonomous QA methodology and verification platform** centered on deterministic gates, 1-to-1 requirement traceability, isolated execution, and independent cross-family auditing.
+- **Surfaces are pluggable targets, not the product identity:** Web, API, mobile, desktop, CLI, or future targets plug in via surface adapters and target profiles. Although the current reference implementation defines `automation-api` and `automation-web` in `v2/roles.yaml`, **all external-facing copy, decks, videos, and architecture summaries must never label permanent roles as "Automation-API" / "Automation-Web" or describe the platform as "any web or API app."**
+- Present the automation layer by **discipline and extensibility** (e.g., `Testability Judge`, `Automation Engineer`, and pluggable `Surface Adapters` for Web, API, Mobile, and beyond) so the testing methodology and reliability architecture stay front and center.
+- **General-market product discipline (never overfit to bench targets — Owner decision 2026-12-27):** TokenMart and ClearLedger are **reference/bench targets only**, never the product boundary. Always design core architecture (orchestration, context budgets, surface discovery, verification, repair, and reporting) as a commercial product for arbitrary real-world customer applications — diverse frameworks, auth/routing patterns, shared staging targets without reset hooks, and both small-context (32k–128k) and large-context models. Never bend core architecture to fit TokenMart or ClearLedger quirks; isolate benchmark-specific parity behind target profiles and explicit **bench-only** adapters.
+
+## 7. Non-Regression & Pre-Development Discipline (Owner decision 2026-12-28)
+- **Stress-test before coding:** Before implementing any non-trivial architecture or behavior change, align with the owner (and multi-model consensus when applicable) on: (1) what could regress from the current baseline (bug kill %, clean stability %, false positives, cost/runtime), and (2) how the change improves Entologiq on real-world customer apps beyond benchmark scores.
+- **Honest denominators:** Always count `unverified`, skipped, or held-back cases as failures in stability and coverage denominators; never exclude them to inflate a metric.
+- **Small-slice proof before full runs:** Never jump straight into a full multi-hour run. Pass a `$0` deterministic gate (**Gate 0:** real-failure diagnostics + cheating-patch refusal corpus + full CI) and a small representative live slice (**Gate 1:** tuning areas + a **sealed held-out area** + **intentional-bug self-healing check** + per-area non-regression floor) before any full run. If the sealed area regresses, stop and pick a new sealed area — never tune on it.
+- **Real-world capability over bench tuning:** Every core change must solve a general customer problem (existing customer docs/OpenAPI, diverse HTTP clients, resetless shared staging, small-context models, strict anti-self-healing). Keep benchmark harnesses strictly outside core `v2/` and labeled **bench-only**.
