@@ -29,6 +29,10 @@ const MAX_ATLAS_TOKENS = 8_000;
  * in one packet outlast a call of a slow model. A profile can ask for fewer, not for more.
  */
 export const MAX_WEB_CASES_PER_PACKET = 3;
+/** The most tokens of the first turn of a packet. */
+export const turn1CeilingTokens = (contextWindowTokens: number): number => Math.floor(contextWindowTokens * TURN1_WINDOW_SHARE);
+/** The most cases that one packet of a surface holds. */
+export const packetCaseCap = (kind: 'api' | 'web', maxCasesPerPacket: number): number => (kind === 'web' ? Math.min(maxCasesPerPacket, MAX_WEB_CASES_PER_PACKET) : maxCasesPerPacket);
 /** The part of the first turn that the documents of the endpoints may take: 1,200 tokens of a window of 32,000. */
 const CONTRACT_SHARE = 0.15;
 
@@ -180,7 +184,7 @@ export function planAreaPackets(input: PlanInput): AreaPacketPlan {
 
   const paths = pinnedSpecPaths(area.cases);
   const ready = area.cases.filter((testCase) => testCase.status === 'ready' && caseKind(testCase) === kind).sort((a, b) => byText(a.id, b.id));
-  const ceiling = Math.floor(window * TURN1_WINDOW_SHARE);
+  const ceiling = turn1CeilingTokens(window);
   const overhead = promptOverhead + (input.helpers ? estimateTokens(input.helpers.text) : 0);
   const free = ceiling - overhead;
   const atlasShare = kind === 'web' ? ATLAS_SHARE : { group: 0, solo: 0 };
@@ -242,7 +246,7 @@ export function planAreaPackets(input: PlanInput): AreaPacketPlan {
     packets.push(packet);
   };
 
-  const maxCases = kind === 'web' ? Math.min(config.maxCasesPerPacket, MAX_WEB_CASES_PER_PACKET) : config.maxCasesPerPacket;
+  const maxCases = packetCaseCap(kind, config.maxCasesPerPacket);
   for (const key of [...groups.keys()].sort(byText)) {
     let open: Fact[] = [];
     let used = 0;

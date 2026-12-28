@@ -447,7 +447,9 @@ the corpus of cheating patches stays refused as a whole
   each `expect(...)` can be corrected, and all conditions of a setup check hold for it.
 - **An empty answer.** The prompt of a draft fix says that everything is in the message and
   that no file is to be read. An answer that is empty or no JSON is asked for once more
-  within the same round. A timeout, a refused answer or any other error is not.
+  within the same round. So is a call that timed out before the first turn of the model (see
+  "What a stalled provider changed" below). Any other timeout, a refused answer or any other
+  error is not.
 
 Limit: a spec that marks no event has to check its setup before its calls count as setup
 calls.
@@ -617,4 +619,46 @@ Limits:
 - An application that answers so slowly that a spec outlasts its run looks like a spec that hangs.
 - A document that has its error answer under a heading in another language is found only when the
   example itself says `error` or the like.
+- What these changes do to stability, bug kills and cost is `[not measured: pending owner approval]`.
+
+### What a stalled provider changed (real, implemented)
+
+In a live Gate 1A slice, four draft fixes of one area timed out after 300 seconds before the
+model had finished a turn or called a tool. This is what the session that ran the slice
+reported; the run folder was not opened for this record. A draft fix has no retry of its own,
+so each of the four lost its round, and the next calls went to the same provider just as many
+at a time. Three small changes follow. None of them knows an application, and none touches a
+guard.
+
+- **Fewer calls at a time while the provider stalls.** An attempt that times out with no turn
+  and no tool call (`isZeroTurnTimeout` in `v2/adapters/types.ts`) halves the number of model
+  calls that `CallGate` lets run at a time, down to one, before anything else happens. Four
+  calls in a row that come back in time raise it by one again, up to the `concurrency` of the
+  run. An answer that a gate refused counts as one that came back; a call that ran out of time
+  breaks the row. Each time the number goes down, a warning in the record of the area says so.
+- **One more call for a draft fix that never started — serialized through the throttled gate.**
+  When a draft fix or packet author times out with zero turns and zero tool calls while another
+  attempt remains, the job restores its prior prompt/errors (also across crash/resume), yields
+  its `CallGate` slot, waits five seconds (`EngineOptions.zeroTurnBackoffMs`) outside the gate,
+  and re-enters `CallGate` at the lowered limit (one at a time). Draft fixes share their one
+  extra call with the empty-answer retry, so no round has more than two calls. A timeout with a
+  turn or a tool call behind it still ends the round at once.
+- **The limits are told before the first call.** Before any model call starts, the run records
+  one line `capacity: ...` on `state.stage5Capacity` (the context window, the most tokens of a
+  first turn, the most cases of a packet per surface, the calls at a time, and the time limits)
+  so clean runs keep `Gate warnings: 0` and resumed runs do not duplicate the line. The warnings
+  of an area that pauses are kept in the state now, too.
+
+One more rule for authors came with it, for both surfaces: a date that a case means relative
+to today is computed from the current UTC date when the test runs, unless the case requires an
+exact date text.
+
+Limits:
+
+- A model that thinks longer than the time limit in its very first turn looks like a provider
+  that stalls. It gets the one more call, too, and lowers the number of calls.
+- The rule about dates says UTC. For an application whose "today" follows another time zone, a
+  test can be a day off for some hours of the day.
+- The prompt of the authors changed, so drafts that nobody has accepted yet are written again
+  in a workspace that goes on after the update. Accepted specs stay.
 - What these changes do to stability, bug kills and cost is `[not measured: pending owner approval]`.

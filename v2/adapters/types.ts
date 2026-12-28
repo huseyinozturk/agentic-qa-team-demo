@@ -145,6 +145,17 @@ const NO_JSON_OUTPUT = 'no valid JSON object found in model output';
 export const isMissingAnswer = (error: string | undefined): boolean =>
   error !== undefined && (error === EMPTY_OUTPUT || error === NO_JSON_OUTPUT || error.startsWith('invalid JSON at '));
 
+/** Whether the error of an attempt says that its time was up. */
+export const isTimeoutMessage = (error: string | undefined): boolean => /timed out/i.test(error ?? '');
+
+/**
+ * Whether an attempt ran out of time before the model finished a turn or called a tool:
+ * the provider stalled, and the model did no work that a second call would repeat. An
+ * attempt with a turn or a tool call behind it is a slow or a lost one, and is none.
+ */
+export const isZeroTurnTimeout = (res: Pick<AdapterResult, 'error' | 'usage' | 'toolTrace'> & { status: string }): boolean =>
+  (res.status === 'timeout' || (res.status === 'error' && isTimeoutMessage(res.error))) && res.usage.turns === 0 && res.toolTrace.length === 0;
+
 // Extracts the first valid JSON object/value from raw model output (plain JSON,
 // ```json fenced block, or JSON embedded inside prose).
 export function extractJsonObject(text: string): { ok: true; value: unknown } | { ok: false; error: string } {

@@ -21,7 +21,7 @@ import {
   resolveRoleReads,
   resolveShardReadScope,
 } from '../roles.ts';
-import { EMPTY_USAGE, isMissingAnswer, resolveAdapter, type AdapterRegistry, type AdapterResult, type JobRequest } from '../adapters/index.ts';
+import { EMPTY_USAGE, isMissingAnswer, isZeroTurnTimeout, resolveAdapter, type AdapterRegistry, type AdapterResult, type JobRequest } from '../adapters/index.ts';
 import {
   buildWatcherPrompt,
   buildStrategistPrompt,
@@ -244,6 +244,8 @@ export type EngineOptions = {
    * none when a packetSpecRunner or a suiteExecutor is injected.
    */
   packetDiagnosticRunner?: DiagnosticRunner;
+  /** How long a draft fix of Stage 5 in packets waits before it asks a model again that timed out before its first turn, in ms. Default: 5,000. */
+  zeroTurnBackoffMs?: number;
   /** Opens the pages for the atlas of Stage 5 in packets. Default: `aria_snapshot`; none when a suiteExecutor is injected. */
   atlasCapture?: AtlasCapture;
   pageTextCollector?: PageTextCollector;
@@ -591,6 +593,8 @@ type JobRunOutcome =
   | { kind: 'paused_budget'; reason: string }
   | { kind: 'pending_external'; requestPath: string }
   | { kind: 'failed'; reason: string };
+
+type YieldableJobOutcome = JobRunOutcome | { kind: 'retry'; backoffMs: number };
 
 function globalBudgetReason(state: RunState, manifest: RolesManifest, effectiveBudget: EffectiveBudget): string | null {
   // Every job's usage counts, a skipped one's too: a conditional job skipped
@@ -1066,7 +1070,10 @@ function markJobSkipped(
   };
 }
 
-async function runJobWithGate(params: {
+/** Time for a stalled provider to recover before the one more call. */
+const ZERO_TURN_BACKOFF_MS = 5_000;
+
+async function runJobWithGate<Y extends boolean = false>(params: {
   jobId: string;
   role: RoleSpec;
   area?: string;
@@ -1098,9 +1105,15 @@ async function runJobWithGate(params: {
   specCases?: Readonly<Record<string, TestCase>>;
   /** A cap that several jobs share, on top of the caps of the job, the role and the run. */
   areaBudget?: () => { turnsLeft: number; reason: string | null };
-  /** Ask once more when the answer is empty or no JSON, on top of `max_retries`. Every other failure ends the attempt as always. */
+  /** Ask once more when the answer is empty or no JSON, or when the model timed out before its first turn, on top of `max_retries`. Every other failure ends the attempt as always. */
   retriesEmptyAnswer?: boolean;
-}): Promise<JobRunOutcome> {
+  /** Hears of every attempt that timed out before the first turn of the model, before any further attempt starts. */
+  onZeroTurnTimeout?: () => void;
+  /** Default: `ZERO_TURN_BACKOFF_MS`. */
+  zeroTurnBackoffMs?: number;
+  /** Yield `{ kind: 'retry', backoffMs }` on a zero-turn stall so the caller releases its concurrency slot before retrying. */
+  yieldZeroTurnRetry?: Y;
+}): Promise<Y extends true ? YieldableJobOutcome : JobRunOutcome> {
   const {
     jobId,
     role,
@@ -1127,6 +1140,9 @@ async function runJobWithGate(params: {
     specCases,
     areaBudget,
     retriesEmptyAnswer,
+    onZeroTurnTimeout,
+    zeroTurnBackoffMs = ZERO_TURN_BACKOFF_MS,
+    yieldZeroTurnRetry = false,
   } = params;
   const archive = (attempt: Parameters<typeof archiveAttempt>[0]): void =>
     void archiveAttempt(specCases === undefined ? attempt : { ...attempt, scopedFiles: Object.keys(specCases) });
@@ -1374,6 +1390,7 @@ async function runJobWithGate(params: {
       }
 
       if (res.status !== 'ok' || res.parsed === undefined) {
+        const askedWith = priorErrors;
         priorErrors = [res.error ?? 'adapter returned error without output'];
         archive({
           req,
@@ -1392,7 +1409,22 @@ async function runJobWithGate(params: {
           saveRunState(meta.controlDir, state);
           return { kind: 'paused_budget', reason: afterUsageReason };
         }
-        if (retriesEmptyAnswer === true && res.status === 'error' && isMissingAnswer(res.error) && (req.jobTurnCap === undefined || rec.usage.turns < req.jobTurnCap)) rec.emptyAttempts = 1;
+        const isStalled = isZeroTurnTimeout(res);
+        if (isStalled) onZeroTurnTimeout?.();
+        const mayAskAgain = retriesEmptyAnswer === true && (req.jobTurnCap === undefined || rec.usage.turns < req.jobTurnCap);
+        if (mayAskAgain && res.status === 'error' && isMissingAnswer(res.error)) rec.emptyAttempts = 1;
+        else if (mayAskAgain && isStalled && (rec.emptyAttempts ?? 0) === 0) rec.emptyAttempts = 1;
+        if (isStalled && rec.attempts < maxAttempts()) {
+          // No model read the question, so nothing about it was refused and it stays as it was (also across crash/resume).
+          priorErrors = askedWith;
+          rec.gateErrors = askedWith;
+          // This attempt has its result. A run that is killed while it waits must not take it for one without.
+          rec.status = 'pending';
+          saveRunState(meta.controlDir, state);
+          if (yieldZeroTurnRetry) return { kind: 'retry', backoffMs: zeroTurnBackoffMs } as Y extends true ? YieldableJobOutcome : JobRunOutcome;
+          if (zeroTurnBackoffMs > 0) await new Promise((resolve) => setTimeout(resolve, zeroTurnBackoffMs));
+          continue;
+        }
         saveRunState(meta.controlDir, state);
         continue;
       }
@@ -2466,6 +2498,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
         prices,
         effectiveBudget,
         allowRemoteTarget: opts.allowRemoteTarget,
+        zeroTurnBackoffMs: opts.zeroTurnBackoffMs,
+        yieldZeroTurnRetry: true,
       }),
       pool: (items, worker) => runPool(items, concurrency, worker),
       save: () => saveRunState(meta.controlDir, state),

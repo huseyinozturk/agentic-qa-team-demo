@@ -114,6 +114,7 @@ function authorText(input: Omit<PacketPromptInput, 'packet'> & { kind: 'api' | '
     '- Each file starts with four comment lines: `// case: <case id>`, `// tickets: <keys, comma separated, or none when empty — never rule ids>`, `// name: <title>`, `// tags: <suite>`.',
     '- Every item in steps[].items[] needs its own `expect(actual, \'<item id>\')` with the item id as the message; setup items too, to show that the precondition held. No item id of another case.',
     '- Expected values come from the case or from an independent calculation, never from what the application shows. Never loosen a limit, a text or a time of the case.',
+    '- When a case tests a relative date (today, tomorrow or another future date, N days ago) and not a fixed historical one, compute it at run time from the current UTC date, for example `new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)`, unless the case explicitly requires an exact literal date string.',
     ...(contract ? CONTRACT_LINES : []),
     ...SHARED_TARGET_LINES,
     ...(actorNames.length > 0 ? [`- Declared auth actors for sign-in helpers: ${actorNames.map((name) => JSON.stringify(name)).join(', ')} (use these exact actor keys, never persona display names).`] : []),

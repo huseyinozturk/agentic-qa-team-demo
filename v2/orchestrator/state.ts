@@ -47,7 +47,7 @@ export type JobRecord = {
   warningRoundUsed?: boolean;
   /** 1 when the round rejected an output without any error: that attempt does not count against `max_retries`. */
   warningAttempts?: number;
-  /** 1 when an answer was empty or no JSON and the job asked once more: that attempt does not count against `max_retries`. */
+  /** 1 when an answer was empty or no JSON, or the model timed out before its first turn, and the job asked once more: that attempt does not count against `max_retries`. */
   emptyAttempts?: number;
   /** Why a job was skipped (e.g. surface-out-of-scope for Stage 4 testability). */
   skipReason?: string;
@@ -172,6 +172,8 @@ export type RunState = {
   jobs: Record<string, JobRecord>;
   /** The target pre-flight of the latest run (absent when pre-flight is disabled). */
   preflight?: PreflightResult;
+  /** Pre-flight capacity summary for Stage 5 packet runs (context window, packet caps, concurrency, timeouts). */
+  stage5Capacity?: string;
   executionSummary?: {
     total: number;
     passed: number;

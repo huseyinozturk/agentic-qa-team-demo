@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import YAML from 'yaml';
-import { EMPTY_USAGE, FakeAdapter, type AdapterResult, type JobRequest } from '../adapters/index.ts';
+import { EMPTY_USAGE, FakeAdapter, isZeroTurnTimeout, type AdapterResult, type JobRequest } from '../adapters/index.ts';
 import { ROOT } from '../../control/lib.ts';
 import { appTreeSha256 } from '../evals/clearledger/overlay.ts';
 import { createClearLedgerEphemeralTargetProvider } from '../evals/clearledger/ephemeral-target.ts';
@@ -35,17 +35,18 @@ import { buildContractSlice, loadContractIndex, MAX_ENDPOINT_INDEX_TOKENS, type 
 import { formatPooledShapes, MAX_POOLED_SHAPES_BYTES, maskTexts, pooledShapes, receivedTexts, type DiagnosticCall, type DiagnosticRun, type ValueShape } from '../orchestrator/stage5/diagnostic-recorder.ts';
 import { payloadChangeProblem, refusedFields } from '../orchestrator/stage5/doc-bound.ts';
 import { checkDraftFix, type DraftFixInput, type DraftFixVerdict } from '../orchestrator/stage5/draft-guard.ts';
-import { MAX_DRAFT_FIX_TURNS, NOT_REACHED_FILE, writeNotReached } from '../orchestrator/stage5/driver.ts';
+import { CallGate, MAX_DRAFT_FIX_TURNS, NOT_REACHED_FILE, writeNotReached } from '../orchestrator/stage5/driver.ts';
 import { loadDraft } from '../orchestrator/stage5/drafts.ts';
 import { ledgerEntry, loadLedger, type LedgerEntry } from '../orchestrator/stage5/ledger.ts';
-import { pinnedSpecPaths } from '../orchestrator/stage5/plan.ts';
-import { MAX_DRAFT_FIX_PROMPT_BYTES } from '../orchestrator/stage5/prompts.ts';
+import { pinnedSpecPaths, planAreaPackets, TURN1_WINDOW_SHARE } from '../orchestrator/stage5/plan.ts';
+import { buildPacketAuthorPrompt, MAX_DRAFT_FIX_PROMPT_BYTES, packetPromptOverheadTokens } from '../orchestrator/stage5/prompts.ts';
 import { byteLength, estimateTokens } from '../orchestrator/stage5/shared.ts';
 import { calledEndpoints, httpCallsIn, payloadFields, sendsNoBody } from '../orchestrator/stage5/spec-calls.ts';
 import { difference, isWordForWord, MAX_COMPARE_STEPS, specFacts, type CompareOptions } from '../orchestrator/stage5/spec-compare.ts';
 import { exportedValues, withSupportImport } from '../orchestrator/stage5/support-import.ts';
 import { failedStepIndex, failedStepInfo, verifyCase, type CaseInput, type DiagnosticRunner, type FailedStepInfo, type PacketSpecRunner, type VerifyContext } from '../orchestrator/stage5/verify.ts';
 import { validateTargetProfile, type TargetProfile } from '../profile.ts';
+import { loadRolesManifest } from '../roles.ts';
 import type { AreaCasesOutput, AutomationAreaOutput, CaseCheckItem, CaseStep, TestCase } from '../schemas.ts';
 
 type Cleanup = { after: (fn: () => void | Promise<void>) => void };
@@ -1850,13 +1851,15 @@ const setupSpec = (testCase: TestCase, place = 'me.body.name'): string => [
   "  const list = await apiCall('GET', '/api/jobs');", `  expect(list.status, '${testCase.id}.2.a').toBe(200);`, '});', '',
 ].join('\n');
 
+/** An attempt that ends with an error. Without more it had one turn and called no tool. */
+type Broken = { error: string; turns?: number; toolTrace?: AdapterResult['toolTrace'] };
 type Rig = {
   ws: string;
   control: string;
   area: AreaCasesOutput;
   answers: { author?: (testCase: TestCase) => string; fix?: (testCase: TestCase, req: JobRequest) => object };
   /** The error an attempt ends with instead of an answer. */
-  errorOf: (req: JobRequest) => string | undefined;
+  errorOf: (req: JobRequest) => string | Broken | undefined | Promise<string | Broken | undefined>;
   /** What a run of a spec says, by its text and how often it ran before. */
   world: (caseId: string, source: string, nth: number) => RunRecord;
   recorder: DiagnosticRunner;
@@ -1922,6 +1925,7 @@ function rig(t: Cleanup, cases: TestCase[], over: { docs?: string; automation?: 
       suiteExecutor: async (_dir, selection) => (selection?.caseIds ?? area.cases.map((testCase) => testCase.id)).map((caseId) => runNow(ws, caseId)),
       packetSpecRunner: async ({ workspaceDir, caseId }) => { self.runs.push(caseId); return runNow(workspaceDir, caseId); },
       packetDiagnosticRunner: (request) => self.recorder(request),
+      zeroTurnBackoffMs: 0,
       ...extra,
     }),
   };
@@ -1953,10 +1957,11 @@ function rig(t: Cleanup, cases: TestCase[], over: { docs?: string; automation?: 
   };
   const fake = new FakeAdapter(async (req: JobRequest): Promise<AdapterResult> => {
     self.calls.push(req);
-    const error = self.errorOf(req);
+    const broken = await self.errorOf(req);
+    const { error, turns = 1, toolTrace = [] }: Partial<Broken> = typeof broken === 'string' ? { error: broken } : broken ?? {};
     const parsed = error === undefined ? answer(req) : undefined;
     fs.rmSync(path.join(ws, req.outputPath), { force: true });
-    const rest = { usage: { ...EMPTY_USAGE('fake'), inputTokens: 100, turns: 1 }, toolTrace: [], denials: [], provider: req.provider, model: req.model };
+    const rest = { usage: { ...EMPTY_USAGE('fake'), inputTokens: 100, turns }, toolTrace, denials: [], provider: req.provider, model: req.model };
     return (error === undefined ? { status: 'ok', parsed, ...rest } : { status: 'error', error, ...rest }) as AdapterResult;
   });
   return self;
@@ -2359,6 +2364,211 @@ test('engine: an empty answer of a fix is asked for once more within its round, 
   await broken.run(noticesTheEvent(broken));
   const ids = broken.fixes().map(({ jobId }) => jobId);
   assert.equal(new Set(ids).size, ids.length, 'a round that failed in another way has no second call');
+});
+
+// ---------------------------------------------------------------- a provider that stalls
+
+const STALLED: Broken = { error: 'opencode call timed out (no output for 300s)', turns: 0 };
+const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const LOWERED = 'adaptive concurrency lowered from 3 to 1 after zero-turn upstream timeout';
+const stageWarnings = (r: Rig, kind: 'api' | 'web'): string[] => loadRunState(r.control).jobs[`automation-${kind}:jobs`]?.gateWarnings ?? [];
+
+test('zero-turn timeout: only an attempt whose time was up before any turn and any tool call is one', () => {
+  const result = (over: { status?: string; error?: string; turns?: number; tools?: number }): boolean => isZeroTurnTimeout({
+    status: over.status ?? 'error', error: over.error ?? STALLED.error, usage: { ...EMPTY_USAGE('fake'), turns: over.turns ?? 0 }, toolTrace: Array.from({ length: over.tools ?? 0 }, () => ({ tool: 'write', input: '{}' })),
+  });
+  for (const error of ['opencode call timed out', 'opencode call timed out (no output for 300s)', 'native provider call timed out after 300000ms', 'HTTP request Timed Out after 5ms']) assert.equal(result({ error }), true, error);
+  assert.equal(result({ status: 'timeout', error: '' }), true);
+  for (const [what, over] of Object.entries({
+    'a turn': { turns: 1 }, 'a tool call': { tools: 1 }, 'both': { turns: 3, tools: 9 }, 'a turn before a status of its own': { status: 'timeout', turns: 1 }, 'another error': { error: 'the model service closed the connection' },
+    'an empty answer': { error: 'empty output' }, 'a good answer that speaks of it': { status: 'ok' }, 'a rate limit': { status: 'rate_limited' },
+  })) assert.equal(result(over), false, what);
+});
+
+test('call gate: a stalled provider lowers how many calls run at a time, and four calls in a row that come back in time raise it by one', async () => {
+  const gate = new CallGate(3);
+  const said: string[] = [];
+  const open: Array<(healthy: boolean) => void> = [];
+  const results = Array.from({ length: 40 }, () => gate.run(() => new Promise<boolean>((resolve) => { open.push(resolve); }), () => false, (healthy) => healthy));
+  /** Ends the oldest call that runs, and says how many run once everybody who may start has started. */
+  const end = async (healthy: boolean): Promise<number> => {
+    open.shift()!(healthy);
+    await pause(0);
+    return open.length;
+  };
+  await pause(0);
+  assert.deepEqual([open.length, gate.limit], [3, 3]);
+  assert.equal(await end(true), 3, 'without a stall there are always three');
+
+  gate.throttle((message) => said.push(message));
+  assert.deepEqual([gate.limit, said], [1, [LOWERED]]);
+  assert.deepEqual([await end(false), await end(false), await end(false)], [2, 1, 1], 'the calls that run go on, and the next one starts when they are done');
+  gate.throttle((message) => said.push(message));
+  assert.deepEqual([gate.limit, said.length], [1, 1], 'one call at a time is the least, and nothing changed');
+
+  assert.deepEqual([await end(true), await end(true), await end(true), gate.limit], [1, 1, 1, 1]);
+  assert.deepEqual([await end(true), gate.limit], [2, 2]);
+  assert.deepEqual([await end(true), await end(true), await end(true), await end(true), gate.limit], [2, 2, 2, 3, 3]);
+  for (let i = 0; i < 6; i += 1) assert.equal(await end(true), 3, 'never more than the run asked for');
+
+  // A call that ran out of time breaks the row.
+  gate.throttle();
+  assert.deepEqual([await end(true), await end(true)], [2, 1]);
+  for (const healthy of [true, false, true, true, true]) assert.equal(await end(healthy), 1);
+  assert.deepEqual([await end(true), gate.limit], [2, 2]);
+
+  gate.stop();
+  while (open.length > 0) await end(true);
+  assert.ok((await Promise.all(results)).includes(null), 'who still waited at the stop never starts');
+
+  // Who comes only after the stall waits like everybody else, also when nobody waited before.
+  const late = new CallGate(3);
+  const order: string[] = [];
+  let finish = (): void => {};
+  const running = late.run(() => new Promise<void>((resolve) => { finish = resolve; }), () => false);
+  late.throttle();
+  const newcomer = late.run(async () => void order.push('newcomer'), () => false);
+  await pause(0);
+  assert.deepEqual(order, []);
+  finish();
+  await Promise.all([running, newcomer]);
+  assert.deepEqual(order, ['newcomer']);
+  const wide = new CallGate(8);
+  const steps = [1, 2, 3, 4].map(() => (wide.throttle(), wide.limit));
+  assert.deepEqual([steps, new CallGate(0).limit], [[4, 2, 1, 1], 1]);
+});
+
+test('engine: a packet whose model stalls before its first turn lowers the concurrency before its own retry, and healthy calls raise it again', async (t) => {
+  const r = rig(t, Array.from({ length: 6 }, (_, n) => caseOf(`jobs-00${n + 1}`)), { automation: { max_cases_per_packet: 1 } });
+  let running = 0;
+  /** How many calls ran when the author of a case was asked, itself included. */
+  const met: Array<[string, number]> = [];
+  let upFront: string | undefined;
+  r.errorOf = async (req) => {
+    if (!r.authors().includes(req)) return undefined;
+    if (met.length === 0) upFront = loadRunState(r.control).stage5Capacity;
+    met.push([req.jobId.split('web-').at(-1)!, running += 1]);
+    await pause(5);
+    running -= 1;
+    return met.length <= 3 && req.jobId.endsWith('jobs-001') && req.attempt === 1 ? STALLED : undefined;
+  };
+  const outcome = await r.run({ concurrency: 3 });
+  assert.equal(outcome.status, 'completed', outcome.message);
+  assert.deepEqual(statusesOf(r), Array(6).fill('verified-shared'));
+  assert.deepEqual(met.slice(0, 3), [['jobs-001', 1], ['jobs-002', 2], ['jobs-003', 3]]);
+  assert.ok(met.slice(3, 6).every(([, atOnce]) => atOnce === 1), `after a stall, retries and queued packets run one at a time: ${JSON.stringify(met)}`);
+  assert.equal(met.at(-1)?.[1], 2, `after four good calls two run side by side: ${JSON.stringify(met)}`);
+
+  // The limits stand on state.stage5Capacity before the first call and never inflate gateWarnings.
+  const capacity = 'capacity: context window 128000 tokens, first turn at most 32000; at most 1 api or 1 web case(s) per packet; 3 model call(s) at a time at the start; time limit 600 s per packet call and 300 s per draft fix call';
+  assert.equal(upFront, capacity);
+  assert.deepEqual(stageWarnings(r, 'web').filter((line) => /^capacity|concurrency/.test(line)), [LOWERED]);
+});
+
+test('engine: three simultaneous zero-turn stalls serialize their retries one at a time through CallGate', async (t) => {
+  const r = rig(t, Array.from({ length: 3 }, (_, n) => caseOf(`jobs-00${n + 1}`)), { automation: { max_cases_per_packet: 1 } });
+  let activeRetries = 0;
+  let maxSimultaneousRetries = 0;
+  let stalledAll = 0;
+  let releaseBurst!: () => void;
+  const burstDone = new Promise<void>((resolve) => { releaseBurst = resolve; });
+  r.errorOf = async (req) => {
+    if (!r.authors().includes(req)) return undefined;
+    if (req.attempt === 1) {
+      stalledAll += 1;
+      if (stalledAll === 3) releaseBurst();
+      await burstDone;
+      return STALLED;
+    }
+    activeRetries += 1;
+    maxSimultaneousRetries = Math.max(maxSimultaneousRetries, activeRetries);
+    await pause(15);
+    activeRetries -= 1;
+    return undefined;
+  };
+  const outcome = await r.run({ concurrency: 3, zeroTurnBackoffMs: 20 });
+  assert.equal(outcome.status, 'completed', outcome.message);
+  assert.deepEqual(statusesOf(r), Array(3).fill('verified-shared'));
+  assert.equal(maxSimultaneousRetries, 1, 'all 3 stalled calls must release their slots and retry one at a time');
+  assert.equal(r.authors().filter((req) => req.attempt === 2).every((req) => !/Refused by the checks/.test(req.prompt)), true, 'stalled packet retries keep a clean prompt');
+});
+
+test('engine: the capacity of a run is told once on state.stage5Capacity without inflating gateWarnings', async (t) => {
+  const r = rig(t, [caseOf('jobs-001'), setupCase('jobs-002')], { automation: { context_window_tokens: 64_000 } });
+  r.answers.author = (testCase) => (testCase.type === 'api' ? setupSpec(testCase) : webSpec(testCase));
+  const manifest = loadRolesManifest();
+  manifest.roles['automation-web'].timeout_seconds = 240;
+  assert.equal((await r.run({ manifest })).status, 'completed');
+  assert.equal(loadRunState(r.control).stage5Capacity, 'capacity: context window 64000 tokens, first turn at most 16000; at most 5 api or 3 web case(s) per packet; 1 model call(s) at a time at the start; time limit 600 s (api) or 240 s (web) per packet call and 300 s (api) or 240 s (web) per draft fix call');
+  assert.deepEqual([...stageWarnings(r, 'api'), ...stageWarnings(r, 'web')].filter((line) => line.startsWith('capacity: ')), []);
+  const before = loadRunState(r.control).stage5Capacity;
+  await r.run({ manifest, concurrency: 2 });
+  assert.equal(loadRunState(r.control).stage5Capacity, before, 'a finished area makes no call, so it says nothing new');
+});
+
+test('engine: a fix whose model stalls before its first turn is asked once more within its round, and no other timeout is', async (t) => {
+  const callsPerRound = (r: Rig): number[] => [...Map.groupBy(r.fixes(), ({ jobId }) => jobId).values()].map((calls) => calls.length);
+  const goodFix = (r: Rig): void => void (r.answers.fix = () => ({ result: 'patched', spec_source: spendSpec() }));
+
+  const once = spendRig(t);
+  goodFix(once);
+  let atRest: { status: string; attempts: number; emptyAttempts?: number } | undefined;
+  const askedAt: number[] = [];
+  once.errorOf = (req) => {
+    if (!once.fixes().includes(req)) return undefined;
+    askedAt.push(performance.now());
+    if (once.fixes().length > 1) return undefined;
+    setTimeout(() => { atRest = loadRunState(once.control).jobs[req.jobId]; }, 60);
+    return STALLED;
+  };
+  assert.equal((await once.run({ ...noticesTheEvent(once), concurrency: 3, zeroTurnBackoffMs: 150 })).status, 'completed');
+  assert.deepEqual(callsPerRound(once), [2]);
+  assert.deepEqual([once.entry('spend-001').status, once.entry('spend-001').draft_fix_rounds], ['verified-shared', 1], 'it costs no round');
+  assert.ok(askedAt[1] - askedAt[0] >= 140, `it waited ${askedAt[1] - askedAt[0]} ms`);
+  assert.deepEqual([atRest?.status, atRest?.attempts, atRest?.emptyAttempts], ['pending', 1, 1], 'a run that is killed while it waits has one more call and not two');
+  assert.deepEqual((atRest as { gateErrors?: string[] } | undefined)?.gateErrors, [], 'crash/resume during backoff must not leak the timeout error into attempt 2');
+  assert.equal(once.fixes()[1].prompt, once.fixes()[0].prompt, 'nobody read the question, so nothing about it was refused');
+  assert.deepEqual(stageWarnings(once, 'api').filter((line) => /concurrency/.test(line)), [LOWERED]);
+
+  // One more time and no more, also when the first of the two calls failed in the other way.
+  const silent: Array<[string, (nth: number) => string | Broken]> = [['stalls', () => STALLED], ['an empty answer, then a stall', (nth) => (nth === 1 ? 'empty output' : STALLED)], ['a stall, then an empty answer', (nth) => (nth === 1 ? STALLED : 'empty output')]];
+  for (const [what, errorOf] of silent) {
+    const r = spendRig(t);
+    r.errorOf = (req) => (r.fixes().includes(req) ? errorOf(req.attempt) : undefined);
+    await r.run(noticesTheEvent(r));
+    assert.ok(r.fixes().length > 0 && callsPerRound(r).every((calls) => calls === 2), `${what}: ${callsPerRound(r)}`);
+    assert.equal(r.entry('spend-001').status, 'unverified');
+    const said = what.endsWith('an empty answer') ? /after 2 attempt\(s\): empty output/ : /after 2 attempt\(s\): opencode call timed out \(no output for 300s\)/;
+    assert.match(r.entry('spend-001').unverified_reason!, said, 'the last failure is the reason');
+  }
+
+  // A model that worked and lost its way would only do so again.
+  for (const [what, broken] of Object.entries({
+    'after a turn': { ...STALLED, turns: 1 }, 'after many turns': { ...STALLED, turns: 9, toolTrace: [{ tool: 'read', input: '{}' }] }, 'in its first turn, after a tool call': { ...STALLED, toolTrace: [{ tool: 'read', input: '{}' }] },
+    'another error before the first turn': { error: 'the model service closed the connection', turns: 0 },
+  } satisfies Record<string, Broken>)) {
+    const r = spendRig(t);
+    r.errorOf = (req) => (r.fixes().includes(req) ? broken : undefined);
+    await r.run({ ...noticesTheEvent(r), concurrency: 3 });
+    assert.ok(r.fixes().length > 0 && callsPerRound(r).every((calls) => calls === 1), `${what}: ${callsPerRound(r)}`);
+    assert.equal(stageWarnings(r, 'api').some((line) => /concurrency/.test(line)), false, what);
+  }
+});
+
+test('author prompt: a relative date is computed when the test runs, on both surfaces and inside the first turn of a small window', () => {
+  const profile = profileOf();
+  const rule = /When a case tests a relative date \(today, tomorrow or another future date, N days ago\) and not a fixed historical one, compute it at run time from the current UTC date, for example `new Date\(Date\.now\(\) \+ 86_400_000\)\.toISOString\(\)\.slice\(0, 10\)`, unless the case explicitly requires an exact literal date string\./;
+  for (const [kind, cases] of [['api', Array.from({ length: 5 }, (_, n) => setupCase(`jobs-00${n + 1}`))], ['web', fourCases()]] as const) {
+    const role = { id: `automation-${kind}`, purpose: 'Write the spec.' };
+    const { packets } = planAreaPackets({ area: { area: 'jobs', rules: [], cases, clarifications: [] } as unknown as AreaCasesOutput, kind, profile, contextWindowTokens: 32_000 });
+    assert.equal(packets.flatMap((packet) => packet.cases).length, cases.length);
+    for (const packet of packets) {
+      const prompt = buildPacketAuthorPrompt({ role, packet, profile, atlas: null, helpers: null, outputPath: 'work/x.json' });
+      assert.match(prompt, rule, kind);
+      assert.ok(estimateTokens(prompt) <= 32_000 * TURN1_WINDOW_SHARE, `${kind}: ${estimateTokens(prompt)}`);
+      assert.equal(packet.budget.overhead_tokens, packetPromptOverheadTokens(kind, profile), 'the plan sets the room for it aside');
+    }
+  }
 });
 
 test('setup guard: awaited response wrappers do not hide primary calls and browser XHR 400s do not excuse 2xx setup calls', (t) => {

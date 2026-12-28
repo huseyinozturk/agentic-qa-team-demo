@@ -16,7 +16,7 @@ import { resolveRoleReads } from '../../roles.ts';
 import type { TargetProfile } from '../../profile.ts';
 import { validateAutomationManifest, type AreaCasesOutput, type AutomationAreaOutput, type AutomationDriftFinding, type TestCase } from '../../schemas.ts';
 import { parseSpecHeader } from '../../../runner/src/webflows.ts';
-import { EMPTY_USAGE } from '../../adapters/types.ts';
+import { EMPTY_USAGE, isTimeoutMessage } from '../../adapters/types.ts';
 import { judgeAutomationArea, type GateResult } from '../gates.ts';
 import { InfraError, isInfraError, type InfraErrorRecord } from '../infra-error.ts';
 import type { EvidenceNotes } from '../runner.ts';
@@ -37,7 +37,7 @@ import { loadDraft, restoreSpec, saveDraft, type DraftRecord, type RoundOutcome 
 import { helperSignatures, type HelperSignatures } from './helper-signatures.ts';
 import { isLedgerEntryCurrent, ledgerEntry, loadLedger, mayStartDraftFix, recordResult, type LedgerEntry, type LedgerStatus } from './ledger.ts';
 import type { AutomationConfig } from './limits.ts';
-import { packetInputSha256, planAreaPackets, type AreaPacketPlan, type Packet } from './plan.ts';
+import { packetCaseCap, packetInputSha256, planAreaPackets, turn1CeilingTokens, type AreaPacketPlan, type Packet } from './plan.ts';
 import { buildDraftFixPrompt, buildPacketAuthorPrompt, PromptTooLargeError } from './prompts.ts';
 import { byteLength, byText, canonicalJson, hashOf, safeLine, scrubbed, sha256 } from './shared.ts';
 import { calledEndpoints } from './spec-calls.ts';
@@ -54,6 +54,7 @@ export type Stage5JobOutcome =
   | { kind: 'paused_rate_limit'; reason: string }
   | { kind: 'paused_budget'; reason: string }
   | { kind: 'pending_external'; requestPath: string }
+  | { kind: 'retry'; backoffMs: number }
   | { kind: 'failed'; reason: string };
 
 export type Stage5JobRequest = {
@@ -78,8 +79,10 @@ export type Stage5JobRequest = {
   gateContext?: Record<string, unknown>;
   /** What the area may still spend, asked again before every attempt. */
   areaBudget: () => { turnsLeft: number; reason: string | null };
-  /** An answer that is empty or no JSON is asked for once more within the job. */
+  /** An answer that is empty or no JSON is asked for once more within the job, and so is a call that timed out before the first turn of the model. */
   retriesEmptyAnswer?: boolean;
+  /** Called for every attempt that timed out before the first turn of the model, before the job goes on. */
+  onZeroTurnTimeout?: () => void;
 };
 
 export type PacketStageOptions = {
@@ -203,7 +206,7 @@ export const packetAuthorRole = (base: RoleSpec, area: string, specPaths: readon
     timeout_seconds: cappedTimeout(base, PACKET_TIMEOUT_SECONDS),
   });
 
-/** The fixer of one draft. Its round is the retry, so a call has none of its own; only an empty answer is asked for once more (`retriesEmptyAnswer`). */
+/** The fixer of one draft. Its round is the retry, so a call has none of its own; only an empty answer and a provider that stalled before the first turn are asked once more (`retriesEmptyAnswer`). */
 export const draftFixRole = (base: RoleSpec, area: string, specPath: string, outputPath: string): RoleSpec =>
   confinedRole(base, area, [specPath, outputPath], {
     purpose: 'Repair how one draft of a Playwright spec reaches the application, or report what the application does wrong.',
@@ -213,16 +216,45 @@ export const draftFixRole = (base: RoleSpec, area: string, specPath: string, out
 
 // ---------------------------------------------------------------- one gate for all model calls
 
-/** Lets a fixed number of model calls run at a time over all areas, and none after a pause. */
-class CallGate {
-  #free: number;
+/** Calls in a row that have to come back in time before a throttled gate lets one more run at a time. */
+const HEALTHY_CALLS_PER_STEP = 4;
+
+/**
+ * Lets a number of model calls run at a time over all areas, and none after a pause. A
+ * provider that stalls halves the number, and calls that come back in time raise it again
+ * by one at a time, up to what the run asked for.
+ */
+export class CallGate {
+  readonly #maxLimit: number;
+  #currentLimit: number;
+  #active = 0;
+  #healthyStreak = 0;
   readonly #waiting: Array<() => void> = [];
   /** Nobody starts anything new. */
   stopped = false;
   /** It stopped at an error or a broken environment, so what was still to be judged is not judged either. */
   broken = false;
   constructor(limit: number) {
-    this.#free = Math.max(1, Math.floor(limit));
+    this.#maxLimit = Math.max(1, Math.floor(limit));
+    this.#currentLimit = this.#maxLimit;
+  }
+  /** How many calls may run at a time now. */
+  get limit(): number {
+    return this.#currentLimit;
+  }
+  /** A model timed out before its first turn. The calls that run go on, and no waiting one starts until fewer of them run than the new limit. */
+  throttle(warn: (message: string) => void = () => {}): void {
+    const before = this.#currentLimit;
+    this.#currentLimit = Math.max(1, Math.floor(before / 2));
+    this.#healthyStreak = 0;
+    if (this.#currentLimit < before) warn(`adaptive concurrency lowered from ${before} to ${this.#currentLimit} after zero-turn upstream timeout`);
+  }
+  #count(isHealthy: boolean | null): void {
+    if (isHealthy === null) return;
+    this.#healthyStreak = isHealthy && this.#currentLimit < this.#maxLimit ? this.#healthyStreak + 1 : 0;
+    if (this.#healthyStreak < HEALTHY_CALLS_PER_STEP) return;
+    this.#currentLimit += 1;
+    this.#healthyStreak = 0;
   }
   stop(): void {
     this.stopped = true;
@@ -232,21 +264,26 @@ class CallGate {
     this.broken = true;
     this.stop();
   }
-  /** Null when the stage stopped before this call could start. An error, or a result that `stops`, ends the stage before the next one can. */
-  async run<T>(call: () => Promise<T>, stops: (result: T) => boolean): Promise<T | null> {
-    while (!this.stopped && this.#free === 0) await new Promise<void>((resolve) => this.#waiting.push(resolve));
+  /**
+   * Null when the stage stopped before this call could start. An error, or a result that
+   * `stops`, ends the stage before the next one can. A result that is `false` breaks the
+   * row of calls that raises a lowered limit; `null` leaves the streak unchanged.
+   */
+  async run<T>(call: () => Promise<T>, stops: (result: T) => boolean, healthy: (result: T) => boolean | null = () => true): Promise<T | null> {
+    while (!this.stopped && this.#active >= this.#currentLimit) await new Promise<void>((resolve) => this.#waiting.push(resolve));
     if (this.stopped) return null;
-    this.#free -= 1;
+    this.#active += 1;
     try {
       const result = await call();
       if (stops(result)) this.stop();
+      else this.#count(healthy(result));
       return result;
     } catch (error) {
       this.fail();
       throw error;
     } finally {
-      this.#free += 1;
-      this.#waiting.shift()?.();
+      this.#active -= 1;
+      for (const wake of this.#waiting.splice(0, Math.max(0, this.#currentLimit - this.#active))) wake();
     }
   }
 }
@@ -467,18 +504,33 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     // Planned again with the pages, for all areas before the first call: also this plan can fail.
     const ready = work.map((entry) => ({ ...entry, plan: atlas && entry.shard.kind === 'web' && entry.finished === null ? planOf('web', areaOfOutput(options, entry.shard.area), atlas, signatures, contract) : entry.plan }));
     const calls = new CallGate(run.concurrency);
+    // Record the run's capacity summary on RunState (not gateWarnings) once before any model call starts.
+    if (ready.some((entry) => entry.finished === null)) {
+      state.stage5Capacity = capacityNote(calls.limit);
+      run.save();
+    }
     // On a shared target two areas would meet as two cases of one area do. With instances of their own they cannot.
     const shared = run.verify.freshInstance ? null : new CheckQueue();
-    return run.pool(ready, async ({ shard, plan, inputHash, finished }) => {
+    return run.pool(ready, async (entry) => {
+      const { shard, plan, inputHash, finished } = entry;
       const jobId = rollUpJobId(shard.kind, shard.area);
       if (finished) return { shard, jobId, outcome: { kind: 'done' as const, value: finished, reused: true } };
       const outcome = calls.stopped ? { kind: 'stopped' as const }
-        : await areaRun({ shard, plan, inputHash, run, calls, checks: shared ?? new CheckQueue(), signatures, contract, atlas: shard.kind === 'web' ? atlas : null }).catch((error: unknown) => {
+        : await areaRun({ shard, plan, inputHash, run, calls, checks: shared ?? new CheckQueue(), signatures, contract, atlas: shard.kind === 'web' ? atlas : null, notes: [] }).catch((error: unknown) => {
             calls.fail();
             throw error;
           });
       return { shard, jobId, outcome };
     });
+  }
+
+  /** What the calls of a run may use, in one line, so that nobody has to look for a limit after a call has met it. */
+  function capacityNote(concurrency: number): string {
+    const seconds = (cap: number): string => {
+      const [api, web] = [cappedTimeout(roles.api, cap), cappedTimeout(roles.web, cap)];
+      return api === web ? `${api} s` : `${api} s (api) or ${web} s (web)`;
+    };
+    return `capacity: context window ${config.contextWindowTokens} tokens, first turn at most ${turn1CeilingTokens(config.contextWindowTokens)}; at most ${packetCaseCap('api', config.maxCasesPerPacket)} api or ${packetCaseCap('web', config.maxCasesPerPacket)} web case(s) per packet; ${concurrency} model call(s) at a time at the start; time limit ${seconds(PACKET_TIMEOUT_SECONDS)} per packet call and ${seconds(DRAFT_FIX_TIMEOUT_SECONDS)} per draft fix call`;
   }
 
   // ---------------------------------------------------------------- files of earlier runs
@@ -594,8 +646,10 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     signatures: HelperSignatures | null;
     contract: ContractIndex | null;
     atlas: Stage5Atlas | null;
+    /** What the record of this area says about the whole run. */
+    notes: readonly string[];
   }): Promise<ShardOutcome> {
-    const { shard: { kind, area: areaId }, plan, inputHash, run, calls, checks, signatures, contract, atlas } = args;
+    const { shard: { kind, area: areaId }, plan, inputHash, run, calls, checks, signatures, contract, atlas, notes } = args;
     const area = areaOfOutput(options, areaId);
     const base = roles[kind];
     const planned = casesOf(plan);
@@ -609,6 +663,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     /** The cases whose author sees a document of one of their endpoints. */
     const documented = new Set(planned.filter((entry) => contractCovers(entry.packet.contract_slice, entry.testCase.id)).map((entry) => entry.testCase.id));
     const warnings: string[] = [
+      ...notes,
       ...(contract?.problems ?? []).map((problem) => safeLine(`api-documents: ${problem}`, 300, run.secrets)),
       ...plan.packets.flatMap(({ packet_id: id, contract_slice: slice }) => (slice && slice.omitted_endpoints.length > 0 ? [safeLine(`api-documents: packet ${id} has no room for ${slice.omitted_endpoints.join(', ')}`, 1_000, run.secrets)] : [])),
     ];
@@ -617,7 +672,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       warn: (message) => void warnings.push(message),
     };
 
-    const rollUp = beginRollUp(kind, areaId, inputHash, run);
+    const rollUp = beginRollUp(kind, areaId, inputHash, run, warnings);
     const close = (status: JobRecord['status'], reason: string): void => {
       Object.assign(rollUp, { status, lastError: safeLine(reason, 600, run.secrets), usage: usageOf(kind, areaId), aggregates: jobsOf(kind, areaId) });
       run.save();
@@ -646,19 +701,36 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
       };
     };
     /** `turnCap` holds for this one call. Reaching it ends the call and never the run, as the cap of the area does. */
-    const call = (request: Omit<Stage5JobRequest, 'area' | 'areaBudget' | 'contextFiles'>, turnCap = Infinity): Promise<Stage5JobOutcome | null> =>
-      calls.run(() => {
-        const job = state.jobs[request.jobId];
-        // Nobody else runs this job, so "running" is what a killed process left behind. Its attempt had no result.
-        if (job?.status === 'running') Object.assign(job, { status: 'pending', attempts: Math.max(0, job.attempts - 1) });
-        specsWillChange();
-        const budget: typeof areaBudget = () => {
-          const { turnsLeft, reason } = areaBudget();
-          const used = state.jobs[request.jobId]?.usage.turns ?? 0;
-          return { turnsLeft: Math.min(turnsLeft, Math.max(0, turnCap - used)), reason };
-        };
-        return run.runJob({ ...request, area: areaId, areaBudget: budget, contextFiles: options.contextFilesOf(request.role, areaId) });
-      }, ({ kind: ended }) => ended === 'paused_budget' || ended === 'paused_rate_limit');
+    const call = async (request: Omit<Stage5JobRequest, 'area' | 'areaBudget' | 'contextFiles' | 'onZeroTurnTimeout'>, turnCap = Infinity): Promise<Exclude<Stage5JobOutcome, { kind: 'retry' }> | null> => {
+      while (true) {
+        const outcome = await calls.run(() => {
+          const job = state.jobs[request.jobId];
+          // Nobody else runs this job, so "running" is what a killed process left behind. Its attempt had no result.
+          if (job?.status === 'running') Object.assign(job, { status: 'pending', attempts: Math.max(0, job.attempts - 1) });
+          specsWillChange();
+          const budget: typeof areaBudget = () => {
+            const { turnsLeft, reason } = areaBudget();
+            const used = state.jobs[request.jobId]?.usage.turns ?? 0;
+            return { turnsLeft: Math.min(turnsLeft, Math.max(0, turnCap - used)), reason };
+          };
+          return run.runJob({
+            ...request, area: areaId, areaBudget: budget, contextFiles: options.contextFilesOf(request.role, areaId),
+            onZeroTurnTimeout: () => calls.throttle((message) => void warnings.push(message)),
+          });
+        }, ({ kind: ended }) => ended === 'paused_budget' || ended === 'paused_rate_limit',
+        // An answer that a gate refused came back in time all the same. One that was on disk already leaves the streak unchanged.
+        (outcome) => (
+          outcome.kind === 'retry' ? false
+          : outcome.kind === 'done' ? (outcome.reused === true ? null : true)
+          : outcome.kind === 'failed' && !isTimeoutMessage(state.jobs[request.jobId]?.lastError)
+        ));
+        if (outcome === null) return null;
+        if (outcome.kind !== 'retry') return outcome;
+        if (calls.stopped) return null;
+        if (outcome.backoffMs > 0) await new Promise((resolve) => setTimeout(resolve, outcome.backoffMs));
+        if (calls.stopped) return null;
+      }
+    };
 
     // ---------------------------------------------------------- the ledger
 
@@ -1414,9 +1486,11 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
   /**
    * Opens the record that stands for the area. Later stages, `spec-publish` and the
    * audit loop read it as they read the job of an area in `area` mode. What a real
-   * job of that name spent in `area` mode moves to a record of its own.
+   * job of that name spent in `area` mode moves to a record of its own. The record keeps
+   * the list `warnings` itself, so the state shows its first lines before any call, and a
+   * pause loses none that comes later.
    */
-  function beginRollUp(kind: Kind, area: string, inputHash: string, run: PacketRunOptions): JobRecord {
+  function beginRollUp(kind: Kind, area: string, inputHash: string, run: PacketRunOptions, warnings: string[]): JobRecord {
     const jobId = rollUpJobId(kind, area);
     const role = roles[kind];
     const previous = state.jobs[jobId];
@@ -1429,7 +1503,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
     }
     const rollUp: JobRecord = {
       jobId, role: role.id, area, status: 'running', attempts: 1, provider: role.provider, model: role.model, outputPath: manifestPath(kind, area),
-      usage: usageOf(kind, area), gateErrors: [], startedAt: new Date().toISOString(), inputHash, appBuildHash: run.buildFingerprint, aggregates: jobsOf(kind, area),
+      usage: usageOf(kind, area), gateErrors: [], gateWarnings: warnings, startedAt: new Date().toISOString(), inputHash, appBuildHash: run.buildFingerprint, aggregates: jobsOf(kind, area),
       // Until the area is done again these describe its last manifest, which is still on disk.
       ...(previous?.aggregates !== undefined ? { outputHash: previous.outputHash, finishedAt: previous.finishedAt } : {}),
     };
