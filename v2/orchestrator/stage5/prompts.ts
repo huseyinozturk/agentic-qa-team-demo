@@ -69,9 +69,10 @@ export type PacketPromptInput = {
 function authorText(input: Omit<PacketPromptInput, 'packet'> & { kind: 'api' | 'web'; area: string; packetId: string; cases: readonly TestCase[]; specPaths: Readonly<Record<string, string>> }): string {
   const { role, kind, profile, atlas, helpers, cases, specPaths } = input;
   const facts = profilePromptFacts(profile);
+  const actorNames = Object.keys(profile.actors ?? {}).filter((name) => Boolean(profile.actors[name]?.user_env && profile.actors[name]?.secret_env)).sort();
   return [
     `Role: ${role.id}: ${role.purpose}`,
-    `Write the automated test of each case below (${kind}, area ${input.area}, packet ${input.packetId}). Everything you need is in this message: open no case file, no other spec and no document.`,
+    `Write the automated test of each case below (${kind}, area ${input.area}, packet ${input.packetId}). Everything you need is in this message: open no case file, no other spec, no document, and do not list directories.`,
     '',
     `## Cases (${cases.length}), one per line, each with the one file it belongs in`,
     ...cases.map((testCase) => caseLine(testCase, specPaths[testCase.id])),
@@ -82,14 +83,15 @@ function authorText(input: Omit<PacketPromptInput, 'packet'> & { kind: 'api' | '
     '',
     '## Task',
     '- Write exactly the files named in spec_path, one test each. Any other file is refused, support files included.',
-    '- Each file starts with four comment lines: `// case: <case id>`, `// tickets: <keys, comma separated>`, `// name: <title>`, `// tags: <suite>`.',
+    '- Each file starts with four comment lines: `// case: <case id>`, `// tickets: <keys, comma separated, or none when empty — never rule ids>`, `// name: <title>`, `// tags: <suite>`.',
     '- Every item in steps[].items[] needs its own `expect(actual, \'<item id>\')` with the item id as the message; setup items too, to show that the precondition held. No item id of another case.',
     '- Expected values come from the case or from an independent calculation, never from what the application shows. Never loosen a limit, a text or a time of the case.',
+    ...(actorNames.length > 0 ? [`- Declared auth actors for sign-in helpers: ${actorNames.map((name) => JSON.stringify(name)).join(', ')} (use these exact actor keys, never persona display names).`] : []),
     ...(kind === 'web'
       ? [
           ...locatorLines(profile),
           '- "designed" is what the case names, "observed" what the page showed, "drift" where they differ. To act on an element (click, fill) use the observed name. When an assertion is about a designed text, keep the designed text, even if it will fail: a wrong label is a finding.',
-          '- "non_unique_controls" match several elements: narrow them by a row, a region, a dialog or exact: true. "not_seen_when_opened" may appear later, for example in a dialog. A page whose health is not "ok", or with "alias_of", is not the page its address names.',
+          '- "non_unique_controls" match several elements: narrow them by a row, a region, a dialog or exact: true — or chain .first() on an action (click/fill) when identical controls live inside the same region (never .first() on an absence check). "not_seen_when_opened" may appear later, for example in a dialog. A page whose health is not "ok", or with "alias_of", is not the page its address names.',
         ]
       : [facts.api_helper_line ? `- ${facts.api_helper_line}` : '- These are API cases: open no browser page.']),
     ...(facts.spec_forbidden_line ? [`- ${facts.spec_forbidden_line}`] : []),

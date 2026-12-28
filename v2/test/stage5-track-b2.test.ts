@@ -39,7 +39,7 @@ import { loadRunState, saveRunState, spendingJobs, summarizeCosts, type RunState
 import { copyWorkspace } from '../orchestrator/stimulus-deletion.ts';
 import { MAX_SPEC_BYTES } from '../orchestrator/stage5/answers.ts';
 import { loadDraft, MAX_DRAFT_BYTES, saveDraft, type DraftRecord } from '../orchestrator/stage5/drafts.ts';
-import { createPacketStage, packetAuthorRole } from '../orchestrator/stage5/driver.ts';
+import { createPacketStage, draftFixRole, packetAuthorRole } from '../orchestrator/stage5/driver.ts';
 import { ledgerEntry, loadLedger, type LedgerEntry } from '../orchestrator/stage5/ledger.ts';
 import { resolveAutomationConfig } from '../orchestrator/stage5/limits.ts';
 import { pinnedSpecPaths } from '../orchestrator/stage5/plan.ts';
@@ -2093,4 +2093,13 @@ test('infra: an instance for the deletion check that does not start is no result
     return true;
   });
   assert.deepEqual([r.entry('jobs-001')!.status, r.entry('jobs-001')!.accepted_once], ['unverified', false]);
+});
+
+test('timeouts: packet author and draft-fix roles cap wall-clock timeouts without raising a lower base timeout', () => {
+  const base = loadRolesManifest().roles['automation-web'];
+  assert.equal(packetAuthorRole({ ...base, timeout_seconds: undefined }, 'jobs', ['e2e/web/jobs-001.spec.ts'], 'work/stage5/packets/p.json', 2).timeout_seconds, 420);
+  assert.equal(draftFixRole({ ...base, timeout_seconds: undefined }, 'jobs', 'e2e/web/jobs-001.spec.ts', 'work/stage5/draft-fix/f.json').timeout_seconds, 300);
+  assert.equal(packetAuthorRole({ ...base, timeout_seconds: 900 }, 'jobs', ['e2e/web/jobs-001.spec.ts'], 'work/stage5/packets/p.json', 2).timeout_seconds, 420);
+  assert.equal(packetAuthorRole({ ...base, timeout_seconds: 180 }, 'jobs', ['e2e/web/jobs-001.spec.ts'], 'work/stage5/packets/p.json', 2).timeout_seconds, 180);
+  assert.equal(draftFixRole({ ...base, timeout_seconds: 120 }, 'jobs', 'e2e/web/jobs-001.spec.ts', 'work/stage5/draft-fix/f.json').timeout_seconds, 120);
 });

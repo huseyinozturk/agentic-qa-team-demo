@@ -45,10 +45,13 @@ import { createEgressProxy, defaultAllowedHostsForModel, type EgressProxy } from
 import { ExecutionBroker } from '../broker/server.ts';
 
 export const DEFAULT_OPENCODE_TIMEOUT_MS = DEFAULT_OPENCODE_TIMEOUT_SECONDS * 1000;
+/** Cut stalled upstream OpenCode calls after 4 minutes of zero stdout/stderr activity while allowing slow reasoning turns. */
+export const DEFAULT_OPENCODE_IDLE_TIMEOUT_MS = 240_000;
 
 export type OpenCodeAdapterOptions = {
   bin?: string;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   sourceOpenCodeDbPath?: string;
   extraReadSubpaths?: string[];
   broker?: ExecutionBroker;
@@ -70,6 +73,7 @@ export class OpenCodeAdapter implements ModelAdapter {
   readonly id = 'opencode' as const;
   private readonly bin: string;
   readonly defaultTimeoutMs: number;
+  readonly defaultIdleTimeoutMs: number;
   private readonly sourceOpenCodeDbPath?: string;
   private readonly extraReadSubpaths: string[];
   private readonly broker?: ExecutionBroker;
@@ -77,6 +81,7 @@ export class OpenCodeAdapter implements ModelAdapter {
   constructor(opts: OpenCodeAdapterOptions = {}) {
     this.bin = opts.bin ?? process.env.V2_OPENCODE_BIN ?? 'opencode';
     this.defaultTimeoutMs = opts.timeoutMs ?? DEFAULT_OPENCODE_TIMEOUT_MS;
+    this.defaultIdleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_OPENCODE_IDLE_TIMEOUT_MS;
     this.sourceOpenCodeDbPath = opts.sourceOpenCodeDbPath;
     this.extraReadSubpaths = opts.extraReadSubpaths ?? [];
     this.broker = opts.broker;
@@ -294,8 +299,10 @@ export class OpenCodeAdapter implements ModelAdapter {
         egressProxy: { host: '127.0.0.1', port: proxyAddress.port, authToken: egressAuthToken },
         cwd: req.workspaceDir,
       };
+      const idleTimeoutMs = req.idleTimeoutMs ?? this.defaultIdleTimeoutMs;
       const res = await runSandboxedCommand(backend, jail, resolvedBin, ocArgs, env, {
         timeoutMs: req.timeoutMs ?? this.defaultTimeoutMs,
+        idleTimeoutMs,
         graceMs: 5_000,
       });
       const durationMs = Date.now() - started;
@@ -354,7 +361,10 @@ export class OpenCodeAdapter implements ModelAdapter {
       const rawOutput = redact(res.stdout + (res.stderr ? `\n--- STDERR ---\n${res.stderr}` : '')).text;
       const combinedErr = redact(`${errorMsg}\n${res.stderr}\n${resultText}`).text.trim();
       if (res.timedOut) {
-        return { status: 'error', rawOutput, error: 'opencode call timed out', usage, toolTrace, denials, provider: 'opencode', model: req.model };
+        const reason = res.timedOutBy === 'idle'
+          ? `opencode call timed out (no output for ${Math.round(idleTimeoutMs / 1000)}s)`
+          : 'opencode call timed out';
+        return { status: 'error', rawOutput, error: reason, usage, toolTrace, denials, provider: 'opencode', model: req.model };
       }
       if (isRateLimitMessage(combinedErr)) {
         return {

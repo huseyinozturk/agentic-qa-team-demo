@@ -135,7 +135,7 @@ const LOCATOR_METHODS: ReadonlySet<string> = new Set([...PICKS, 'and', 'contentF
 export function locatorChain(expr: ts.Expression, facts: SpecFacts): LocatorChain {
   const read = (node: ts.Expression, level: number): LocatorChain => {
     const e = unwrapped(node);
-    if (ts.isIdentifier(e) && level < 8) {
+    if (ts.isIdentifier(e) && isReference(e) && level < 8) {
       const feeds = valuesOf(e, facts);
       const [only] = feeds;
       const inner = feeds.length === 1 && ts.isExpression(only) ? read(only, level + 1) : null;
@@ -191,7 +191,7 @@ export function knownText(nodes: readonly ts.Node[], facts: SpecFacts): KnownTex
   const constant = (node: ts.Expression, seen: ReadonlySet<string>): string | null => {
     const e = unwrapped(node);
     if (ts.isStringLiteralLike(e) || ts.isNumericLiteral(e)) return e.text;
-    if (ts.isIdentifier(e)) {
+    if (ts.isIdentifier(e) && isReference(e)) {
       const feeds = valuesOf(e, facts);
       return feeds.length === 1 && ts.isExpression(feeds[0]) && !seen.has(e.text) ? constant(feeds[0], new Set([...seen, e.text])) : null;
     }
@@ -281,7 +281,9 @@ export function difference(before: ts.Node, after: ts.Node, options: CompareOpti
     const is = locatorChain(a, now);
     if (was.segments.length > 0 || is.segments.length > 0) {
       if (was.segments.length === 0 || is.segments.length === 0) return changed();
-      const reason = locatorDifference(was, is, options, seen);
+      const pairKey = `L:${b.pos}:${a.pos}:${options.narrow ? 1 : 0}`;
+      if (seen.has(pairKey)) return null;
+      const reason = locatorDifference(was, is, options, new Set([...seen, pairKey]));
       return reason === null ? null : `the locator ${code(b, old)} became ${code(a, now)}: ${reason}`;
     }
   }

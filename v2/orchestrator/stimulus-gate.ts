@@ -765,7 +765,9 @@ export function analyzeStimulus(ast: AstAnalysis, testCase: TestCase): { span: S
   const { actions } = part;
   const events = actions.filter((a) => a.kind === 'event');
   const filtering = contract.kind === 'filter-combination';
-  const performs = filtering ? actions.length > 0 : events.length > 0;
+  const allowsRead = filtering || contract.kind === 'refusal-receipt';
+  const triggering = allowsRead ? actions : events;
+  const performs = triggering.length > 0;
   if (!performs) {
     add('stimulus-no-event', statement,
       `stimulus "${marker}" sends nothing to the application: ${actions.length ? 'it only reads or navigates' : 'it holds no awaited request or user action'}. Perform the declared action in it; setting a mock or fault mode alone is no event, and a read cannot change anything`);
@@ -775,7 +777,7 @@ export function analyzeStimulus(ast: AstAnalysis, testCase: TestCase): { span: S
   const orderOf = (itemId: string): Array<{ site: Site; node: ts.Node }> =>
     (ast.itemAssertionRefs.get(itemId) ?? []).flatMap((ref) => refSites(ref, test, ast, scope).map((site) => ({ site, node: ref.call ?? ref.assertion.matcherCall })));
   const inSpec = (n: ts.Node): ts.Node => (n.getSourceFile() === sf ? n : statement);
-  const lastEvent = Math.max(-1, ...events.map((e) => e.at.getEnd()));
+  const lastEvent = Math.max(-1, ...triggering.map((e) => e.at.getEnd()));
   for (const id of contract.outcome_item_ids) {
     const sites = orderOf(id);
     // A refusal or a race is often read from the answer itself, inside the step. Such a stimulus is never deleted.
@@ -804,9 +806,9 @@ export function analyzeStimulus(ast: AstAnalysis, testCase: TestCase): { span: S
     if (filters < 2) add('stimulus-single-filter', statement, `stimulus "${marker}" sets ${filters === 0 ? 'no filter' : 'one filter'}; combine at least two different filters with values, in one request or on one page (paging and sorting do not count)`);
   }
   if (performs && contract.kind === 'refusal-receipt') {
-    // The same calls, seen from the whole test.
-    const sent = whole.actions.filter((a) => a.kind === 'event' && a.at.getStart(sf) >= span.start && a.at.getEnd() <= span.end);
-    if (!hasReceipt(testCase, ast, scope, test, statement, sent.length ? sent : events, whole)) {
+    // The same calls, seen from the whole test (including refused GET/read endpoints).
+    const sent = whole.actions.filter((a) => a.at.getStart(sf) >= span.start && a.at.getEnd() <= span.end);
+    if (!hasReceipt(testCase, ast, scope, test, statement, sent.length ? sent : triggering, whole)) {
       add('stimulus-no-receipt', statement, `nothing shows that stimulus "${marker}" reached the application: assert the answer of the event itself (its status or error), await its response or request, or assert a visible reaction to a user action, as an outcome of the case, right after it. "Nothing changed" also holds when nothing was sent`);
     }
   }

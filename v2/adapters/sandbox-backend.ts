@@ -209,6 +209,7 @@ export type SandboxedCommandResult = {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  timedOutBy?: 'wall' | 'idle';
 };
 
 export function runSandboxedCommand(
@@ -217,9 +218,10 @@ export function runSandboxedCommand(
   cmd: string,
   args: string[],
   env: NodeJS.ProcessEnv,
-  opts: { timeoutMs?: number; graceMs?: number } = {},
+  opts: { timeoutMs?: number; idleTimeoutMs?: number; graceMs?: number } = {},
 ): Promise<SandboxedCommandResult> {
   const timeoutMs = opts.timeoutMs ?? 240_000;
+  const idleTimeoutMs = opts.idleTimeoutMs && opts.idleTimeoutMs > 0 ? opts.idleTimeoutMs : undefined;
   const graceMs = opts.graceMs ?? 3_000;
   return new Promise((resolve) => {
     let child: ChildProcess;
@@ -233,18 +235,32 @@ export function runSandboxedCommand(
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let timedOutBy: 'wall' | 'idle' | undefined;
     let finished = false;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
-    const timer = setTimeout(() => {
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const stopTimedOut = (by: 'wall' | 'idle'): void => {
+      if (finished || timedOut) return;
       timedOut = true;
+      timedOutBy = by;
+      clearTimeout(timer);
+      if (idleTimer) clearTimeout(idleTimer);
       stopSandboxChild(child, 'SIGTERM');
       graceTimer = setTimeout(() => stopSandboxChild(child, 'SIGKILL'), graceMs);
       graceTimer.unref();
-    }, timeoutMs);
+    };
+    const timer = setTimeout(() => stopTimedOut('wall'), timeoutMs);
+    const resetIdle = (): void => {
+      if (idleTimeoutMs === undefined || finished || timedOut) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => stopTimedOut('idle'), idleTimeoutMs);
+    };
+    resetIdle();
     const finish = (status: number | null, error?: Error): void => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      if (idleTimer) clearTimeout(idleTimer);
       if (graceTimer) clearTimeout(graceTimer);
       // A container whose CLI exited on SIGTERM can still be running: the
       // backend's afterClose removes it before this promise resolves.
@@ -253,12 +269,13 @@ export function runSandboxedCommand(
         stdout,
         stderr: error ? `${stderr}\n${error.message}`.trim() : stderr,
         timedOut,
+        ...(timedOutBy ? { timedOutBy } : {}),
       }));
     };
     child.stdout?.setEncoding('utf8');
     child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => { stdout += chunk; });
-    child.stderr?.on('data', (chunk: string) => { stderr += chunk; });
+    child.stdout?.on('data', (chunk: string) => { stdout += chunk; resetIdle(); });
+    child.stderr?.on('data', (chunk: string) => { stderr += chunk; resetIdle(); });
     child.once('error', (error) => finish(127, error));
     child.once('close', (code) => finish(code));
   });

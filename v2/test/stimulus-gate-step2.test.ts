@@ -204,6 +204,22 @@ for (const { name, text, testCase, rule } of BLIND) {
   });
 }
 
+test('refusal-receipt accepts a refused GET request (e.g. 401/403 on read endpoints) while still refusing mock-only steps', () => {
+  const refusedGet = specText([
+    ...BEFORE,
+    "  let res: { status: () => number } | undefined;",
+    ...step("res = await request.get(`${API}/books/private`);", `expect(res.status(), '${OUTCOME}').toBe(403);`),
+  ]);
+  assert.deepEqual(rules(refusedGet, makeCase('refusal-receipt', {}, 'unchanged')), []);
+  const refusedGetAfter = specText([
+    ...BEFORE,
+    "  let status = 0;",
+    ...step("status = (await request.get(`${API}/books/private`)).status();"),
+    `  expect(status, '${OUTCOME}').toBe(401);`,
+  ]);
+  assert.deepEqual(rules(refusedGetAfter, makeCase('refusal-receipt', {}, 'unchanged')), []);
+});
+
 test('blind spec is refused: no filter at all', () => {
   assert.deepEqual(rules(specText([...BEFORE, ...SEARCH('')]), makeCase('filter-combination')), ['stimulus-single-filter']);
 });

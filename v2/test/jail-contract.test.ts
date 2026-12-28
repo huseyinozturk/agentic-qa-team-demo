@@ -756,7 +756,38 @@ test('sandbox timeout sends SIGTERM first and captures graceful cleanup', async 
     { timeoutMs: 100, graceMs: 200 },
   );
   assert.equal(result.timedOut, true);
+  assert.equal(result.timedOutBy, 'wall');
   assert.match(result.stdout, /got-sigterm/);
+});
+
+test('sandbox idleTimeoutMs cuts silent stalled commands before wall timeoutMs', async () => {
+  const started = Date.now();
+  const result = await runSandboxedCommand(
+    new DirectNodeBackend(),
+    noOpJob(),
+    process.execPath,
+    ['-e', 'setInterval(()=>{},1000)'],
+    process.env,
+    { timeoutMs: 5_000, idleTimeoutMs: 120, graceMs: 200 },
+  );
+  assert.equal(result.timedOut, true);
+  assert.equal(result.timedOutBy, 'idle');
+  assert.ok(Date.now() - started < 2_500, 'idle watchdog cut the stall well before wall timeoutMs');
+});
+
+test('sandbox idleTimeoutMs resets on stdout activity and lets active commands finish', async () => {
+  const result = await runSandboxedCommand(
+    new DirectNodeBackend(),
+    noOpJob(),
+    process.execPath,
+    ['-e', 'let n=0;const iv=setInterval(()=>{console.log("tick-"+(++n));if(n>=4){clearInterval(iv);}},60)'],
+    process.env,
+    { timeoutMs: 5_000, idleTimeoutMs: 160, graceMs: 200 },
+  );
+  assert.equal(result.timedOut, false);
+  assert.equal(result.timedOutBy, undefined);
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /tick-4/);
 });
 
 test('sandbox timeout escalates to a process-group SIGKILL including grandchildren', async () => {

@@ -33,6 +33,8 @@ export type JobRequest = {
   modelPrice?: ModelPrice;
   options?: Record<string, unknown>;
   timeoutMs?: number;
+  /** Inactivity watchdog (ms of zero stdout/stderr output). 0 disables. */
+  idleTimeoutMs?: number;
   /** Per-job turn cap (manifest budget); the native tool loop enforces it itself. */
   jobTurnCap?: number;
   /**

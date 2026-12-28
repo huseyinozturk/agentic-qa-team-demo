@@ -161,7 +161,7 @@ const showsCases = (read: string): boolean => {
   return folder.startsWith('work/cases') || ((folder === '' || folder.endsWith('/')) && 'work/cases/'.startsWith(folder));
 };
 
-function confinedRole(base: RoleSpec, area: string, writes: string[], over: Pick<RoleSpec, 'purpose' | 'max_retries'>): RoleSpec {
+function confinedRole(base: RoleSpec, area: string, writes: string[], over: Pick<RoleSpec, 'purpose' | 'max_retries' | 'timeout_seconds'>): RoleSpec {
   return {
     ...base,
     ...over,
@@ -172,11 +172,17 @@ function confinedRole(base: RoleSpec, area: string, writes: string[], over: Pick
   };
 }
 
+const PACKET_TIMEOUT_SECONDS = 420;
+const DRAFT_FIX_TIMEOUT_SECONDS = 300;
+const cappedTimeout = (base: RoleSpec, cap: number): number =>
+  base.timeout_seconds === undefined ? cap : Math.min(base.timeout_seconds, cap);
+
 /** The author of one packet: an automation role that can write the files of its cases and its answer, and can run nothing. */
 export const packetAuthorRole = (base: RoleSpec, area: string, specPaths: readonly string[], outputPath: string, maxAttempts: number): RoleSpec =>
   confinedRole(base, area, [...specPaths, outputPath], {
     purpose: 'Write the Playwright specs of a few cases of one area and lint them. The orchestrator runs them.',
     max_retries: maxAttempts - 1,
+    timeout_seconds: cappedTimeout(base, PACKET_TIMEOUT_SECONDS),
   });
 
 /** The fixer of one draft. Its round is the retry, so a call has none of its own. */
@@ -184,6 +190,7 @@ export const draftFixRole = (base: RoleSpec, area: string, specPath: string, out
   confinedRole(base, area, [specPath, outputPath], {
     purpose: 'Repair how one draft of a Playwright spec reaches the application, or report what the application does wrong.',
     max_retries: 0,
+    timeout_seconds: cappedTimeout(base, DRAFT_FIX_TIMEOUT_SECONDS),
   });
 
 // ---------------------------------------------------------------- one gate for all model calls

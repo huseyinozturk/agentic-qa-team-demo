@@ -1128,6 +1128,29 @@ test('guard: a check of several elements, or of an absent one, keeps its scope',
   allowed([['a place that the draft already had', { a: third.a!.replace("page.getByRole('listitem')", "page.getByRole('list').getByRole('listitem')") }, third]]);
 });
 
+test('guard: a property name matching a local locator variable does not recurse or misresolve', () => {
+  const before: SpecParts = {
+    a: `const accounts = [{ role: 'Employee', name: 'Alice' }];
+  for (const account of accounts) {
+    const role = page.getByText(account.role, { exact: true });
+    const name = page.getByText(account.name, { exact: true });
+    await expect(role, 'jobs-001.1.a').toBeVisible();
+    await expect(name, 'jobs-001.1.a').toBeVisible();
+  }`,
+  };
+  const narrowed: SpecParts = {
+    a: `const panel = page.getByTestId('login-screen');
+  const accounts = [{ role: 'Employee', name: 'Alice' }];
+  for (const account of accounts) {
+    const role = panel.getByText(account.role, { exact: true });
+    const name = panel.getByText(account.name, { exact: true });
+    await expect(role, 'jobs-001.1.a').toBeVisible();
+    await expect(name, 'jobs-001.1.a').toBeVisible();
+  }`,
+  };
+  allowed([['scoped locator whose local name matches property account.role', narrowed, before]]);
+});
+
 // ================================================================ 5.2 and 5.4b the prompts and their answers
 
 const ROLE = { id: 'automation-web', purpose: 'Write the web tests.' };
@@ -1188,6 +1211,7 @@ test('author prompt: it carries the rules of the ADR and nothing of another surf
   const apiPrompt = buildPacketAuthorPrompt({ role: { ...ROLE, id: 'automation-api' }, packet: api, profile: profileWith(), atlas: null, helpers: null, outputPath: 'x' });
   assert.doesNotMatch(apiPrompt, /getByRole|Pages as they were seen|stimulus:/);
   assert.match(apiPrompt, /use apiCall from \.\/support\.ts/);
+  assert.match(apiPrompt, /Declared auth actors for sign-in helpers: "dispatcher", "technician"/);
 });
 
 const fixInput = (over: Partial<DraftFixPromptInput> = {}): DraftFixPromptInput => ({
