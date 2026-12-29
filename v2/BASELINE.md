@@ -350,13 +350,13 @@ unchanged:
   of `docs/adr/stage5-95pct-visibility-and-stage7-sharding.md`).
 - **Real, with `automation.mode: packets`:** the page atlas of Stage 5 also knows the named
   parts of a page with a test id, its form fields, what only a phone or only a desktop
-  shows, what opens behind up to three menu or dialog buttons, and which names a locator
-  cannot tell apart. It records roles and names only: no value, no option of a list, no text
+  shows, what opens behind up to three menu or dialog buttons (Round 2 below adds plain
+  buttons), and which names a locator cannot tell apart. It records roles and names only: no value, no option of a list, no text
   of an overlay, no computed style. The phone and the clicks run under a network quarantine
   that lets only reading requests pass, and whatever fails there costs that look and never
   the page. The author prompt no longer takes the expected text from the page. An atlas of
-  the first version is captured again once, so packets that were finished are written again
-  once. The effect on clean stability and on found bugs is
+  an earlier version (the current one is 3) is captured again once, so packets that were
+  finished are written again once. The effect on clean stability and on found bugs is
   `[not measured: pending owner approval]` (`v2/broker/page-probes.ts`,
   `v2/orchestrator/stage5/atlas-structure.ts`, `v2/test/stage5-package2-visibility.test.ts`,
   Package 2 of `docs/adr/stage5-95pct-visibility-and-stage7-sharding.md`).
@@ -392,6 +392,35 @@ unchanged:
   `v2/orchestrator/stage5/strengthen-guard.ts`, `v2/orchestrator/stage5/capabilities.ts`,
   `v2/test/stage5-package4-grounding.test.ts`, Package 4 of
   `docs/adr/stage5-95pct-visibility-and-stage7-sharding.md`).
+- **Real, with `automation.mode: packets` (Round 2):** five gaps of single-page
+  applications and of a setup in several calls are closed in code, each checked at `$0` only.
+  - A web author is told to check what a case calls hidden with `toBeHidden()`, which a
+    visible control still fails, and to assert a value directly. No draft fix turns a count
+    of zero into that check.
+  - A draft fix may correct three more slips of a setup call. It may add a documented field
+    to a call that was accepted, when a later setup call that uses its answer was refused
+    over that field and only the first one documents it. It may write a listed value in the
+    letter case of the document. It may give a value that stays the same the key that the
+    document knows. The event, a check of an outcome and a call of a page are never reached
+    by any of them, and a constant that the case states keeps its key.
+  - The atlas also opens plain buttons whose English name says that they open something
+    (`New record`, `Edit profile`), in the places of the three that no menu or dialog button
+    took, and notes only a dialog. Rows of a table, navigation, filters, implicit form submits and names such
+    as Save or Export are left alone. A page in another language gets no such look.
+  - When a case speaks of a look or a layout, the author reads how to compare it: less than
+    0.5px, less than 0.01 for a ratio, the first font family, and positions for columns.
+  - The diagnostic recorder notes whether a page or the spec sent a call. So a page that
+    asks who is signed in no longer counts as a refusal only because the spec had signed in
+    over the API, unless the spec shares a session between the two.
+
+  A web author reads 3,013 tokens before the cases (2,919 before, at most 3,020 allowed) and
+  an API author 2,252 as before, by the estimate of the packet plan for the TokenMart
+  profile. The effect on clean stability, on found bugs, on false alarms, on cost and on the
+  time of a capture is `[not measured: pending owner approval]`
+  (`v2/orchestrator/stage5/draft-guard.ts`, `v2/orchestrator/stage5/doc-bound.ts`,
+  `v2/orchestrator/stage5/reach.ts`, `v2/broker/page-structure.ts`,
+  `v2/test/stage5-round2.test.ts`,
+  `docs/adr/stage5-round2-spa-chained-setup-and-overlays.md`).
 - **Bench-only:** three more planted audit defects leave out the event a spec should test.
   They are opt-in (`v2/evals/audit-defects/missing-stimulus.ts`); the default stays the
   twelve of December 2026. Not run against a live auditor yet.

@@ -30,6 +30,46 @@ export type HandedTo = {
 const MAX_DEPTH = 4;
 export const joined = (at: string, key: string): string => (at === '' ? key : key === '' ? at : `${at}.${key}`);
 
+/**
+ * Whether a value goes nowhere but into the fields of requests that prepare the test. The
+ * words of `expect(answer).toBe(KIND)` stay the same when the constant `KIND` changes, so
+ * a name counts by the place where its value is written, and with all of its uses.
+ */
+export function isSentBySetupAlone(value: ts.Expression, side: SpecSide, isSetup: IsSetup): boolean {
+  let e = unwrapped(value);
+  for (let depth = 0; ts.isIdentifier(e); depth += 1) {
+    const [written, ...more] = valuesOf(e, side.facts);
+    if (depth > 8 || !written || more.length > 0 || !ts.isExpression(written)) return false;
+    e = unwrapped(written);
+  }
+  return goesToSetupAlone(e, side, isSetup, null, 0);
+}
+
+/** The same for a value where it is written. `field` is the property that it stands in. */
+function goesToSetupAlone(value: ts.Expression, side: SpecSide, isSetup: IsSetup, field: ts.Node | null, depth: number): boolean {
+  const { facts } = side;
+  const e = outermost(value);
+  const { parent } = e;
+  const goesOn = (next: ts.Expression, at = field): boolean => goesToSetupAlone(next, side, isSetup, at, depth + 1);
+  if (depth > 12) return false;
+  if ((ts.isPropertyAssignment(parent) && parent.initializer === e) || (ts.isShorthandPropertyAssignment(parent) && parent.name === e)) return goesOn(parent.parent, field ?? parent);
+  if (ts.isArrayLiteralExpression(parent)) return goesOn(parent);
+  if (ts.isVariableDeclaration(parent) && parent.initializer === e && ts.isIdentifier(parent.name)) {
+    const { text } = parent.name;
+    const uses: ts.Identifier[] = [];
+    walk(facts.sf, (node) => {
+      if (ts.isIdentifier(node) && node.text === text && isReference(node) && valuesOf(node, facts).includes(e)) uses.push(node);
+    });
+    return uses.length > 0 && uses.every((use) => valuesOf(use, facts).length === 1 && goesOn(use));
+  }
+  if (!ts.isCallExpression(parent) || !parent.arguments.includes(e)) return false;
+  if (memberOf(parent.expression)?.key === 'stringify') return goesOn(parent);
+  const request = httpCallOf(parent, facts);
+  if (request !== null) return isSetup(parent) && payloadFields(request, facts).some(({ property }) => property === field);
+  const places = handedTo(parent, parent.arguments.indexOf(e), side, isSetup) ?? [];
+  return places.length > 0 && (field !== null || places.every((place) => place.field !== ''));
+}
+
 type LocalFunction = ts.FunctionLikeDeclaration & { body: ts.ConciseBody };
 
 /** The function of the file that a call runs; null when it is another one, or when only a run would tell. */

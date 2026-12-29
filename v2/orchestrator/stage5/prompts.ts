@@ -79,11 +79,23 @@ const LOOK_RE = new RegExp([
 const LOOK_LINES = [
   '- `toHaveCSS` compares what Chromium computes: a color as `rgb(r, g, b)`, or `rgba(r, g, b, a)` when it is transparent, converted from the hex value of the case (#1a73e8 is `rgb(26, 115, 232)`); font-weight as a number (bold is 700); a length in px.',
   "- When a case asks for a look without a value (a visible focus indicator, an emphasized entry), compare states: focus the element, then `not.toHaveCSS('outline-style', 'none')`, or compare it with an element that must differ. Never read a style from the page to expect that same value.",
+  '- A background of `rgba(0, 0, 0, 0)` is transparent, never #000000: compare the first ancestor whose background-color is not transparent with the color of the case.',
+  '- font-family: compare its first family, without quotes and case, with the font of the case. A length in px may differ from the case by less than 0.5px, a unitless ratio by less than 0.01, and no more.',
+];
+
+/** Whether a case speaks of where elements stand to each other: in columns, stacked, or a message below its field. */
+const LAYOUT_RE = /\b(?:columns?|grid|stack(?:ed|s)?|side[\s-]by[\s-]side|layout|inline error|below the field|beneath)\b/i;
+
+/** How to check a layout: by the boxes that the browser draws. A class name says what somebody meant, and not what is seen. */
+const LAYOUT_LINES = [
+  '- Columns, stacking and a message below a field: compare getBoundingClientRect() (equal top within 2px for one row, a larger top for each stacked card, the message top >= the field bottom - 2), never class names or grid-template-columns.',
 ];
 
 /** Lines that only some packets get, because of what their cases say. */
-const conditionalLines = (kind: 'api' | 'web', cases: readonly TestCase[]): string[] =>
-  (kind === 'web' && cases.some((testCase) => textsOf(testCase).some((text) => LOOK_RE.test(text))) ? LOOK_LINES : []);
+const conditionalLines = (kind: 'api' | 'web', cases: readonly TestCase[]): string[] => {
+  const speaksOf = (words: RegExp): boolean => kind === 'web' && cases.some((testCase) => textsOf(testCase).some((text) => words.test(text)));
+  return [...(speaksOf(LOOK_RE) ? LOOK_LINES : []), ...(speaksOf(LAYOUT_RE) ? LAYOUT_LINES : [])];
+};
 
 /** Tokens of those lines. The plan takes them from the pages of the packet, never from its cases. */
 export function conditionalPromptTokens(kind: 'api' | 'web', cases: readonly TestCase[]): number {
@@ -130,7 +142,7 @@ function authorText(input: Omit<PacketPromptInput, 'packet'> & { kind: 'api' | '
   const { role, kind, profile, atlas, helpers, contract, cases, specPaths } = input;
   const facts = profilePromptFacts(profile);
   const policy = locatorPolicy(profile);
-  const looks = input.withoutConditional ? [] : conditionalLines(kind, cases);
+  const hints = input.withoutConditional ? [] : conditionalLines(kind, cases);
   const actorNames = Object.keys(profile.actors ?? {}).filter((name) => Boolean(profile.actors[name]?.user_env && profile.actors[name]?.secret_env)).sort();
   return [
     `Role: ${role.id}: ${role.purpose}`,
@@ -162,7 +174,10 @@ function authorText(input: Omit<PacketPromptInput, 'packet'> & { kind: 'api' | '
             policy.forbid.has('nth') ? '' : ' Only when no such scope singles out a control, .first() may follow on an action (click, fill), never on an assertion.'}`,
           '- "not_seen_when_opened" may appear later, for example in a dialog; "overlays" names what opens behind a trigger (writes_blocked: a click there changes data). "responsive_delta": what only a phone (375 px wide) or only a desktop shows. A page whose health is not "ok", or with "alias_of", is not the page its address names.',
           '- A text that a case quotes is asserted as it stands there. When the case only paraphrases a text, a page tells you where it stands and never what to expect: assert that its element is there, by role or region, and toContainText with key terms that the case itself states. Totals, counts, permitted actions, status values, banner texts and option lists never come from "observed" or another field of a page.',
-          ...looks,
+          // A single-page application keeps the views it does not show in its document.
+          '- A view, panel or control that a case calls hidden, absent or not shown: assert `toBeHidden()`, never `toHaveCount(0)`, which a mounted hidden element fails; count 0 only when the case says not in the DOM.',
+          "- Assert a value directly, never `expect(ok ? 'yes' : 'no').toBe('yes')`.",
+          ...hints,
           '- CSS `text-transform` changes the casing that `innerText` returns: read labels and table headers with `textContent`, or compare them without regard to case, unless the case states the exact visual casing.',
           '- When a case describes a visual or passing cue without its markup (an icon, an emphasized button, a loading placeholder), guess none: no Unicode sign for an icon, no CSS class, and not role="status" alone, because a visible loading text or a spinner may stand there instead.',
         ]
@@ -374,7 +389,7 @@ export function buildDraftFixPrompt(input: DraftFixPromptInput): string {
     '- Look inside a dialog only when the case speaks of one, or the page had it before the failure. A dialog that is open for no reason is a finding, and so is closing it.',
     '- A locator that a check and an action share stays: give the action its own.',
     ...(documents === null ? [] : ['- A value that a request sends may change only when a document above states a rule for that field which the old value breaks and the new one keeps. A value that the case states never changes. When a document allows what was sent and the application refuses it, report a finding.']),
-    ...(documents === null ? [] : ['- A request that only sets the test up, before the stimulus, and that was refused with 400 or 422 may get more: a documented required field or a whole body that is missing, the name of a required field for one that no document knows, or another value for a field that the refusal names (in "fields", its code, its message or the keys of its details). A value that its own rule allows may change only when one error names several documented fields together, and then only one of them. The value may also be an argument that the draft hands to a function of its own that only sends it in such a request. Never for a field that the case names in its setup, and never a value that it states.']),
+    ...(documents === null ? [] : ['- A request that only sets the test up, before the stimulus, and that was refused with 400 or 422 may get more: a documented required field or a whole body that is missing, the name of a required field for one that no document knows, or another value for a field that the refusal names (in "fields", its code, its message or the keys of its details). A value that its own rule allows may change only when one error names several documented fields together, and then only one of them. The value may also be an argument that the draft hands to a function of its own that only sends it in such a request. Never for a field that the case names in its setup, and never a value that it states. A 2xx setup call whose answer a later refused setup call uses may get the documented field that refusal names. A setup value may change only its letter case to the documented one, and an unknown key may become the documented key with the same value.']),
     ...(calls === null ? [] : ['- A check of the setup may read another place of an answer only when "answer_shape" shows the same field there alone and no document states the old place. Change only the path inside its expect(...). A name that later setup calls send (`const id = me.body.id`) may be corrected where it is declared, when a document above states the new place.']),
     '- No expect.soft, test.skip, test.fixme, try/catch, .catch(), new condition or return around a check, longer timeout, fixed wait, force: true, page.route or page.evaluate.',
     '- When the application does not do what the case says, or an element is missing that the case requires, do not bend the test: answer with a finding.',

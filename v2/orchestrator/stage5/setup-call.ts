@@ -167,6 +167,16 @@ function isOverBefore(place: ts.Node, later: ts.Node): boolean {
   return at.end <= around.find((node) => node.parent === common)!.getStart();
 }
 
+/** Whether a call is over before another one begins, wherever the two run. False for a call of a loop, and where only a run would tell. */
+export function runsBefore(first: ts.CallExpression, later: ts.CallExpression, side: Side): boolean {
+  const [places, ends] = [first, later].map((node) => placesOf(node, side));
+  if (!places || !ends || places.length === 0 || ends.length === 0) return false;
+  if ([...places, ...ends].some((place) => [place, ...ancestors(place)].some(isLoop))) return false;
+  const [owner, other] = [first, later].map((node) => ancestors(node).find(ts.isFunctionLike));
+  // Both stand in one function of the file, so its own order decides, whoever calls it.
+  return owner === other ? isOverBefore(first, later) : places.every((place) => ends.every((end) => isOverBefore(place, end)));
+}
+
 const statementOf = (node: ts.Node): ts.Node | undefined => ancestors(node).find(ts.isStatement);
 
 // ---------------------------------------------------------------- the calls of the setup

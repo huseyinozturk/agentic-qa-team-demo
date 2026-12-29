@@ -164,6 +164,45 @@ export function overlayTriggers(elements: readonly PageElement[]): PageElement[]
     .map(({ element }) => element);
 }
 
+/** A name that begins with what opens something: `New record`, `+ Add line`, `Edit profile`. */
+const OPEN_INTENT_RE = /^(?:\+\s*)?(?:add|new|create|edit|view|open|details|preview|invite|compose|configure|manage)\b/;
+/** Whole words for what a click would do at once. Only a button that announces nothing is asked for them. */
+const COMMIT_NAME_RE = /\b(?:save|submit|confirm|apply|post|send|pay|charge|transfer|reset|clear|publish|upload|import|export|download|duplicate|restore|undo|retry|refresh|sync|enable|disable|activate|deactivate|lock|unlock|close|dismiss)\b/i;
+/** Parts of a page whose buttons lead somewhere else, sort a list or belong to one record of it. */
+const NO_OPENER_ROLES: ReadonlySet<string> = new Set([
+  'navigation', 'banner', 'contentinfo', 'tablist', 'row', 'gridcell', 'cell', 'rowheader', 'columnheader', 'table', 'grid', 'treegrid',
+]);
+/** Chromium takes a table without header cells for mere layout and names no `table` or `row` there. Its rows are records all the same, unless the page gives it a role of its own. */
+const isUnnamedTable = ({ tag, attributes }: PageElement): boolean => tag === 'table' && !attributes.has('role');
+/** Attributes of a button that has a state of its own: a filter, a chosen entry, the current page. */
+const STATE_ATTRIBUTES = ['aria-pressed', 'aria-selected', 'aria-current', 'aria-sort'];
+
+/**
+ * Plain buttons that announce nothing and whose name says that they open something, one
+ * for each name. Many applications build their dialogs behind such a button. A name is a
+ * weaker sign than an attribute, so more is asked of it: no part of the page that holds
+ * records or leads away, no state, and no word for something that a click would do.
+ */
+export function plainOverlayTriggers(elements: readonly PageElement[], primary: readonly PageElement[]): PageElement[] {
+  const taken = new Set(primary.map(({ name }) => foldedName(name)));
+  const isPlain = ({ attributes }: PageElement): boolean => attributes.get('aria-expanded') !== 'true' && !['aria-haspopup', 'aria-controls', ...STATE_ATTRIBUTES].some((name) => attributes.has(name));
+  const opens = (name: string): boolean => OPEN_INTENT_RE.test(foldedName(name)) && !DESTRUCTIVE_NAME_RE.test(name) && !COMMIT_NAME_RE.test(name);
+  return elements.map((element, index) => ({ element, index, name: foldedName(element.name) }))
+    .filter(({ element, name }) => {
+      if (element.tag !== 'button' || element.role !== 'button' || !element.shown || element.disabled || !isPlain(element) || !opens(element.name)) return false;
+      if (maySubmit(element) || navigates(element) || [...ancestors(element)].some((parent) => NO_OPENER_ROLES.has(parent.role) || isUnnamedTable(parent))) return false;
+      return !taken.has(name) && Boolean(taken.add(name));
+    })
+    .sort((a, b) => byText(a.name, b.name) || a.index - b.index)
+    .map(({ element }) => element);
+}
+
+/** Everything that may be opened: first what announces it, then the plain buttons. */
+export function overlayCandidates(elements: readonly PageElement[]): PageElement[] {
+  const primary = overlayTriggers(elements);
+  return [...primary, ...plainOverlayTriggers(elements, primary)];
+}
+
 // ---------------------------------------------------------------- what has opened
 
 export type NamedRole = { role: string; name: string };

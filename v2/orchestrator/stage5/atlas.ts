@@ -76,8 +76,8 @@ export type AtlasState = AtlasPair & {
 type AtlasReference = AtlasPair & { purpose: 'sign-in' | 'root' | 'unknown'; page_sha256: string };
 
 export type Stage5Atlas = {
-  /** 1 had no structure of a page. Such a file is not read again, so the pages are captured anew. */
-  version: 2;
+  /** 1 had no structure of a page, and 2 nothing of what a plain button opens. Such a file is not read again, so the pages are captured anew. */
+  version: 3;
   /** Null when the build is not known. Such an atlas is never used a second time. */
   app_build_sha256: string | null;
   profile_sha256: string;
@@ -266,7 +266,7 @@ export function loadAtlas(controlDir: string, key: { appBuildSha256: string | nu
   } catch {
     return null;
   }
-  if (!isPlainObject(value) || value.version !== 2 || value.app_build_sha256 !== key.appBuildSha256 || value.profile_sha256 !== key.profileSha256) return null;
+  if (!isPlainObject(value) || value.version !== 3 || value.app_build_sha256 !== key.appBuildSha256 || value.profile_sha256 !== key.profileSha256) return null;
   if (!Array.isArray(value.states) || !value.states.every(isState) || !Array.isArray(value.references) || !value.references.every(isReference)) return null;
   return value as Stage5Atlas;
 }
@@ -353,7 +353,7 @@ export async function buildAtlas(options: BuildAtlasOptions): Promise<Stage5Atla
     || order(routes, a.route) - order(routes, b.route) || byText(a.route, b.route));
   const known = sorted(references.values());
   const atlas: Stage5Atlas = {
-    version: 2,
+    version: 3,
     app_build_sha256: options.appBuildSha256,
     profile_sha256: options.profileSha256,
     states: compared(sorted(states.values()), known, judge),

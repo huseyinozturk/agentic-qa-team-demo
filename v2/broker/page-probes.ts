@@ -20,7 +20,7 @@
 import type { Browser, BrowserContext, BrowserContextOptions, CDPSession, JSHandle, Page, Request, Route } from 'playwright';
 import type { LockedView } from './capture-auth.ts';
 import {
-  ancestors, foldedName, formControls, openedOverlay, overlayTriggers, readElements, testIdElements,
+  ancestors, foldedName, formControls, openedOverlay, overlayCandidates, overlayTriggers, readElements, testIdElements,
   type FormControlMeta, type NamedRole, type OpenedOverlay, type PageElement, type TestIdElement,
 } from './page-structure.ts';
 
@@ -343,11 +343,18 @@ export type OverlayLook = {
 
 const addressOf = (page: Page): string => page.url().replace(/#$/, '');
 
+/** What a plain button has to open, or nothing of its click is noted: it announced nothing, so anything else could be the page itself that changed. */
+const PLAIN_OVERLAY_ROLES: ReadonlySet<string> = new Set(['dialog', 'alertdialog']);
+
 /**
- * Open what the page announces to be behind its controls, and note the structure
- * of it: roles and names, no text. Call it only after the page is captured and
- * confirmed. `discarded` when the page is no longer the one it was, or when it
- * could not be put under quarantine.
+ * Open what the page announces to be behind its controls, then what its plain buttons
+ * open in the places that are left, and note the structure of it: roles and names, no
+ * text. Call it only after the page is captured and confirmed. `discarded` when the
+ * page is no longer the one it was, or when it could not be put under quarantine.
+ *
+ * A plain button may turn out to be a link of a single-page application. That ends the
+ * look and costs only what this click has shown, because the records before it are of
+ * the page that was captured.
  */
 export async function probeOverlays(look: OverlayLook): Promise<OverlayRecord[] | 'discarded'> {
   const { browser, context, page } = look;
@@ -364,10 +371,11 @@ export async function probeOverlays(look: OverlayLook): Promise<OverlayRecord[] 
     const guard = await within(quarantine(context, page, { ownOrigins: look.ownOrigins }), left());
     const stopped = async (): Promise<number> => guard.stopped() + (await running());
 
-    const probe = async (wanted: { role: string; name: string; nth: number }): Promise<{ record: OverlayRecord | null; goOn: boolean }> => {
+    const probe = async (wanted: { role: string; name: string; nth: number; is_plain: boolean }): Promise<{ record: OverlayRecord | null; goOn: boolean }> => {
       const before = await readElements(devtools);
-      const trigger = overlayTriggers(before).filter(({ role, name }) => role === wanted.role && foldedName(name) === wanted.name)[wanted.nth];
-      const point = trigger === undefined ? null : await clickPoint(devtools, trigger, before);
+      const trigger = overlayCandidates(before).filter(({ role, name }) => role === wanted.role && foldedName(name) === wanted.name)[wanted.nth];
+      // After another click the same name can be a button of the other kind, for which other rules hold.
+      const point = trigger === undefined || overlayTriggers(before).includes(trigger) === wanted.is_plain ? null : await clickPoint(devtools, trigger, before);
       if (trigger === undefined || point === null) return { record: null, goOn: true };
       const stoppedBefore = await stopped();
       const requests = watchRequests(page);
@@ -391,30 +399,37 @@ export async function probeOverlays(look: OverlayLook): Promise<OverlayRecord[] 
         const blocked = (await stopped()) > stoppedBefore;
         const record = blocked ? { trigger: named, container: opened?.overlay.container ?? null, controls: [], writes_blocked: true as const }
           : opened === null ? null : { trigger: named, ...opened.overlay };
+        if (wanted.is_plain && !PLAIN_OVERLAY_ROLES.has(opened?.overlay.container.role ?? '')) return { record: null, goOn: !open };
         return { record, goOn: !open };
       } finally {
         requests.stop();
       }
     };
 
-    const candidates = overlayTriggers(await within(readElements(devtools), left()));
+    const found = await within(readElements(devtools), left());
+    const announced = new Set(overlayTriggers(found));
     const nth = new Map<string, number>();
-    const wanted = candidates.slice(0, MAX_OVERLAY_PROBES).map(({ role, name }) => {
+    const wanted = overlayCandidates(found).slice(0, MAX_OVERLAY_PROBES).map((element) => {
+      const { role, name } = element;
       const key = `${role}\0${foldedName(name)}`;
       nth.set(key, (nth.get(key) ?? -1) + 1);
-      return { role, name: foldedName(name), nth: nth.get(key)! };
+      return { role, name: foldedName(name), nth: nth.get(key)!, is_plain: !announced.has(element) };
     });
+    let isMovedByPlain = false;
     for (const trigger of wanted) {
-      if (left() < OVERLAY_PROBE_TIMEOUT_MS / 2) break;
+      // An address that changed before a plain button is clicked is the work of an earlier click.
+      if (left() < OVERLAY_PROBE_TIMEOUT_MS / 2 || addressOf(page) !== address) break;
       const outcome = await within(probe(trigger), Math.min(OVERLAY_PROBE_TIMEOUT_MS, left())).catch((error: unknown) => {
         // A click that outlasts its time left the page in a state nobody knows.
         if (error instanceof TimeUp) return { record: null, goOn: false };
         throw error;
       });
+      isMovedByPlain = trigger.is_plain && addressOf(page) !== address;
+      if (isMovedByPlain) break;
       if (outcome.record) records.push(outcome.record);
       if (!outcome.goOn || addressOf(page) !== address) break;
     }
-    if (addressOf(page) !== address || !(await within(look.unchanged(), deadline - Date.now()))) return 'discarded';
+    if ((addressOf(page) !== address && !isMovedByPlain) || !(await within(look.unchanged(), deadline - Date.now()))) return 'discarded';
     // Two triggers of one name, such as the menu of every row, open the same thing.
     return [...new Map(records.map((record) => [JSON.stringify(record), record])).values()];
   } catch {

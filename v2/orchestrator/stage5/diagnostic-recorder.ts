@@ -50,7 +50,13 @@ export type DiagnosticCall = {
   truncated: boolean;
   /** Why the proxy did not pass the call on, or why no answer came. */
   refused: string | null;
+  /**
+   * Who sent it: a page of the browser, or the HTTP client of the spec. Left out where
+   * nobody can tell, and in a trace from before this field existed.
+   */
+  client?: CallClient;
 };
+export type CallClient = 'browser' | 'node';
 
 export type DiagnosticTrace = {
   version: 1;
@@ -77,9 +83,10 @@ const isTextOrNull = (value: unknown): value is string | null => value === null 
 
 function isDiagnosticCall(value: unknown): value is DiagnosticCall {
   if (!isPlainObject(value)) return false;
-  const { index, method, path, status, content_type: type, response_shape: shape, error_code: code, validation_fields: fields, truncated, refused } = value;
+  const { index, method, path, status, content_type: type, response_shape: shape, error_code: code, validation_fields: fields, truncated, refused, client } = value;
   return Number.isSafeInteger(index) && typeof method === 'string' && typeof path === 'string' && (status === null || Number.isSafeInteger(status))
     && isTextOrNull(type) && (shape === null || isShape(shape)) && isTextOrNull(code) && typeof truncated === 'boolean' && isTextOrNull(refused)
+    && (client === undefined || client === 'browser' || client === 'node')
     && Array.isArray(fields) && fields.length <= MAX_VALIDATION_FIELDS && fields.every((entry) => isPlainObject(entry) && isTextOrNull(entry.field) && isTextOrNull(entry.message));
 }
 
@@ -418,7 +425,7 @@ class Recording {
     this.calls.splice(success < 0 ? 0 : success, 1);
   }
 
-  finish(index: number, method: string, target: string, sent: { type: string | null; body: Capture; credentials: ReadonlySet<string> }, answer: { status: number; type: string | null; encoding: string; body: Capture; complete: boolean }): void {
+  finish(index: number, method: string, target: string, sent: { type: string | null; body: Capture; credentials: ReadonlySet<string>; client: CallClient }, answer: { status: number; type: string | null; encoding: string; body: Capture; complete: boolean }): void {
     if (method === 'GET' && answer.status < 400 && answer.type !== null && ASSET_RE.test(answer.type)) return;
     const { secrets } = this;
     const bytes = answer.body.truncated || !answer.complete ? null : inflated(answer.body.bytes(), answer.encoding, MAX_CAPTURED_BODY_BYTES * 4);
@@ -436,11 +443,12 @@ class Recording {
       ...refusal,
       truncated: answer.body.truncated || sent.body.truncated || !answer.complete,
       refused: null,
+      client: sent.client,
     });
   }
 
-  refuse(index: number, method: string, target: string, reason: string): void {
-    this.add({ index, method, path: redactedPath(target, this.observed, this.secrets), status: null, content_type: null, response_shape: null, error_code: null, validation_fields: [], truncated: false, refused: reason });
+  refuse(index: number, method: string, target: string, reason: string, client?: CallClient): void {
+    this.add({ index, method, path: redactedPath(target, this.observed, this.secrets), status: null, content_type: null, response_shape: null, error_code: null, validation_fields: [], truncated: false, refused: reason, ...(client === undefined ? {} : { client }) });
   }
 
   trace(): DiagnosticTrace {
@@ -491,6 +499,15 @@ function localCookie(cookie: string): string {
   return [pair, ...kept.map((attribute) => (bound ? attribute : attribute.replace(/^\s*samesite\s*=\s*none\s*$/i, ' SameSite=Lax')))].join(';');
 }
 
+/**
+ * Who sends a request. Chromium says of each of its own requests where it came from
+ * (`Sec-Fetch-Site`), and no HTTP client of Node does, `page.request` included. Its
+ * companion `Sec-Fetch-Mode` proves nothing: the `fetch` of Node sends that one, too, and
+ * many helpers of a spec are built on it. Only whether the header is there counts:
+ * neither its name nor its value is kept.
+ */
+const clientOf = (headers: http.IncomingHttpHeaders): CallClient => (headers['sec-fetch-site'] !== undefined ? 'browser' : 'node');
+
 /** Whether a request names a path of its server. `//host/x` names another server in many clients, and `\\` is a slash in some of them. */
 const isOwnPath = (target: string): boolean => target.startsWith('/') && !target.startsWith('//') && !/[\r\n\0\\]/.test(target);
 
@@ -522,8 +539,9 @@ export async function startDiagnosticRecorder(options: RecorderOptions): Promise
     const index = recording.next();
     const method = (req.method ?? 'GET').toUpperCase();
     const target = req.url ?? '';
+    const client = clientOf(req.headers);
     const answer = (status: number, reason: string): void => {
-      recording.refuse(index, method, isOwnPath(target) ? target : '/', reason);
+      recording.refuse(index, method, isOwnPath(target) ? target : '/', reason, client);
       req.resume();
       if (res.headersSent) res.destroy();
       else res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' }).end(`diagnostic recorder: ${reason}\n`);
@@ -542,7 +560,7 @@ export async function startDiagnosticRecorder(options: RecorderOptions): Promise
     }
     headers.host = upstream.host;
     headers['accept-encoding'] = 'identity';
-    const sent = { type: mimeType(req.headers['content-type']), body: new Capture(limit), credentials: credentialsOf(req.headers) };
+    const sent = { type: mimeType(req.headers['content-type']), body: new Capture(limit), credentials: credentialsOf(req.headers), client };
     const secure = upstream.protocol === 'https:';
     let settled = false;
     const failed = (reason: string, status: number): void => {

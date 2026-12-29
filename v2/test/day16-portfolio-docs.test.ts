@@ -26,6 +26,7 @@ const ADR_FILES = [
   'docs/adr/sandbox-runtime-evaluation.md',
   'docs/adr/stage5-95pct-visibility-and-stage7-sharding.md',
   'docs/adr/stage5-packet-decomposition.md',
+  'docs/adr/stage5-round2-spa-chained-setup-and-overlays.md',
   'docs/adr/startup-onboarding-roadmap.md',
   'docs/adr/tool-agnostic-qa-core-and-surface-adapters.md',
   'docs/adr/v1-productization-profile-skill-providers.md',

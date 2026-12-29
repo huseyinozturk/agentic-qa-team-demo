@@ -683,7 +683,7 @@ test('G0-P2-13 cache: an atlas of the first version is not read, so the pages ar
   const first = await atlasOf(t, { snapshot: '- main:\n  - button "Save"' });
   const file = path.join(first.dir, ATLAS_FILE);
   const key = { appBuildSha256: BUILD, profileSha256: PROFILE_HASH };
-  assert.equal(first.atlas.version, 2);
+  assert.equal(first.atlas.version, 3);
   assert.deepEqual(loadAtlas(first.dir, key), first.atlas);
   assert.deepEqual((await atlasOf(t, { snapshot: '- main' }, { controlDir: first.dir })).opened, [], 'a file of this version is enough');
   const edited = (change: (atlas: any) => void): void => {

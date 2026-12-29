@@ -249,7 +249,7 @@ function refusalProblem(side: SpecSide, signIn: SignIn, session: Session, { test
   const { facts, events } = side;
   const isSetup = setupCallsOf(side, testCase);
   if (!isSetup(signIn.node)) return 'the sign-in is no call that only prepares the test';
-  const refused = forbiddenCalls(calls);
+  const refused = forbiddenCalls(calls, facts.sf);
   if (refused.length === 0) return 'the application answered no setup call with 401 or 403';
   const sent = httpCallsIn(facts.sf, facts);
   const event = endpointsIn(testCase.stimulus_contract?.stimulus_action ?? '').map(({ method, path }) => ({ method, path: normalizedPath(path) }));

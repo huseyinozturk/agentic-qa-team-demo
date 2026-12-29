@@ -199,10 +199,13 @@ const MIN_ECHO_FIELDS = 3;
  * message, such as `name` or `date`, is no proof of that; a key and a name of several
  * words are. One name is still one, however many fields have it: `INVALID_POSTAL_CODE`
  * does not say that `shipping.postalCode` and `billing.postalCode` do not go together.
+ *
+ * `exact` are those that nobody could take for a common word: the fields that the answer
+ * states, or else the keys and the names of several words.
  */
-export function refusedFields(answer: Pick<DiagnosticCall, 'response_shape' | 'error_code' | 'validation_fields'>, documented: ReadonlySet<string>, sent: ReadonlySet<string>): { named: Set<string>; together: Set<string> } {
+export function refusedFields(answer: Pick<DiagnosticCall, 'response_shape' | 'error_code' | 'validation_fields'>, documented: ReadonlySet<string>, sent: ReadonlySet<string>): { named: Set<string>; together: Set<string>; exact: Set<string> } {
   const stated = answer.validation_fields.flatMap(({ field }) => (field === null ? [] : [plainField(field)]));
-  if (stated.length > 0) return { named: new Set(stated), together: new Set() };
+  if (stated.length > 0) return { named: new Set(stated), together: new Set(), exact: new Set(stated) };
   const keys = new Set<string>();
   const visit = (shape: ValueShape | null, at: string | null, depth: number): void => {
     if (!isPlainObject(shape) || depth > 4) return;
@@ -225,11 +228,20 @@ export function refusedFields(answer: Pick<DiagnosticCall, 'response_shape' | 'e
   const phrases = [...new Set(places.filter((field) => !keys.has(field)).map(phraseOf))];
   // `amount cents` inside of `total amount cents` is no name of its own either.
   const more = phrases.filter((phrase) => ![...byKey.map(phraseOf), ...phrases.filter((other) => other !== phrase)].some((other) => other.includes(phrase)));
-  return { named: new Set([...keys, ...said]), together: new Set(byKey.length + more.length > 1 ? sure : []) };
+  return { named: new Set([...keys, ...said]), together: new Set(byKey.length + more.length > 1 ? sure : []), exact: sure };
 }
 
 /** What a setup change may not touch: a value the case states, in any piece of it. */
 const statedPiece = (testCase: TestCase, value: SentValue): string | undefined => value.pieces?.find((piece) => /[\p{L}\p{N}]/u.test(piece) && isStated(testCase, piece.trim()));
+
+/** Why a setup call may not send a value for a field, by the rules of the field alone. */
+function unfitValue(rules: readonly ContractConstraint[], field: string, value: SentValue): string | null {
+  if (!value.is_plain) return `${field} gets a value that only a run would tell`;
+  if (value.constant === '') return `an empty ${field} is no value`;
+  const broken = value.constant === undefined ? rules.find((rule) => rule.kind === 'enum') : rules.find((rule) => keepsRule(rule, value.constant!) === false);
+  if (broken === undefined) return null;
+  return value.constant === undefined ? `the documents list the values of ${field}, so it has to be one of them` : `${JSON.stringify(value.constant)} does not keep every documented rule of ${field}`;
+}
 
 /**
  * Why a setup call that the application refused may not send something else; null when
@@ -258,10 +270,8 @@ export function setupChangeProblem(contract: ContractSlice | null, call: { metho
   if (!fields.has(field)) return `no document of ${endpoint} knows a field ${field}`;
   if (oldName !== null && fields.has(oldName)) return `a document of ${endpoint} knows ${oldName}, so it keeps its name`;
   if ((before === null || oldName !== null) && !isRequired && !(isNewBody && refusal.names(field))) return `no document says that ${field} is required`;
-  if (!after.is_plain) return `${field} gets a value that only a run would tell`;
-  if (after.constant === '') return `an empty ${field} is no value`;
-  const broken = after.constant === undefined ? rules.find((rule) => rule.kind === 'enum') : rules.find((rule) => keepsRule(rule, after.constant!) === false);
-  if (broken !== undefined) return after.constant === undefined ? `the documents list the values of ${field}, so it has to be one of them` : `${JSON.stringify(after.constant)} does not keep every documented rule of ${field}`;
+  const unfit = unfitValue(rules, field, after);
+  if (unfit !== null) return unfit;
   if (before === null || oldName !== null) return null;
   const was = before.constant;
   if (was !== undefined && isDocumentedValid(rules, was)) {
@@ -270,4 +280,75 @@ export function setupChangeProblem(contract: ContractSlice | null, call: { metho
   }
   if (was !== undefined && rules.some((rule) => keepsRule(rule, was) === false)) return null;
   return refusal.names(field) ? null : `the refusal of ${endpoint} does not name ${field}, and its old value breaks no documented rule`;
+}
+
+// ---------------------------------------------------------------- three slips of a setup that the documents alone correct
+//
+// docs/adr/stage5-round2-spa-chained-setup-and-overlays.md, EXP-R2-02. Each answers only
+// what the case and the documents say. That the application refused the setup, and that
+// the change stands in a request of the setup, is for the caller to prove.
+
+/** Whether what a setup sends for a field may be the point of the case: it is about a refusal, and it names the field. */
+const mayBeThePoint = (testCase: TestCase, field: string): boolean => refusalsOf(testCase).is_about_one && namesField(testCase, field);
+
+/** The documented fields of an endpoint, each in the one spelling that names are compared in. */
+export const plainBodyFields = (contract: ContractSlice | null, call: { method: string; path: string }): Set<string> =>
+  new Set([...documentedBodyFields(contract, call.method, call.path)].map(plainField));
+
+/**
+ * Whether a value became the one of the documented list that differs from it in the case
+ * of its letters alone: `Urgent` became `urgent`. The case may well write the word with a
+ * capital letter; it is the same word, and only the documents say how a request spells it.
+ */
+export function isDocumentedSpelling(contract: ContractSlice | null, call: { method: string; path: string }, field: string, before: Constant | undefined, after: Constant | undefined, testCase: TestCase): boolean {
+  if (typeof before !== 'string' || typeof after !== 'string' || before === after || mayBeThePoint(testCase, field)) return false;
+  const [isSameSmall, isSameLarge] = [(text: string) => text.toLowerCase() === before.toLowerCase(), (text: string) => text.toUpperCase() === before.toUpperCase()];
+  // `ß` and `SS` are one word in capital letters and two texts.
+  if (!isSameSmall(after) || !isSameLarge(after) || [...before].length !== [...after].length) return false;
+  const rules = rulesOfField(contract, call, field);
+  const lists = rules.filter((rule) => rule.kind === 'enum');
+  return lists.length > 0 && rules.every((rule) => keepsRule(rule, after) === true) && lists.every((rule) => keepsRule(rule, before) === false
+    // With `urgent` and `URGENT` in the list nobody could say which one was meant.
+    && new Set((Array.isArray(rule.value) ? rule.value : []).map(String).filter((entry) => isSameSmall(entry) || isSameLarge(entry))).size === 1);
+}
+
+/** The rules for one field of the body of an endpoint, matching either raw or normalized spelling. */
+const rulesOfPlainField = (contract: ContractSlice | null, call: { method: string; path: string }, field: string): ContractConstraint[] => {
+  const plain = plainField(field);
+  return documentedBodyRules(contract, call.method, call.path).filter((rule) => rule.field === field || plainField(rule.field) === plain);
+};
+
+/**
+ * Whether a key that no document knows became one that they do, for the value that was
+ * sent already. The case may speak of either name, because it says what is sent and only
+ * the documents say under which key. `isNamed`: the refusal says the new key.
+ *
+ * A constant that the case states keeps its key all the same: with that very text the
+ * case may mean another field. The pieces of a value that is made at run time are no such
+ * text: `slice(0, 10)` of a date holds a 10 that says nothing.
+ */
+export function isDocumentedKey(contract: ContractSlice | null, call: { method: string; path: string }, oldName: string, newName: string, value: SentValue, isNamed: boolean, testCase: TestCase): boolean {
+  const raw = documentedBodyFields(contract, call.method, call.path);
+  const known = plainBodyFields(contract, call);
+  const [from, to] = [oldName, newName].map(plainField);
+  if (newName !== to && !raw.has(newName)) return false;
+  if (known.has(from) || !known.has(to) || [...known].some((field) => field.startsWith(`${from}.`) || field.startsWith(`${from}[`))) return false;
+  if ([oldName, from, newName, to].some((name) => mayBeThePoint(testCase, name))) return false;
+  if (value.constant !== undefined && statedPiece(testCase, value) !== undefined) return false;
+  const rules = rulesOfPlainField(contract, call, newName);
+  return (isNamed || rules.some((rule) => rule.kind === 'required' && rule.value === true)) && unfitValue(rules, newName, value) === null;
+}
+
+/**
+ * Whether a setup call may get a documented field that it did not send, because a later
+ * call of the setup was refused without it. No document says that the field is required
+ * here, so every rule of it has to be kept for certain, and the case may not speak of it.
+ */
+export function isDocumentedAddition(contract: ContractSlice | null, call: { method: string; path: string }, field: string, value: SentValue, testCase: TestCase): boolean {
+  const raw = documentedBodyFields(contract, call.method, call.path);
+  const plain = plainField(field);
+  if (field !== plain && !raw.has(field)) return false;
+  const rules = rulesOfPlainField(contract, call, field);
+  if (!plainBodyFields(contract, call).has(plain) || namesField(testCase, field) || namesField(testCase, plain) || unfitValue(rules, field, value) !== null) return false;
+  return rules.every((rule) => (value.constant === undefined ? rule.kind === 'required' : keepsRule(rule, value.constant) === true));
 }

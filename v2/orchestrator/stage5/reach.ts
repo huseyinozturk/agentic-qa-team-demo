@@ -11,7 +11,8 @@
 // nothing about why the draft failed before.
 import ts from 'typescript';
 import type { CaseCheckItem, TestCase } from '../../schemas.ts';
-import { assertingNames, parse } from '../audit-rework.ts';
+import { assertingNames, parse, walk } from '../audit-rework.ts';
+import { callbackCall, unwrapped } from '../mapping-ast.ts';
 import { ITEM_ID_RE } from '../mapping.ts';
 import { expectCallNodes } from '../repair.ts';
 import { documentedResponsePaths, endpointsIn, normalizedPath, type ContractSlice } from './contract-slice.ts';
@@ -124,15 +125,52 @@ const signsIn = (call: DiagnosticCall): boolean => {
   return call.method === 'POST' && is2xx(call) && (isOwnRecord || segments.some((segment) => SIGN_IN_RE.test(segment))) && !segments.some((segment) => SIGN_OUT_RE.test(segment));
 };
 
-/** Says of a call whether it is the question of a page that did not know yet who is there: a read that got a 401 before anybody signed in. */
-function asksWhoIsThere(calls: readonly DiagnosticCall[]): (call: DiagnosticCall) => boolean {
-  const firstSignIn = Math.min(...calls.filter(signsIn).map((call) => call.index));
-  return (call) => call.method === 'GET' && call.status === 401 && Number.isFinite(firstSignIn) && call.index < firstSignIn;
+/** What gives a page the session of somebody who signed in outside of it, or a call of the spec the session of the page. */
+const SHARED_SESSION_RE = /\b(?:storageState|addCookies|setExtraHTTPHeaders|extraHTTPHeaders|addInitScript|localStorage|sessionStorage)\b/;
+
+/**
+ * Whether a spec may share a session between its pages and its own HTTP calls. Then an
+ * API sign-in could be that of the page, too, and a 401 after it is no question of a
+ * page that nobody signed in. The `request` that the runner hands out and a context of
+ * `playwright.request` have cookies of their own; the `request` of a page or of a
+ * browser context has theirs. What only a run would tell counts as shared.
+ */
+function sharesSession(sf: ts.SourceFile): boolean {
+  let isShared = false;
+  const isOwnClient = (from: ts.Expression | undefined): boolean => from !== undefined && ts.isIdentifier(unwrapped(from)) && (unwrapped(from) as ts.Identifier).text === 'playwright';
+  walk(sf, (node) => {
+    if (ts.isIdentifier(node) || ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) isShared ||= SHARED_SESSION_RE.test(node.text);
+    if (ts.isPropertyAccessExpression(node)) isShared ||= node.name.text === 'request' && !isOwnClient(node.expression);
+    if (ts.isElementAccessExpression(node)) isShared ||= ts.isStringLiteralLike(node.argumentExpression) && node.argumentExpression.text === 'request' && !isOwnClient(node.expression);
+    if (ts.isBindingElement(node) && (node.propertyName ?? node.name).getText(sf).replace(/['"]/g, '') === 'request') {
+      const owner = ts.findAncestor(node, (part) => ts.isParameter(part) || ts.isVariableDeclaration(part));
+      // `async ({ page, request }) => ...` of a test is what the runner hands out. The same of another function can be a page.
+      isShared ||= owner === undefined || (ts.isParameter(owner) ? callbackCall(owner.parent) === null : !isOwnClient((owner as ts.VariableDeclaration).initializer));
+    }
+  });
+  return isShared;
 }
 
-/** Every call that was refused over a right, without the questions of a page that did not know yet who is there. */
-export function forbiddenCalls(calls: readonly DiagnosticCall[]): DiagnosticCall[] {
-  const isQuestion = asksWhoIsThere(calls);
+/**
+ * Says of a call whether it is the question of a page that did not know yet who is
+ * there: a read that got a 401 before anybody signed in. A spec that first prepares its
+ * test over the API signs in there, too, and its page still knows nobody. So where the
+ * recorder saw that a page sent the call, only the sign-ins of the page count, unless
+ * the spec shares a session between the two.
+ */
+function asksWhoIsThere(calls: readonly DiagnosticCall[], sf: ts.SourceFile): (call: DiagnosticCall) => boolean {
+  const firstOf = (signIns: readonly DiagnosticCall[]): number => Math.min(...signIns.map((call) => call.index));
+  const signIns = calls.filter(signsIn);
+  const [first, firstOfPage] = [firstOf(signIns), firstOf(signIns.filter(({ client }) => client === 'browser'))];
+  let isApart: boolean | undefined;
+  const isBefore = (call: DiagnosticCall, signIn: number): boolean => Number.isFinite(signIn) && call.index < signIn;
+  return (call) => call.method === 'GET' && call.status === 401
+    && (isBefore(call, first) || (call.client === 'browser' && isBefore(call, firstOfPage) && (isApart ??= !sharesSession(sf))));
+}
+
+/** Every call of a spec that was refused over a right, without the questions of a page that did not know yet who is there. */
+export function forbiddenCalls(calls: readonly DiagnosticCall[], sf: ts.SourceFile): DiagnosticCall[] {
+  const isQuestion = asksWhoIsThere(calls, sf);
   return calls.filter((call) => FORBIDDEN.has(call.status ?? 0) && !isQuestion(call));
 }
 
@@ -144,10 +182,10 @@ export function forbiddenCalls(calls: readonly DiagnosticCall[]): DiagnosticCall
  * did not know yet, also when the spec asks the same address later. Between the
  * sign-ins of two people it is none: there somebody was signed in, and was refused.
  */
-function ownRefusals(calls: readonly DiagnosticCall[], sent: readonly SpecHttpCall[], isExpected: (status: number) => boolean): DiagnosticCall[] {
+function ownRefusals(calls: readonly DiagnosticCall[], sent: readonly SpecHttpCall[], isExpected: (status: number) => boolean, sf: ts.SourceFile): DiagnosticCall[] {
   const isSent = (call: DiagnosticCall): boolean => sent.some((entry) => recordedCallsOf([call], entry).length > 0);
   const workedLater = (call: DiagnosticCall): boolean => calls.some((other) => other.index > call.index && other.method === call.method && other.path === call.path && is2xx(other));
-  const isBeforeSignIn = asksWhoIsThere(calls);
+  const isBeforeSignIn = asksWhoIsThere(calls, sf);
   return calls.filter((call) => is4xx(call) && !isExpected(call.status!) && !isBeforeSignIn(call) && (isSent(call) || (isMutating(call.method) && !workedLater(call))));
 }
 
@@ -202,7 +240,7 @@ function refusedSetup({ trace: { calls }, testCase, itemKind = null, line }: Ups
     ...endpointsIn(testCase.stimulus_contract?.stimulus_action ?? '').map(({ method, path }) => ({ method, path: normalizedPath(path) })),
   ];
   const named = helper === null ? about?.call ?? null : httpCallOf(helper, facts);
-  const answers = named === null ? ownRefusals(calls, sent, isExpected) : recordedCallsOf(calls, named).filter((call) => is4xx(call) && !isExpected(call.status!));
+  const answers = named === null ? ownRefusals(calls, sent, isExpected, sf) : recordedCallsOf(calls, named).filter((call) => is4xx(call) && !isExpected(call.status!));
   const own = answers.filter((call) => !events.some((event) => recordedCallsOf([call], event).length > 0));
   const [first] = own;
   if (first === undefined) return null;
@@ -225,7 +263,7 @@ export function readUpstream(input: UpstreamInput): Upstream {
   let reach: string | null = null;
   /** Nothing before the event went wrong, and what the event was refused over is nothing that the case speaks of. */
   let [isCleanWay, isStatedRefusal] = [true, false];
-  for (const call of ownRefusals(calls, sent, expectedRefusals(testCase))) {
+  for (const call of ownRefusals(calls, sent, expectedRefusals(testCase), sf)) {
     const matching = sent.filter((entry) => recordedCallsOf([call], entry).length > 0);
     for (const { field: named } of call.validation_fields) {
       if (named === null) continue;
