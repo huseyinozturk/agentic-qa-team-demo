@@ -87,10 +87,97 @@ export function isStated(testCase: TestCase, value: Constant): boolean {
 const wordsOfField = (field: string): string[] =>
   (field.replace(/\[\]|\d+/g, '').split('.').filter(Boolean).at(-1) ?? field).replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[\s_-]+/).filter(Boolean);
 
-/** Whether a text names a field, as one word or as its words. Null for a name without any. */
-function textNames(text: string, field: string): boolean | null {
-  const words = wordsOfField(field).map(escaped);
-  return words.length === 0 ? null : new RegExp(`(?<![\\p{L}\\p{N}])${words.join('[\\s_-]*')}(?![\\p{L}\\p{N}])`, 'iu').test(text);
+/** Standard technical abbreviations expanded symmetrically in case/error matching (domain-neutral). */
+const FIELD_WORD_EXPANSIONS: Readonly<Record<string, readonly string[]>> = {
+  acct: ['account'], addr: ['address'], amt: ['amount'], auth: ['authentication', 'authorization'],
+  cat: ['category'], cfg: ['config', 'configuration'], cust: ['customer'],
+  dept: ['department'], desc: ['description'], doc: ['document'], dt: ['date'],
+  id: ['identifier'], max: ['maximum'], min: ['minimum'], msg: ['message'],
+  num: ['number'], org: ['organization'], pct: ['percent', 'percentage'],
+  qty: ['quantity'], ref: ['reference'], ts: ['timestamp'],
+};
+
+/** Leading validation qualifiers stripped from the start of structured machine error codes. */
+const CODE_LEAD_QUALIFIERS: ReadonlySet<string> = new Set(['missing', 'invalid', 'empty', 'blank', 'malformed', 'bad', 'required']);
+/** Trailing validation qualifiers stripped from the end of structured machine error codes (multi-word tails first). */
+const CODE_TAIL_PHRASES: ReadonlyArray<readonly string[]> = [
+  ['out', 'of', 'range'], ['is', 'required'], ['is', 'missing'], ['is', 'invalid'], ['is', 'empty'],
+  ['too', 'short'], ['too', 'long'], ['not', 'valid'],
+  ['required'], ['missing'], ['invalid'], ['empty'], ['blank'], ['malformed'], ['format'], ['mismatch'], ['exceeded'],
+];
+
+/** Canonical lowercase forms of a single field/error word (both abbreviation and expansion). */
+const wordForms = (word: string): string[] => {
+  const low = word.toLowerCase();
+  const expanded = FIELD_WORD_EXPANSIONS[low];
+  return expanded ? [low, ...expanded] : [low];
+};
+
+/** Symmetric word equality across standard technical abbreviations (e.g., `acct` <-> `account`, `ref` <-> `reference`). */
+const wordMatches = (a: string, b: string): boolean => {
+  const [fa, fb] = [wordForms(a), wordForms(b)];
+  return fa.some((w) => fb.includes(w));
+};
+
+/** Whether `needle` appears as a contiguous word slice inside `haystack` under symmetric `wordMatches`. */
+const containsWords = (haystack: readonly string[], needle: readonly string[]): boolean => {
+  if (needle.length === 0 || needle.length > haystack.length) return false;
+  for (let i = 0; i <= haystack.length - needle.length; i += 1) {
+    if (needle.every((w, j) => wordMatches(haystack[i + j], w))) return true;
+  }
+  return false;
+};
+
+/** Regex fragment matching a field word or its standard technical expansion. */
+const wordPattern = (word: string): string => {
+  const forms = wordForms(word);
+  return forms.length > 1 ? `(?:${forms.map(escaped).join('|')})` : escaped(word);
+};
+
+/** Whether a text names a word sequence (including standard abbreviations). Null when empty. */
+function textNamesWords(text: string, words: readonly string[]): boolean | null {
+  return words.length === 0 ? null : new RegExp(`(?<![\\p{L}\\p{N}])${words.map(wordPattern).join('[\\s_-]*')}(?![\\p{L}\\p{N}])`, 'iu').test(text);
+}
+
+/** Whether a text names a field, as one word or as its words (including standard abbreviations). Null for a name without any. */
+const textNames = (text: string, field: string): boolean | null => textNamesWords(text, wordsOfField(field));
+
+/** Whether the case names a stem word sequence (used to keep unique error-code stem matching symmetric with `namesField`). */
+export const namesStem = (testCase: TestCase, stem: readonly string[]): boolean => textsOf(testCase).some((text) => textNamesWords(text, stem) ?? true);
+
+/**
+ * When a structured machine error code (`RECEIPT_REQUIRED`, `MISSING_POSTAL`) strips
+ * leading/trailing field-validation qualifiers to a contiguous stem that uniquely prefixes
+ * one documented field (and that field is multi-word), return `{ field, stem }`; null
+ * when ambiguous, single-word, non-validation (state/auth), or unstripped.
+ */
+function uniqueErrorCodeField(errorCode: string | null, documented: ReadonlySet<string>): { field: string; stem: string[] } | null {
+  if (!errorCode) return null;
+  let tokens = errorCode.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[\s_-]+/).filter(Boolean);
+  let stripped = 0;
+  while (tokens.length > 0 && CODE_LEAD_QUALIFIERS.has(tokens[0])) {
+    tokens = tokens.slice(1);
+    stripped += 1;
+  }
+  let matchedTail = true;
+  while (matchedTail && tokens.length > 0) {
+    matchedTail = false;
+    for (const phrase of CODE_TAIL_PHRASES) {
+      if (tokens.length >= phrase.length && phrase.every((w, i) => tokens[tokens.length - phrase.length + i] === w)) {
+        tokens = tokens.slice(0, tokens.length - phrase.length);
+        stripped += 1;
+        matchedTail = true;
+        break;
+      }
+    }
+  }
+  if (stripped === 0 || tokens.length === 0 || !tokens.some((t) => t.length >= 3)) return null;
+  // Check uniqueness across ALL documented fields (including single-word fields) BEFORE requiring multi-word target.
+  const matches = [...documented].filter((field) => {
+    const words = wordsOfField(field);
+    return tokens.length <= words.length && tokens.every((token, i) => wordMatches(words[i], token));
+  });
+  return matches.length === 1 && wordsOfField(matches[0]).length > 1 ? { field: matches[0], stem: tokens } : null;
 }
 
 /** Whether the case is about a field: it names it, as one word or as the words of `costCenter` and `cost_center`. */
@@ -203,9 +290,9 @@ const MIN_ECHO_FIELDS = 3;
  * `exact` are those that nobody could take for a common word: the fields that the answer
  * states, or else the keys and the names of several words.
  */
-export function refusedFields(answer: Pick<DiagnosticCall, 'response_shape' | 'error_code' | 'validation_fields'>, documented: ReadonlySet<string>, sent: ReadonlySet<string>): { named: Set<string>; together: Set<string>; exact: Set<string> } {
+export function refusedFields(answer: Pick<DiagnosticCall, 'response_shape' | 'error_code' | 'validation_fields'>, documented: ReadonlySet<string>, sent: ReadonlySet<string>): { named: Set<string>; together: Set<string>; exact: Set<string>; stemOnly: Map<string, readonly string[]> } {
   const stated = answer.validation_fields.flatMap(({ field }) => (field === null ? [] : [plainField(field)]));
-  if (stated.length > 0) return { named: new Set(stated), together: new Set(), exact: new Set(stated) };
+  if (stated.length > 0) return { named: new Set(stated), together: new Set(), exact: new Set(stated), stemOnly: new Map() };
   const keys = new Set<string>();
   const visit = (shape: ValueShape | null, at: string | null, depth: number): void => {
     if (!isPlainObject(shape) || depth > 4) return;
@@ -219,16 +306,26 @@ export function refusedFields(answer: Pick<DiagnosticCall, 'response_shape' | 'e
   // It gives back what it was sent, which says nothing about what is wrong with it.
   if (sent.size >= MIN_ECHO_FIELDS && [...sent].every((field) => keys.has(field))) keys.clear();
   const texts = [answer.error_code, ...answer.validation_fields.map(({ message }) => message)].filter((text): text is string => typeof text === 'string').map((text) => text.replace(/([a-z0-9])([A-Z])/g, '$1 $2'));
-  const said = [...documented].filter((field) => texts.some((text) => textNames(text, field) === true));
+  const directSaid = [...documented].filter((field) => texts.some((text) => textNames(text, field) === true));
+  const codeHit = uniqueErrorCodeField(answer.error_code, documented);
+  const stemOnly = new Map<string, readonly string[]>();
+  if (codeHit !== null && !keys.has(codeHit.field) && !directSaid.includes(codeHit.field)) {
+    stemOnly.set(plainField(codeHit.field), codeHit.stem);
+  }
+  const said = codeHit === null || directSaid.includes(codeHit.field) ? directSaid : [...directSaid, codeHit.field];
   const sure = new Set([...keys, ...said.filter((field) => wordsOfField(field).length > 1)]);
   // `address` and `address.city` are one place.
   const places = [...sure].filter((field) => ![...sure].some((other) => other.startsWith(`${field}.`) || other.startsWith(`${field}[`)));
-  const phraseOf = (field: string): string => ` ${wordsOfField(field).join(' ').toLowerCase()} `;
   const byKey = places.filter((field) => keys.has(field));
-  const phrases = [...new Set(places.filter((field) => !keys.has(field)).map(phraseOf))];
-  // `amount cents` inside of `total amount cents` is no name of its own either.
-  const more = phrases.filter((phrase) => ![...byKey.map(phraseOf), ...phrases.filter((other) => other !== phrase)].some((other) => other.includes(phrase)));
-  return { named: new Set([...keys, ...said]), together: new Set(byKey.length + more.length > 1 ? sure : []), exact: sure };
+  const byKeyWords = byKey.map(wordsOfField);
+  // Deduplicate non-key phrases symmetrically across abbreviations (`amtCents` inside `totalAmountCents`, `custRef` == `customerReference`).
+  const nonKeyWords: Array<readonly string[]> = [];
+  for (const field of places.filter((entry) => !keys.has(entry))) {
+    const words = wordsOfField(field);
+    if (!nonKeyWords.some((existing) => existing.length === words.length && containsWords(existing, words))) nonKeyWords.push(words);
+  }
+  const more = nonKeyWords.filter((words) => ![...byKeyWords, ...nonKeyWords.filter((other) => other !== words)].some((other) => containsWords(other, words)));
+  return { named: new Set([...keys, ...said]), together: new Set(byKey.length + more.length > 1 ? sure : []), exact: sure, stemOnly };
 }
 
 /** What a setup change may not touch: a value the case states, in any piece of it. */

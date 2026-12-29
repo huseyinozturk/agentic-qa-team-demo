@@ -795,3 +795,28 @@ tests, no test ids) is decided in the
   report; `v2/test/visual-bench.test.ts`); its Step 1 grading is deterministic
   and its Step 2 has run only on the fake comparer (live detection pending
   owner approval).
+- **Open — Owner product roadmap decisions (2026-12-30, real — pending multi-model design review before implementation):**
+  - **Test-ID maturity & guided migration path:** keep `semantic-first` as the
+    zero-code-change Day-1 onboarding default so teams get immediate coverage,
+    while surfacing missing `data-testid` controls as prioritized testability
+    debt and guiding project owners (with explicit owner approval) toward
+    `testid-first` / `testid-only` locator durability across i18n and UI copy
+    changes.
+  - **Approved Copy Lock (`Pass — Needs Approval`):** when customer docs
+    paraphrase an expected UI message rather than stating exact literal copy,
+    never silently accept live text as an unconditional pass; surface captured
+    text + visual snippet in a lightweight owner review queue (*Approve & Lock*
+    / *Edit Expected Copy* / *File Bug*), persisting approved expectations in a
+    signed/versioned lock so subsequent CI runs become deterministic `Pass`
+    until the copy changes.
+  - **Atlas discovery for icon-only buttons & expandable/accordion controls:**
+    extend Stage 5 structural discovery safely to icon-only controls (e.g.,
+    settings/menu icons via accessibility metadata) and disclosure/accordion
+    panels (`aria-expanded="false"`, `<details>`) without live-value leakage.
+  - **Deterministic API-contract quarantine allowlist:** whenever OpenAPI,
+    Swagger, API docs, or route manifests are provided, analyze endpoints up
+    front before Atlas discovery to allowlist documented read-only `GET`
+    endpoints and fail-closed on mutating or undocumented API calls (so
+    mutating calls hit the server for the first time only during actual test
+    execution), keeping URL-word filtering strictly as a fallback when no API
+    contract exists.

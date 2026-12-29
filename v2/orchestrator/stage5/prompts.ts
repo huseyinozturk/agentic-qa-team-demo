@@ -231,9 +231,17 @@ export function buildPacketAuthorPrompt(input: PacketPromptInput): string {
 
 // ---------------------------------------------------------------- 5.4b, the fix of one draft
 
-/** Longest prompt of a draft fix, in UTF-8 bytes. */
+/** Longest prompt of a draft fix on a 32k context window, in UTF-8 bytes. */
 export const MAX_DRAFT_FIX_PROMPT_BYTES = 24_000;
+/** Cap on larger context windows (128k+), so rich multi-step specs still fit with room for diagnostics. */
+export const MAX_DRAFT_FIX_PROMPT_BYTES_LARGE = 48_000;
 const MAX_ERROR_BYTES = 6_000;
+
+/** Prompt byte limit for 5.4b/5.4c: 24,000 B at <=32k, scaling safely up to 48,000 B on 128k+ windows. */
+export function draftFixPromptLimitBytes(contextWindowTokens?: number): number {
+  if (contextWindowTokens === undefined || !Number.isFinite(contextWindowTokens) || contextWindowTokens <= 32_000) return MAX_DRAFT_FIX_PROMPT_BYTES;
+  return Math.min(MAX_DRAFT_FIX_PROMPT_BYTES_LARGE, Math.max(MAX_DRAFT_FIX_PROMPT_BYTES, Math.floor(contextWindowTokens * 0.25) * BYTES_PER_TOKEN));
+}
 
 export type DraftFixPromptInput = {
   role: PromptRole;
@@ -265,6 +273,8 @@ export type DraftFixPromptInput = {
   outputPath: string;
   /** What the guard refused about an earlier fix. */
   priorErrors?: readonly string[];
+  /** Optional prompt byte ceiling; defaults to MAX_DRAFT_FIX_PROMPT_BYTES (24,000 B for 32k). */
+  maxPromptBytes?: number;
 };
 
 /** The one change that the guard allows for a failed action (`action-repair.ts`). The names of the page are data of the application. */
@@ -292,6 +302,8 @@ export type StrengthenPromptInput = {
   items: ReadonlyArray<{ id: string; statesValue: boolean }>;
   profile: TargetProfile;
   outputPath: string;
+  /** Optional prompt byte ceiling; defaults to MAX_DRAFT_FIX_PROMPT_BYTES (24,000 B for 32k). */
+  maxPromptBytes?: number;
 };
 
 /**
@@ -299,7 +311,7 @@ export type StrengthenPromptInput = {
  * nothing that the application did: no page, no answer and no error. What the event brings
  * about is the case's to say.
  */
-export function buildStrengthenPrompt({ role, testCase, specPath, specSource, items, profile, outputPath }: StrengthenPromptInput): string {
+export function buildStrengthenPrompt({ role, testCase, specPath, specSource, items, profile, outputPath, maxPromptBytes = MAX_DRAFT_FIX_PROMPT_BYTES }: StrengthenPromptInput): string {
   const forbidden = profilePromptFacts(profile).spec_forbidden_line;
   const isApi = caseKind(testCase) === 'api';
   const valued = items.filter(({ statesValue }) => statesValue).map(({ id }) => id);
@@ -341,7 +353,7 @@ export function buildStrengthenPrompt({ role, testCase, specPath, specSource, it
     ...SAFETY,
     '',
   ].join('\n');
-  if (byteLength(text) > MAX_DRAFT_FIX_PROMPT_BYTES) throw new PromptTooLargeError(`the strengthening of case ${testCase.id}`, byteLength(text), MAX_DRAFT_FIX_PROMPT_BYTES, 'bytes');
+  if (byteLength(text) > maxPromptBytes) throw new PromptTooLargeError(`the strengthening of case ${testCase.id}`, byteLength(text), maxPromptBytes, 'bytes');
   return text;
 }
 
@@ -358,6 +370,7 @@ const MAX_FIX_CONTRACT_TOKENS = 1_500;
  */
 export function buildDraftFixPrompt(input: DraftFixPromptInput): string {
   const { role, testCase, specPath, profile } = input;
+  const maxBytes = input.maxPromptBytes ?? MAX_DRAFT_FIX_PROMPT_BYTES;
   const secrets = input.secrets ?? [];
   const drift = (input.drift ?? []).slice(0, 10).map(({ role: ariaRole, designed, observed }) => ({ role: ariaRole, designed, observed: safeLine(observed, 200, secrets) }));
   const forbidden = profilePromptFacts(profile).spec_forbidden_line;
@@ -389,7 +402,7 @@ export function buildDraftFixPrompt(input: DraftFixPromptInput): string {
     '- Look inside a dialog only when the case speaks of one, or the page had it before the failure. A dialog that is open for no reason is a finding, and so is closing it.',
     '- A locator that a check and an action share stays: give the action its own.',
     ...(documents === null ? [] : ['- A value that a request sends may change only when a document above states a rule for that field which the old value breaks and the new one keeps. A value that the case states never changes. When a document allows what was sent and the application refuses it, report a finding.']),
-    ...(documents === null ? [] : ['- A request that only sets the test up, before the stimulus, and that was refused with 400 or 422 may get more: a documented required field or a whole body that is missing, the name of a required field for one that no document knows, or another value for a field that the refusal names (in "fields", its code, its message or the keys of its details). A value that its own rule allows may change only when one error names several documented fields together, and then only one of them. The value may also be an argument that the draft hands to a function of its own that only sends it in such a request. Never for a field that the case names in its setup, and never a value that it states. A 2xx setup call whose answer a later refused setup call uses may get the documented field that refusal names. A setup value may change only its letter case to the documented one, and an unknown key may become the documented key with the same value.']),
+    ...(documents === null ? [] : ['- A request that only sets the test up, before the stimulus, and that was refused with 400 or 422 may get more: a documented required field or a whole body that is missing, the name of a required field for one that no document knows, or another value for a field that the refusal names (in "fields", its code, its message or the keys of its details). A value that its own rule allows may change only when one error names several documented fields together, and then only one of them. The value may also be an argument that the draft hands to a function of its own that only sends it in such a request. Never for a field that the case names in its setup, and never a value that it states. A 2xx setup call whose answer a later refused setup call uses may get the documented field that refusal names. A setup value may change only its letter case to the documented one, and an unknown key may become the documented key with the same value.', ...(maxBytes > MAX_DRAFT_FIX_PROMPT_BYTES ? ['- For a field added to a 2xx setup call, write a short literal value that keeps every documented rule (no template string when the document states a length or format).'] : [])]),
     ...(calls === null ? [] : ['- A check of the setup may read another place of an answer only when "answer_shape" shows the same field there alone and no document states the old place. Change only the path inside its expect(...). A name that later setup calls send (`const id = me.body.id`) may be corrected where it is declared, when a document above states the new place.']),
     '- No expect.soft, test.skip, test.fixme, try/catch, .catch(), new condition or return around a check, longer timeout, fixed wait, force: true, page.route or page.evaluate.',
     '- When the application does not do what the case says, or an element is missing that the case requires, do not bend the test: answer with a finding.',
@@ -411,10 +424,10 @@ export function buildDraftFixPrompt(input: DraftFixPromptInput): string {
   const error = maskReceivedValues(input.error, secrets);
   const page = input.ariaExcerpt && input.ariaExcerpt.text.trim() !== '' ? maskTexts(scrubbed(input.ariaExcerpt.text, secrets), input.hiddenTexts ?? []) : null;
   const fixed = byteLength(build('', page === null ? null : '', null, null, null));
-  const room = MAX_DRAFT_FIX_PROMPT_BYTES - fixed;
+  const room = maxBytes - fixed;
   // The error says what failed, so it gets its room before the page.
   const errorText = fitText(error, Math.min(MAX_ERROR_BYTES, room), errorJson);
-  if (errorText === null) throw new PromptTooLargeError(`the draft fix of case ${testCase.id}`, fixed + byteLength(errorJson('', true)), MAX_DRAFT_FIX_PROMPT_BYTES, 'bytes');
+  if (errorText === null) throw new PromptTooLargeError(`the draft fix of case ${testCase.id}`, fixed + byteLength(errorJson('', true)), maxBytes, 'bytes');
   let left = room - byteLength(errorText);
   /** Takes a section when it fits, with the heading it brings, and leaves `keep` bytes to what comes after it. */
   const place = (section: string | null, sizeOf: (value: string) => number, keep: number): string | null => {
@@ -436,6 +449,6 @@ export function buildDraftFixPrompt(input: DraftFixPromptInput): string {
   const shown = page === null ? null : excerptOf(isCut ? dialogsFirst(page) : page, MAX_FIX_ARIA_EXCERPT_CHARS);
   const pageText = shown === null ? null : fitText(shown.text, left, (text, truncated) => pageJson(text, truncated || shown.truncated));
   const text = build(errorText, pageText, calls, documents, others);
-  if (byteLength(text) > MAX_DRAFT_FIX_PROMPT_BYTES) throw new PromptTooLargeError(`the draft fix of case ${testCase.id}`, byteLength(text), MAX_DRAFT_FIX_PROMPT_BYTES, 'bytes');
+  if (byteLength(text) > maxBytes) throw new PromptTooLargeError(`the draft fix of case ${testCase.id}`, byteLength(text), maxBytes, 'bytes');
   return text;
 }

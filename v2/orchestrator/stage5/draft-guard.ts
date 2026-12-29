@@ -45,7 +45,7 @@ import { mentionsDialog, statesControlName, statesName } from './case-facts.ts';
 import type { FailureZone } from './classify.ts';
 import { documentedBodyFields, type ContractSlice } from './contract-slice.ts';
 import type { DiagnosticCall, DiagnosticTrace } from './diagnostic-recorder.ts';
-import { isDocumentedAddition, isDocumentedKey, isDocumentedSpelling, isDocumentedValid, keepsRule, namesField, payloadChangeProblem, plainBodyFields, plainField, refusedFields, rulesOfField, setupChangeProblem, type SentValue, type SetupRefusal } from './doc-bound.ts';
+import { isDocumentedAddition, isDocumentedKey, isDocumentedSpelling, isDocumentedValid, keepsRule, namesField, namesStem, payloadChangeProblem, plainBodyFields, plainField, refusedFields, rulesOfField, setupChangeProblem, type SentValue, type SetupRefusal } from './doc-bound.ts';
 import { confirmsDrift, DIALOG_ROLES, hasDialog, hasLandmark, LANDMARK_ROLES, spansScopes, testIdSpansScopes, viewsOfCase, visibleTwinScopes, type PageFacts } from './page-facts.ts';
 import { actorSwapProblem, signInOf, type AreaRules, type SetupActorInput } from './setup-actor.ts';
 import { handedTo, isSentBySetupAlone, joined, localFunctionOf } from './setup-argument.ts';
@@ -173,7 +173,7 @@ const isOfSpec = ({ client }: DiagnosticCall): boolean => client !== 'browser';
  * fix that was allowed counts as well: its call works now, so the trace no longer
  * shows the refusal. Null without one, and then nothing but the documents decides.
  */
-function refusalOf(call: SpecHttpCall, { old, now, contract, trace, allowed, isSetup }: Judge): RefusalOf | null {
+function refusalOf(call: SpecHttpCall, { old, now, testCase, contract, trace, allowed, isSetup }: Judge): RefusalOf | null {
   const answers = trace === null ? [] : recordedCallsOf(trace.calls, call);
   const same = (side: SpecSide): SpecHttpCall[] => httpCallsIn(side.facts.sf, side.facts).filter((other) => other.method === call.method && other.path === call.path);
   // Bound setup refusals to the AST setup calls so a later browser XHR or support-helper stimulus 4xx is never attributed to a 2xx setup call.
@@ -182,7 +182,17 @@ function refusalOf(call: SpecHttpCall, { old, now, contract, trace, allowed, isS
   if (refusals.length === 0 && (allowed === null || !same(allowed).some((other) => isSetup(allowed, other.node)))) return null;
   const documented = documentedBodyFields(contract, call.method, call.path);
   const sent = same(old).flatMap((other) => payloadFields(other, old.facts));
-  const read = (answer: DiagnosticCall): ReturnType<typeof refusedFields> => refusedFields(answer, documented, new Set(sent.map(({ field }) => field)));
+  const read = (answer: DiagnosticCall): ReturnType<typeof refusedFields> => {
+    const found = refusedFields(answer, documented, new Set(sent.map(({ field }) => field)));
+    // Keep unique error-code stem matching symmetric with case prose: if the case names the stem, drop that stem-only match.
+    for (const [plain, stem] of found.stemOnly) {
+      if (!namesStem(testCase, stem)) continue;
+      for (const field of [...found.named]) if (plainField(field) === plain) found.named.delete(field);
+      for (const field of [...found.exact]) if (plainField(field) === plain) found.exact.delete(field);
+      for (const field of [...found.together]) if (plainField(field) === plain) found.together.delete(field);
+    }
+    return found;
+  };
   const said = refusals.map(read);
   const own = answers.filter(isOfSpec).slice(0, limit ?? undefined).filter(isInputRefusal);
   const exact = new Set(own.flatMap((answer) => [...read(answer).exact].map(plainField)));
@@ -274,7 +284,7 @@ const MAX_CHAINED_FIELDS = 3;
  * about its own fields is no news about the earlier call, and neither is a common word
  * of a message, nor a refusal over a right, a state or a record that is not there.
  */
-function chainedRefusalOf(was: SpecHttpCall, call: SpecHttpCall, { now, old, allowed, contract, trace, isSetup }: Judge): ((field: string) => SpecHttpCall | null) | null {
+function chainedRefusalOf(was: SpecHttpCall, call: SpecHttpCall, { now, old, allowed, testCase, contract, trace, isSetup }: Judge): ((field: string) => SpecHttpCall | null) | null {
   if (trace === null) return null;
   const { facts } = now;
   const calls = httpCallsIn(facts.sf, facts);
@@ -314,7 +324,13 @@ function chainedRefusalOf(was: SpecHttpCall, call: SpecHttpCall, { now, old, all
     if (!feeding || !ranFeeding || !feeding.some(({ node }) => node === call.node) || !ranFeeding.some(({ node }) => node === ranEarlier.node)) return [];
     const [own, others] = [plainBodyFields(contract, later), plainBodyFields(contract, call)];
     const sent = new Set(ranCalls.filter((other) => isSame(other, later)).flatMap((other) => payloadFields(other, ran.facts)).map(({ field }) => field));
-    const named = new Set(answers.flatMap((answer) => [...refusedFields(answer, new Set([...own, ...others]), sent).exact].map(plainField)));
+    const named = new Set(answers.flatMap((answer) => {
+      const found = refusedFields(answer, new Set([...own, ...others]), sent);
+      return [...found.exact].map(plainField).filter((plain) => {
+        const stem = found.stemOnly.get(plain);
+        return stem === undefined || !namesStem(testCase, stem);
+      });
+    }));
     return [{ later, feeding, ranFeeding, own, named }];
   });
   if (refused.length === 0) return null;

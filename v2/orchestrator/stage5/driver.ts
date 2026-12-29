@@ -41,7 +41,7 @@ import { isLedgerEntryCurrent, ledgerEntry, loadLedger, mayStartDraftFix, record
 import type { AutomationConfig } from './limits.ts';
 import { pagesOfCase, viewsOfCase, visibleTwinScopes, type PageFacts } from './page-facts.ts';
 import { packetCaseCap, packetInputSha256, planAreaPackets, turn1CeilingTokens, type AreaPacketPlan, type Packet } from './plan.ts';
-import { buildDraftFixPrompt, buildPacketAuthorPrompt, buildStrengthenPrompt, PromptTooLargeError, repairLine } from './prompts.ts';
+import { buildDraftFixPrompt, buildPacketAuthorPrompt, buildStrengthenPrompt, draftFixPromptLimitBytes, PromptTooLargeError, repairLine } from './prompts.ts';
 import { byteLength, byText, canonicalJson, hashOf, safeLine, scrubbed, sha256 } from './shared.ts';
 import { repairableSetupActor, type SetupActorRepair } from './setup-actor.ts';
 import { calledEndpoints } from './spec-calls.ts';
@@ -1289,6 +1289,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
           ...shown, ariaExcerpt: page, onlyChange, setupActor, hiddenTexts, priorErrors: refusals,
           diagnosticSummary: current.diagnostic && formatDiagnosticSummary(current.diagnostic.run),
           contract: (maxTokens) => draftContract(contract, testCase, before, current.diagnostic, maxTokens),
+          maxPromptBytes: draftFixPromptLimitBytes(config.contextWindowTokens),
         });
         const buildPrompt = (priorErrors: string[]): string => {
           try {
@@ -1556,7 +1557,7 @@ export function createPacketStage(options: PacketStageOptions): PacketStage {
 
       let prompt: string;
       try {
-        prompt = buildStrengthenPrompt({ role, testCase, specPath, specSource: original, items, profile, outputPath });
+        prompt = buildStrengthenPrompt({ role, testCase, specPath, specSource: original, items, profile, outputPath, maxPromptBytes: draftFixPromptLimitBytes(config.contextWindowTokens) });
       } catch (error) {
         if (!(error instanceof PromptTooLargeError)) throw error;
         giveUpWith(`strengthening-failed: ${error.message}`);

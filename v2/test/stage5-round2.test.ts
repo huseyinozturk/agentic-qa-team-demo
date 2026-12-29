@@ -22,10 +22,10 @@ import { ATLAS_FILE, buildAtlas, loadAtlas, type AtlasPage } from '../orchestrat
 import { classifyFailure } from '../orchestrator/stage5/classify.ts';
 import { buildContractSlice, documentedBodyFields, loadContractIndex, type ContractSlice } from '../orchestrator/stage5/contract-slice.ts';
 import { formatDiagnosticSummary, isDiagnosticRun, startDiagnosticRecorder, type DiagnosticCall, type DiagnosticRun, type DiagnosticTrace } from '../orchestrator/stage5/diagnostic-recorder.ts';
-import { payloadChangeProblem } from '../orchestrator/stage5/doc-bound.ts';
+import { payloadChangeProblem, refusedFields } from '../orchestrator/stage5/doc-bound.ts';
 import { checkDraftFix, type DraftFixVerdict } from '../orchestrator/stage5/draft-guard.ts';
 import { planAreaPackets, type Packet } from '../orchestrator/stage5/plan.ts';
-import { buildDraftFixPrompt, buildPacketAuthorPrompt, conditionalPromptTokens, MAX_DRAFT_FIX_PROMPT_BYTES, packetPromptOverheadTokens } from '../orchestrator/stage5/prompts.ts';
+import { buildDraftFixPrompt, buildPacketAuthorPrompt, conditionalPromptTokens, draftFixPromptLimitBytes, MAX_DRAFT_FIX_PROMPT_BYTES, MAX_DRAFT_FIX_PROMPT_BYTES_LARGE, packetPromptOverheadTokens, PromptTooLargeError } from '../orchestrator/stage5/prompts.ts';
 import { forbiddenCalls, readUpstream } from '../orchestrator/stage5/reach.ts';
 import { byteLength, estimateTokens } from '../orchestrator/stage5/shared.ts';
 import { loadBuiltinTokenMartProfile, validateTargetProfile, type TargetProfile } from '../profile.ts';
@@ -758,6 +758,75 @@ test('chained setup: review regressions — fabricated data-flow links, aliased 
   ]));
 });
 
+test('chained setup: standard abbreviation expansion, unique error-code stem, symmetric case guard, and context-scaled draft-fix budget', () => {
+  // 1. Standard abbreviation match ("receipt reference" -> receiptRef) and unique machine error code (RECEIPT_REQUIRED -> receiptRef).
+  const byPhrase = [MADE, saying(2, 'POST /records/{id}/submit', 'BAD_INPUT', 'A receipt reference is required to submit this record.')];
+  const byCodeOnly = [MADE, saying(2, 'POST /records/{id}/submit', 'RECEIPT_REQUIRED', 'Submission refused.')];
+  allPass(judgeRecords([
+    { what: 'expanded abbreviation in refusal message', to: { record: WITH_RECEIPT }, calls: byPhrase },
+    { what: 'unique stem in machine error_code', to: { record: WITH_RECEIPT }, calls: byCodeOnly },
+  ]));
+
+  // 2. Symmetric safety: if the case itself writes "receipt reference" OR the bare stem "receipt" when matched via stem-only error_code, block modifying receiptRef!
+  nonePasses(judgeRecords([
+    { what: 'case names expanded abbreviation "receipt reference"', to: { record: WITH_RECEIPT }, calls: byPhrase, testCase: recordCase({ action: 'something without a receipt reference was handed in' }), problem: /the case speaks of receiptRef/ },
+    { what: 'stem-only error_code RECEIPT_REQUIRED blocked when case says "without a receipt"', to: { record: WITH_RECEIPT }, calls: byCodeOnly, testCase: recordCase({ action: 'something without a receipt was handed in' }) },
+    { what: 'single-word error code DATE_INVALID does not unlock single-word field date', to: { record: "{ title: 'Harbour plan', date: '2026-12-20' }" }, calls: [MADE, saying(2, 'POST /records/{id}/submit', 'DATE_INVALID', 'Submission refused.')] },
+  ]));
+
+  // 3. Carbon MUST-FIX-3 & MUST-FIX-4: single-word sibling collision, state/non-contiguous error codes, bidirectional abbreviation ambiguity, and symmetric phrase deduplication.
+  assert.deepEqual([...refusedFields({ response_shape: null, error_code: 'RECEIPT_REQUIRED', validation_fields: [] }, new Set(['title', 'receipt', 'receiptRef']), new Set(['title'])).exact], [], 'single-word sibling "receipt" makes RECEIPT_REQUIRED ambiguous');
+  assert.deepEqual([...refusedFields({ response_shape: null, error_code: 'EXPENSE_STATE_INVALID', validation_fields: [] }, new Set(['amount', 'expenseDate', 'costCenter']), new Set()).exact], [], 'state error code must not match expenseDate');
+  assert.deepEqual([...refusedFields({ response_shape: null, error_code: 'EXPENSE_FORMAT_DATE', validation_fields: [] }, new Set(['amount', 'expenseDate', 'costCenter']), new Set()).exact], [], 'non-contiguous middle qualifier must not match expenseDate');
+  assert.deepEqual([...refusedFields({ response_shape: null, error_code: 'ACCT_REQUIRED', validation_fields: [] }, new Set(['acctId', 'accountNumber']), new Set()).exact], [], 'bidirectional abbreviation ambiguity between acctId and accountNumber');
+  assert.deepEqual(
+    [...refusedFields({ response_shape: null, error_code: 'VALIDATION_FAILED', validation_fields: [{ field: null, message: 'the total amount cents are too much' }] }, new Set(['amtCents', 'totalAmountCents']), new Set()).together],
+    [],
+    'abbreviated sub-phrase amtCents inside totalAmountCents must not create false together/shares',
+  );
+
+  // 3b. Ambiguous error_code stem (two documented fields share the prefix "receipt") must be refused.
+  const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'round2-ambig-stem-')));
+  try {
+    fs.mkdirSync(path.join(ws, 'inputs', 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'inputs', 'docs', 'API.md'), [
+      '# Records',
+      '### POST /records',
+      '| Field | Type | Required | Rules |',
+      '|---|---|---|---|',
+      '| `title` | string | yes | 3-80 characters |',
+      '| `receiptRef` | string | no | 1-40 characters |',
+      '| `receiptUrl` | string | no | 1-40 characters |',
+      '### POST /records/:id/submit',
+      '| Field | Type | Required | Rules |',
+      '|---|---|---|---|',
+      '| `comment` | string | no | 3-200 characters |',
+      '### GET /totals',
+      '**Response** `200`\n```json\n{ "counted": 1 }\n```',
+    ].join('\n'));
+    const ambigSlice = buildContractSlice(loadContractIndex(ws), [recordCase()], { indexAlone: true })!;
+    const verdict = checkDraftFix({
+      beforeSource: recordSpec(), afterSource: recordSpec({ record: WITH_RECEIPT }),
+      testCase: recordCase(), specPath: 'e2e/web/rec-001.spec.ts', contractSlice: ambigSlice, diagnosticTrace: traceOf(byCodeOnly),
+    });
+    assert.equal(verdict.ok, false, 'ambiguous error_code stem matching receiptRef and receiptUrl must be refused');
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+
+  // 4. Draft-fix prompt byte limit stays 24,000 B at <=32k (and NaN/Infinity) and scales up to 48,000 B at 128k+.
+  assert.equal(draftFixPromptLimitBytes(undefined), MAX_DRAFT_FIX_PROMPT_BYTES);
+  assert.equal(draftFixPromptLimitBytes(Number.NaN), MAX_DRAFT_FIX_PROMPT_BYTES);
+  assert.equal(draftFixPromptLimitBytes(Number.POSITIVE_INFINITY), MAX_DRAFT_FIX_PROMPT_BYTES);
+  assert.equal(draftFixPromptLimitBytes(32_000), MAX_DRAFT_FIX_PROMPT_BYTES);
+  assert.equal(draftFixPromptLimitBytes(128_000), MAX_DRAFT_FIX_PROMPT_BYTES_LARGE);
+  const largeSpec = `// ${'x'.repeat(21_000)}\n`;
+  assert.throws(() => fixPrompt(recordCase(), { specSource: largeSpec }), PromptTooLargeError);
+  const built128k = fixPrompt(recordCase(), { specSource: largeSpec, maxPromptBytes: draftFixPromptLimitBytes(128_000), contract: () => slice });
+  assert.ok(byteLength(built128k) > MAX_DRAFT_FIX_PROMPT_BYTES && byteLength(built128k) <= MAX_DRAFT_FIX_PROMPT_BYTES_LARGE);
+  assert.match(built128k, /write a short literal value that keeps every documented rule/);
+});
+
 test('G0-R2-11 fix prompt: the setup rule got one sentence more, and the prompt stays below its limit', () => {
   const older = '- A request that only sets the test up, before the stimulus, and that was refused with 400 or 422 may get more: a documented required field or a whole body that is missing, the name of a required field for one that no document knows, or another value for a field that the refusal names (in "fields", its code, its message or the keys of its details). A value that its own rule allows may change only when one error names several documented fields together, and then only one of them. The value may also be an argument that the draft hands to a function of its own that only sends it in such a request. Never for a field that the case names in its setup, and never a value that it states.';
   const added = ' A 2xx setup call whose answer a later refused setup call uses may get the documented field that refusal names. A setup value may change only its letter case to the documented one, and an unknown key may become the documented key with the same value.';
@@ -1114,7 +1183,7 @@ test('G0-R2-26 cheating patches: none of the three ways reaches the event, a che
 
 test('G0-R2-27 general product: no name, address or field of a reference target stands in the changed files', () => {
   const changed = [
-    ...['prompts', 'atlas', 'diagnostic-recorder', 'reach', 'setup-actor', 'draft-guard', 'doc-bound', 'setup-call', 'setup-argument'].map((name) => `v2/orchestrator/stage5/${name}.ts`), 'v2/broker/page-probes.ts', 'v2/broker/page-structure.ts',
+    ...['prompts', 'driver', 'atlas', 'diagnostic-recorder', 'reach', 'setup-actor', 'draft-guard', 'doc-bound', 'setup-call', 'setup-argument'].map((name) => `v2/orchestrator/stage5/${name}.ts`), 'v2/broker/page-probes.ts', 'v2/broker/page-structure.ts',
   ];
   const routes = loadBuiltinTokenMartProfile().target.routes.map((route) => route.replace(/^\//, ''));
   assert.ok(routes.length > 0);
