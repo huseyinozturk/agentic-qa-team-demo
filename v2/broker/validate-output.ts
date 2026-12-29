@@ -223,6 +223,8 @@ async function validateTriage(
   const statementIds = stringList(gateContext.statement_ids) ?? undefined;
   const ticketKeys = stringList(gateContext.ticket_keys) ?? undefined;
   const missingTestIdCases = stringList(gateContext.missing_test_id_cases) ?? undefined;
+  const readScope = stringList(gateContext.read_scope) ?? undefined;
+  const shardCaseIds = stringList(gateContext.shard_case_ids) ?? undefined;
   const caseDefinitions = Array.isArray(gateContext.case_definitions)
     ? (gateContext.case_definitions as TestCase[])
     : undefined;
@@ -238,6 +240,8 @@ async function validateTriage(
       ...(statementIds === undefined ? {} : { statementIds }),
       ...(ticketKeys === undefined ? {} : { ticketKeys }),
       ...(missingTestIdCases === undefined ? {} : { missingTestIdCases }),
+      ...(readScope === undefined ? {} : { readScope }),
+      ...(shardCaseIds === undefined ? {} : { shardCaseIds }),
     }),
   );
 }

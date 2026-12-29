@@ -62,10 +62,16 @@ export type JobRecord = {
   /** Analyst jobs: SHA-256 of every owner answer the area's rules and cases cite, as the Analyst read it. */
   ownerAnswerHashes?: Record<string, string>;
   /**
-   * Stage 5 in packets: this record stands for an area, and `usage` repeats what
-   * the named jobs spent. Whoever adds up usage has to leave it out (`spendingJobs`).
+   * This record stands for the named jobs, and `usage` repeats what they spent: an
+   * area of Stage 5 in packets, or Stage 7 in shards. Whoever adds up usage has to
+   * leave it out (`spendingJobs`).
    */
   aggregates?: string[];
+  /**
+   * Stage 7 shard: SHA-256 of the executions its own cases last ran in. It stands in for
+   * `executionId`, which an approved repair of any one case replaces for the whole run.
+   */
+  shardExecutionKey?: string;
   /** Stage 5 in packets: the application build on which the specs of the area were checked. */
   appBuildHash?: string;
 };
@@ -230,6 +236,12 @@ export type RunState = {
   repairProposals?: Record<string, { patch_id: string; area: string; execution_id: string; decision: string }>;
   /** Audit rework of the current specs; absent when the profile does not enable it. */
   auditRework?: AuditReworkState;
+  /**
+   * How Stage 7 explains the failures of this suite execution: in one job or in one per area
+   * (triage-shards.ts). The first Stage 7 sets it, and a resume or an approved repair keeps it,
+   * so that draft ids in the inbox stay the same. Only a new execution of the suite clears it.
+   */
+  triage_mode?: 'single' | 'sharded';
   /** SHA-256 of merged `work/audit.json` recorded when Stage 8 completed, for skipped-audit verification. */
   auditOutputHash?: string;
   verifyStampPath?: string;

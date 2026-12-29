@@ -273,7 +273,7 @@ type OriginLock = {
  * redirect; that one is caught on arrival, and the jail's network rules decide
  * what it can reach.
  */
-async function lockToOrigin(
+export async function lockToOrigin(
   context: BrowserContext,
   page: Page,
   origin: string,
@@ -302,6 +302,29 @@ async function lockToOrigin(
   return { violation: () => violation, blockedSignInRequest: () => blocked };
 }
 
+/** A further page of the same browser, on the app's origin like the first one. */
+export type LockedView = {
+  context: BrowserContext;
+  page: Page;
+  /** Throw unless the page is where it should be; for a signed-in view also unless it holds the session. */
+  confirm(): Promise<void>;
+};
+
+/** Open a second context, locked to the app's origin before its first request. The caller closes it. */
+export async function openLockedView(browser: Browser, options: BrowserContextOptions, origin: string): Promise<LockedView> {
+  const context = await browser.newContext({ ...options, serviceWorkers: 'block', acceptDownloads: false });
+  const page = await context.newPage();
+  const lock = await lockToOrigin(context, page, origin, { underWay: () => false, origins: [] }, (route) => route.continue());
+  return {
+    context,
+    page,
+    confirm: async () => {
+      const problem = lock.violation() ?? offOriginProblem(page.url(), origin);
+      if (problem) throw new SignInError(problem);
+    },
+  };
+}
+
 /** The address of a route: below the base path of the app, which `new URL(route, base)` would drop. */
 export function surfaceUrl(base: string, route: string): string {
   return `${base.replace(/\/+$/, '')}${route}`;
@@ -315,12 +338,13 @@ function routeKey(raw: string): string {
   return `${trim(url.pathname)}#${hash}`;
 }
 
-function locate(page: Page, target: TargetProfileAuthLocator): Locator {
+/** `includeHidden`: also a role that something keeps from assistive technology, for example an open dialog over it. */
+function locate(page: Page, target: TargetProfileAuthLocator, includeHidden = false): Locator {
   if ('label' in target) return page.getByLabel(target.label, { exact: true });
   if ('placeholder' in target) return page.getByPlaceholder(target.placeholder, { exact: true });
   if ('role' in target) {
     const role = target.role as Parameters<Page['getByRole']>[0];
-    return target.name === undefined ? page.getByRole(role) : page.getByRole(role, { name: target.name, exact: true });
+    return page.getByRole(role, { ...(target.name === undefined ? {} : { name: target.name, exact: true }), ...(includeHidden ? { includeHidden } : {}) });
   }
   if ('text' in target) return page.getByText(target.text, { exact: true });
   if ('testid' in target) return page.getByTestId(target.testid);
@@ -392,6 +416,14 @@ export type SignedInSession = {
   secretElements(): Promise<Locator[]>;
   /** How many values are known; a growth tells that a value was issued in between. */
   knownValues(): number;
+  /** Whether the page still shows the marker, on the app's origin and not on the sign-in route. A dialog may lie over the marker. */
+  stillSignedIn(): Promise<boolean>;
+  /**
+   * A second context with the cookies and the local storage of this session, and no
+   * second sign-in. Its `confirm` asks for the marker in the document, visible or
+   * not, because a small screen may fold it away.
+   */
+  secondView(options: BrowserContextOptions): Promise<LockedView>;
 };
 
 type Credentials = { user: string; secret: string };
@@ -417,6 +449,8 @@ async function signIn(
   let left = false;
   /** The last refusal of a request the sign-in form sent. A page that comes with one proves no sign-in. */
   let refusal: string | null = null;
+  /** The POST requests that the page sent during the sign-in and that have no answer yet. One of them is the sign-in itself. */
+  const pendingPosts = new Set<Request>();
   const reading = new Set<Promise<unknown>>();
 
   const context = await browser.newContext({ ...contextOptions, serviceWorkers: 'block', acceptDownloads: false });
@@ -439,7 +473,9 @@ async function signIn(
   context.on('request', (request) => {
     values.addHeaders(request.headers());
     values.addUrl(request.url());
+    if (signingIn && request.method() === 'POST') pendingPosts.add(request);
   });
+  context.on('requestfailed', (request) => { pendingPosts.delete(request); });
   const readAnswer = async (response: Response): Promise<void> => {
     try {
       const headers = response.headers();
@@ -457,12 +493,14 @@ async function signIn(
       // The page is gone; the cookie jar still has what it accepted.
     }
   };
-  page.on('response', (response) => {
+  context.on('response', (response) => {
     const request = response.request();
+    // Also an answer that comes after the sign-in was taken for done.
+    const isOfSignIn = pendingPosts.delete(request);
     if (navigationKind(request, page) === 'page') documentStatus = response.status();
-    if (!signingIn) return;
     const posted = request.method() === 'POST';
-    if (posted && response.status() >= 400) refusal = `HTTP ${response.status()} for POST ${new URL(request.url()).pathname}`;
+    if (posted && (signingIn || isOfSignIn) && response.status() >= 400) refusal = `HTTP ${response.status()} for POST ${new URL(request.url()).pathname}`;
+    if (!signingIn) return;
     const job = Promise.all([readCookies(response), ...(posted ? [readAnswer(response)] : [])]).finally(() => reading.delete(job));
     reading.add(job);
   });
@@ -502,18 +540,37 @@ async function signIn(
     await readBrowserStorage(context, devtools, origin, values);
   };
   values.refresh = collect;
+  // The sign-in route may itself be the requested page, or the address of
+  // an app that signs in without leaving it: then the marker decides.
+  const isSentBack = (): boolean => isLoginRoute() && requestedKey !== loginKey;
+  // An error answer can come in the app's own shell, marker included.
+  const isRefused = (): boolean => documentStatus >= 400 || refusal !== null;
+  const isRuledOut = (): boolean => isSentBack() || isRefused();
+  // Asked again after the look at the page: an answer can come in the meantime.
+  const showsSignedIn = async (): Promise<boolean> => !isRuledOut() && (await markerVisible()) && !isRuledOut();
+  /**
+   * An app may draw its signed-in shell before it knows the answer to the sign-in. So the
+   * marker counts only when it still stands there after every request of the form was
+   * answered. A request that stays open, as of a page that polls, costs the time until the
+   * deadline and nothing else.
+   */
+  const isStillSignedInOnceAnswered = async (deadline: number): Promise<boolean> => {
+    do {
+      // The page may be ahead of the events that say what it sent and what came back.
+      await waitAtMost(page.evaluate(() => {}).catch(() => {}), ANSWER_TIMEOUT_MS);
+      await sleep(POLL_MS);
+    } while (pendingPosts.size > 0 && refusal === null && Date.now() < deadline);
+    assertOrigin();
+    return showsSignedIn();
+  };
   /** Wait until the signed-in marker shows on a page that is no error answer and not the sign-in route. */
   const waitForSignedIn = async (what: string): Promise<void> => {
     let deadline = Date.now() + SIGN_IN_TIMEOUT_MS;
     let shortened = false;
     for (;;) {
       assertOrigin();
-      // The sign-in route may itself be the requested page, or the address of
-      // an app that signs in without leaving it: then the marker decides.
-      const sentBack = isLoginRoute() && requestedKey !== loginKey;
-      // An error answer can come in the app's own shell, marker included.
-      const refused = documentStatus >= 400 || refusal !== null;
-      if (!sentBack && !refused && (await markerVisible())) return;
+      if ((await showsSignedIn()) && (!signingIn || (await isStillSignedInOnceAnswered(deadline)))) return;
+      const [sentBack, refused] = [isSentBack(), isRefused()];
       if ((sentBack || returned || refused) && !shortened) {
         deadline = Math.min(deadline, Date.now() + RECOVERY_GRACE_MS);
         shortened = true;
@@ -571,8 +628,9 @@ async function signIn(
 
   const confirm = async (): Promise<void> => {
     assertOrigin();
-    if (isLoginRoute() && requestedKey !== loginKey) throw new SignInError(`the app shows the sign-in route ${auth.login_path} again`);
+    if (isSentBack()) throw new SignInError(`the app shows the sign-in route ${auth.login_path} again`);
     if (documentStatus >= 400) throw new SignInError(`the page answered HTTP ${documentStatus}, so auth.signed_in_marker proves nothing`);
+    if (refusal !== null) throw new SignInError(`the app answered ${refusal} to the sign-in, so auth.signed_in_marker proves nothing`);
     if (!(await markerVisible())) throw new SignInError('the page is no longer signed in: auth.signed_in_marker is not visible');
     await collect();
   };
@@ -594,6 +652,28 @@ async function signIn(
     confirm,
     values,
     knownValues: () => values.size,
+    stillSignedIn: async () => {
+      if (lock.violation() !== null || offOriginProblem(page.url(), origin) !== null || isRuledOut()) return false;
+      return (await locate(page, auth.signed_in_marker, true).filter({ visible: true }).count()) > 0;
+    },
+    secondView: async (options) => {
+      const view = await openLockedView(browser, { ...contextOptions, ...options, storageState: await context.storageState() }, origin);
+      const viewDevtools = await view.context.newCDPSession(view.page);
+      view.context.on('request', (request) => {
+        values.addHeaders(request.headers());
+        values.addUrl(request.url());
+      });
+      return {
+        ...view,
+        confirm: async () => {
+          await view.confirm();
+          if (routeKey(view.page.url()) === loginKey && requestedKey !== loginKey) throw new SignInError('the second view shows the sign-in route');
+          if ((await locate(view.page, auth.signed_in_marker, true).count()) === 0) throw new SignInError('the second view does not hold the session');
+          // What the app stored here may be new, and the page may show it.
+          await readBrowserStorage(view.context, viewDevtools, origin, values);
+        },
+      };
+    },
     secretElements: async () => {
       const found: Array<{ frame: Frame; elements: Locator[] }> = [];
       const forms = values.shownForms();
@@ -727,6 +807,11 @@ export async function runSignedInCapture<T>(opts: {
   /** Called once after the sign-in, before `targetUrl` opens: a listener added here does not hear the sign-in screen. */
   beforeOpen?: (page: Page, values: SessionValues) => void | Promise<void>;
   capture: (session: SignedInSession) => Promise<T>;
+  /**
+   * Adds to a value that is already captured and confirmed. Whatever goes wrong in
+   * it, that value stands as it was.
+   */
+  extend?: (session: SignedInSession, value: T) => Promise<T>;
   /** Cuts the scrubbed value to size before it is printed; a value cut earlier could hold half a secret. */
   bound?: (scrubbed: T) => T;
   /** Removes what `capture` wrote to a file; called when there is no result. */
@@ -758,8 +843,17 @@ export async function runSignedInCapture<T>(opts: {
     const session = await signIn(browser, input, credentials, values, opts.contextOptions ?? {}, send);
     await opts.beforeOpen?.(session.page, values);
     await session.open(opts.targetUrl);
-    const value = await opts.capture(session);
+    let value = await opts.capture(session);
     await session.confirm();
+    if (opts.extend) {
+      try {
+        const extended = await opts.extend(session, value);
+        // A value that was issued meanwhile must be known before anything is scrubbed.
+        if (await succeededWithin(values.refresh(), 2 * ANSWER_TIMEOUT_MS)) value = extended;
+      } catch {
+        // The confirmed value stands.
+      }
+    }
     const scrubbed = values.scrubDeep(value);
     line = { ok: true, value: opts.bound ? opts.bound(scrubbed) : scrubbed, session_values: values.list() };
   } catch (error) {

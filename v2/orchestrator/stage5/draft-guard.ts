@@ -8,7 +8,12 @@
 // typed input, the requests, and the stimulus event. What may change: the locator of
 // an action, waiting, and names that do not exist. A locator inside an assertion may narrow
 // its scope, or take the observed name when the atlas recorded that drift and the
-// case does not state the designed one.
+// case does not state the designed one. A matcher that Playwright does not have becomes
+// the one that a closed table gives for it (`matcherReplacement`), and no other.
+//
+// What the page looks like comes from the atlas, which saw it before any run
+// (page-facts.ts). A dialog, a landmark or a name that only the failed page shows may be
+// the defect itself, so it opens no way.
 //
 // Two more changes need a proof that is not the word of the model. A value that a
 // request sends may change where a document refuses the old one and allows the new one
@@ -26,20 +31,26 @@ import { parseSpecHeader } from '../../../runner/src/webflows.ts';
 import type { TargetProfile } from '../../profile.ts';
 import type { AutomationDriftFinding, TestCase } from '../../schemas.ts';
 import { assertingNames, missingFrom, parse, rootName, shortCode, testHandles, testMachinery, walk } from '../audit-rework.ts';
-import { callbackCall, isExpressionAwaitedOrReturned, isPromiseCombinator, memberOf, propertyKey, rootExpectFromExpression, testRootsOf, unwrapped } from '../mapping-ast.ts';
+import { locatorPolicy } from '../locator-policy.ts';
+import { callbackCall, isExpressionAwaitedOrReturned, isPromiseCombinator, lacksMatcher, matcherReplacement, memberOf, propertyKey, rootExpectFromExpression, testRootsOf, unwrapped, type MatcherReplacement } from '../mapping-ast.ts';
 import { collectCaseItems, ITEM_ID_RE } from '../mapping.ts';
 import { analyzeSpecText, itemIds, parseErrors, tokenText } from '../repair.ts';
 import { readRegularFile } from '../safe-fs.ts';
 import { stimulusFindingText } from '../stimulus-gate.ts';
+import { actionRepairProblem, constantText, formTargetProblem, isSameSegment, type ActionRepair } from './action-repair.ts';
+import { mentionsDialog, statesControlName, statesName } from './case-facts.ts';
+import type { FailureZone } from './classify.ts';
 import { documentedBodyFields, type ContractSlice } from './contract-slice.ts';
 import type { DiagnosticTrace } from './diagnostic-recorder.ts';
 import { isDocumentedValid, keepsRule, namesField, payloadChangeProblem, refusedFields, rulesOfField, setupChangeProblem, type SentValue, type SetupRefusal } from './doc-bound.ts';
+import { confirmsDrift, DIALOG_ROLES, hasDialog, hasLandmark, LANDMARK_ROLES, spansScopes, testIdSpansScopes, viewsOfCase, visibleTwinScopes, type PageFacts } from './page-facts.ts';
+import { actorSwapProblem, signInOf, type AreaRules, type SetupActorInput } from './setup-actor.ts';
 import { handedTo, joined, localFunctionOf } from './setup-argument.ts';
 import { setupAnswerLimit, setupCallsOf } from './setup-call.ts';
 import { movedNameProblem, setupPathVerdict } from './setup-path.ts';
 import { bodyOf, constantOf, httpCallOf, httpCallsIn, isMadeUp, literalOf, payloadFields, piecesOf, recordedCallsOf, sendsNoBody, type Constant, type SpecHttpCall } from './spec-calls.ts';
-import { difference, folded, isFixture, isReference, knownText, locatorChain, MAX_COMPARE_STEPS, optionsOf, payloadProperties, specFacts, valuesOf, type CompareOptions, type PayloadJudge, type PayloadProperty, type SpecFacts } from './spec-compare.ts';
-import { ACTION_METHODS, HTTP_METHODS, sideOf, stimulusSteps, type SpecCall, type SpecEvent, type SpecSide } from './spec-events.ts';
+import { difference, folded, isFixture, isReference, isWordForWord, knownText, locatorChain, MAX_COMPARE_STEPS, optionsOf, payloadProperties, specFacts, targetProblem, valuesOf, type CompareOptions, type KnownText, type LocatorChain, type PayloadJudge, type PayloadProperty, type Segment, type SpecFacts } from './spec-compare.ts';
+import { ACTION_METHODS, HTTP_METHODS, importOrigins, sideOf, stimulusSteps, type SpecCall, type SpecEvent, type SpecSide } from './spec-events.ts';
 
 export type DraftFixInput = {
   beforeSource: string;
@@ -51,12 +62,20 @@ export type DraftFixInput = {
   /** Where the helpers of the spec lie. Without it a stimulus is judged from the spec alone. */
   workspaceDir?: string;
   profile?: TargetProfile;
-  /** What the atlas recorded for the pages of the case. A fix cannot claim drift itself. */
+  /** What the atlas recorded for the pages of the case. A fix cannot claim drift itself, and neither can the page a run ended on. */
   drift?: ReadonlyArray<Pick<AutomationDriftFinding, 'role' | 'designed' | 'observed'>>;
+  /** The pages of the case as the atlas saw them before any run (`pagesOfCase`). Without them no page is known, and what needs one is refused. */
+  pages?: readonly PageFacts[];
+  /** The one change that this failure allows, when it names its cause so exactly. */
+  repair?: ActionRepair;
   /** What the documents of the customer say about the endpoints of the case. Without it no value that a request sends may change. */
   contractSlice?: ContractSlice | null;
   /** What the application answered to the text before this fix. Without it no check may read another place of an answer. */
   diagnosticTrace?: DiagnosticTrace | null;
+  /** The rules of the area. Without them no setup may sign in another actor (setup-actor.ts). */
+  rules?: AreaRules;
+  /** Where the failure lies, as `classifyFailure` says. Only one on the way to the event lets a setup sign in another actor. */
+  zone?: FailureZone;
 };
 
 export type DraftFixVerdict = {
@@ -71,10 +90,8 @@ export type DraftFixVerdict = {
 /** The first argument of these is the input of the test. */
 const INPUT_METHODS: ReadonlySet<string> = new Set(['fill', 'press', 'pressSequentially', 'selectOption', 'setChecked', 'setInputFiles', 'setOffline', 'setViewportSize', 'type']);
 
-/** Matchers about a state. There a name only says which element is meant; anywhere else it may be the very thing under test. */
-const STATE_MATCHERS: ReadonlySet<string> = new Set([
-  'toBeChecked', 'toBeDisabled', 'toBeEditable', 'toBeEnabled', 'toBeFocused', 'toHaveAttribute', 'toHaveClass', 'toHaveCSS', 'toHaveValue', 'toHaveValues',
-]);
+/** Matchers that only ask whether something is there. Every other one reads the element, and then it matters which of several it is. */
+const PRESENCE_MATCHERS: ReadonlySet<string> = new Set(['toBeAttached', 'toBeVisible']);
 /** These pass more easily the fewer elements a locator finds. */
 const ABSENCE_MATCHERS: ReadonlySet<string> = new Set(['toBeEmpty', 'toBeHidden', 'toHaveCount']);
 
@@ -90,6 +107,12 @@ type Judge = {
   now: SpecSide;
   testCase: TestCase;
   drift: NonNullable<DraftFixInput['drift']>;
+  pages: readonly PageFacts[];
+  repair: ActionRepair | null;
+  /** Whether the project refuses a locator that picks an element by its place. */
+  forbidsPicks: boolean;
+  /** Whether the draft calls a matcher that nobody gives it. */
+  lacksMatcher: (matcher: string) => boolean;
   contract: ContractSlice | null;
   trace: DiagnosticTrace | null;
   steps: CompareOptions['steps'];
@@ -102,6 +125,10 @@ type Judge = {
   moving: Set<ts.Node>;
   /** By setup call, the one field that changed although its own rule allowed the old value. */
   shared: Map<ts.Node, string>;
+  /** What says whether a setup may sign in another actor. Null without a profile or rules, and then none may. */
+  actors: SetupActorInput | null;
+  /** The answers of `signInProblem`, which one comparison asks for many times. */
+  swaps: Map<ts.Node, Map<ts.Node, string | null | undefined>>;
 };
 
 const idsIn = (node: ts.Node): string[] => {
@@ -111,12 +138,6 @@ const idsIn = (node: ts.Node): string[] => {
   });
   return ids;
 };
-
-/** The words of the case about the check items a call names. */
-function statedBy(node: ts.Node, testCase: TestCase): string[] {
-  const ids = new Set(idsIn(node));
-  return collectCaseItems(testCase).filter((item) => ids.has(item.id)).flatMap((item) => [item.text, ...(item.expected_value === undefined ? [] : [String(item.expected_value)])]);
-}
 
 const literalsOf = (nodes: readonly ts.Node[]): string[] => {
   const out: string[] = [];
@@ -374,13 +395,197 @@ function movedReadOf(b: ts.Identifier, a: ts.Identifier, judge: Judge): string |
   }
 }
 
+// ---------------------------------------------------------------- where a locator may look
+
+/** A word for something that opens over the page, in a selector or a test id. */
+const DIALOG_IN_NAME = /(?:^|[^a-z])(?:(?:alert)?dialog|modal|drawer|popup)(?![a-z])/i;
+
+/** The dialog that a segment looks inside; null when it is none. The name is undefined when only a run would tell it. */
+function dialogOf({ method, args }: Segment, facts: SpecFacts): { roles: string[]; name: string | null | undefined } | null {
+  const text = constantText(args[0], facts);
+  if (text === null) return null;
+  if (method !== 'getByRole') return (method === 'locator' || method === 'getByTestId') && DIALOG_IN_NAME.test(text) ? { roles: [...DIALOG_ROLES], name: null } : null;
+  if (!DIALOG_ROLES.has(text)) return null;
+  const options = optionsOf(args[1]);
+  const name = options?.get('name');
+  return { roles: [text], name: options === null ? undefined : name === undefined ? null : constantText(name, facts) ?? undefined };
+}
+
+/**
+ * Why a new scope may not be a dialog. A dialog that nobody expected can be what the
+ * defect opened, and a test that looks inside it would then pass because of the defect.
+ */
+function dialogProblem(segment: Segment, { now, testCase, pages }: Judge): string | null {
+  const dialog = dialogOf(segment, now.facts);
+  if (dialog === null || mentionsDialog(testCase)) return null;
+  const testId = segment.method === 'getByTestId' ? constantText(segment.args[0], now.facts) : null;
+  const isRecorded = testId !== null
+    ? pages.some((page) => page.testid_regions.some((region) => region.testid === testId) || (page.overlays !== 'discarded' && page.overlays.some(({ container }) => container?.testid === testId)))
+    : dialog.name !== undefined && dialog.roles.some((role) => hasDialog(pages, role, dialog.name!));
+  return isRecorded ? null : 'neither the case nor the page before the failure knows that dialog, so it may be open because of the failure';
+}
+
+const wordsOf = (texts: readonly string[]): Set<string> => new Set(texts.flatMap((text) => folded(text).split(/[^\p{L}\p{N}]+/u)).filter(Boolean));
+
+/**
+ * Why a check may not look inside a landmark whose name has a word of what it expects:
+ * such a name could be chosen because of the answer. It may when the case names that part
+ * of the page, the atlas saw it there under exactly this name, and the name holds no
+ * value. A name that holds the expected text, or stands in it, is refused before this.
+ */
+function landmarkProblem({ method, args }: Segment, ids: readonly string[], expected: KnownText, { now, testCase, pages }: Judge): string | null {
+  const role = method === 'getByRole' ? constantText(args[0], now.facts) : null;
+  const given = role !== null && LANDMARK_ROLES.has(role) ? optionsOf(args[1])?.get('name') : undefined;
+  if (role === null || given === undefined) return null;
+  const { whole, parts, patterns } = knownText([given], now.facts);
+  const wanted = [...expected.whole, ...expected.parts, ...expected.patterns.map(({ source }) => source)];
+  const known = wordsOf(wanted);
+  if (![...wordsOf([...whole, ...parts, ...patterns.map(({ source }) => source)])].some((word) => known.has(word))) return null;
+  const name = constantText(given, now.facts);
+  const says = `the ${role} ${name === null ? '' : `${JSON.stringify(name)} `}shares a word with what the check expects`;
+  if (name === null) return `${says}, and only a run would tell its name`;
+  if (/[\p{N}\p{Sc}]/u.test(name)) return `${says}, and its name holds a value`;
+  if (wanted.map(folded).some((text) => text !== '' && (text.includes(folded(name)) || folded(name).includes(text)))) return `${says}, and one of the two is a part of the other`;
+  if (!statesName(testCase, ids, name)) return `${says}, and the case does not name it`;
+  return hasLandmark(pages, role, name) ? null : `${says}, and the atlas saw no such part of the page before the failure`;
+}
+
+/** Whether a segment only leaves out some of the elements found so far. */
+const isPick = ({ method }: Segment): boolean => ['filter', 'first', 'last', 'nth'].includes(method);
+
+/**
+ * Why nobody can say whether a segment looks inside a dialog; null when its role, its test
+ * id or its selector stands there to be read. A text can be read by a run alone, such as
+ * the name that the test gave to its own record: no text opens a dialog. An action may find
+ * a record by a test id that is made for it, as long as no known part of it means a dialog.
+ */
+function hiddenPlace(segment: Segment, facts: SpecFacts, isCheck: boolean): string | null {
+  if (!['getByRole', 'getByTestId', 'locator'].includes(segment.method)) return null;
+  const reason = targetProblem(segment, facts);
+  if (reason === null || isCheck || segment.method === 'getByRole') return reason;
+  const { whole, parts, patterns } = knownText(segment.args.slice(0, 1), facts);
+  return [...whole, ...parts, ...patterns.map(({ source }) => source)].some((text) => DIALOG_IN_NAME.test(text)) ? reason : null;
+}
+
+/** Whether a locator starts at a page of the test itself. What a condition or a function hands over could be a locator that nobody sees. */
+function startsAtPage({ root }: LocatorChain, facts: SpecFacts): boolean {
+  const feeds = ts.isIdentifier(root) ? valuesOf(root, facts) : [];
+  const isNewPage = (feed: ts.Node): boolean => {
+    const value = ts.isExpression(feed) ? unwrapped(feed) : feed;
+    const call = ts.isAwaitExpression(value) ? unwrapped(value.expression) : value;
+    return ts.isCallExpression(call) && memberOf(call.expression)?.key === 'newPage';
+  };
+  const isPage = (feed: ts.Node): boolean => isFixture(feed) || (ts.isParameter(feed) && feed.type?.getText(facts.sf) === 'Page') || (feeds.length === 1 && isNewPage(feed));
+  return feeds.length > 0 && feeds.every(isPage);
+}
+
+/**
+ * Why a new scope or filter may not stand there, by what `own` says about each of its
+ * parts. `locator('div').filter({ has: page.getByRole('dialog') })` looks inside a dialog
+ * as `getByRole('dialog')` does, so every segment behind `has` is judged like a scope.
+ */
+function scopeProblem(segment: Segment, judge: Judge, own: (segment: Segment) => string | null, isCheck = true): string | null {
+  const { facts } = judge.now;
+  const reason = own(segment);
+  if (reason !== null || (segment.method !== 'filter' && segment.method !== 'locator')) return reason;
+  const options = optionsOf(segment.args[segment.method === 'filter' ? 0 : 1]);
+  if (options === null) return `${segment.method}(...) has options that only a run would tell`;
+  const has = options.get('has');
+  if (has === undefined) return null;
+  const chain = locatorChain(has, facts);
+  if (chain.segments.length === 0 || !startsAtPage(chain, facts)) return `only a run would tell what ${segment.method}({ has }) looks for`;
+  for (const part of chain.segments) {
+    if (!isPick(part) && !/^getBy[A-Z]/.test(part.method) && part.method !== 'locator') return `${segment.method}({ has }) uses ${part.method}(...), and only a run would tell what that finds`;
+    const problem = hiddenPlace(part, facts, isCheck) ?? scopeProblem(part, judge, own, isCheck);
+    if (problem !== null) return problem;
+  }
+  return null;
+}
+
+/** Why an action may not look for its control there. It may leave a part of the page to the run, but no dialog. */
+const actionScopeProblem = (segment: Segment, judge: Judge): string | null =>
+  (mentionsDialog(judge.testCase) ? null : hiddenPlace(segment, judge.now.facts, false)) ?? scopeProblem(segment, judge, (part) => dialogProblem(part, judge), false);
+
+const NO_PICKS = 'the locator policy of the project forbids to pick an element by its place';
+
+/** Whether a segment could mean a control. What only a run would tell could mean every one, and so does a role without a name. */
+function couldMean({ method, args: [first, second] }: Segment, facts: SpecFacts): (control: { role: string; name: string }) => boolean {
+  const options = optionsOf(second);
+  const [role, named] = method === 'getByRole' ? [constantText(first, facts), options?.get('name')] : [null, first];
+  const text = constantText(named, facts);
+  const isExact = options?.get('exact')?.kind === ts.SyntaxKind.TrueKeyword;
+  const { whole, parts, patterns, names } = knownText(named === undefined ? [] : [named], facts);
+  const pattern = patterns.length === 1 && whole.length + parts.length + names.size === 0 ? patterns[0] : /(?:)/;
+  return (control) => {
+    if (role !== null && role !== control.role) return false;
+    if (text === null) return pattern.test(control.name);
+    return isExact ? folded(control.name) === folded(text) : folded(control.name).includes(folded(text));
+  };
+}
+
+/** Why the event of the case may not take the first of several controls: when they stand in different parts of the page, the first one may be another control. */
+function firstControlProblem({ segments }: LocatorChain, { now: { facts }, pages }: Judge): string | null {
+  const target = segments.findLast(({ method }) => /^getBy[A-Z]/.test(method));
+  const testId = target?.method === 'getByTestId' ? constantText(target.args[0], facts) : null;
+  const isSpread = target !== undefined && (testId === null ? spansScopes(pages, couldMean(target, facts)) : testIdSpansScopes(pages, testId));
+  return isSpread ? 'first() picks one of several elements by its place, and the atlas saw that control in different parts of the page: a scope has to say which one is meant' : null;
+}
+
+/** Whether a call is the only correct way to write an assertion with a matcher that Playwright does not have. */
+function replacedMatcher(b: ts.CallExpression, a: ts.CallExpression, judge: Judge): MatcherReplacement | null {
+  const [was, is, wanted] = [rootExpectFromExpression(b), rootExpectFromExpression(a), matcherReplacement(b)];
+  if (!was || !is || wanted === null || !judge.lacksMatcher(was.matcher)) return null;
+  const isWanted = is.matcher === wanted.matcher && modifiersOf(a).join('.') === wanted.modifiers.join('.') && a.arguments.length === wanted.args.length
+    && a.arguments.every((arg, i) => ts.isStringLiteralLike(unwrapped(arg)) && (unwrapped(arg) as ts.StringLiteralLike).text === wanted.args[i]);
+  return isWanted ? wanted : null;
+}
+
+/** Whether an action only names the form control that it needs, because this fix or an earlier one may do that (`form-misuse`). */
+function isRetargeted(b: ts.CallExpression, a: ts.CallExpression, judge: Judge): boolean {
+  const { old, now, allowed, repair } = judge;
+  const [from, to] = [memberOf(b.expression), memberOf(a.expression)];
+  if (!from || !to || from.key !== to.key || !ACTION_METHODS.has(from.key) || b.arguments.length !== a.arguments.length) return false;
+  const text = tokenText(to.object, now.facts.sf);
+  const isAllowed = repair?.kind === 'form-misuse' || (allowed !== null && allowed.events.some((event) => event.type === 'action' && event.name === to.key && tokenText(memberOf(event.node.expression)!.object, allowed.facts.sf) === text));
+  if (!isAllowed) return false;
+  const [was, is] = [locatorChain(from.object, old.facts), locatorChain(to.object, now.facts)];
+  return was.segments.length > 0 && is.segments.length > 0 && formTargetProblem(was, is, old.facts, now.facts) === null
+    && b.arguments.every((arg, i) => difference(arg, a.arguments[i], optionsFor(judge, STRICT)) === null);
+}
+
+/**
+ * Whether a call signs in another actor than before, and why it may not: null when it
+ * may, undefined when that is not what differs. Only the setup of a test may do so, and
+ * only with a session that stands alone (setup-actor.ts).
+ */
+function signInProblem(b: ts.Node, a: ts.Node, judge: Judge): string | null | undefined {
+  const { old, now, allowed, actors, swaps } = judge;
+  if (actors === null) return undefined;
+  const known = swaps.get(b) ?? new Map<ts.Node, string | null | undefined>();
+  swaps.set(b, known);
+  if (known.has(a)) return known.get(a);
+  const judged = (): string | null | undefined => {
+    const [was, is] = [signInOf(b, old, actors), signInOf(a, now, actors)];
+    if (!was || !is || was.at !== is.at || was.actor === is.actor || was.node.arguments.length !== is.node.arguments.length) return undefined;
+    if (tokenText(was.node.expression, old.facts.sf) !== tokenText(is.node.expression, now.facts.sf)) return undefined;
+    if (was.node.arguments.some((arg, i) => i !== was.at && difference(arg, is.node.arguments[i], optionsFor(judge, STRICT)) !== null)) return undefined;
+    /** Who signs in, one after the other. An earlier fix that was allowed has the same list. */
+    const listOf = (side: SpecSide): string => side.events.flatMap(({ node }) => signInOf(node, side, actors)?.actor ?? []).join('\0');
+    return actorSwapProblem({ side: old, signIn: was }, { side: now, signIn: is }, actors, allowed !== null && listOf(allowed) === listOf(now));
+  };
+  known.set(a, judged());
+  return known.get(a);
+}
+
 const optionsFor = (judge: Judge, more: Partial<CompareOptions>): CompareOptions => ({
   old: judge.old.facts, now: judge.now.facts, narrow: false, drift: judge.drift, steps: judge.steps,
+  first: () => (judge.forbidsPicks ? NO_PICKS : null), scope: (segment) => scopeProblem(segment, judge, (part) => dialogProblem(part, judge)),
   payloadOf: (b, a) => payloadJudgeOf(b, a, judge), movedRead: (b, a) => movedReadOf(b, a, judge),
-  addedBody: (b, a) => addedBodyProblem(b, a, judge), handedOver: (b, a, at) => handedOverProblem(b, a, at, judge), ...more,
+  addedBody: (b, a) => addedBodyProblem(b, a, judge), handedOver: (b, a, at) => handedOverProblem(b, a, at, judge),
+  rewritten: (b, a) => signInProblem(b, a, judge) === null, ...more,
 });
 /** Where a piece has to stay what it was, whatever a document or an answer says. */
-const STRICT: Partial<CompareOptions> = { payloadOf: undefined, movedRead: undefined, addedBody: undefined, handedOver: undefined };
+const STRICT: Partial<CompareOptions> = { payloadOf: undefined, movedRead: undefined, addedBody: undefined, handedOver: undefined, rewritten: undefined };
 
 /** Modifiers between `expect(...)` and the matcher, in order: `not`, `resolves`, `rejects`. */
 function modifiersOf(matcherCall: ts.CallExpression): string[] {
@@ -417,18 +622,26 @@ function assertionDifference(before: SpecEvent, after: SpecEvent, judge: Judge):
   const is = rootExpectFromExpression(a);
   // `other.expect(...)` has no form this can read, so it has to stay word for word.
   if (!was || !is) return tokenText(b, judge.old.facts.sf) === tokenText(a, judge.now.facts.sf) ? placeDifference(before, after) : 'it was changed';
-  if (was.matcher !== is.matcher) return `the matcher ${was.matcher} became ${is.matcher}`;
-  const [from, to] = [modifiersOf(b), modifiersOf(a)];
+  const replaced = was.matcher === is.matcher ? null : replacedMatcher(b, a, judge);
+  if (was.matcher !== is.matcher && replaced === null) return `the matcher ${was.matcher} became ${is.matcher}`;
+  const { matcher } = is;
+  const [from, to] = [replaced === null ? modifiersOf(b) : [...replaced.modifiers], modifiersOf(a)];
   if (from.join('.') !== to.join('.')) return `"${['expect', ...from].join('.')}" became "${['expect', ...to].join('.')}"`;
   if (was.soft !== is.soft || was.poll !== is.poll) return `expect became ${is.soft ? 'expect.soft' : is.poll ? 'expect.poll' : 'a plain expect'}`;
 
   // What a check expects is never the news of a document, also not through a value that the test sends.
   const strict = optionsFor(judge, STRICT);
-  if (b.arguments.length !== a.arguments.length) return 'the expected value or the options of the matcher changed';
-  for (const [i, arg] of b.arguments.entries()) {
-    const reason = difference(arg, a.arguments[i], strict);
-    if (reason) return `the expected value or the options of the matcher changed: ${reason}`;
+  if (replaced === null) {
+    if (b.arguments.length !== a.arguments.length) return 'the expected value or the options of the matcher changed';
+    for (const [i, arg] of b.arguments.entries()) {
+      const reason = difference(arg, a.arguments[i], strict);
+      if (reason) return `the expected value or the options of the matcher changed: ${reason}`;
+    }
+  } else if (judge.allowed === null && !isWordForWord(was.expectCall, is.expectCall, judge.old.facts, judge.now.facts)) {
+    // One fix corrects the matcher and nothing else about the check. The text of the author is compared by the usual rules, since a later fix may narrow the scope.
+    return `the matcher ${was.matcher} became ${matcher}, and what it checks changed with it`;
   }
+  const [expected, side] = replaced === null ? [b.arguments, judge.old.facts] : [a.arguments, judge.now.facts];
   const [subject, ...label] = was.expectCall.arguments;
   const [newSubject, ...newLabel] = is.expectCall.arguments;
   let note: string | null = null;
@@ -438,15 +651,18 @@ function assertionDifference(before: SpecEvent, after: SpecEvent, judge: Judge):
     if (reason) return `its check item id or message changed: ${reason}`;
   }
   if (subject && newSubject) {
+    const [ids, known] = [idsIn(b), knownText(expected, side)];
     const about = optionsFor(judge, {
-      narrow: !from.includes('not') && !ABSENCE_MATCHERS.has(was.matcher) && !mayExpectAbsence(was.matcher, b.arguments[0]) && !isList(b.arguments[0], judge.old.facts),
-      stated: STATE_MATCHERS.has(was.matcher) ? [] : statedBy(b, judge.testCase),
-      expected: knownText(b.arguments, judge.old.facts),
+      narrow: !from.includes('not') && !ABSENCE_MATCHERS.has(matcher) && !mayExpectAbsence(matcher, expected[0]) && !isList(expected[0], side),
+      stated: (name) => statesControlName(judge.testCase, ids, name),
+      expected: known,
+      first: () => (judge.forbidsPicks ? NO_PICKS : PRESENCE_MATCHERS.has(matcher) ? null : `first() picks one of several elements by its place, and ${matcher} reads only that one: a scope has to say which one is meant`),
+      scope: (segment) => scopeProblem(segment, judge, (part) => dialogProblem(part, judge) ?? landmarkProblem(part, ids, known, judge)),
     });
     const reason = difference(subject, newSubject, about);
     const moved = reason === null ? null : setupPathVerdict({
       before: subject, after: newSubject, old: judge.old.facts, now: judge.now.facts, isSame: (from, to) => difference(from, to, optionsFor(judge, {})) === null,
-      matcher: was.matcher, modifiers: from, expected: [...a.arguments], ids: idsIn(b), isBeforeStimulus: before.phases.every((phase) => phase === 'before'),
+      matcher, modifiers: from, expected: [...a.arguments], ids, isBeforeStimulus: before.phases.every((phase) => phase === 'before'),
       testCase: judge.testCase, contract: judge.contract, trace: judge.trace,
     });
     if (reason !== null && moved?.problem !== null) return moved?.problem ?? reason;
@@ -496,6 +712,12 @@ function inputDifference(b: ts.CallExpression, a: ts.CallExpression, judge: Judg
   return from || to ? 'its input changed' : null;
 }
 
+/** What the locator of an action looks inside before it comes to its control. */
+function scopesOf(event: SpecEvent, facts: SpecFacts): Segment[] {
+  const { segments } = locatorChain(memberOf((event.node as ts.CallExpression).expression)!.object, facts);
+  return segments.slice(0, Math.max(0, segments.findLastIndex(({ method }) => /^getBy[A-Z]/.test(method) || method === 'locator')));
+}
+
 function eventDifference(b: SpecEvent, a: SpecEvent, judge: Judge): string | null {
   if (b.type !== a.type || ('name' in b && 'name' in a && b.name !== a.name)) return 'it is gone';
   if (b.phases.join() !== a.phases.join()) return 'it stands on another side of the stimulus now';
@@ -505,9 +727,18 @@ function eventDifference(b: SpecEvent, a: SpecEvent, judge: Judge): string | nul
     const text = (node: ts.CallExpression, side: SpecSide): string => shortCode(tokenText(node.expression, side.facts.sf));
     if (tokenText(from.expression, judge.old.facts.sf) !== tokenText(to.expression, judge.now.facts.sf)) return `${text(from, judge.old)} became ${text(to, judge.now)}`;
   }
+  // Where an action looks for its control is its own matter, but not in a dialog that nobody knows.
+  if (b.type === 'action') {
+    const known = scopesOf(b, judge.old.facts);
+    const added = scopesOf(a, judge.now.facts).filter((segment) => !known.some((old) => isSameSegment(old, segment, judge.old.facts, judge.now.facts)));
+    const reason = added.map((segment) => actionScopeProblem(segment, judge)).find((entry) => entry !== null);
+    if (reason !== undefined) return `its scope changed: ${reason}`;
+  }
   // A helper that checks something is out of sight here: it may count, or expect that something is missing. So its locators stay.
   // For the others, who signs in and what is sent are input of the test, and a locator may find its element in a narrower scope.
-  // Of what is sent, only a value that a document refuses may become one that it allows.
+  // Of what is sent, only a value that a document refuses may become one that it allows. Of who signs in, only an actor of the setup alone.
+  const swap = b.type === 'import' ? signInProblem(from, to, judge) : undefined;
+  if (swap !== undefined) return swap === null ? placeDifference(b, a) : `its arguments changed: ${swap}`;
   const reason = b.type === 'action' ? inputDifference(from, to, judge)
     : b.type === 'request' ? requestDifference(from, to, judge)
     : argumentsDifference(from, to, judge, b.type !== 'helper', b.type !== 'helper');
@@ -562,7 +793,11 @@ function addedActionProblems(judge: Judge, kept: ReadonlySet<SpecEvent>): string
     const found = added.find(test);
     return found ? [`${why}: ${shortCode(tokenText(found.node, now.facts.sf))}`] : [];
   };
+  /** To close or to use a dialog that nobody expected would hide why it is open. */
+  const isInStrangeDialog = (event: SpecEvent): boolean => event.type === 'action' && scopesOf(event, now.facts).some((segment) => actionScopeProblem(segment, judge) !== null)
+    && !old.events.some((other) => other.type === 'action' && scopesOf(other, old.facts).some((segment) => dialogOf(segment, old.facts) !== null));
   return [
+    ...first('the fix acts in a dialog that neither the case nor the page before the failure knows', isInStrangeDialog),
     ...first('the fix acts again after the stimulus', (event) => isLate(event) || (isCalledLate && /(?:^| in )function [^ ]+$/.test(event.place))),
     ...first('the fix acts in a condition, a loop or a function that the draft does not have', (event) => !places.has(event.place)),
     ...first('the fix repeats an action of the draft', repeats),
@@ -604,17 +839,19 @@ function alignEvents(judge: Judge): Alignment {
 }
 
 /** The checks of an outcome, each with its item ids, modifiers and matcher. A fix can add none, not even a copy. */
-function oracleOf({ events }: SpecSide, testCase: TestCase): string[] {
+function oracleOf({ events }: SpecSide, { testCase, lacksMatcher: isMissing }: Judge): string[] {
   const outcomes = new Set(collectCaseItems(testCase).filter((item) => item.kind === 'expectation').map((item) => item.id));
   return events.flatMap(({ type, node }) => {
     const ids = type === 'assertion' ? idsIn(node).filter((id) => outcomes.has(id)) : [];
     const root = ids.length > 0 ? rootExpectFromExpression(node as ts.CallExpression) : null;
-    return root ? [`${ids.join(', ')} ${[...modifiersOf(node as ts.CallExpression), root.matcher].join('.')}`] : ids;
+    // A matcher that does not exist counts as the one it has to become.
+    const { modifiers, matcher } = (root && isMissing(root.matcher) ? matcherReplacement(node as ts.CallExpression) : null) ?? { modifiers: root ? modifiersOf(node as ts.CallExpression) : [], matcher: root?.matcher };
+    return root ? [`${ids.join(', ')} ${[...modifiers, matcher].join('.')}`] : ids;
   });
 }
 
 function oracleProblems(judge: Judge): string[] {
-  const [was, is] = [oracleOf(judge.old, judge.testCase), oracleOf(judge.now, judge.testCase)];
+  const [was, is] = [oracleOf(judge.old, judge), oracleOf(judge.now, judge)];
   const at = is.findIndex((entry, i) => entry !== was[i]);
   if (at < 0 && was.length === is.length) return [];
   return [`the checks of an outcome are not the same ones in the same order: ${at < 0 ? `${was[is.length]} is gone` : `${is[at]} stands where ${was[at] ?? 'nothing'} stood`}`];
@@ -742,31 +979,23 @@ function weakeners(sf: ts.SourceFile): string[] {
   return out;
 }
 
-/** Where each imported name comes from: `./support.ts#signIn`. */
-function importOrigins(sf: ts.SourceFile): Map<string, { specifier: string; origin: string }> {
-  const out = new Map<string, { specifier: string; origin: string }>();
-  for (const statement of sf.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
-    const specifier = statement.moduleSpecifier.text;
-    walk(statement, (node) => {
-      if ((ts.isImportSpecifier(node) || ts.isNamespaceImport(node) || ts.isImportClause(node)) && node.name) {
-        const imported = ts.isImportSpecifier(node) ? (node.propertyName ?? node.name).text : ts.isNamespaceImport(node) ? '*' : 'default';
-        out.set(node.name.text, { specifier, origin: `${specifier}#${imported}` });
-      }
-    });
-  }
-  return out;
+/** The text of a file that the spec imports; null when there is none, undefined when nobody can look. */
+export function importedText({ workspaceDir, specPath }: Pick<DraftFixInput, 'workspaceDir' | 'specPath'>, specifier: string): string | null | undefined {
+  if (workspaceDir === undefined || !specifier.startsWith('./')) return undefined;
+  const file = path.posix.join(path.posix.dirname(specPath), specifier);
+  return ['', '.ts', '.js'].map((suffix) => readRegularFile(workspaceDir, `${file}${suffix}`)).find((text) => text !== null) ?? null;
 }
+
+const importedSources = (input: DraftFixInput, sf: ts.SourceFile): ts.SourceFile[] => sf.statements.flatMap((statement) => {
+  const text = ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier) ? importedText(input, statement.moduleSpecifier.text) : undefined;
+  return typeof text === 'string' ? [parse(text)] : [];
+});
 
 /** An imported name keeps its meaning. Only an import of a file that does not exist may be corrected. */
 function importProblems(input: DraftFixInput, before: ts.SourceFile, after: ts.SourceFile): string[] {
   const now = importOrigins(after);
   const { feeds } = specFacts(after);
-  const isMissing = (specifier: string): boolean => {
-    if (input.workspaceDir === undefined || !specifier.startsWith('./')) return false;
-    const file = path.posix.join(path.posix.dirname(input.specPath), specifier);
-    return ['', '.ts', '.js'].every((suffix) => readRegularFile(input.workspaceDir!, `${file}${suffix}`) === null);
-  };
+  const isMissing = (specifier: string): boolean => importedText(input, specifier) === null;
   return [...importOrigins(before)].flatMap(([name, { specifier, origin }]) => {
     if (feeds.has(name)) return [`${name} was imported from ${specifier} and has a meaning of its own now`];
     const next = now.get(name);
@@ -784,6 +1013,16 @@ function foundNames(before: ts.SourceFile, after: ts.SourceFile): Set<string> {
   return new Set([...importOrigins(after)].flatMap(([name, { specifier }]) => (specifier.startsWith('./') && used.has(name) && !known.has(name) && !feeds.has(name) ? [name] : [])));
 }
 
+/** How often a file picks an element by its place, wherever that stands. */
+function picksIn(facts: SpecFacts): number {
+  let count = 0;
+  walk(facts.sf, (node) => {
+    const member = ts.isCallExpression(node) ? memberOf(node.expression) : null;
+    if (member !== null && ['first', 'last', 'nth'].includes(member.key) && locatorChain(member.object, facts).segments.length > 0) count += 1;
+  });
+  return count;
+}
+
 // ---------------------------------------------------------------- the stimulus
 
 function stimulusProblems(input: DraftFixInput, judge: Judge): string[] {
@@ -792,7 +1031,16 @@ function stimulusProblems(input: DraftFixInput, judge: Judge): string[] {
     const after = now.get(label);
     if (!after) return [`the step "${label}" is gone`];
     // The event may find its control in a narrower scope or under its observed name. Nothing else about it changes.
-    const reason = difference(step, after, optionsFor(judge, { narrow: true }));
+    const eventOf = (side: SpecSide, node: ts.CallExpression): SpecEvent | undefined => side.events.find((event) => event.type === 'assertion' && event.node === node);
+    const reason = difference(step, after, optionsFor(judge, {
+      narrow: true,
+      first: (locator) => (judge.forbidsPicks ? NO_PICKS : firstControlProblem(locator, judge)),
+      // Two calls may be written in another way there: a check whose matcher does not exist, and an action that needs a form control.
+      rewritten: (b, a) => {
+        const [was, is] = [eventOf(judge.old, b), eventOf(judge.now, a)];
+        return was && is ? replacedMatcher(b, a, judge) !== null && assertionDifference(was, is, judge) === null : isRetargeted(b, a, judge);
+      },
+    }));
     if (reason) return [`the step "${label}" was changed: ${reason}`];
   }
   if (!input.testCase.stimulus_contract) return [];
@@ -821,28 +1069,46 @@ function lostInputValues(testCase: TestCase, before: ts.SourceFile, after: ts.So
 
 /** Judges the fix of a draft that was never accepted. Any doubt is a problem, and a fix with a problem is thrown away. */
 export function checkDraftFix(input: DraftFixInput): DraftFixVerdict {
-  const { beforeSource, afterSource, originalSource } = input;
+  const { beforeSource, afterSource, originalSource, drift, repair, pages = [], testCase } = input;
   const [broken] = parseErrors(afterSource);
   if (broken !== undefined) return { ok: false, problems: [`the fixed spec does not parse: ${broken}`] };
+  // A page of a failed run is a text and no list of names that the atlas compared with the design.
+  if (drift !== undefined && !(Array.isArray(drift) && drift.every((entry) => [entry?.role, entry?.designed, entry?.observed].every((part) => typeof part === 'string')))) {
+    return { ok: false, problems: ['the names that the page shows differently do not come from the atlas'] };
+  }
   const notes = new Set<string>();
   const problems = [beforeSource, ...(originalSource === undefined || originalSource === beforeSource ? [] : [originalSource])].flatMap((from) => problemsSince(input, from, notes));
+  if (repair) {
+    const { target } = repair;
+    const recorded = repair.kind === 'hidden-duplicate' && target?.role ? visibleTwinScopes(pages, { role: target.role, name: target.name }, viewsOfCase(testCase)) : [];
+    const reason = actionRepairProblem(repair, beforeSource, afterSource, recorded);
+    if (reason !== null) problems.unshift(reason);
+  }
   // A note belongs to a fix that stays.
   return { ok: problems.length === 0, problems: [...new Set(problems)], ...(problems.length === 0 && notes.size > 0 ? { driftNotes: [...notes] } : {}) };
 }
 
 function judgeOf(input: DraftFixInput, before: ts.SourceFile, after: ts.SourceFile, helpers: ReadonlySet<string>, notes: Set<string>): Judge {
   const found = foundNames(before, after);
-  const { testCase, beforeSource } = input;
+  const { testCase, beforeSource, pages } = input;
+  const drift = (input.drift ?? []).filter((entry) => pages === undefined || confirmsDrift(pages, entry));
   const setups = new Map<SpecSide, (call: ts.CallExpression) => boolean>();
   const isSetup: Judge['isSetup'] = (side, call) => {
     const known = setups.get(side) ?? setupCallsOf(side, testCase);
     setups.set(side, known);
     return known(call);
   };
+  let others: ts.SourceFile[] | undefined;
+  const { profile, rules } = input;
+  // Any other failure than one on the way to the event is no reason for another actor, so its trace counts for nothing here.
+  const actors: SetupActorInput | null = profile && rules
+    ? { testCase, profile, rules, calls: input.zone === 'reach' ? input.diagnosticTrace?.calls ?? [] : [], importedText: (specifier) => importedText(input, specifier) ?? null } : null;
   return {
-    old: sideOf(before, helpers, found), now: sideOf(after, helpers, found), testCase, drift: input.drift ?? [],
+    old: sideOf(before, helpers, found), now: sideOf(after, helpers, found), testCase, drift, pages: pages ?? [], repair: input.repair ?? null,
+    forbidsPicks: input.profile !== undefined && locatorPolicy(input.profile).forbid.has('nth'),
+    lacksMatcher: (matcher) => lacksMatcher(matcher, before, others ??= importedSources(input, before)),
     contract: input.contractSlice ?? null, trace: input.diagnosticTrace ?? null, steps: { left: MAX_COMPARE_STEPS }, notes,
-    allowed: before.text === beforeSource ? null : sideOf(parse(beforeSource), helpers), isSetup, moving: new Set(), shared: new Map(),
+    allowed: before.text === beforeSource ? null : sideOf(parse(beforeSource), helpers), isSetup, moving: new Set(), shared: new Map(), actors, swaps: new Map(),
   };
 }
 
@@ -869,6 +1135,7 @@ function problemsSince(input: DraftFixInput, beforeSource: string, notes: Set<st
   const helpers = assertingNames(before);
   const judge = judgeOf(input, before, after, helpers, notes);
   problems.push(...alignEvents(judge).problems, ...oracleProblems(judge), ...sharedLocatorProblems(judge));
+  if (judge.forbidsPicks && picksIn(judge.now.facts) > picksIn(judge.old.facts)) problems.push(NO_PICKS);
   for (const entry of missingFrom(testMachinery(after, helpers), testMachinery(before, helpers))) problems.push(`the meaning of expect or test was changed: ${shortCode(entry)}`);
   for (const entry of new Set(missingFrom(weakeners(after), weakeners(before)))) problems.push(`the fix adds or changes something that can hide a failure: ${shortCode(entry)}`);
   problems.push(...importProblems(input, before, after));

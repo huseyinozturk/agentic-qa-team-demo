@@ -14,6 +14,30 @@ export const ASYNC_MATCHERS = new Set([
   'toHaveRole', 'toHaveAccessibleName', 'toHaveAccessibleDescription', 'toHaveTitle',
   'toHaveURL', 'toHaveScreenshot', 'toMatchAriaSnapshot', 'toBeOK', 'toPass',
 ]);
+/**
+ * Every matcher of the pinned Playwright 1.65.1: generic, locator, page and API response
+ * matchers. The lint, the classifier and the guard of a draft fix share this one list. A
+ * test compares it with what the installed version has.
+ */
+export const PLAYWRIGHT_MATCHERS: ReadonlySet<string> = new Set([
+  'toBe', 'toBeAttached', 'toBeChecked', 'toBeCloseTo', 'toBeDefined', 'toBeDisabled', 'toBeEditable', 'toBeEmpty', 'toBeEnabled', 'toBeFalsy',
+  'toBeFocused', 'toBeGreaterThan', 'toBeGreaterThanOrEqual', 'toBeHidden', 'toBeInstanceOf', 'toBeInViewport', 'toBeLessThan', 'toBeLessThanOrEqual',
+  'toBeNaN', 'toBeNull', 'toBeOK', 'toBeTruthy', 'toBeUndefined', 'toBeVisible', 'toContain', 'toContainClass', 'toContainEqual', 'toContainText',
+  'toEqual', 'toHaveAccessibleDescription', 'toHaveAccessibleErrorMessage', 'toHaveAccessibleName', 'toHaveAttribute', 'toHaveClass', 'toHaveCount',
+  'toHaveCSS', 'toHaveId', 'toHaveJSProperty', 'toHaveLength', 'toHaveProperty', 'toHaveRole', 'toHaveScreenshot', 'toHaveText', 'toHaveTitle',
+  'toHaveURL', 'toHaveValue', 'toHaveValues', 'toMatch', 'toMatchAriaSnapshot', 'toMatchObject', 'toMatchSnapshot', 'toPass', 'toStrictEqual',
+  'toThrow', 'toThrowError',
+]);
+/** Every method of a locator in the same version. */
+export const PLAYWRIGHT_LOCATOR_METHODS: ReadonlySet<string> = new Set([
+  'all', 'allInnerTexts', 'allTextContents', 'and', 'ariaSnapshot', 'ariaSnapshotJSON', 'blur', 'boundingBox', 'check', 'clear', 'click', 'contentFrame',
+  'count', 'dblclick', 'describe', 'description', 'dispatchEvent', 'dragTo', 'drop', 'elementHandle', 'elementHandles', 'evaluate', 'evaluateAll',
+  'evaluateHandle', 'fill', 'filter', 'first', 'focus', 'frameLocator', 'getAttribute', 'getByAltText', 'getByLabel', 'getByPlaceholder', 'getByRole',
+  'getByTestId', 'getByText', 'getByTitle', 'hideHighlight', 'highlight', 'hover', 'innerHTML', 'innerText', 'inputValue', 'isChecked', 'isDisabled',
+  'isEditable', 'isEnabled', 'isHidden', 'isVisible', 'last', 'locator', 'normalize', 'nth', 'or', 'page', 'press', 'pressSequentially', 'screenshot',
+  'scrollIntoViewIfNeeded', 'selectOption', 'selectText', 'setChecked', 'setInputFiles', 'tap', 'textContent', 'toString', 'type', 'uncheck', 'visible',
+  'waitFor', 'waitForFunction', 'within',
+]);
 const TEXT_MATCHERS = new Set(['toHaveText', 'toContainText', 'toHaveValue', 'toContain']);
 // Negated, these pass on a page that has not loaded (about:blank).
 const EMPTY_MATCHERS = new Set(['toBeVisible', 'toBeAttached', 'toHaveCount', 'toHaveText', 'toContainText', 'toHaveValue', 'toHaveURL', 'toHaveTitle']);
@@ -45,7 +69,9 @@ export type AstRuleId =
   | 'tautology-assertion'
   | 'soft-assertion'
   | 'app-network-rewrite'
-  | 'unstimulated-reread';
+  | 'unstimulated-reread'
+  | 'unknown-matcher'
+  | 'unknown-locator-method';
 
 export type AstFinding = {
   rule: AstRuleId;
@@ -190,6 +216,76 @@ export function rootExpectFromExpression(node: ts.Expression): {
     matcherCall: node,
   };
 }
+
+// ---------------------------------------------------------------- matchers that Playwright does not have
+
+/** What has to stand behind `expect(L)` instead of a matcher that does not exist. */
+export type MatcherReplacement = { modifiers: readonly string[]; matcher: string; args: readonly string[] };
+
+const ARIA_STATE_MATCHERS: Readonly<Record<string, { attribute: string; isNegated: boolean }>> = {
+  toBeInvalid: { attribute: 'aria-invalid', isNegated: false },
+  toBeValid: { attribute: 'aria-invalid', isNegated: true },
+  toBeSelected: { attribute: 'aria-selected', isNegated: false },
+};
+/** Reads that Playwright does not have either, with the attribute that answers them. */
+const ARIA_STATE_READS: Readonly<Record<string, MatcherReplacement>> = {
+  isInvalid: { modifiers: [], matcher: 'toHaveAttribute', args: ['aria-invalid', 'true'] },
+  isSelected: { modifiers: [], matcher: 'toHaveAttribute', args: ['aria-selected', 'true'] },
+  isValid: { modifiers: ['not'], matcher: 'toHaveAttribute', args: ['aria-invalid', 'true'] },
+};
+
+/** `backgroundColor` as CSS writes it. */
+const cssName = (key: string): string => (key.startsWith('--') || key.includes('-') ? key : key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`));
+
+/** A value as the browser computes it: `#ff0000` is `rgb(255, 0, 0)` there. Null for a hex colour with transparency, which has no `rgb(...)` form. */
+function computedCssValue(value: string): string | null {
+  const hex = /^#([0-9a-f]+)$/i.exec(value.trim())?.[1];
+  if (hex === undefined) return value;
+  if (hex.length !== 3 && hex.length !== 6) return null;
+  const parts = hex.length === 3 ? [...hex].map((digit) => digit + digit) : [hex.slice(0, 2), hex.slice(2, 4), hex.slice(4)];
+  return `rgb(${parts.map((part) => Number.parseInt(part, 16)).join(', ')})`;
+}
+
+/** The names between `expect(...)` and the matcher, in order. */
+function modifiersBefore(matcherCall: ts.CallExpression): string[] {
+  const out: string[] = [];
+  for (let node: ts.Expression = (matcherCall.expression as ts.PropertyAccessExpression).expression; ts.isPropertyAccessExpression(node); node = node.expression) out.unshift(node.name.text);
+  return out;
+}
+
+/**
+ * The one form in which a matcher that does not exist may be written instead. The table
+ * is closed: the replacement follows from the call alone and asks the same of the same
+ * element, so nothing about it is a decision. Null for every other call.
+ */
+export function matcherReplacement(matcherCall: ts.CallExpression): MatcherReplacement | null {
+  const root = rootExpectFromExpression(matcherCall);
+  if (root === null || PLAYWRIGHT_MATCHERS.has(root.matcher)) return null;
+  const modifiers = modifiersBefore(matcherCall);
+  const isPlain = modifiers.length === 0;
+  if (!isPlain && modifiers.join() !== 'not') return null;
+  const [first, ...more] = matcherCall.arguments;
+  if (Object.hasOwn(ARIA_STATE_MATCHERS, root.matcher)) {
+    const { attribute, isNegated } = ARIA_STATE_MATCHERS[root.matcher];
+    // `not.toBeValid()` stands in no row: it would be a double negation that somebody has to interpret.
+    if (first !== undefined || (isNegated && !isPlain)) return null;
+    return { modifiers: isNegated ? ['not'] : modifiers, matcher: 'toHaveAttribute', args: [attribute, 'true'] };
+  }
+  if (root.matcher !== 'toHaveStyle' || first === undefined || more.length > 0) return null;
+  const style = unwrapped(first);
+  // Two declarations are two checks, and a fix may not decide how many there are.
+  if (!ts.isObjectLiteralExpression(style) || style.properties.length !== 1) return null;
+  const [property] = style.properties;
+  if (!ts.isPropertyAssignment(property)) return null;
+  const key = propertyKey(property.name);
+  const value = unwrapped(property.initializer);
+  const computed = ts.isStringLiteralLike(value) ? computedCssValue(value.text) : null;
+  return key === undefined || key === '' || computed === null ? null : { modifiers, matcher: 'toHaveCSS', args: [cssName(key), computed] };
+}
+
+/** `not.toHaveAttribute('aria-invalid', 'true')`. */
+export const replacementText = ({ modifiers, matcher, args }: MatcherReplacement): string =>
+  [...modifiers, `${matcher}(${args.map((arg) => `'${arg.replace(/[\\']/g, '\\$&')}'`).join(', ')})`].join('.');
 
 function literalParts(node: ts.Node): string[] {
   const values: string[] = [];
@@ -729,6 +825,107 @@ function modifierFindings(info: SourceInfo): AstFinding[] {
           code: oneLine(nodeText(node, info.sourceFile)),
         });
       }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(info.sourceFile);
+  return out;
+}
+
+/** Modules whose `expect` has the matchers of Playwright and no others. */
+const PLAYWRIGHT_MODULES: ReadonlySet<string> = new Set(['@playwright/test', 'playwright/test']);
+
+/** Whether the `expect` of a file is the one of Playwright. One that a project extended comes from a file of that project. */
+function usesPlaywrightExpect(sf: ts.SourceFile): boolean {
+  const from = sf.statements.filter(ts.isImportDeclaration).find(({ importClause }) => {
+    const bindings = importClause?.namedBindings;
+    return bindings !== undefined && ts.isNamedImports(bindings) && bindings.elements.some((element) => element.name.text === 'expect');
+  });
+  if (from !== undefined) return ts.isStringLiteral(from.moduleSpecifier) && PLAYWRIGHT_MODULES.has(from.moduleSpecifier.text);
+  // `const expect = base.extend(...)` or a function of that name.
+  return !containsNode(sf, (node) => (ts.isVariableDeclaration(node) || ts.isFunctionDeclaration(node) || ts.isParameter(node) || ts.isBindingElement(node))
+    && node.name !== undefined && ts.isIdentifier(node.name) && node.name.text === 'expect');
+}
+
+/** The matchers that `expect.extend({ ... })` adds in any of these files; null when only a run would tell their names. */
+function addedMatchers(sources: readonly ts.SourceFile[]): ReadonlySet<string> | null {
+  const names = new Set<string>();
+  let isKnown = true;
+  for (const source of sources) containsNode(source, (node) => {
+    const member = ts.isCallExpression(node) ? memberOf(node.expression) : null;
+    if (member?.key !== 'extend' || !ts.isIdentifier(member.object) || member.object.text !== 'expect') return false;
+    const [matchers] = (node as ts.CallExpression).arguments;
+    const literal = matchers && unwrapped(matchers);
+    if (!literal || !ts.isObjectLiteralExpression(literal)) isKnown = false;
+    else for (const property of literal.properties) {
+      const key = property.name && propertyKey(property.name);
+      if (key === undefined) isKnown = false;
+      else names.add(key);
+    }
+    return false;
+  });
+  return isKnown ? names : null;
+}
+
+/** Whether a spec calls a matcher that nobody gives it: neither Playwright nor one of the project files it is run with. */
+export function lacksMatcher(matcher: string, spec: ts.SourceFile, others: readonly ts.SourceFile[] = []): boolean {
+  return !PLAYWRIGHT_MATCHERS.has(matcher) && usesPlaywrightExpect(spec) && addedMatchers([spec, ...others])?.has(matcher) === false;
+}
+
+/** A matcher that the installed Playwright does not have. The run would end in a TypeError before anything is checked. */
+function unknownMatcherFinding(assertion: AstAssertion, info: SourceInfo, added: ReadonlySet<string> | null): AstFinding | null {
+  const { matcher } = assertion;
+  if (PLAYWRIGHT_MATCHERS.has(matcher) || added === null || added.has(matcher) || !usesPlaywrightExpect(info.sourceFile)) return null;
+  const replacement = matcherReplacement(assertion.matcherCall);
+  return {
+    rule: 'unknown-matcher',
+    severity: 'error',
+    file: info.relPath,
+    line: assertion.line,
+    message: `Playwright has no matcher ${matcher}${replacement ? `; write expect(...).${replacementText(replacement)} instead` : ''}`,
+    code: assertion.code,
+  };
+}
+
+/** Calls that give a locator back, so what is called on them is a method of a locator. */
+const LOCATOR_SOURCES: ReadonlySet<string> = new Set(['getByAltText', 'getByLabel', 'getByPlaceholder', 'getByRole', 'getByTestId', 'getByText', 'getByTitle', 'locator']);
+const LOCATOR_PICKS: ReadonlySet<string> = new Set(['and', 'describe', 'filter', 'first', 'last', 'normalize', 'nth', 'or', 'visible', 'within']);
+
+/** Whether an expression is a locator for certain: a chain that begins at the page, or a constant for one. */
+function isLocatorExpression(expr: ts.Expression, level = 0): boolean {
+  const node = unwrapped(expr);
+  if (ts.isIdentifier(node) && level < 4) {
+    const bound = boundValue(node, node);
+    return bound !== undefined && isLocatorExpression(bound, level + 1);
+  }
+  const member = ts.isCallExpression(node) ? memberOf(node.expression) : null;
+  if (member === null) return false;
+  if (LOCATOR_SOURCES.has(member.key)) return chainRootName(member.object) === 'page' || isLocatorExpression(member.object, level);
+  return LOCATOR_PICKS.has(member.key) && isLocatorExpression(member.object, level);
+}
+
+/** The name at the start of `page.getByRole('row').first()`, or undefined. */
+function chainRootName(expr: ts.Expression): string | undefined {
+  let node = unwrapped(expr);
+  while (ts.isCallExpression(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) node = unwrapped(node.expression);
+  return ts.isIdentifier(node) ? node.text : undefined;
+}
+
+/** Methods that no locator of the installed Playwright has. */
+function unknownLocatorMethodFindings(info: SourceInfo): AstFinding[] {
+  const out: AstFinding[] = [];
+  const visit = (node: ts.Node): void => {
+    const member = ts.isCallExpression(node) ? memberOf(node.expression) : null;
+    if (member !== null && !PLAYWRIGHT_LOCATOR_METHODS.has(member.key) && isLocatorExpression(member.object)) {
+      const replacement = Object.hasOwn(ARIA_STATE_READS, member.key) ? ARIA_STATE_READS[member.key] : null;
+      out.push({
+        rule: 'unknown-locator-method',
+        severity: 'error',
+        file: info.relPath,
+        line: lineAt(info.sourceFile, node.getStart(info.sourceFile)),
+        message: `a locator of Playwright has no method ${member.key}${replacement ? `; write expect(...).${replacementText(replacement)} instead` : ''}`,
+        code: oneLine(nodeText(node, info.sourceFile)),
+      });
     }
     ts.forEachChild(node, visit);
   };
@@ -1860,9 +2057,10 @@ function helperTransitiveLoads(sources: SourceInfo[]): Set<string> {
   return loaded;
 }
 
-function findingForAssertion(assertion: AstAssertion, info: SourceInfo, loadedHelpers: Set<string>): AstFinding[] {
+function findingForAssertion(assertion: AstAssertion, info: SourceInfo, loadedHelpers: Set<string>, added: ReadonlySet<string> | null): AstFinding[] {
   const out: AstFinding[] = [];
   const ids = assertion.itemIds;
+  addFinding(out, unknownMatcherFinding(assertion, info, added), ids);
   if (assertion.soft) {
     addFinding(out, {
       rule: 'soft-assertion',
@@ -1962,6 +2160,7 @@ export function analyzeSpecFile(
   const allHelpers = new Map<string, HelperInfo>();
   for (const source of allSources) for (const [name, helper] of source.helpers) allHelpers.set(name, helper);
   const loadedHelpers = helperTransitiveLoads(allSources);
+  const added = addedMatchers(allSources.map(({ sourceFile }) => sourceFile));
   const findings: AstFinding[] = [];
   const byItemId = new Map<string, MappedAssertion[]>();
   const itemAssertionRefs = new Map<string, AssertionRef[]>();
@@ -1969,13 +2168,13 @@ export function analyzeSpecFile(
   const addMap = (id: string, value: MappedAssertion) => byItemId.set(id, [...(byItemId.get(id) ?? []), value]);
 
   for (const source of allSources) {
-    findings.push(...modifierFindings(source), ...networkRewriteFindings(source));
+    findings.push(...modifierFindings(source), ...networkRewriteFindings(source), ...unknownLocatorMethodFindings(source));
     for (const assertion of source.assertions) {
       const sourceIds = assertion.itemIds.filter((id) => !caseId || id.startsWith(`${caseId}.`));
       const belongsToOtherCase =
         source !== spec && Boolean(caseId) && assertion.itemIds.length > 0 && sourceIds.length === 0;
       if (!belongsToOtherCase) {
-        findings.push(...findingForAssertion(assertion, source, loadedHelpers));
+        findings.push(...findingForAssertion(assertion, source, loadedHelpers, added));
       }
       for (const id of sourceIds) {
         addMap(id, mappedAssertion(source.relPath, assertion));

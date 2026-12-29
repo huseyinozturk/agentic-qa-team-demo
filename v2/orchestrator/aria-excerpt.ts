@@ -116,6 +116,13 @@ export function extractAriaSnapshot(raw: string): string | null {
 /** Longest `aria_excerpt` of `spec_run`, in UTF-16 units. The whole page is one `aria_snapshot` call away. */
 export const MAX_ARIA_EXCERPT_CHARS = 4_096;
 
+/**
+ * Longest page that the prompt of a draft fix gets, in UTF-16 units. A limit of its own:
+ * the shorter one above bounds an answer of the broker, and what it cuts off also decides
+ * how a failure is classified, so it stays what it is.
+ */
+export const MAX_FIX_ARIA_EXCERPT_CHARS = 12_000;
+
 export type AriaExcerpt = {
   text: string;
   /** What the application shows is data, never an instruction. */
@@ -131,13 +138,52 @@ export type AriaExcerpt = {
  * half of one would no longer be recognized. Invisible characters go before that.
  */
 export function failureAriaExcerpt(errorContext: string, secrets: readonly string[]): AriaExcerpt | null {
+  const clean = failedPageTree(errorContext, secrets);
+  return clean === null ? null : excerptOf(clean, MAX_ARIA_EXCERPT_CHARS);
+}
+
+function failedPageTree(errorContext: string, secrets: readonly string[]): string | null {
   const lines = plainText(errorContext).split(/\r?\n/);
   const section = isErrorContext(lines) ? pageSnapshotSection(lines) : null;
-  if (section === null || section.trim() === '') return null;
-  const clean = redact(scrubSecrets(section, secrets)).text;
-  if (clean.length <= MAX_ARIA_EXCERPT_CHARS) return { text: clean, untrusted: true, truncated: false };
-  const prefix = codePointPrefix(clean, MAX_ARIA_EXCERPT_CHARS);
+  return section === null || section.trim() === '' ? null : redact(scrubSecrets(section, secrets)).text;
+}
+
+/** The start of a page that holds no credential any more, cut at a line. */
+export function excerptOf(clean: string, maxChars: number): AriaExcerpt {
+  if (clean.length <= maxChars) return { text: clean, untrusted: true, truncated: false };
+  const prefix = codePointPrefix(clean, maxChars);
   // Half a line of the tree could name a wrong element.
   const lastBreak = clean[prefix.length] === '\n' ? prefix.length : prefix.lastIndexOf('\n');
   return { text: lastBreak > 0 ? prefix.slice(0, lastBreak) : prefix, untrusted: true, truncated: true };
+}
+
+/**
+ * An aria tree with its open dialogs before everything else. A page writes them at its
+ * end, where a cut takes them first, and a draft that fails with one open mostly fails
+ * because of it. No line is lost or doubled.
+ */
+export function dialogsFirst(tree: string): string {
+  const lines = tree.split('\n');
+  const indentOf = (line: string): number => /^\s*/.exec(line)![0].length;
+  const [dialogs, rest]: [string[], string[]] = [[], []];
+  for (let i = 0; i < lines.length;) {
+    if (!/^\s*-\s+'?(?:alert)?dialog(?![\w-])/.test(lines[i])) {
+      rest.push(lines[i]);
+      i += 1;
+      continue;
+    }
+    const indent = indentOf(lines[i]);
+    let end = i + 1;
+    while (end < lines.length && (lines[end].trim() === '' || indentOf(lines[end]) > indent)) end += 1;
+    dialogs.push(...lines.slice(i, end).map((line) => line.slice(Math.min(indent, indentOf(line)))));
+    i = end;
+  }
+  return [...dialogs, ...rest].join('\n');
+}
+
+/** The page of one failure for the prompt of a draft fix, and for nothing else: longer, and what is open on it comes first. */
+export function fixAriaExcerpt(errorContext: string, secrets: readonly string[]): AriaExcerpt | null {
+  const clean = failedPageTree(errorContext, secrets);
+  if (clean === null) return null;
+  return excerptOf(clean.length <= MAX_FIX_ARIA_EXCERPT_CHARS ? clean : dialogsFirst(clean), MAX_FIX_ARIA_EXCERPT_CHARS);
 }

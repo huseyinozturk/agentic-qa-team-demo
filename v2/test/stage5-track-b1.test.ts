@@ -903,9 +903,9 @@ test('guard: a fix may change how the test reaches the application', () => {
     ['the locator of a setup action', { open: "page.getByRole('link', { name: 'Open job' })" }], ['a setup action by its label', { open: "page.getByLabel('Open')" }],
     ['a menu that has to open first', { pre: "await page.getByRole('button', { name: 'More' }).click();" }],
     ['a wait before the check', { pre: "await expect(page.getByRole('heading', { name: 'Jobs' })).toBeVisible();" }], ['a wait for an element', { pre: "await page.getByRole('dialog').waitFor();" }],
-    ['a narrower scope inside a check', { a: CHECK_A.replace("page.getByRole('status')", "page.getByTestId('banner').getByRole('status')") }], ['the first of several', { a: CHECK_A.replace("getByRole('status')", "getByRole('status').first()") }],
+    ['a narrower scope inside a check', { a: CHECK_A.replace("page.getByRole('status')", "page.getByTestId('banner').getByRole('status')") }],
     ['a row that the test itself named', { a: CHECK_A.replace("page.getByRole('status')", "page.getByRole('row', { name: `Job ${Date.now()}` }).getByRole('status')") }],
-    ['an exact name', { b: CHECK_B.replace("name: 'Save'", "name: 'Save', exact: true") }], ['a narrower scope of the stimulus', { stim: "page.getByRole('dialog').getByRole('button', { name: 'Save' })" }],
+    ['an exact name', { b: CHECK_B.replace("name: 'Save'", "name: 'Save', exact: true") }], ['a narrower scope of the stimulus', { stim: "page.getByRole('main').getByRole('button', { name: 'Save' })" }],
   ] as Array<[string, SpecParts]>) assert.deepEqual(guard(after), { ok: true, problems: [] }, what);
 });
 
@@ -1166,7 +1166,11 @@ test('guard: a check of several elements, or of an absent one, keeps its scope',
   }
   refused([['.nth() in the stimulus', { stim: "page.getByRole('button', { name: 'Save' }).nth(1)" }, /stimulus: save-job" was changed.*by its place/]]);
   for (const parts of [list("'Saved'"), list('{ visible: true, timeout: 100 }', 'toBeVisible'), list('', 'toBeVisible')]) {
-    allowed([[`a scope around ${parts.a}`, scoped(parts), parts], [`the first of ${parts.a}`, scoped(parts, "page.getByRole('listitem').first()"), parts]]);
+    allowed([[`a scope around ${parts.a}`, scoped(parts), parts]]);
+    const first: [string, SpecParts, SpecParts] = [`the first of ${parts.a}`, scoped(parts, "page.getByRole('listitem').first()"), parts];
+    // Which of several elements is read matters for a text, and not for the question whether one is there.
+    if (parts.a!.includes('toBeVisible')) allowed([first]);
+    else refused([[first[0], first[1], /assertion was changed.*toHaveText reads only that one/, first[2]]]);
   }
   const third: SpecParts = { a: scoped(list("'Saved'"), "page.getByRole('listitem').nth(2)").a };
   allowed([['a place that the draft already had', { a: third.a!.replace("page.getByRole('listitem')", "page.getByRole('list').getByRole('listitem')") }, third]]);

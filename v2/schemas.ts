@@ -805,7 +805,7 @@ export type AutomationSpecEntry = {
   state: 'verified' | 'failed' | 'not-in-app' | 'not-automated' | 'unverified';
   run_id?: string | null;
   evidence: string;
-  missing_need?: string;
+  missing_need?: string; missing_need_contested?: true; // Contested: the runner can do what the need names. Only the orchestrator writes that, and the case counts like a failure.
   checked_rules: string[];
   /** More specs of the same case, added by an accepted audit rework. Only the orchestrator writes this. */
   extra_spec_paths?: string[];
@@ -868,7 +868,7 @@ function orchestratorOnlyProblems(v: Record<string, unknown>, specs: readonly un
     ...specs.flatMap((s, i) => (isObj(s)
       ? [
           ...(s.state === 'unverified' ? [refuse(`specs[${i}].state "unverified"`)] : []),
-          ...(['unverified_reason', 'verification_mode'] as const).filter((key) => s[key] !== undefined).map((key) => refuse(`specs[${i}].${key}`)),
+          ...(['unverified_reason', 'verification_mode', 'missing_need_contested'] as const).filter((key) => s[key] !== undefined).map((key) => refuse(`specs[${i}].${key}`)),
         ]
       : [])),
   ];
@@ -932,9 +932,9 @@ function automationAreaResult(v: unknown, byOrchestrator: boolean): ValidationRe
     if ((s.state === 'verified' || s.state === 'failed') && !isNonEmptyStr(s.spec_path)) {
       errors.push(`specs[${i}] state=${s.state} requires spec_path`);
     }
-    if ((s.state === 'not-automated' || s.state === 'not-in-app') && !isNonEmptyStr(s.missing_need)) {
-      errors.push(`specs[${i}] state=${s.state} requires missing_need`);
-    }
+    if ((s.state === 'not-automated' || s.state === 'not-in-app') && !isNonEmptyStr(s.missing_need)) errors.push(`specs[${i}] state=${s.state} requires missing_need`);
+    // A role never gets here with it (`orchestratorOnlyProblems`).
+    if (s.missing_need_contested !== undefined && (s.missing_need_contested !== true || s.state !== 'not-automated')) errors.push(`specs[${i}].missing_need_contested must be true, and needs state not-automated`);
     if (!isNonEmptyStr(s.evidence)) errors.push(`specs[${i}].evidence is required`);
     if (!isStrArr(s.checked_rules)) errors.push(`specs[${i}].checked_rules must be string array`);
     if (s.extra_spec_paths !== undefined) {

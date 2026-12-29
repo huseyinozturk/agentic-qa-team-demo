@@ -150,7 +150,12 @@ const DOC_KEYS = new Set(['path', 'prefix', 'kind', 'status']);
 const TICKET_KEYS = new Set(['path', 'key_pattern']);
 const SURFACE_KEYS = new Set(['base_url', 'enabled', 'health_path']);
 const TARGET_KEYS = new Set(['allow_hosts', 'environment', 'routes', 'route_pattern']);
-const ACTOR_KEYS = new Set(['user_env', 'secret_env', 'role']);
+const ACTOR_KEYS = new Set(['user_env', 'secret_env', 'role', 'attributes']);
+const MAX_ACTOR_ATTRIBUTES = 8;
+const ATTRIBUTE_KEY_RE = /^[a-z][a-z0-9_]{0,31}$/;
+const ATTRIBUTE_VALUE_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+/** Values that say what an actor may do instead of where it belongs. */
+const PERMISSION_VALUES = new Set(['true', 'false', 'yes', 'no', 'none', 'all']);
 const AUTH_KEYS = new Set(['mode', 'login_path', 'signed_in_marker', 'default_actor', 'request', 'token', 'form']);
 const AUTH_REQUEST_KEYS = new Set(['surface', 'path', 'user_field', 'secret_field']);
 const AUTH_TOKEN_KEYS = new Set(['response_field', 'store', 'key']);
@@ -262,6 +267,12 @@ export type TargetProfileActor = {
   user_env?: string;
   secret_env?: string;
   role?: string;
+  /**
+   * Where the actor belongs, in the customer's own words, such as a tenant or a
+   * department. A tag never holds a limit, an amount or a permission: those are rules
+   * of the application, and a test has to find them out.
+   */
+  attributes?: Record<string, string>;
 };
 
 /**
@@ -474,6 +485,29 @@ export function signInActors(profile: TargetProfile): string[] {
 /** Whether a text that a person wrote into a file holds a credential or a token. */
 export function looksLikeSecretLiteral(value: string): boolean {
   return Object.keys(redact(value).hits).length > 0 || /\b(?:Bearer|Basic)\s+\S/i.test(value) || OPAQUE_LITERAL_RE.test(value);
+}
+
+/**
+ * What is wrong with the scope tags of an actor. A message names the key and never
+ * repeats the value, because a value in the wrong place may be a credential.
+ */
+function actorAttributeProblems(value: unknown, where: string): Array<[where: string, message: string]> {
+  if (!isPlainObject(value)) return [[where, 'must be an object of scope tags, such as tenant: north']];
+  // An own `__proto__` key is an entry like every other one; the keys come from `ownKeys`, so none is passed over.
+  const keys = Reflect.ownKeys(value);
+  const out: Array<[string, string]> = [];
+  if (keys.length > MAX_ACTOR_ATTRIBUTES) out.push([where, `at most ${MAX_ACTOR_ATTRIBUTES} scope tags are allowed`]);
+  for (const key of keys) {
+    if (typeof key !== 'string' || PROTOTYPE_KEYS.has(key) || !ATTRIBUTE_KEY_RE.test(key)) {
+      out.push([where, `a tag name must match ${ATTRIBUTE_KEY_RE}`]);
+      continue;
+    }
+    const tag = value[key];
+    if (typeof tag !== 'string' || !ATTRIBUTE_VALUE_RE.test(tag)) out.push([`${where}.${key}`, `must be a lowercase word that matches ${ATTRIBUTE_VALUE_RE}, never a number, a limit or an amount`]);
+    else if (PERMISSION_VALUES.has(tag)) out.push([`${where}.${key}`, 'must say where the actor belongs, not what it may do']);
+    else if (looksLikeSecretLiteral(tag)) out.push([`${where}.${key}`, 'must not carry a literal secret or token']);
+  }
+  return out;
 }
 
 /** A path on the app itself: no scheme, host, query, backslash or parent segment. */
@@ -1031,6 +1065,11 @@ export function validateTargetProfile(raw: unknown): TargetProfileValidation {
         } else {
           actor.role = rawActor.role;
         }
+      }
+      if (rawActor.attributes !== undefined) {
+        const problems = actorAttributeProblems(rawActor.attributes, `${where}.attributes`);
+        for (const [field, message] of problems) add(field, message);
+        if (problems.length === 0) actor.attributes = { ...(rawActor.attributes as Record<string, string>) };
       }
       actors[name] = actor;
     }

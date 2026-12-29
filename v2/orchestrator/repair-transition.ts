@@ -13,6 +13,7 @@ import { writeConsolidatedMapping } from './mapping.ts';
 import { hashSpecInputs } from './engine.ts';
 import { listRegularFiles, readJsonFile as safeReadJsonFile, readRegularFile, writeRegularFile } from './safe-fs.ts';
 import { InfraError, isInfraError } from './infra-error.ts';
+import { triageShardJobsOfRepair } from './triage-shards.ts';
 import {
   validateDecisionInbox,
   type AreaCasesOutput,
@@ -186,7 +187,8 @@ export function rejectRepairProposal(
  * its own entry in the execution summary, its evidence packet is rewritten for
  * the new execution (or removed when it now passes), its area's mapping is
  * rebuilt, and its triage finding, repair job, area audit shard, triage audit
- * and the verify stamp reopen. Other areas keep their jobs.
+ * and the verify stamp reopen. Other areas keep their jobs, and with Stage 7 in
+ * shards also their triage.
  */
 export function reopenRepairTransition(
   workspaceDir: string,
@@ -266,8 +268,12 @@ export function reopenRepairTransition(
       (decision) => decision.verdict === 'needs-flow-verification' && Array.isArray(decision.blocks_cases) && decision.blocks_cases.includes(caseId),
     ),
   );
+  // Stage 7 reads its missing-feature decisions from the settled view.
+  const missingFeatures = (safeReadJsonFile<{ decisions?: Array<{ verdict?: string; blocks_cases?: string[] }> }>(workspaceDir, 'work/testability.json')?.decisions ?? [])
+    .flatMap((decision) => (decision.verdict === 'missing-feature-bug' && Array.isArray(decision.blocks_cases) ? [{ blocks_cases: decision.blocks_cases }] : []));
   const affected = new Set([
     'triage-drafter',
+    ...triageShardJobsOfRepair(state, area, areaCases, missingFeatures),
     `repair-proposer:${area}`,
     `auditor:${area}`,
     'auditor:triage',

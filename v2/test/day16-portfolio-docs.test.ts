@@ -24,6 +24,7 @@ const ADR_FILES = [
   'docs/adr/pinned-context-vs-agent-skills.md',
   'docs/adr/repair-proposals-owner-approved.md',
   'docs/adr/sandbox-runtime-evaluation.md',
+  'docs/adr/stage5-95pct-visibility-and-stage7-sharding.md',
   'docs/adr/stage5-packet-decomposition.md',
   'docs/adr/startup-onboarding-roadmap.md',
   'docs/adr/tool-agnostic-qa-core-and-surface-adapters.md',

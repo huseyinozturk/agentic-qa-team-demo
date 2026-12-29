@@ -21,16 +21,21 @@ export type AriaCaptureOptions = {
 export function ariaSnapshotCapture(profile: TargetProfile, opts: AriaCaptureOptions): AtlasCapture {
   const { jobTmpRoot, ...job } = opts;
   const worker = path.join(ROOT, 'v2', 'broker', 'aria-worker.ts');
-  return async ({ actor, route }) => {
+  return async ({ actor, route }, { closer }) => {
     const answer = await runAriaWorker(
       { jobId: 'stage5-atlas', role: 'automation-web', allowedTools: ['aria_snapshot'], ...job, profile },
       worker,
       JSON.stringify(actor === null ? { as: 'guest', route } : { actor, route }),
-      jobTmpRoot === undefined ? {} : { jobTmpRoot },
+      { closerLook: closer, ...(jobTmpRoot === undefined ? {} : { jobTmpRoot }) },
     );
     if (!isPlainObject(answer) || answer.__toolError !== undefined || typeof answer.snapshot !== 'string') {
       throw new Error(isPlainObject(answer) && answer.__toolError !== undefined ? String(answer.__toolError) : 'aria_snapshot returned no page');
     }
-    return { snapshot: answer.snapshot, ...(typeof answer.final_url === 'string' ? { final_url: answer.final_url } : {}) };
+    return {
+      snapshot: answer.snapshot,
+      ...(typeof answer.final_url === 'string' ? { final_url: answer.final_url } : {}),
+      // Test ids with their roles, fields, the page on a phone and overlays. The atlas checks every entry itself.
+      ...(isPlainObject(answer.look) ? { look: answer.look } : {}),
+    };
   };
 }

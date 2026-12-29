@@ -216,7 +216,7 @@ function holdersOf(expr: ts.Expression, facts: SpecFacts, borrowed: (name: strin
 
 // ---------------------------------------------------------------- locators
 
-type Segment = { method: string; args: readonly ts.Expression[] };
+export type Segment = { method: string; args: readonly ts.Expression[] };
 export type LocatorChain = { root: ts.Expression; segments: Segment[] };
 
 const isGetBy = (method: string): boolean => /^getBy[A-Z]/.test(method);
@@ -281,22 +281,24 @@ export type KnownText = {
   names: Set<string>;
 };
 
+/** The text that an expression certainly is: a literal, or what constants, templates and `+` make of literals. Null for every other one. */
+export function staticText(node: ts.Expression, facts: SpecFacts, seen: ReadonlySet<string> = new Set()): string | null {
+  const e = unwrapped(node);
+  if (ts.isStringLiteralLike(e) || ts.isNumericLiteral(e)) return e.text;
+  if (ts.isIdentifier(e) && isReference(e)) {
+    const feeds = valuesOf(e, facts);
+    return feeds.length === 1 && ts.isExpression(feeds[0]) && !seen.has(e.text) ? staticText(feeds[0], facts, new Set([...seen, e.text])) : null;
+  }
+  const pieces = ts.isTemplateExpression(e) ? [e.head.text, ...e.templateSpans.flatMap((span) => [staticText(span.expression, facts, seen), span.literal.text])]
+    : ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken ? [staticText(e.left, facts, seen), staticText(e.right, facts, seen)] : [null];
+  return pieces.includes(null) ? null : pieces.join('');
+}
+
 export function knownText(nodes: readonly ts.Node[], facts: SpecFacts): KnownText {
   const out: KnownText = { whole: [], parts: [], patterns: [], names: new Set() };
-  const constant = (node: ts.Expression, seen: ReadonlySet<string>): string | null => {
-    const e = unwrapped(node);
-    if (ts.isStringLiteralLike(e) || ts.isNumericLiteral(e)) return e.text;
-    if (ts.isIdentifier(e) && isReference(e)) {
-      const feeds = valuesOf(e, facts);
-      return feeds.length === 1 && ts.isExpression(feeds[0]) && !seen.has(e.text) ? constant(feeds[0], new Set([...seen, e.text])) : null;
-    }
-    const pieces = ts.isTemplateExpression(e) ? [e.head.text, ...e.templateSpans.flatMap((span) => [constant(span.expression, seen), span.literal.text])]
-      : ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken ? [constant(e.left, seen), constant(e.right, seen)] : [null];
-    return pieces.includes(null) ? null : pieces.join('');
-  };
   const visit = (node: ts.Node, seen: ReadonlySet<string>): void => {
     if (ts.isExpression(node)) {
-      const text = constant(node, new Set());
+      const text = staticText(node, facts);
       if (text !== null) {
         out.whole.push(text);
         return;
@@ -339,8 +341,14 @@ export type CompareOptions = {
   /** Whether a locator may find its element in a narrower scope. */
   narrow: boolean;
   drift: ReadonlyArray<Pick<AutomationDriftFinding, 'role' | 'designed' | 'observed'>>;
-  /** Designed texts the piece is about. A name in one of them never gives way to an observed one. */
-  stated?: readonly string[];
+  /** Whether the case states a designed name for this piece. Such a name never gives way to an observed one. */
+  stated?: (name: string) => boolean;
+  /** Why a new `first()` may not pick one of the elements that this locator finds; null when it may. */
+  first?: (locator: LocatorChain) => string | null;
+  /** Why a new scope may not stand in front of an element, or a new filter behind it; null when it may. Asked after every other rule about it. */
+  scope?: (segment: Segment) => string | null;
+  /** Asked for every pair of calls: whether the second one is the only correct way to write the first one. Then nothing else about the two is compared. */
+  rewritten?: (before: ts.CallExpression, after: ts.CallExpression) => boolean;
   /** What the assertion expects. A scope or filter chosen by it would find it whatever else the page shows. Left out where nothing is asserted. */
   expected?: KnownText;
   /**
@@ -667,6 +675,7 @@ export function difference(before: ts.Node, after: ts.Node, options: CompareOpti
     const word = options.payload(b, a);
     if (word !== undefined) return word;
   }
+  if (options.rewritten !== undefined && ts.isCallExpression(b) && ts.isCallExpression(a) && options.rewritten(b, a)) return null;
   if (b.kind !== a.kind) return ts.isStringLiteralLike(b) && ts.isStringLiteralLike(a) && b.text === a.text ? null : changed();
   if (ts.isStringLiteralLike(b)) return b.text === (a as ts.StringLiteralLike).text ? null : changed();
 
@@ -788,22 +797,46 @@ function searchedBy({ method, args }: Segment): ts.Expression[] | null {
   return [...target, ...by].filter((node): node is ts.Expression => node !== undefined);
 }
 
+/** Segments that find an element by a text that a person reads. Only there may a pattern stand: of a role or a test id it would hide which one is meant. */
+const FOUND_BY_TEXT: ReadonlySet<string> = new Set(['getByAltText', 'getByLabel', 'getByPlaceholder', 'getByText', 'getByTitle']);
+
+/** Whether an expression is a pattern that stands there to be read, also under a name. */
+function isPattern(node: ts.Expression, facts: SpecFacts): boolean {
+  const e = unwrapped(node);
+  const feeds = ts.isIdentifier(e) ? valuesOf(e, facts) : [];
+  return ts.isRegularExpressionLiteral(e) || (feeds.length === 1 && ts.isExpression(feeds[0]) && ts.isRegularExpressionLiteral(unwrapped(feeds[0])));
+}
+
+/**
+ * Why nobody can say where a segment looks; null when its target stands there to be read.
+ * What decides by the role or the test id whether a scope is allowed sees nothing in
+ * `getByRole(isOpen ? 'dialog' : 'main')`, and nothing seen must not mean nothing wrong.
+ */
+export function targetProblem({ method, args: [first] }: Segment, facts: SpecFacts): string | null {
+  const isKnown = first !== undefined && (staticText(first, facts) !== null || (FOUND_BY_TEXT.has(method) && isPattern(first, facts)));
+  return isKnown ? null : `${method}(...) has a target that only a run would tell`;
+}
+
 const EXPECTED_TEXT = 'it is found by the very text the assertion expects';
 
 /** An inserted scope or pick that can only leave elements out, and not by what the assertion is there to find out. */
-function narrows(segment: Segment, beforeTarget: boolean, options: CompareOptions): string | null {
+function narrows(segment: Segment, beforeTarget: boolean, options: CompareOptions, locator: LocatorChain): string | null {
   const [first] = segment.args;
   if (!PICKS.has(segment.method)) {
     if (!beforeTarget) return `${segment.method}(...) after the element points to another one`;
+    const reason = names(segment) ? targetProblem(segment, options.now) : null;
+    if (reason !== null) return reason;
     const selector = segment.method === 'locator' ? literalText(first) : null;
     if (!isGetBy(segment.method) && (selector === null || /^\s*\(*\/|xpath|\.\./i.test(selector))) return `${segment.method}(...) does not only narrow the scope`;
   } else if (segment.method === 'nth' || segment.method === 'last') return `${segment.method}(...) picks one of several elements by its place, and only first() may do that`;
-  if (options.expected === undefined) return null;
-  const by = searchedBy(segment);
-  if (by === null) return `${segment.method}(...) has options that only a run would tell`;
-  // Leaving out what shows another text hides the element that is wrong.
-  if (segment.method === 'filter' && [...optionsOf(first)!.keys()].some((key) => !['has', 'hasText', 'visible'].includes(key))) return 'a new filter leaves elements out by what they show';
-  return findsExpected(knownText(by, options.now), options.expected) ? EXPECTED_TEXT : null;
+  if (options.expected !== undefined) {
+    const by = searchedBy(segment);
+    if (by === null) return `${segment.method}(...) has options that only a run would tell`;
+    // Leaving out what shows another text hides the element that is wrong.
+    if (segment.method === 'filter' && [...optionsOf(first)!.keys()].some((key) => !['has', 'hasText', 'visible'].includes(key))) return 'a new filter leaves elements out by what they show';
+    if (findsExpected(knownText(by, options.now), options.expected)) return EXPECTED_TEXT;
+  }
+  return (segment.method === 'first' ? options.first?.(locator) : options.scope?.(segment)) ?? null;
 }
 
 /** Null when `is` finds the element of `was`, in the same or a narrower scope. */
@@ -818,7 +851,7 @@ function locatorDifference(was: LocatorChain, is: LocatorChain, options: Compare
     const [designed, observed] = [literalText(b), literalText(a)];
     if (!options.narrow || designed === null || observed === null) return false;
     if (!options.drift.some((entry) => (role === null || entry.role === role) && flat(entry.designed) === flat(designed) && flat(entry.observed) === flat(observed))) return false;
-    if (!(options.stated ?? []).some((text) => folded(text).includes(folded(designed)))) return true;
+    if (options.stated?.(designed) !== true) return true;
     kept = `the case states ${JSON.stringify(designed)}, so another text on the page is a finding and not a reason to change the check`;
     return false;
   };
@@ -863,7 +896,7 @@ function locatorDifference(was: LocatorChain, is: LocatorChain, options: Compare
         continue;
       }
       if (!options.narrow) return 'its scope changed, and this check would pass more easily in another scope';
-      const reason = narrows(segment, beforeTarget, options);
+      const reason = narrows(segment, beforeTarget, options, is);
       if (reason) return kept ?? reason;
     }
     if (next < b.length) return kept ?? `it lost ${b[next].method}(...)`;

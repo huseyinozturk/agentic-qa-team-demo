@@ -111,6 +111,8 @@ export type CaseFailure = {
   errors: RunFailure[];
   infra: InfraErrorRecord | null;
   aria: AriaExcerpt | null;
+  /** More of that page for the prompt of a draft fix. Neither the classifier nor the guard ever sees it. */
+  fix_aria?: AriaExcerpt;
   /** Answers of the application that the call log of a failed request shows. */
   responses: Array<{ status: number }>;
 };
@@ -120,6 +122,8 @@ export type CaseCheck = {
   run_ids: string[];
   verification_mode: VerificationMode | null;
   deletion_verdict: StimulusDeletionStatus | null;
+  /** The outcome item whose check noticed first that the event was gone; left out when none did. */
+  deletion_item?: string;
   last_failed_step_index: number | null;
   /** Which of the two runs failed. A failure of the second one alone comes from what the first one left on a shared target, or from chance. */
   attempt_failed: 1 | 2 | null;
@@ -348,12 +352,14 @@ function failureOf(record: RunRecord, secrets: readonly string[]): CaseFailure {
     : typeof record.error === 'string' && record.error.trim() !== '' ? [{ message: record.error, line: null }] : [];
   // The runner only knows that it killed a process. Whoever repairs the draft has to know why.
   const killed: RunFailure[] = record.infraError?.code === 'run_timeout' ? [{ message: `${RUN_TIMED_OUT}: ${RUN_TIMED_OUT_WHY}`, line: null }] : [];
-  const clean = [...killed, ...errors].map(({ message, line }) => ({ message: scrubbed(message, secrets), line }));
+  const clean = [...killed, ...errors].map(({ message, line, thrown_in_spec: isThrownInSpec }): RunFailure => ({ message: scrubbed(message, secrets), line, ...(isThrownInSpec ? { thrown_in_spec: true } : {}) }));
+  const pageOf = ({ text, truncated }: AriaExcerpt): AriaExcerpt => ({ text: scrubbed(text, secrets), untrusted: true, truncated });
   return {
     static_findings: [],
     errors: clean,
     infra: record.infraError ? { ...record.infraError, message: safeLine(record.infraError.message, 1_000, secrets) } : null,
-    aria: record.ariaExcerpt ? { text: scrubbed(record.ariaExcerpt.text, secrets), untrusted: true, truncated: record.ariaExcerpt.truncated } : null,
+    aria: record.ariaExcerpt ? pageOf(record.ariaExcerpt) : null,
+    ...(record.fixAriaExcerpt ? { fix_aria: pageOf(record.fixAriaExcerpt) } : {}),
     responses: responsesOf(clean),
   };
 }
@@ -446,6 +452,7 @@ export async function verifyCase(ctx: VerifyContext, input: CaseInput): Promise<
   }
 
   let verdict: StimulusDeletionStatus | null = null;
+  let noticedBy: string | undefined;
   // Without the design checks the text of an author is not asked for it, but a fixed text always is.
   if (contract && (ctx.enforceDesign || (input.afterFix === true && DELETION_KINDS.has(contract.kind)))) {
     if (!DELETION_KINDS.has(contract.kind)) verdict = 'not-applicable';
@@ -465,6 +472,7 @@ export async function verifyCase(ctx: VerifyContext, input: CaseInput): Promise<
       // The check calls every error inconclusive. An instance that nobody could use says nothing about the spec at all.
       if (broken.length > 0) throw broken[0];
       verdict = deletion.status;
+      noticedBy = deletion.item_id;
       // A fix may not touch what the spec asserts, so a blind spec is a finding about the test and no draft error.
       if (verdict === 'blind') return { ...base, run_ids: runIds, deletion_verdict: verdict, result: 'unusable', reason: safeLine(deletion.detail, 600, ctx.secrets), misnamed: false };
       // For the text of an author this is a warning. A fixed text has to prove that it still notices its event.
@@ -474,7 +482,7 @@ export async function verifyCase(ctx: VerifyContext, input: CaseInput): Promise<
       if (verdict === 'inconclusive') ctx.warn(safeLine(`stimulus-deletion-inconclusive ${specPath} (case ${testCase.id}): ${deletion.detail}`, 400, ctx.secrets));
     }
   }
-  return { ...base, run_ids: runIds, verification_mode: ctx.freshInstance ? 'fresh+repeat' : 'shared-repeat', deletion_verdict: verdict, result: 'accepted' };
+  return { ...base, run_ids: runIds, verification_mode: ctx.freshInstance ? 'fresh+repeat' : 'shared-repeat', deletion_verdict: verdict, ...(noticedBy === undefined ? {} : { deletion_item: noticedBy }), result: 'accepted' };
 }
 
 // ---------------------------------------------------------------- one more look at a failure

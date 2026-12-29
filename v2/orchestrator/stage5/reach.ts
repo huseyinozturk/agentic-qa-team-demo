@@ -10,16 +10,16 @@
 // The trace holds no value, and it is a hint only: a run that passed this time says
 // nothing about why the draft failed before.
 import ts from 'typescript';
-import type { TestCase } from '../../schemas.ts';
-import { parse } from '../audit-rework.ts';
+import type { CaseCheckItem, TestCase } from '../../schemas.ts';
+import { assertingNames, parse } from '../audit-rework.ts';
 import { ITEM_ID_RE } from '../mapping.ts';
 import { expectCallNodes } from '../repair.ts';
 import { documentedResponsePaths, endpointsIn, normalizedPath, type ContractSlice } from './contract-slice.ts';
 import type { DiagnosticCall, DiagnosticTrace } from './diagnostic-recorder.ts';
 import { isDocumentedValid, isStated, namesField, plainField, refusalsOf, rulesOfField } from './doc-bound.ts';
-import { answerRead, BASE_SEGMENT_RE, constantOf, httpCallsIn, isMutating, jsonPathsOf, payloadFields, readsBody, recordedCallsOf, shapeAt, type AnswerRead, type SpecHttpCall } from './spec-calls.ts';
+import { answerRead, BASE_SEGMENT_RE, constantOf, httpCallOf, httpCallsIn, isMutating, jsonPathsOf, payloadFields, readsBody, recordedCallsOf, shapeAt, type AnswerRead, type SpecHttpCall } from './spec-calls.ts';
 import { specFacts, type SpecFacts } from './spec-compare.ts';
-import { stimulusSteps } from './spec-events.ts';
+import { sideOf, stimulusSteps } from './spec-events.ts';
 
 export type UpstreamInput = {
   trace: DiagnosticTrace;
@@ -28,6 +28,8 @@ export type UpstreamInput = {
   contract: ContractSlice | null;
   /** The check item that failed, or null when the error names none. */
   itemId: string | null;
+  /** What that item is about. */
+  itemKind?: CaseCheckItem['kind'] | null;
   /** The line of the spec the error points to, when it is known. */
   line: number | null;
 };
@@ -37,11 +39,20 @@ export type Upstream = {
   reach: string | null;
   /** The way was clean, and the application refused the event itself with 400 or 403. When no fix gets past that, it is a finding and no missing result. */
   event_refused?: true;
+  /**
+   * The draft failed at a step that only prepares the test, and the application refused
+   * a call of it. Set when nothing else is known: `reach` says the same of a check of an
+   * outcome.
+   */
+  setup_refused?: string;
+  /** The same for a call that was refused over a right, with 401 or 403. Who may do something is a question for triage, unless the setup signed in the wrong actor (`setup-actor.ts`). */
+  setup_forbidden?: string;
 };
 
 const is4xx = (call: DiagnosticCall): boolean => call.status !== null && call.status >= 400 && call.status < 500;
 const is2xx = (call: DiagnosticCall): boolean => call.status !== null && call.status >= 200 && call.status < 300;
 const nameOf = (call: Pick<DiagnosticCall, 'method' | 'path'>): string => `${call.method} ${call.path}`;
+const statusOf = (call: DiagnosticCall): string => `${nameOf(call)} answered with status ${call.status}`;
 
 /** Which refusals the case itself is about. With a refusal but no status, every one could be. */
 function expectedRefusals(testCase: TestCase): (status: number) => boolean {
@@ -113,6 +124,18 @@ const signsIn = (call: DiagnosticCall): boolean => {
   return call.method === 'POST' && is2xx(call) && (isOwnRecord || segments.some((segment) => SIGN_IN_RE.test(segment))) && !segments.some((segment) => SIGN_OUT_RE.test(segment));
 };
 
+/** Says of a call whether it is the question of a page that did not know yet who is there: a read that got a 401 before anybody signed in. */
+function asksWhoIsThere(calls: readonly DiagnosticCall[]): (call: DiagnosticCall) => boolean {
+  const firstSignIn = Math.min(...calls.filter(signsIn).map((call) => call.index));
+  return (call) => call.method === 'GET' && call.status === 401 && Number.isFinite(firstSignIn) && call.index < firstSignIn;
+}
+
+/** Every call that was refused over a right, without the questions of a page that did not know yet who is there. */
+export function forbiddenCalls(calls: readonly DiagnosticCall[]): DiagnosticCall[] {
+  const isQuestion = asksWhoIsThere(calls);
+  return calls.filter((call) => FORBIDDEN.has(call.status ?? 0) && !isQuestion(call));
+}
+
 /**
  * Refusals that a draft may have to answer for. A page asks for much on its own, such
  * as who is signed in, and a refusal of that is a normal answer. So a call that the
@@ -124,8 +147,7 @@ const signsIn = (call: DiagnosticCall): boolean => {
 function ownRefusals(calls: readonly DiagnosticCall[], sent: readonly SpecHttpCall[], isExpected: (status: number) => boolean): DiagnosticCall[] {
   const isSent = (call: DiagnosticCall): boolean => sent.some((entry) => recordedCallsOf([call], entry).length > 0);
   const workedLater = (call: DiagnosticCall): boolean => calls.some((other) => other.index > call.index && other.method === call.method && other.path === call.path && is2xx(other));
-  const firstSignIn = Math.min(...calls.filter(signsIn).map((call) => call.index));
-  const isBeforeSignIn = (call: DiagnosticCall): boolean => call.method === 'GET' && call.status === 401 && Number.isFinite(firstSignIn) && call.index < firstSignIn;
+  const isBeforeSignIn = asksWhoIsThere(calls);
   return calls.filter((call) => is4xx(call) && !isExpected(call.status!) && !isBeforeSignIn(call) && (isSent(call) || (isMutating(call.method) && !workedLater(call))));
 }
 
@@ -147,6 +169,44 @@ function refusedAnswer(about: AnswerRead | null, calls: readonly DiagnosticCall[
   const own = alike.length === answers.length ? answers[alike.findIndex((entry) => entry.node === about.call.node)] : undefined;
   const read = own === undefined ? answers : [own];
   return read.length > 0 && read.every(({ status }) => status === 400 || status === 403) ? read[0] : null;
+}
+
+/** Refusals over what a test sent or left behind. */
+const SETUP_REFUSALS: ReadonlySet<number> = new Set([400, 404, 409, 422]);
+/** These say who may do something, and that is a question for triage, also in a setup. */
+const FORBIDDEN: ReadonlySet<number> = new Set([401, 403]);
+
+/** The call of an imported helper that stands before every stimulus of the spec, at the line an error names. */
+function setupHelperAt(sf: ts.SourceFile, line: number | null): ts.CallExpression | null {
+  if (line === null) return null;
+  const lineOf = (position: number): number => sf.getLineAndCharacterOfPosition(position).line + 1;
+  const found = sideOf(sf, assertingNames(sf)).events.find(({ type, node, phases }) => type === 'import' && phases.length > 0 && phases.every((phase) => phase === 'before')
+    && lineOf(node.getStart(sf)) <= line && line <= lineOf(node.getEnd()));
+  return found ? found.node as ts.CallExpression : null;
+}
+
+/**
+ * The refused call behind a failure of the setup: a check of a setup item, or a helper
+ * that ran before the stimulus. When the draft names the call, that call answers;
+ * otherwise every refusal that the draft has to answer for. The event of the case is no
+ * setup, whatever stands around it, and one refusal over a right next to another one is
+ * enough to leave the question open.
+ */
+function refusedSetup({ trace: { calls }, testCase, itemKind = null, line }: UpstreamInput, sf: ts.SourceFile, facts: SpecFacts, sent: readonly SpecHttpCall[], about: AnswerRead | null): { call: DiagnosticCall; is_forbidden: boolean } | null {
+  const helper = itemKind === null ? setupHelperAt(sf, line) : null;
+  if (itemKind !== 'setup' && helper === null) return null;
+  const isExpected = expectedRefusals(testCase);
+  const steps = [...stimulusSteps(sf).values()];
+  const events = [
+    ...steps.flatMap((step) => httpCallsIn(step, facts)),
+    ...endpointsIn(testCase.stimulus_contract?.stimulus_action ?? '').map(({ method, path }) => ({ method, path: normalizedPath(path) })),
+  ];
+  const named = helper === null ? about?.call ?? null : httpCallOf(helper, facts);
+  const answers = named === null ? ownRefusals(calls, sent, isExpected) : recordedCallsOf(calls, named).filter((call) => is4xx(call) && !isExpected(call.status!));
+  const own = answers.filter((call) => !events.some((event) => recordedCallsOf([call], event).length > 0));
+  const [first] = own;
+  if (first === undefined) return null;
+  return [SETUP_REFUSALS, FORBIDDEN].flatMap((kind) => (own.every(({ status }) => kind.has(status!)) ? [{ call: first, is_forbidden: kind === FORBIDDEN }] : []))[0] ?? null;
 }
 
 /** What the trace of a failing draft says about the way to its failing check. */
@@ -204,5 +264,9 @@ export function readUpstream(input: UpstreamInput): Upstream {
   const moved = [...own, ...earlier].find((read) => read.documented !== null);
   if (moved) return { broken: `the answer has no ${moved.documented}, which its document states: ${moved.text}`, reach: null };
   if (earlier.length > 0) reach ??= `the draft reads a field that the answer does not have: ${earlier[0].text}`;
-  return { broken: null, reach, ...(isEventRefused && isCleanWay && earlier.length === 0 ? { event_refused: true } : {}) };
+  const setup = refusedSetup(input, sf, facts, sent, about);
+  return {
+    broken: null, reach, ...(isEventRefused && isCleanWay && earlier.length === 0 ? { event_refused: true } : {}),
+    ...(setup === null ? {} : setup.is_forbidden ? { setup_forbidden: statusOf(setup.call) } : { setup_refused: statusOf(setup.call) }),
+  };
 }

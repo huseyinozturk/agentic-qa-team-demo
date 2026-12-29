@@ -9,11 +9,12 @@
 import type { TargetProfile } from '../../profile.ts';
 import type { AreaCasesOutput, TestCase } from '../../schemas.ts';
 import { atlasSliceForPacket, type Stage5Atlas } from './atlas.ts';
+import { groundingLines } from './capabilities.ts';
 import { actorsOf, caseKind, caseLine, pageFocusOf, screensOf, type PageFocus } from './case-facts.ts';
 import { buildContractSlice, MAX_CONTRACT_SLICE_TOKENS, textsOf, type ContractIndex, type ContractSlice } from './contract-slice.ts';
 import type { HelperSignatures } from './helper-signatures.ts';
 import { resolveAutomationConfig } from './limits.ts';
-import { contractPromptTokens, packetPromptOverheadTokens } from './prompts.ts';
+import { conditionalPromptTokens, contractPromptTokens, packetPromptOverheadTokens } from './prompts.ts';
 import { byText, CASE_ID_RE, estimateTokens, hashOf, sha256, SPEC_DIR } from './shared.ts';
 
 // ---------------------------------------------------------------- the budget of the first turn
@@ -108,6 +109,8 @@ export type PlanInput = {
    * sends a system prompt or tool descriptions adds those.
    */
   promptOverheadTokens?: number;
+  /** The lines about actors and capabilities that the author prompt will show. Default: those of the profile alone (`groundingLines`). */
+  grounding?: readonly string[];
   helpers?: Pick<HelperSignatures, 'text' | 'sha256'>;
   atlas?: Stage5Atlas | null;
   /** The API documents of the workspace (`loadContractIndex`). Without them no packet has a contract slice. */
@@ -178,7 +181,8 @@ export function planAreaPackets(input: PlanInput): AreaPacketPlan {
   const { area, kind, profile } = input;
   const config = resolveAutomationConfig(profile);
   const window = input.contextWindowTokens ?? config.contextWindowTokens;
-  const promptOverhead = input.promptOverheadTokens ?? packetPromptOverheadTokens(kind, profile);
+  // The author prompt always says what a test can use, so a caller who does not know these lines yet still has to leave room for them.
+  const promptOverhead = input.promptOverheadTokens ?? packetPromptOverheadTokens(kind, profile, undefined, input.grounding ?? groundingLines(profile, null));
   if (!Number.isSafeInteger(window) || window <= 0) throw new Error(`context window must be a positive integer (got ${String(window)})`);
   if (!Number.isSafeInteger(promptOverhead) || promptOverhead < 0) throw new Error(`prompt overhead must be a non-negative integer (got ${String(promptOverhead)})`);
 
@@ -234,7 +238,7 @@ export function planAreaPackets(input: PlanInput): AreaPacketPlan {
         case_tokens: caseTokens,
         contract_tokens: contract.tokens,
         // Its share and no more: what small cases leave of the first turn is no reason to fill it with pages.
-        atlas_tokens: kind === 'web' ? Math.min(MAX_ATLAS_TOKENS, Math.ceil(ceiling * ATLAS_SHARE.group), free - caseTokens - contract.tokens) : 0,
+        atlas_tokens: kind === 'web' ? Math.min(MAX_ATLAS_TOKENS, Math.ceil(ceiling * ATLAS_SHARE.group), Math.max(0, free - caseTokens - contract.tokens - conditionalPromptTokens(kind, members.map((member) => member.testCase)))) : 0,
       },
       input_sha256: '',
     };

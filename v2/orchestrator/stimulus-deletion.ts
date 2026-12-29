@@ -39,6 +39,8 @@ export type StimulusDeletionResult = {
   status: Exclude<StimulusDeletionStatus, 'not-run' | 'not-applicable'>;
   /** One line for the mapping and the run report. */
   detail: string;
+  /** The outcome item whose check failed first without the stimulus. Only with `sensitive`. */
+  item_id?: string;
 };
 
 export type StimulusDeletionOptions = {
@@ -135,7 +137,7 @@ function itemsFromStack(error: string, checks: readonly HelperCheck[]): string[]
 }
 
 /** What one run of the shortened spec says about its checks. */
-export function classifyDeletedRun(record: RunRecord, testCase: TestCase, checks: readonly HelperCheck[] = []): { status: StimulusDeletionResult['status']; detail: string } {
+export function classifyDeletedRun(record: RunRecord, testCase: TestCase, checks: readonly HelperCheck[] = []): Pick<StimulusDeletionResult, 'status' | 'detail' | 'item_id'> {
   const contract = testCase.stimulus_contract!;
   const inconclusive = (detail: string): { status: 'inconclusive'; detail: string } => ({ status: 'inconclusive', detail: shown(detail) });
   if (record.ok) return { status: 'blind', detail: blindMessage(contract.stimulus_marker) };
@@ -162,7 +164,7 @@ export function classifyDeletedRun(record: RunRecord, testCase: TestCase, checks
     const label = own.slice(0, at);
     const named = items.filter((id) => new RegExp(`(?<![\\w.-])${escapeRegExp(id)}(?![\\w-])`).test(label));
     const ids = named.length > 0 ? named : itemsFromStack(part, checks);
-    if (ids.length > 0 && ids.every((id) => outcomes.has(id))) return { status: 'sensitive', detail: shown(`fails on ${ids[0]} without its stimulus`) };
+    if (ids.length > 0 && ids.every((id) => outcomes.has(id))) return { status: 'sensitive', detail: shown(`fails on ${ids[0]} without its stimulus`), item_id: ids[0] };
     others.push(...ids.filter((id) => !outcomes.has(id)));
   }
   if (failed === 0) return inconclusive(`the run failed, but not on an assertion: ${text}`);
@@ -211,8 +213,8 @@ function changedSources(root: string, sources: AstAnalysis['sources']): string[]
 export async function runStimulusDeletionCheck(opts: StimulusDeletionOptions): Promise<StimulusDeletionResult> {
   const { testCase, specPath, specRun } = opts;
   const marker = testCase.stimulus_contract?.stimulus_marker ?? '';
-  const result = (status: StimulusDeletionResult['status'], detail: string): StimulusDeletionResult =>
-    ({ case_id: testCase.id, spec_path: specPath, marker, status, detail });
+  const result = (status: StimulusDeletionResult['status'], detail: string, itemId?: string): StimulusDeletionResult =>
+    ({ case_id: testCase.id, spec_path: specPath, marker, status, detail, ...(itemId === undefined ? {} : { item_id: itemId }) });
   if (!testCase.stimulus_contract || !DELETION_KINDS.has(testCase.stimulus_contract.kind)) {
     return result('inconclusive', 'the case declares no stimulus that is deleted');
   }
@@ -253,7 +255,7 @@ export async function runStimulusDeletionCheck(opts: StimulusDeletionOptions): P
         if (!control.ok) return result('inconclusive', shown(`the unchanged spec does not pass either: ${errorMessage(control.error ?? control.infraError?.message ?? '').trim() || 'no error text'}`));
       }
       unchanged(workspaceDir);
-      return result(verdict.status, verdict.detail);
+      return result(verdict.status, verdict.detail, verdict.item_id);
     });
   } catch (error) {
     return result('inconclusive', shown(`the check could not run: ${error instanceof Error ? error.message : String(error)}`));

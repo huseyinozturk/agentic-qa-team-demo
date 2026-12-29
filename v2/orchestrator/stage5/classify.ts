@@ -13,11 +13,21 @@
 //
 // Messages of the application can stand inside an error, so only the first line
 // of an error and the lines Playwright itself writes are read as a statement.
+//
+// A few failures that would go to triage name their own cause in the script: a call
+// that Playwright does not have, an action on an element of the wrong kind, a hidden
+// twin of a control that the atlas saw somewhere else, a setup call that was refused.
+// They get a fix, too. When none gets past them they end where they would have ended
+// without it (`keepsFailureOnExhaustion`).
 import type { InfraErrorRecord } from '../infra-error.ts';
 import type { AutomationDriftFinding, TestCase } from '../../schemas.ts';
+import { PLAYWRIGHT_LOCATOR_METHODS, PLAYWRIGHT_MATCHERS } from '../mapping-ast.ts';
+import type { ActionRepair } from './action-repair.ts';
 import { namedNodes, printedErrorStatus, type AriaNode } from './aria-page.ts';
+import { statesControlName, statesName } from './case-facts.ts';
 import type { ContractSlice } from './contract-slice.ts';
 import type { DiagnosticRun } from './diagnostic-recorder.ts';
+import { viewsOfCase, visibleTwinScopes, type PageFacts } from './page-facts.ts';
 import { readUpstream, type Upstream } from './reach.ts';
 import { byText, RUN_TIMED_OUT, RUN_TIMED_OUT_WHY, safeLine, scrubbed } from './shared.ts';
 import type { FailedStepInfo } from './verify.ts';
@@ -29,13 +39,22 @@ export type FailureVerdict = {
   reason: string;
   /** Where the failure lies. Only `reach` and `script` ever open a draft fix, and both have the class `script`. */
   zone?: FailureZone;
-  /** The draft fix may see none of the values that the application gave, also not on the page. */
+  /** A mark for a person who reads the evidence. It enforces nothing: the evidence of every draft fix is masked, whatever the zone. */
   valueBlind?: boolean;
   /**
    * The only thing in the way is that the application refused the event itself. A draft may
    * have sent it wrongly, so it gets its fix, but without one the refusal is a question for triage.
    */
   eventRefused?: true;
+  /** The action met a hidden instance of a control, and the atlas saw a visible one in another part of the page. */
+  hiddenDuplicate?: true;
+  /**
+   * Without the rule that opened the fix this would be a question for triage. So when no
+   * fix gets past it, it is one: the draft of the author stays, and the case has failed.
+   */
+  keepsFailureOnExhaustion?: true;
+  /** The one change that a fix of this failure may make (`action-repair.ts`). Every other one is refused. */
+  repair?: ActionRepair;
 };
 
 /** Whether a verdict may open a draft fix. Everything else belongs to triage. */
@@ -44,6 +63,8 @@ export const mayFix = (verdict: FailureVerdict): boolean => verdict.class === 's
 export type FailureInput = {
   /** The error of the run, or all of them in the order of the report. */
   error: string | readonly string[] | null;
+  /** For each of these errors, whether the code of the spec itself threw it. Without it the stack inside the text is asked. */
+  thrown_in_spec?: readonly boolean[];
   /** The runner's own word that something around the test failed. */
   infra_error?: Pick<InfraErrorRecord, 'code' | 'message'> | null;
   /** What `spec_lint` or a static gate refused, when the spec never ran. */
@@ -54,6 +75,8 @@ export type FailureInput = {
   aria_excerpt?: string | null;
   /** Drift the atlas recorded for the pages of the case. */
   drift?: ReadonlyArray<Pick<AutomationDriftFinding, 'role' | 'designed' | 'observed'>>;
+  /** The pages of the case as the atlas saw them before any run (`pagesOfCase`). */
+  pages?: readonly PageFacts[];
   /** Which of the two runs failed, as the check of the case recorded it. */
   attempt_failed?: 1 | 2 | null;
   /** Where in the case it failed (`failedStepInfo`). Without it only an error that proves itself opens a fix. */
@@ -64,6 +87,8 @@ export type FailureInput = {
   spec_source?: string;
   test_case?: TestCase;
   contract_slice?: ContractSlice | null;
+  /** Whether the setup of this draft signed in an actor whom another one may replace (`setup-actor.ts`). Asked only when a right was missing there. */
+  setup_actor?: () => boolean;
 };
 
 // ---------------------------------------------------------------- reading an error
@@ -131,6 +156,21 @@ function roleAndName(locator: string): { role: string; name: string } | null {
   return match ? { role: match[1], name: match[2].replace(/\\(.)/g, '$1') } : null;
 }
 
+const PRINTED_TEXT = String.raw`'((?:\\.|[^'\\])*)'`;
+/** Picks at the end of a locator say which of its elements is meant, and not what they are. */
+const PRINTED_END = String.raw`(?:\.(?:first|last)\(\)|\.nth\(-?\d+\))*$`;
+const PRINTED_ROLE = new RegExp(String.raw`(?:^|\.)getByRole\('([a-z]+)', \{ name: ${PRINTED_TEXT}(?:, exact: true)? \}\)${PRINTED_END}`);
+const PRINTED_LABEL = new RegExp(String.raw`(?:^|\.)getBy(?:Label|Text)\(${PRINTED_TEXT}(?:, \{ exact: true \})?\)${PRINTED_END}`);
+const unescapedText = (text: string): string => text.replace(/\\(.)/g, '$1');
+
+/** What a printed locator is about in the end, and what stands before that; null when it has no role and name, no label and no text. */
+function targetOf(locator: string): { role: string | null; name: string; scope: string } | null {
+  const role = PRINTED_ROLE.exec(locator);
+  if (role) return { role: role[1], name: unescapedText(role[2]), scope: locator.slice(0, role.index) };
+  const label = PRINTED_LABEL.exec(locator);
+  return label ? { role: null, name: unescapedText(label[1]), scope: locator.slice(0, label.index) } : null;
+}
+
 const folded = (text: string): string => text.replace(/\s+/g, ' ').trim().toLowerCase();
 
 // ---------------------------------------------------------------- the verdict
@@ -162,8 +202,8 @@ function classifyMessage(message: string, input: FailureInput): FailureVerdict {
     if (STRICT_IN_ASSERTION.test(message) && !RECEIVED.test(message)) return verdict('script', `an assertion finds more than one element: ${locatorOf(message) ?? first}`);
     const target = NOT_FOUND_IN_ASSERTION.test(message) && !RECEIVED.test(message) ? roleAndName(locatorOf(message) ?? '') : null;
     const drift = target && input.drift?.find((entry) => entry.role === target.role && folded(entry.designed) === folded(target.name));
-    // The guard allows no other new element inside an assertion, so nothing else here could be fixed.
-    if (drift) return verdict('script', `the atlas shows ${drift.role} "${drift.designed}" as "${drift.observed}"`);
+    // The guard allows no other new element inside an assertion, so nothing else here could be fixed. Nor a name that the case states: then the page is wrong.
+    if (drift && !(input.test_case && statesControlName(input.test_case, input.step?.itemId ? [input.step.itemId] : [], drift.designed))) return verdict('script', `the atlas shows ${drift.role} "${drift.designed}" as "${drift.observed}"`);
     return suspect(`an assertion failed: ${message.split('\n').find((line) => ASSERTION.test(line)) ?? first}`);
   }
 
@@ -187,14 +227,86 @@ function classifyMessage(message: string, input: FailureInput): FailureVerdict {
   return suspect(first === '' ? 'the run failed without an error text' : `no proof of a script error: ${first}`);
 }
 
-const messagesOf = (error: FailureInput['error']): string[] =>
-  (typeof error === 'string' ? [error] : [...(error ?? [])]).map((entry) => messageOf(entry).replace(TEST_TIMEOUT_LINE, '').trim()).filter(Boolean);
+const errorsOf = (error: FailureInput['error']): string[] => (typeof error === 'string' ? [error] : [...(error ?? [])]);
+const withoutTimeout = (error: string): string => messageOf(error).replace(TEST_TIMEOUT_LINE, '').trim();
+const messagesOf = (error: FailureInput['error']): string[] => errorsOf(error).map(withoutTimeout).filter(Boolean);
 
 /** What the trace says. A run that passed this time says nothing about the failure. */
 function upstreamOf(input: FailureInput): Upstream | null {
   const { diagnostic, spec_source: source, test_case: testCase } = input;
   if (!diagnostic || diagnostic.passed_on_diagnostic_rerun || source === undefined || testCase === undefined) return null;
-  return readUpstream({ trace: diagnostic.trace, source, testCase, contract: input.contract_slice ?? null, itemId: input.step?.itemId ?? null, line: input.step?.line ?? null });
+  return readUpstream({ trace: diagnostic.trace, source, testCase, contract: input.contract_slice ?? null, itemId: input.step?.itemId ?? null, itemKind: input.step?.itemKind ?? null, line: input.step?.line ?? null });
+}
+
+// ---------------------------------------------------------------- failures that name their cause in the script
+
+const NOT_A_FUNCTION = /^TypeError: ([^\n]*)\.([A-Za-z_$][\w$]*) is not a function(?:\n|$)/;
+/** `(0, _test.expect)(locator)`: how the transpiled spec writes its own `expect`. The runtime prints a space before the comma. */
+const TRANSPILED_EXPECT = /^\(0\s*,\s*_\w+\.expect\)/;
+/** Methods of the values that JSON has. When one of them is missing the value is of another kind, and that value may come from the application. */
+const VALUE_METHODS: ReadonlySet<string> = new Set([Array.prototype, String.prototype, Number.prototype, Boolean.prototype, Object.prototype].flatMap((prototype) => Object.getOwnPropertyNames(prototype)));
+/** The first frame of the stack that stands in the text of an error. */
+const topFrameInSpec = (error: string): boolean => /\.spec\.[cm]?[jt]sx?:\d+:\d+\)?\s*$/.test(error.split('\n').find((line) => /^\s*at /.test(line)) ?? '');
+
+/** A matcher or a method that Playwright does not have, called by the spec itself. */
+function unknownCall(message: string, isThrownInSpec: boolean): string | null {
+  const [, callee, name] = NOT_A_FUNCTION.exec(message) ?? [];
+  if (name === undefined || PLAYWRIGHT_MATCHERS.has(name) || PLAYWRIGHT_LOCATOR_METHODS.has(name)) return null;
+  return TRANSPILED_EXPECT.test(callee) || (isThrownInSpec && !VALUE_METHODS.has(name)) ? name : null;
+}
+
+/** The element that an action found is none that this action works on: text into a `<div>`, an option of something that is no list. */
+const FORM_MISUSE = /^(?:Error: )?(?:Element is not an? <(?:input|select)>|Malformed value\b)/;
+function formMisuse(message: string, line: number | null): ActionRepair | null {
+  const [, method, says = ''] = ASSERTION.test(message) ? [] : API_CALL.exec(message) ?? [];
+  if (method === undefined || !FORM_MISUSE.test(says)) return null;
+  const locator = locatorOf(message);
+  const target = locator === null ? null : targetOf(locator);
+  return { kind: 'form-misuse', method, target: target && { role: target.role, name: target.name }, line };
+}
+
+const RESOLVED = /^\s*-?\s*(?:\d+ × )?locator resolved to /m;
+const NOT_VISIBLE = /^\s*-?\s*(?:\d+ × )?element is not visible\s*$/m;
+/** Any other word about the element than that it is hidden. A covered, disabled or far away control may be the defect itself. */
+const OTHER_OBSTACLE = /intercepts pointer events|element is (?:outside of the viewport|disabled|not (?!visible\b))/;
+
+/**
+ * An action that waited for a hidden control, while the atlas saw a visible one of the
+ * same role and name in another part of every page of the case that has it. Null for
+ * every other reason why an action had no effect, and without that proof.
+ */
+function hiddenTwin(message: string, input: FailureInput): ActionRepair | null {
+  const [, method, says = ''] = ASSERTION.test(message) ? [] : API_CALL.exec(message) ?? [];
+  if (method === undefined || !ACTIONS.has(method) || !TIMED_OUT.test(says) || !RESOLVED.test(message) || !NOT_VISIBLE.test(message) || OTHER_OBSTACLE.test(message)) return null;
+  const target = targetOf(locatorOf(message) ?? '');
+  if (target === null || target.role === null) return null;
+  const node = { role: target.role, name: target.name };
+  // A part that the locator looks inside already is no other one.
+  const isOther = ({ role, testid }: { role: string; testid?: string }): boolean => !target.scope.includes(testid === undefined ? `getByRole('${role}'` : `getByTestId('${testid}'`);
+  return visibleTwinScopes(input.pages ?? [], node, viewsOfCase(input.test_case)).some(isOther) ? { kind: 'hidden-duplicate', method, target: node, line: input.step?.line ?? null } : null;
+}
+
+/** What a failure that would go to triage says about its own cause in the script. Every error that is a question has to say the same, or it stays one. */
+function causeInScript(input: FailureInput, upstream: Upstream | null): FailureVerdict | null {
+  const errors = errorsOf(input.error);
+  const open = errors.flatMap((error, i) => {
+    const message = withoutTimeout(error);
+    return message === '' || classifyMessage(message, input).class !== 'app-suspect' ? [] : [{ message, isThrownInSpec: input.thrown_in_spec?.[i] ?? topFrameInSpec(error) }];
+  });
+  const [{ message: first, isThrownInSpec } = { message: '', isThrownInSpec: false }, ...more] = open;
+  if (first === '') return null;
+  const kept = { keepsFailureOnExhaustion: true } as const;
+  const unknown = unknownCall(first, isThrownInSpec);
+  if (unknown !== null && more.every((entry) => unknownCall(entry.message, entry.isThrownInSpec) !== null)) return { ...verdict('script', `the spec calls ${unknown}, which Playwright does not have: ${first.split('\n')[0]}`), ...kept };
+  // Only one action can be the one that the fix may change.
+  if (more.length > 0) return null;
+  const misuse = formMisuse(first, input.step?.line ?? null);
+  if (misuse !== null) return { ...verdict('script', `${misuse.method} works on another kind of element: ${first.split('\n')[0]}`), ...kept, repair: misuse };
+  const twin = hiddenTwin(first, input);
+  if (twin !== null) return { ...reached(`${twin.method} met a hidden ${twin.target!.role} "${twin.target!.name}", and the atlas saw a visible one in another part of the page`), hiddenDuplicate: true, ...kept, repair: twin };
+  // Who may do something is a question about the application, unless the draft let the wrong actor prepare its test.
+  const refused = upstream?.setup_refused ?? (upstream?.setup_forbidden && input.setup_actor?.() ? upstream.setup_forbidden : undefined);
+  return refused === undefined ? null : { ...reached(`the draft never got past its setup: ${refused}`), ...kept };
 }
 
 /**
@@ -210,7 +322,7 @@ function upstreamOf(input: FailureInput): Upstream | null {
  * 6. Neither did it when an earlier call was refused, or lacked a field that the draft reads, or when the check reads its value from a refusal of the event
  *    (`eventRefused`: when no fix gets past that one, triage hears of it all the same).
  * 7. Nor when the event was refused over a field of which neither the case nor a document says anything.
- * 8. Any other failed check is a question about the application.
+ * 8. Any other failure is a question about the application, unless it names a cause in the script (`causeInScript`).
  */
 export function classifyFailure(input: FailureInput): FailureVerdict {
   const [finding] = input.static_findings ?? [];
@@ -244,13 +356,17 @@ export function classifyFailure(input: FailureInput): FailureVerdict {
   if (input.attempt_failed === 2 && !(messages.length > 0 && messages.every(isAmbiguousCall))) return verdict('state-dependent', `the first run passed and the second one failed: ${byError.reason}`);
   if (byError.class === 'script' && messages.some(provesItself)) return byError;
 
-  const { phase = 'unknown', itemKind = null } = input.step ?? {};
-  if (phase === 'before-oracle') return reached(`it failed before the first check of an outcome: ${byError.reason}`);
+  const { phase = 'unknown', itemKind = null, line = null } = input.step ?? {};
+  if (phase === 'before-oracle') {
+    // An action on the wrong kind of element has one repair wherever it stands. One whose target has no name keeps the rules of every other locator here.
+    const misuse = messages.length === 1 ? formMisuse(messages[0], line) : null;
+    return { ...reached(`it failed before the first check of an outcome: ${byError.reason}`), ...(misuse !== null && misuse.target !== null ? { repair: misuse } : {}) };
+  }
   if (byError.class === 'script') return byError;
   if (upstream?.reach && (itemKind === 'expectation' || phase === 'in-stimulus')) {
     return { ...reached(`the draft never reached what it checks: ${upstream.reach}`), ...(upstream.event_refused ? { eventRefused: true } : {}) };
   }
-  return byError;
+  return causeInScript(input, upstream) ?? byError;
 }
 
 // ---------------------------------------------------------------- one cause behind many failures
@@ -265,6 +381,9 @@ export type FailedSpec = {
   route?: string | null;
   /** Where in its case the spec failed (`failedStepInfo`). */
   step?: Pick<FailedStepInfo, 'phase' | 'itemKind'>;
+  /** The case, and its pages as the atlas saw them before any run. Without both nothing proves that the application lacks an element. */
+  test_case?: TestCase;
+  pages?: readonly PageFacts[];
 };
 
 /** What the area knows about its pages. Without it a cluster has no cause. */
@@ -275,10 +394,13 @@ export type ClusterContext = {
   not_seen_when_opened: readonly AriaNode[];
   /** Designed names that a page shows in another form. The atlas recorded that, so a fix may use the observed one. */
   renamed?: readonly AriaNode[];
+  /** Every route that the atlas opened before any run, and how that went. */
+  states?: ReadonlyArray<Pick<PageFacts, 'route' | 'health'>>;
 };
 
 /**
- * `drift`: no page of the area has the element, so no draft is worth a fix.
+ * `drift`: the case names the element and no page of the area has it, or the route did
+ * not even open for the atlas. Triage hears of it, and its drafts still get their fix.
  * `repairable`: the drafts look for something in the wrong way or too early, and what
  * repairs one of them may repair all. `symptom`: they met at an element or a route
  * that is there; the cluster is worth a line for triage, and every case goes its own way.
@@ -298,6 +420,9 @@ export type FailureCluster = {
 const routeSignature = (route: string): string =>
   route.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, '').replace(/\?[^#]*/g, '')
     .split('/').map((segment) => (/^(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{24,})$/i.test(segment) ? '{id}' : segment)).join('/').replace(/(?<=[^/#])\/+$/, '') || '/';
+
+/** The same for a route as a design or a profile writes it: `/orders/{orderId}` and `/orders/:id`. */
+const templateSignature = (route: string): string => safeLine(routeSignature(route.replace(/(?<=\/)(?:\{[^}/]*\}|:[A-Za-z_]\w*)(?=\/|$)/g, '{id}')));
 
 /** What a failure looks for, and the error that says so. */
 type Symptom = { kind: FailureCluster['kind']; signature: string; locator: string | null; message: string };
@@ -320,12 +445,21 @@ function symptomOf(failure: FailedSpec): Symptom | null {
 type Member = { failure: FailedSpec; symptom: Symptom };
 
 /** Whether a cluster proves that the application lacks something. In doubt it does not: then a fix may be tried. */
-function causeOf(kind: FailureCluster['kind'], members: readonly Member[], { pages, not_seen_when_opened: notSeen, renamed = [] }: ClusterContext): ClusterCause {
+function causeOf(kind: FailureCluster['kind'], members: readonly Member[], { pages, not_seen_when_opened: notSeen, renamed = [], states = [] }: ClusterContext): ClusterCause {
   // A value was read, so the element is there.
   if (members.some(({ symptom }) => RECEIVED.test(symptom.message))) return 'symptom';
   const mayBeTheDraft = ({ failure: { step }, symptom }: Member): boolean => isAmbiguous(symptom.message) || step?.phase === 'before-oracle' || step?.itemKind === 'setup';
-  // A route has no locator that could be carried from one draft to the next.
-  if (kind === 'route') return members.some(mayBeTheDraft) ? 'symptom' : 'drift';
+  // A route has no locator that could be carried from one draft to the next. One that opened before the runs is there.
+  if (kind === 'route') {
+    const atRoute = states.filter(({ route }) => templateSignature(route) === members[0].symptom.signature);
+    return members.some(mayBeTheDraft) || atRoute.length === 0 || atRoute.some(({ health }) => health === 'ok') ? 'symptom' : 'drift';
+  }
+  /** The case asks for the element by this name, and it cannot just stand in a dialog or on a phone that nobody looked at. */
+  const isRequired = ({ failure: { test_case: testCase, pages: own = [] }, symptom }: Member): boolean => {
+    const wanted = roleAndName(symptom.locator!);
+    return wanted !== null && testCase !== undefined && statesName(testCase, [], wanted.name)
+      && own.length > 0 && own.every(({ overlays, responsive }) => overlays !== 'discarded' && responsive !== 'not-captured');
+  };
   const isNowhere = ({ symptom }: Member): boolean => {
     const wanted = roleAndName(symptom.locator!);
     if (wanted === null || pages.length === 0) return false;
@@ -334,13 +468,13 @@ function causeOf(kind: FailureCluster['kind'], members: readonly Member[], { pag
     const isDesigned = (node: AriaNode): boolean => shows(node) || (node.role === wanted.role && folded(wanted.name).includes(folded(node.name)));
     return ![...notSeen, ...renamed].some(isDesigned) && pages.every((page) => !page.truncated && !page.nodes.some(shows));
   };
-  return members.every((member) => !mayBeTheDraft(member) && isNowhere(member)) ? 'drift' : 'repairable';
+  return members.every((member) => !mayBeTheDraft(member) && isNowhere(member) && isRequired(member)) ? 'drift' : 'repairable';
 }
 
 /**
  * Failures of at least `minClusterSize` specs at the same element or route. Two
- * failures of one spec count once. With a `context` every cluster has a cause, and
- * only a `drift` is a reason to give up on its drafts before anybody tried a fix.
+ * failures of one spec count once. With a `context` every cluster has a cause. None is
+ * a reason to give up on a draft before anybody tried a fix.
  */
 export function detectFailureClusters(failures: readonly FailedSpec[], minClusterSize: number = MIN_CLUSTER_SIZE, context?: ClusterContext): FailureCluster[] {
   const clusters = new Map<string, Member[]>();

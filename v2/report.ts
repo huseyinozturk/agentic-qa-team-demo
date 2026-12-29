@@ -204,6 +204,8 @@ export type RunReport = {
   notReached?: Array<{ case_id: string; reason: string }>;
   /** Verified cases whose two runs shared one application instance; present only when there are any. */
   verifiedShared?: string[];
+  /** Cases without a test whose author named something the runner can do; present only when there are any. None of them counts as verified. */
+  contestedNeeds?: Array<{ case_id: string; missing_need: string }>;
   /** Names that Stage 5 in packets found different on the page, and elements many specs did not find; present only when there are any. */
   driftFindings?: AutomationDriftFinding[];
   totals: RunReportTotals;
@@ -985,12 +987,20 @@ function sharedVerifiedCases(workspaceDir: string): string[] {
     .flatMap((entry) => (entry.state === 'verified' && entry.verification_mode === 'shared-repeat' && typeof entry.case_id === 'string' ? [entry.case_id] : [])))].sort();
 }
 
-/** The drift findings of all manifests that hold to their schema; the others are already a problem of their own. */
-function driftFindings(workspaceDir: string): AutomationDriftFinding[] {
-  return listRegularFiles(workspaceDir, 'work/automation', '.json')
-    .map((file) => readJsonFile<AutomationAreaOutput>(workspaceDir, `work/automation/${file.name}`))
-    .flatMap((manifest) => (manifest !== null && validateAutomationManifest(manifest).ok ? manifest.drift_findings ?? [] : []));
+/** Cases that have no test although the runner can do what their author said was missing, by the mark of the orchestrator. */
+function contestedNeeds(workspaceDir: string): Array<{ case_id: string; missing_need: string }> {
+  return automationManifests(workspaceDir).flatMap(({ specs }) => specs)
+    .flatMap(({ case_id, missing_need: need, missing_need_contested: isContested }) => (isContested === true ? [{ case_id, missing_need: need ?? '' }] : []))
+    .sort((a, b) => (a.case_id < b.case_id ? -1 : 1));
 }
+
+/** All manifests that hold to their schema; the others are already a problem of their own. */
+const automationManifests = (workspaceDir: string): AutomationAreaOutput[] => listRegularFiles(workspaceDir, 'work/automation', '.json')
+  .map((file) => readJsonFile<AutomationAreaOutput>(workspaceDir, `work/automation/${file.name}`))
+  .filter((manifest): manifest is AutomationAreaOutput => manifest !== null && validateAutomationManifest(manifest).ok);
+
+/** The drift findings of all manifests that hold to their schema; the others are already a problem of their own. */
+const driftFindings = (workspaceDir: string): AutomationDriftFinding[] => automationManifests(workspaceDir).flatMap((manifest) => manifest.drift_findings ?? []);
 
 export function buildRunReport(
   workspaceDir: string,
@@ -1100,6 +1110,7 @@ export function buildRunReport(
   const notReached = notReachedCases(state, unverified);
   const drift = driftFindings(workspaceDir);
   const verifiedShared = sharedVerifiedCases(workspaceDir);
+  const contested = contestedNeeds(workspaceDir);
   const auditCompleted =
     opts.audit === undefined
       ? Boolean(
@@ -1129,6 +1140,7 @@ export function buildRunReport(
     ...(unverified === undefined ? {} : { unverified }),
     ...(notReached.length === 0 ? {} : { notReached }),
     ...(verifiedShared.length === 0 ? {} : { verifiedShared }),
+    ...(contested.length === 0 ? {} : { contestedNeeds: contested }),
     ...(drift.length === 0 ? {} : { driftFindings: drift }),
     totals,
     verifiedCases,
@@ -1309,6 +1321,18 @@ export function renderRunReportMarkdown(report: RunReport): string {
       '## Verified on a shared application',
       '',
       `${plural(report.verifiedShared.length, 'case was', 'cases were')} accepted after two runs on a shared application (\`verified-shared\`): ${cell(report.verifiedShared.join(', '))}. That proves less than a run on a fresh instance, because data of others can hide or cause a result.`,
+      '',
+    );
+  }
+  if (report.contestedNeeds) {
+    lines.push(
+      `## Cases without a test for a contested reason: ${report.contestedNeeds.length}`,
+      '',
+      'The author of these tests named a missing capability that the runner has. Nobody can prove that the author is wrong, so the case has no test, and it counts like a failure.',
+      '',
+      '| Case | What the author says is missing (untrusted) |',
+      '| --- | --- |',
+      ...report.contestedNeeds.map((entry) => `| ${cell(entry.case_id)} | ${cell(entry.missing_need)} |`),
       '',
     );
   }

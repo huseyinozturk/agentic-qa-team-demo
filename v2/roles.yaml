@@ -133,8 +133,8 @@ roles:
     tools: [Read]
     bash_allow: []
     mcp_tools: [validate_output]
-    reads: [inputs/environment.json, inputs/env-capabilities.json, inputs/source-hierarchy.md, work/cases/, work/testability.json, work/evidence/, work/watch.json, inputs/tracker/all-tickets.json]
-    writes: [work/triage.json]
+    reads: [inputs/environment.json, inputs/env-capabilities.json, inputs/source-hierarchy.md, work/cases/, work/testability.json, work/evidence/, work/watch.json, inputs/tracker/all-tickets.json, work/triage-shards/]
+    writes: [work/triage.json, work/triage-shards/]
     output_schema: triage
     gate: checkTriageGate
 

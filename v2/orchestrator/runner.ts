@@ -14,10 +14,10 @@ import {
   type StatementEntry,
 } from './workspace.ts';
 import { ExecutionBroker } from '../broker/server.ts';
-import { projectSpecPreflightProblems, runnerCommand, urlPort } from '../broker/tools.ts';
+import { errorContexts, projectSpecPreflightProblems, runnerCommand, urlPort } from '../broker/tools.ts';
 import { loadBuiltinTokenMartProfile, loadEffectiveProfile, type TargetProfile } from '../profile.ts';
 import { resolveActorEnv, scrubSecrets, scrubSecretsDeep } from './actor-env.ts';
-import type { AriaExcerpt } from './aria-excerpt.ts';
+import { fixAriaExcerpt, type AriaExcerpt } from './aria-excerpt.ts';
 import { planTargetEgress, startTargetProxy } from './target-egress.ts';
 import { runProjectSpecs } from './project-runner.ts';
 import { isInfraError, type InfraErrorCode, type InfraErrorRecord } from './infra-error.ts';
@@ -47,10 +47,17 @@ export type RunRecord = {
   errors?: RunFailure[];
   /** The page a failed web case ended on: untrusted text of the application. Only with `failureDetails`. */
   ariaExcerpt?: AriaExcerpt;
+  /** More of the same page, what is open on it first. Only for the prompt of a draft fix: no verdict may rest on it. Left out when `ariaExcerpt` is the whole page. */
+  fixAriaExcerpt?: AriaExcerpt;
 };
 
 /** One error of a run, and the line of the spec it points to when it points there. */
-export type RunFailure = { message: string; line: number | null };
+export type RunFailure = {
+  message: string;
+  line: number | null;
+  /** The spec called something that is no function, in its own code and not in a helper, a library or the page. */
+  thrown_in_spec?: true;
+};
 
 export type RerunAttempt = {
   ok: boolean;
@@ -258,6 +265,16 @@ export class BrokerCaseRunner {
     this.broker = new ExecutionBroker({ apiUrl: opts.apiUrl, webUrl: opts.webUrl });
   }
 
+  /** The failed page again, for the prompt of a draft fix. The answer of the broker has no room for it, but this process keeps the evidence of the run. */
+  private fixPage(evidenceRefs: readonly string[]): AriaExcerpt | null {
+    const secrets = this.opts.profile ? resolveActorEnv(this.opts.profile).secrets : [];
+    for (const text of errorContexts(this.resultsDir, evidenceRefs)) {
+      const page = fixAriaExcerpt(text, secrets);
+      if (page !== null) return page;
+    }
+    return null;
+  }
+
   async run(caseId: string): Promise<RunRecord> {
     try {
       this.address ??= await this.broker.listen();
@@ -280,13 +297,14 @@ export class BrokerCaseRunner {
           ['http:', '', `${this.address.host}:${this.address.port}`].join('/'),
           token,
           { flows: [caseId], repeat: 1 },
-        ) as { results?: Array<{ case_id?: string; status?: string; error_excerpt?: string; aria_excerpt?: AriaExcerpt }> } | undefined;
+        ) as { results?: Array<{ case_id?: string; status?: string; error_excerpt?: string; aria_excerpt?: AriaExcerpt; evidence_refs?: string[] }> } | undefined;
         const result = structured?.results?.find((entry) => entry.case_id === caseId) ?? structured?.results?.[0];
         const recorded = latestRunForCaseSince(this.resultsDir, caseId, beforeCount);
         if (recorded) {
           const infraError = failedRunInfraError(recorded, result?.status);
           const page = this.opts.failureDetails === true && !recorded.ok ? result?.aria_excerpt : undefined;
-          return { ...recorded, ...(infraError ? { infraError } : {}), ...(page === undefined ? {} : { ariaExcerpt: page }) };
+          const more = page?.truncated === true ? this.fixPage(result?.evidence_refs ?? []) : null;
+          return { ...recorded, ...(infraError ? { infraError } : {}), ...(page === undefined ? {} : { ariaExcerpt: page }), ...(more === null ? {} : { fixAriaExcerpt: more }) };
         }
         const ok = result?.status === 'passed';
         return {

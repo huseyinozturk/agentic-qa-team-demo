@@ -18,7 +18,7 @@ export const HTTP_METHODS: ReadonlySet<string> = new Set(['delete', 'fetch', 'ge
 /** Some of them are also calls of these. */
 const COLLECTIONS: ReadonlySet<string> = new Set(['FormData', 'Headers', 'Map', 'Set', 'URLSearchParams', 'WeakMap', 'WeakSet']);
 /** Calls on a text or a list, also on an imported one. They do nothing outside the test. */
-const PURE_METHODS: ReadonlySet<string> = new Set([
+export const PURE_METHODS: ReadonlySet<string> = new Set([
   'at', 'concat', 'endsWith', 'entries', 'every', 'filter', 'find', 'findIndex', 'flat', 'flatMap', 'forEach', 'includes', 'indexOf', 'join', 'keys', 'map', 'match', 'padEnd', 'padStart',
   'reduce', 'repeat', 'replace', 'replaceAll', 'slice', 'some', 'split', 'startsWith', 'substring', 'test', 'toFixed', 'toLocaleString', 'toLowerCase', 'toString', 'toUpperCase', 'trim', 'values',
 ]);
@@ -89,6 +89,22 @@ const importedNames = (sf: ts.SourceFile, roots: ReadonlySet<string>): Set<strin
   }
   return names;
 };
+
+/** Where each imported name comes from: `./support.ts#signIn`. */
+export function importOrigins(sf: ts.SourceFile): Map<string, { specifier: string; imported: string; origin: string }> {
+  const out = new Map<string, { specifier: string; imported: string; origin: string }>();
+  for (const statement of sf.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const specifier = statement.moduleSpecifier.text;
+    walk(statement, (node) => {
+      if ((ts.isImportSpecifier(node) || ts.isNamespaceImport(node) || ts.isImportClause(node)) && node.name) {
+        const imported = ts.isImportSpecifier(node) ? (node.propertyName ?? node.name).text : ts.isNamespaceImport(node) ? '*' : 'default';
+        out.set(node.name.text, { specifier, imported, origin: `${specifier}#${imported}` });
+      }
+    });
+  }
+  return out;
+}
 
 /** `new Map()`, a name for one, or the `searchParams` and `headers()` of something: `get` reads there and sends nothing. */
 function isCollection(object: ts.Expression, facts: SpecFacts): boolean {

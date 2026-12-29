@@ -71,6 +71,7 @@ import {
   type GateResult,
   type MissingTestIdRef,
   type TrackerTicket,
+  type TriageGateOptions,
 } from './gates.ts';
 import {
   areaOfCase,
@@ -176,6 +177,18 @@ import {
 import { renderDesignCoverageMarkdown } from './design-obligations.ts';
 import { locatorPolicy } from './locator-policy.ts';
 import { collectTestabilityDebt, settleByExecution, TESTABILITY_DEBT_FILE } from './testability-debt.ts';
+import {
+  dropTriageRollUp,
+  MAX_TRIAGE_SHARD_CASES,
+  planTriageShards,
+  retireTriageShards,
+  runTriageShardStage,
+  singleTriageRole,
+  triageGateContext,
+  triageModeFor,
+  type NotReachedEntry,
+  type TriageShardJob,
+} from './triage-shards.ts';
 import { analystSourceNotes, strategistSourceNotes } from './source-freshness.ts';
 import { activeAnswerHashes, assertOwnerAnswerInventory, changedOwnerAnswers, ownerAnswerHashes } from '../owner-answers.ts';
 import {
@@ -256,6 +269,8 @@ export type EngineOptions = {
   repairKillGuard?: KillGuardRunner;
   /** Hard cap on one repair packet's UTF-8 size; default `DEFAULT_REPAIR_PACKET_MAX_BYTES`. */
   maxRepairPacketBytes?: number;
+  /** With more failing cases than this Stage 7 runs in shards, each of at most as many; default `MAX_TRIAGE_SHARD_CASES`. */
+  maxTriageShardCases?: number;
   /**
    * The scenario's live bug flags, hashed into the Stage 6 checkpoint. Default:
    * the backend's /flags for live runs; nothing when a suiteExecutor is injected.
@@ -1070,6 +1085,20 @@ function markJobSkipped(
   };
 }
 
+/** Checkpoint hit: a job completed cleanly for exactly these inputs, and for this execution where it depends on one. */
+function isCheckpointHit(
+  workspaceDir: string,
+  existing: JobRecord | undefined,
+  now: { outputPath: string; inputHash: string; executionId?: string; shardExecutionKey?: string },
+): boolean {
+  return existing !== undefined &&
+    existing.status === 'done' &&
+    fs.existsSync(path.join(workspaceDir, now.outputPath)) &&
+    existing.inputHash === now.inputHash &&
+    (now.executionId === undefined || existing.executionId === now.executionId) &&
+    (now.shardExecutionKey === undefined || existing.shardExecutionKey === now.shardExecutionKey);
+}
+
 /** Time for a stalled provider to recover before the one more call. */
 const ZERO_TURN_BACKOFF_MS = 5_000;
 
@@ -1093,6 +1122,8 @@ async function runJobWithGate<Y extends boolean = false>(params: {
   prices: Record<string, ModelPrice>;
   effectiveBudget: EffectiveBudget;
   executionId?: string;
+  /** Instead of `executionId`, for a job that depends only on the executions of its own cases (a Stage 7 shard). */
+  shardExecutionKey?: string;
   /** Deterministic gate inputs pinned for the role's `validate_output` broker tool. */
   gateContext?: Record<string, unknown>;
   /** Extra pinned input hash component (e.g. the test design skill version). */
@@ -1133,6 +1164,7 @@ async function runJobWithGate<Y extends boolean = false>(params: {
     prices,
     effectiveBudget,
     executionId,
+    shardExecutionKey,
     gateContext,
     inputHashExtra,
     allowRemoteTarget,
@@ -1158,13 +1190,7 @@ async function runJobWithGate<Y extends boolean = false>(params: {
     provider: role.provider,
     model: role.model,
   });
-  if (
-    existing &&
-    existing.status === 'done' &&
-    fs.existsSync(absOut) &&
-    existing.inputHash === currentInputHash &&
-    (executionId === undefined || existing.executionId === executionId)
-  ) {
+  if (existing && isCheckpointHit(meta.workspaceDir, existing, { outputPath, inputHash: currentInputHash, executionId, shardExecutionKey })) {
     // The input hash just matched, so the current sources are the ones the
     // job ran on: record them for stage-limited runs (this also backfills a
     // checkpoint saved before source/output hashes existed).
@@ -1178,7 +1204,10 @@ async function runJobWithGate<Y extends boolean = false>(params: {
   // changed since it last ran (failed, paused or interrupted), with a fresh
   // attempt budget; usage stays accumulated for the budget caps.
   const inputChanged = existing !== undefined && existing.inputHash !== currentInputHash;
-  const executionChanged = existing !== undefined && executionId !== undefined && existing.executionId !== executionId;
+  const executionChanged = existing !== undefined && (
+    (executionId !== undefined && existing.executionId !== executionId) ||
+    (shardExecutionKey !== undefined && existing.shardExecutionKey !== shardExecutionKey)
+  );
   const changed = inputChanged || executionChanged;
   const ranBefore = existing !== undefined && (existing.status === 'failed' || existing.inputHash !== undefined);
   if (existing && (existing.status === 'done' || existing.status === 'skipped' || (ranBefore && changed))) {
@@ -1235,6 +1264,7 @@ async function runJobWithGate<Y extends boolean = false>(params: {
   rec.inputHash = currentInputHash;
   delete rec.promotedFrom;
   if (executionId) rec.executionId = executionId;
+  if (shardExecutionKey) rec.shardExecutionKey = shardExecutionKey;
 
   // An output rejected for warnings alone was acceptable, so the retries stay
   // available for errors: that round adds one attempt, and happens once.
@@ -1508,6 +1538,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     prRef: opts.prRef,
   });
   const explicitResetPolicy = opts.resetPolicy === undefined ? undefined : validateResetPolicy(opts.resetPolicy);
+  const maxTriageShardCases = opts.maxTriageShardCases ?? MAX_TRIAGE_SHARD_CASES;
+  if (!Number.isSafeInteger(maxTriageShardCases) || maxTriageShardCases < 1) throw new Error('maxTriageShardCases must be a positive integer');
   const meta = loadWorkspaceMeta(opts.workspaceDir);
   // Fail fast, before any model turn: a corrupt or symlinked test data config
   // would otherwise surface only at Stage 6.
@@ -2961,6 +2993,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     }
   }
   executionId = execRes.executionId;
+  // Other failures may need the other way to explain them.
+  if (!reusable) delete state.triage_mode;
   state.executionSummary = {
     total: execRes.total,
     passed: execRes.passed,
@@ -3272,6 +3306,8 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
     saveRunState(meta.controlDir, state);
 
     if (!needsTriage) {
+      dropTriageRollUp(meta.workspaceDir, state);
+      retireTriageShards(state);
       markJobSkipped(state, {
         jobId: 'triage-drafter',
         role: 'triage-drafter',
@@ -3282,61 +3318,109 @@ export async function runPipeline(opts: EngineOptions): Promise<EngineOutcome> {
       writeRegularFile(meta.workspaceDir, 'work/triage.json', JSON.stringify(triageOut, null, 2) + '\n');
       saveRunState(meta.controlDir, state);
     } else {
+      const triageRole = singleTriageRole(manifest.roles['triage-drafter']);
       const notReached = packetStage && readRegularFile(meta.workspaceDir, NOT_REACHED_FILE) !== null ? [NOT_REACHED_FILE] : [];
       const evidencePaths = [...Object.values(execRes.evidencePackets), ...notReached];
-      const trRes = await runJobWithGate({
-        jobId: 'triage-drafter',
-        role: manifest.roles['triage-drafter'],
-        outputPath: 'work/triage.json',
-        contextFiles: [
-          ...evidencePaths,
-          ...declaredContextFiles(meta.workspaceDir, manifest.roles['triage-drafter']).filter((file) => file !== 'work/evidence/'),
-        ],
-        buildPrompt: (errs) => buildTriagePrompt(manifest.roles['triage-drafter'], evidencePaths, 'work/triage.json', errs, profile),
-        gate: (v) => checkTriageGate(v, execRes.failingCases, meta.workspaceDir, {
-          currentExecutionId: executionId,
-          caseExecutionIds: caseExecutions,
-          caseDefinitions: allCases,
-          requireObservedQuote: true,
-          statementIds: inventory.map((s) => s.id),
-          ticketKeys: allTicketKeys,
-          missingTestIdCases,
-        }),
-        meta,
-        state,
-        adapters: opts.adapters,
-        allowFallback,
-        defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
-        manifest,
-        providers,
-        prices,
-        effectiveBudget,
-        allowRemoteTarget: opts.allowRemoteTarget,
-        executionId,
-        gateContext: {
-          failed_cases: execRes.failingCases,
-          current_execution_id: executionId,
-          case_execution_ids: caseExecutions,
-          case_definitions: allCases,
-          require_observed_quote: true,
-          statement_ids: inventory.map((s) => s.id),
-          ticket_keys: [...allTicketKeys],
-          missing_test_id_cases: [...missingTestIdCases],
-        },
-      });
-      if (trRes.kind !== 'done') {
-        state.pausedReason = trRes.kind === 'pending_external' ? trRes.requestPath : trRes.reason;
-        saveRunState(meta.controlDir, state);
-        return {
-          status: trRes.kind,
-          stage: state.stage,
-          message: trRes.kind === 'pending_external' ? 'awaiting external job: triage-drafter' : trRes.reason,
+      const contextFiles = [
+        ...evidencePaths,
+        ...declaredContextFiles(meta.workspaceDir, triageRole).filter((file) => file !== 'work/evidence/'),
+      ];
+      const gateOptions: TriageGateOptions = {
+        currentExecutionId: executionId,
+        caseExecutionIds: caseExecutions,
+        caseDefinitions: allCases,
+        requireObservedQuote: true,
+        statementIds: inventory.map((s) => s.id),
+        ticketKeys: allTicketKeys,
+        missingTestIdCases,
+      };
+      const jobEnvironment = {
+        meta, state, adapters: opts.adapters, allowFallback, defaultTimeoutSeconds: manifest.opencode_timeout_seconds,
+        manifest, providers, prices, effectiveBudget, allowRemoteTarget: opts.allowRemoteTarget,
+      };
+      state.triage_mode ??= triageModeFor(execRes.failingCases.length, maxTriageShardCases);
+      if (state.triage_mode === 'sharded') {
+        const shardPrompt = (job: TriageShardJob, errs: string[]): string => `${buildTriagePrompt(job.role, job.evidencePaths, job.outputPath, errs, profile)}\n${job.promptNotes}`;
+        const shardedRes = await runTriageShardStage({
+          workspaceDir: meta.workspaceDir,
           state,
-          pendingExternalJobs: trRes.kind === 'pending_external' ? ['triage-drafter'] : undefined,
-          stageRange,
-        };
+          role: manifest.roles['triage-drafter'],
+          shards: planTriageShards({
+            areas: allAreaCases.map((entry) => ({ ...entry, clarifications: entry.clarifications.filter((c) => triageClarifications.includes(c)) })),
+            failingCases: execRes.failingCases,
+            missingFeatures: missingFeatureBugs,
+            notReached: notReached.length === 0 ? [] : state.notReached?.cases ?? readJsonFile<{ cases?: NotReachedEntry[] }>(meta.workspaceDir, NOT_REACHED_FILE)?.cases ?? [],
+            maxCases: maxTriageShardCases,
+          }),
+          failingCases: execRes.failingCases,
+          executionId,
+          caseExecutions,
+          gateOptions,
+          sourceFiles: contextFiles,
+          isCurrent: (job) => isCheckpointHit(meta.workspaceDir, state.jobs[job.jobId], {
+            outputPath: job.outputPath,
+            inputHash: inputHash(meta.workspaceDir, job.contextFiles, shardPrompt(job, []), undefined, { provider: job.role.provider, model: job.role.model }),
+            shardExecutionKey: job.executionKey,
+          }),
+          runAll: (jobs) => runPool(jobs, concurrency, async (job) => ({
+            job,
+            outcome: await runJobWithGate({
+              ...jobEnvironment,
+              jobId: job.jobId,
+              role: job.role,
+              area: job.shard.area ?? undefined,
+              outputPath: job.outputPath,
+              contextFiles: job.contextFiles,
+              buildPrompt: (errs) => shardPrompt(job, errs),
+              gate: (v) => checkTriageGate(v, job.shard.caseIds, meta.workspaceDir, job.gateOptions),
+              shardExecutionKey: job.executionKey,
+              gateContext: triageGateContext(job.shard.caseIds, job.gateOptions),
+            }),
+          })),
+          save: () => saveRunState(meta.controlDir, state),
+          onNewOutput: () => invalidateVerifyStamp(meta.controlDir, state),
+        });
+        if (shardedRes.kind !== 'done') {
+          state.pausedReason = shardedRes.reason;
+          saveRunState(meta.controlDir, state);
+          return {
+            status: shardedRes.kind,
+            stage: state.stage,
+            message: shardedRes.reason,
+            state,
+            pendingExternalJobs: shardedRes.kind === 'pending_external' ? shardedRes.jobIds : undefined,
+            stageRange,
+          };
+        }
+        triageOut = shardedRes.value;
+      } else {
+        dropTriageRollUp(meta.workspaceDir, state);
+        retireTriageShards(state);
+        const trRes = await runJobWithGate({
+          ...jobEnvironment,
+          jobId: 'triage-drafter',
+          role: triageRole,
+          outputPath: 'work/triage.json',
+          contextFiles,
+          buildPrompt: (errs) => buildTriagePrompt(triageRole, evidencePaths, 'work/triage.json', errs, profile),
+          gate: (v) => checkTriageGate(v, execRes.failingCases, meta.workspaceDir, gateOptions),
+          executionId,
+          gateContext: triageGateContext(execRes.failingCases, gateOptions),
+        });
+        if (trRes.kind !== 'done') {
+          state.pausedReason = trRes.kind === 'pending_external' ? trRes.requestPath : trRes.reason;
+          saveRunState(meta.controlDir, state);
+          return {
+            status: trRes.kind,
+            stage: state.stage,
+            message: trRes.kind === 'pending_external' ? 'awaiting external job: triage-drafter' : trRes.reason,
+            state,
+            pendingExternalJobs: trRes.kind === 'pending_external' ? ['triage-drafter'] : undefined,
+            stageRange,
+          };
+        }
+        triageOut = trRes.value as TriageOutput;
       }
-      triageOut = trRes.value as TriageOutput;
     }
     if (stageRange.to === 'triage') {
       writeStageReport();

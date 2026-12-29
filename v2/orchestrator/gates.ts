@@ -31,7 +31,7 @@ import { checkAndBuildAreaMapping, collectCaseItems, hasStepBeforeTestId, readMa
 import { assertNoWorkspaceSymlinkEscape } from '../adapters/sandbox.ts';
 import { lintSpecFile } from '../broker/tools.ts';
 import { listRegularFiles, readJsonFile, readRegularFile, resolveRegularFile } from './safe-fs.ts';
-import { auditorAreaWebFiles, loadRolesManifest, resolveRoleReads } from '../roles.ts';
+import { auditorAreaWebFiles, loadRolesManifest, resolveRoleReads, TRIAGE_SHARDS_DIR } from '../roles.ts';
 import { escapeRegExp } from './cue-packs.ts';
 import { checkAreaDesignObligations, checkRefusalUnchanged } from './design-obligations.ts';
 import { locatorPolicy } from './locator-policy.ts';
@@ -1094,6 +1094,10 @@ export type TriageGateOptions = {
   ticketKeys?: Set<string> | string[];
   /** Cases blocked by a missing test id: testability-judge owns them, so they get no repair request. */
   missingTestIdCases?: Set<string> | string[];
+  /** The paths the job may read, where they are fewer than triage-drafter's `reads:` (a Stage 7 shard). Default: that list, without the shard files. */
+  readScope?: readonly string[];
+  /** Stage 7 shard only: the failing cases its drafts may name and whose evidence they may cite. */
+  shardCaseIds?: readonly string[];
 };
 
 const ANSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
@@ -1126,13 +1130,13 @@ function readJsonSet(workspaceDir: string, relative: string, pick: (parsed: unkn
 function triageDrafterReads(): string[] {
   try {
     const role = loadRolesManifest().roles['triage-drafter'];
-    return role ? resolveRoleReads(role).filter((read) => !read.includes('<') && !read.includes('*')) : [];
+    return role ? resolveRoleReads(role).filter((read) => read !== TRIAGE_SHARDS_DIR && !read.includes('<') && !read.includes('*')) : [];
   } catch {
     return [];
   }
 }
 
-function inReadScope(reads: readonly string[], rel: string): boolean {
+export function inReadScope(reads: readonly string[], rel: string): boolean {
   return reads.some((read) => (read.endsWith('/') ? rel.startsWith(read) : rel === read));
 }
 
@@ -1142,7 +1146,7 @@ function inReadScope(reads: readonly string[], rel: string): boolean {
  * canonical workspace-relative path (`./work//evidence/x` is
  * `work/evidence/x`). Absolute paths, NUL bytes and `..` segments are null.
  */
-function parseEvidenceFileRef(ref: string): { rel: string; line?: number } | null {
+export function parseEvidenceFileRef(ref: string): { rel: string; line?: number } | null {
   let clean = ref.replaceAll('\\', '/').replace(/#.*$/, '');
   let line: number | undefined;
   const lineMatch = /:(\d+)(?:-\d+)?$/.exec(clean);
@@ -1151,6 +1155,67 @@ function parseEvidenceFileRef(ref: string): { rel: string; line?: number } | nul
   const rel = path.posix.normalize(clean).replace(/^(?:\.\/)+/, '');
   if (!rel || rel === '.' || rel.startsWith('../') || rel.endsWith('/')) return null;
   return { rel, line };
+}
+
+/** The case a file directly under work/evidence/ belongs to, by the canonical spelling of its path. */
+function evidenceCaseOf(rel: string): string | null {
+  return /^work\/evidence\/([^/.]+)\./.exec(rel)?.[1] ?? null;
+}
+
+const NOT_REACHED_SLICE_RE = /^work\/triage-shards\/[^/]+\/not-reached\.json$/;
+const TESTABILITY_RE = /^work\/(?:triage-shards\/[^/]+\/)?testability\.json$/;
+const AREA_CASES_RE = /^work\/cases\/[^/]+\.json$/;
+const ANNOUNCEMENT_FILES: ReadonlySet<string> = new Set(['work/watch.json', 'inputs/tracker/all-tickets.json']);
+
+/**
+ * The texts of a cited file that a draft may quote as what was observed:
+ * - a file under work/evidence/ (the packet keeps the first 4,000 characters of
+ *   the error context);
+ * - the page text on which a testability decision rests. It is all there is for
+ *   a missing feature that no failing case shows.
+ * A clarification that names no failing case reports no behaviour of the
+ * application. It says what the sources leave open, so it quotes the record of
+ * that: a clarification of the case file, a ticket or a chat message. No other
+ * draft may, because what a source expects is not an observation.
+ * Everything else holds nothing to quote: triage's own output, the cases, the
+ * other inputs and the raw run logs.
+ */
+function quotableTexts(draft: Pick<TriageOutput['drafts'][number], 'kind' | 'failing_cases'>, rel: string, text: string): string[] {
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { /* not JSON after all */ }
+  if (rel.startsWith('work/evidence/')) return rel.endsWith('.json') && parsed !== undefined ? jsonStrings(parsed) : [text];
+  const listOf = (key: string): unknown[] => {
+    const list = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>)[key] : undefined;
+    return Array.isArray(list) ? list : [];
+  };
+  if (TESTABILITY_RE.test(rel)) return listOf('decisions').flatMap((d) => jsonStrings((d as { page_text_evidence?: unknown } | null)?.page_text_evidence));
+  if (draft.kind !== 'clarification' || draft.failing_cases.length > 0) return [];
+  if (AREA_CASES_RE.test(rel)) return jsonStrings(listOf('clarifications'));
+  return ANNOUNCEMENT_FILES.has(rel) ? jsonStrings(parsed) : [];
+}
+
+/**
+ * What only a Stage 7 shard has to keep to. A path is judged by its spelling, so a
+ * reference to a file of another shard is refused whether or not that file exists.
+ */
+function shardProblems(out: TriageOutput, shardCaseIds: readonly string[]): string[] {
+  const own = new Set(shardCaseIds);
+  const errors: string[] = [];
+  for (const { owner, refs } of [
+    ...out.findings.map((f) => ({ owner: `finding ${f.case_id}`, refs: f.evidence_refs })),
+    ...out.drafts.map((d) => ({ owner: `draft ${d.id}`, refs: d.evidence_refs })),
+  ]) {
+    // The slice says why cases have no result. It is no evidence, and nobody after the merge can open it.
+    for (const ref of refs) if (NOT_REACHED_SLICE_RE.test(parseEvidenceFileRef(ref)?.rel ?? '')) errors.push(`${owner} cites ${ref}, which is context only and no evidence`);
+  }
+  for (const d of out.drafts) {
+    for (const caseId of d.failing_cases) if (!own.has(caseId)) errors.push(`draft ${d.id} names ${caseId}, which is not a failing case of this triage shard`);
+    for (const ref of d.evidence_refs) {
+      const caseId = evidenceCaseOf(parseEvidenceFileRef(ref)?.rel ?? '');
+      if (caseId !== null && !own.has(caseId)) errors.push(`draft ${d.id} cites evidence of ${caseId}, which is not a failing case of this triage shard: ${ref}`);
+    }
+  }
+  return errors;
 }
 
 export function checkTriageGate(
@@ -1188,7 +1253,7 @@ export function checkTriageGate(
   // lookup; one inside it must be a strict regular file with no symlink in
   // any segment and a real path inside the workspace (safe-fs).
   let readScope: string[] | null = null;
-  const triageReads = (): string[] => (readScope ??= triageDrafterReads());
+  const triageReads = (): string[] => (readScope ??= opts.readScope ? [...opts.readScope] : triageDrafterReads());
   type FileRef = { abs: string; rel: string; line?: number };
   type RefStatus = { status: 'id' } | { status: 'file'; file: FileRef } | { status: 'out-of-scope' } | { status: 'missing' };
   const classifyRef = (ref: string): RefStatus => {
@@ -1224,8 +1289,7 @@ export function checkTriageGate(
   // with, however the reference is spelled (`./work/...`, `work//evidence/...`).
   const evidenceOwner = (ref: string): string | null => {
     const file = resolveFile(ref);
-    const m = file ? /^work\/evidence\/([^/.]+)\./.exec(file.rel) : null;
-    return m ? m[1] : null;
+    return file ? evidenceCaseOf(file.rel) : null;
   };
   const readPacket = (caseId: string): Record<string, unknown> | null => {
     const parsed = readJsonFile<unknown>(root, packetPath(caseId));
@@ -1244,7 +1308,7 @@ export function checkTriageGate(
       if (owner && owner !== f.case_id) errors.push(`finding ${f.case_id} cites another case's packet: ${ref}`);
     }
     // Triage explains this execution's failures only.
-    if (grounded && !failing.has(f.case_id)) errors.push(`finding ${f.case_id} is for a case that did not fail in this execution`);
+    if (grounded && !failing.has(f.case_id)) errors.push(`finding ${f.case_id} is for a case that ${opts.shardCaseIds === undefined ? 'did not fail in this execution' : 'another part of the triage owns, or that did not fail'}`);
     if (grounded && failing.has(f.case_id)) {
       if (!f.evidence_refs.some((ref) => ref.replace(/[#:].*$/, '') === packetPath(f.case_id))) {
         errors.push(`finding ${f.case_id} must cite its own packet ${packetPath(f.case_id)}`);
@@ -1297,7 +1361,7 @@ export function checkTriageGate(
       const problem = refProblem(ref);
       if (problem) errors.push(refError(`draft ${d.id}`, ref, problem, 'references non-existent evidence file'));
     }
-    if (grounded) {
+    if (grounded && opts.shardCaseIds === undefined) {
       for (const caseId of d.failing_cases) {
         if (!failing.has(caseId)) errors.push(`draft ${d.id} cites ${caseId}, which did not fail in this execution`);
       }
@@ -1310,27 +1374,18 @@ export function checkTriageGate(
     const quote = typeof d.observed_quote === 'string' ? d.observed_quote : '';
     if (opts.requireObservedQuote && !quote.trim()) errors.push(`draft ${d.id} must include observed_quote`);
     if (quote.trim()) {
-      // Compare against what was observed: the evidence files it cited under
-      // work/evidence/ (the packet keeps the first 4,000 characters of the
-      // error context). Never triage's own output, the cases or the inputs,
-      // whose expected text is not an observation, and never raw run logs.
       const needle = normalizeQuoteText(quote);
       const found = d.evidence_refs.some((ref) => {
         // `rel` is the path safe-fs verified: no symlink in any segment, so a
         // link under work/evidence/ can never pull in another workspace file.
         const file = resolveFile(ref);
-        if (!file || !file.rel.startsWith('work/evidence/')) return false;
-        const text = readRegularFile(root, file.rel);
-        if (text === null) return false;
-        let haystacks: string[] = [text];
-        if (file.rel.endsWith('.json')) {
-          try { haystacks = jsonStrings(JSON.parse(text)); } catch { /* not JSON after all: compare the text */ }
-        }
-        return haystacks.some((h) => normalizeQuoteText(h).includes(needle));
+        const text = file && readRegularFile(root, file.rel);
+        return typeof text === 'string' && quotableTexts(d, file!.rel, text).some((h) => normalizeQuoteText(h).includes(needle));
       });
       if (!found) errors.push(`draft ${d.id} observed_quote not found in its cited evidence: "${quote}"`);
     }
   }
+  if (opts.shardCaseIds !== undefined) errors.push(...shardProblems(out, opts.shardCaseIds));
   return errors.length ? fail(errors) : ok();
 }
 

@@ -81,6 +81,8 @@ type Behavior = {
   forgetSessions: boolean;
   /** `/api/session` answers 200 without a cookie. */
   withoutCookie: boolean;
+  /** What `/api/session` waits for before it answers. */
+  beforeSession: () => Promise<void>;
   /** Where the sign-in form posts to. */
   formAction: string;
   /** The name of an empty frame on the sign-in page that takes the form's answer. */
@@ -122,6 +124,7 @@ async function startApp(t: { after: (fn: () => Promise<void>) => void }, behavio
       markerForGuests: false,
       forgetSessions: false,
       withoutCookie: false,
+      beforeSession: async () => {},
       formAction: '/login',
       formTarget: '',
       loginScript: '',
@@ -198,6 +201,7 @@ async function startApp(t: { after: (fn: () => Promise<void>) => void }, behavio
       const status = { page: 200, 'status-401': 401, 'status-500': 500 }[app.behavior.refusal];
       return html(res, status, loginPage(`No account ${user} with password ${secret}, trace ${issue()}`, app.behavior.shellOnRefusal));
     }
+    if (url.pathname === '/api/session') await app.behavior.beforeSession();
     if (url.pathname === '/api/session' || url.pathname === '/api/token') {
       const { email: user, password: secret } = JSON.parse(body) as { email: string; password: string };
       if (!known(user, secret)) {
@@ -840,7 +844,7 @@ test('a cookie that the app replaced right after the sign-in is still recognized
 });
 
 /** Run a worker of the test in the runner jail on the signed-in dashboard; `capture` is the body of its capture function. */
-async function captureWith(space: Workspace, app: App, capture: string): Promise<any> {
+async function captureWith(space: Workspace, app: App, capture: string, route = '/dashboard'): Promise<any> {
   const worker = path.join(space.root, 'worker.mjs');
   fs.writeFileSync(worker, `
     import { runSignedInCapture } from ${JSON.stringify(path.join(ROOT, 'v2', 'broker', 'capture-auth.ts'))};
@@ -850,7 +854,7 @@ async function captureWith(space: Workspace, app: App, capture: string): Promise
     profile: space.profile,
     actor: resolveCaptureActor(space.profile, 'viewer', CREDENTIALS),
     worker,
-    workerEnv: { TARGET_PAGE: `${app.url}/dashboard` },
+    workerEnv: { TARGET_PAGE: `${app.url}${route}` },
     workspaceDir: space.ws,
     controlDir: space.controlDir,
     webUrl: app.url,
@@ -1053,6 +1057,55 @@ test('a failed sign-in is always an error, never a guest or sign-in page snapsho
     }),
   );
   await Promise.all(runs);
+});
+
+/**
+ * A sign-in screen that draws its signed-in shell at once and asks the application only
+ * then. The shell stays whatever the answer is, also on the other hash routes of the page.
+ */
+const optimistic = (body = 'Object.fromEntries(new FormData(document.forms[0]))'): string => `
+  document.forms[0].addEventListener('submit', (event) => {
+    event.preventDefault();
+    const body = JSON.stringify(${body});
+    document.body.insertAdjacentHTML('beforeend', '<div data-testid="app-shell">Supplier Desk</div>');
+    setTimeout(() => fetch('/api/session', { method: 'POST', body }), 0);
+  });`;
+
+test('a marker that shows before the answer to the sign-in proves nothing until that answer is here', { concurrency: 3 }, async (t) => {
+  setEnv(t, CREDENTIALS);
+  const slowly = { loginScript: optimistic(), beforeSession: () => new Promise<void>((resolve) => setTimeout(resolve, 900)) };
+  await Promise.all([
+    t.test('a refusal that comes late is a refusal', async (st) => {
+      const app = await startApp(st, slowly);
+      const result = await ariaSnapshot(newWorkspace(st, app.url, FORM_AUTH), { actor: 'stranger', route: '/login#/approvals' });
+      assert.match(result.__toolError ?? '', /the sign-in form was submitted: the answer is an error, so auth\.signed_in_marker would prove nothing; the app answered HTTP 401 for POST \/api\/session$/);
+      assert.deepEqual([Object.keys(result), app.signIns], [['__toolError'], []]);
+    }),
+    t.test('a sign-in that is accepted late is one', async (st) => {
+      const app = await startApp(st, slowly);
+      const result = await ariaSnapshot(newWorkspace(st, app.url, FORM_AUTH), { actor: 'viewer', route: '/login#/approvals' });
+      assert.equal(result.__toolError, undefined);
+      assert.deepEqual([result.final_url, result.testids, app.signIns], [`${app.url}/login#/approvals`, ['app-shell'], [USER]]);
+    }),
+    // A request may stay open for as long as the page lives. It costs time, and its refusal still counts whenever it comes.
+    t.test('a refusal that comes after the sign-in was taken for done ends the capture', async (st) => {
+      const isReleased = (): boolean => app.requests.includes('GET /release');
+      const app: App = await startApp(st, {
+        loginScript: optimistic("{ email: 'nobody', password: 'nothing' }"),
+        beforeSession: async () => { while (!isReleased()) await new Promise((resolve) => setTimeout(resolve, 20)); },
+      });
+      await assert.rejects(captureWith(newWorkspace(st, app.url, FORM_AUTH), app, `
+        const { page, context } = session;
+        if (!(await session.stillSignedIn())) throw new Error('an open request is no refusal');
+        const answered = page.waitForResponse((response) => response.url().endsWith('/api/session'));
+        await context.request.get(new URL('/release', process.env.TARGET_PAGE).href);
+        await answered;
+        if (await session.stillSignedIn()) throw new Error('the refusal was overlooked');
+        return 'captured';
+      `, '/login#/approvals'), /failed: the app answered HTTP 401 for POST \/api\/session to the sign-in, so auth\.signed_in_marker proves nothing$/);
+      assert.ok(isReleased());
+    }),
+  ]);
 });
 
 // ---------------------------------------------------------------- jailed visual captures

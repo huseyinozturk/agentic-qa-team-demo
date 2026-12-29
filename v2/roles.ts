@@ -898,15 +898,24 @@ export type ShardReadScope = {
   mappedHelpers: string[];
 };
 
+/** Files of the Stage 7 shards. Only the shard jobs and the orchestrator use them: nobody reads or cites them after the merge. */
+export const TRIAGE_SHARDS_DIR = 'work/triage-shards/';
+
+/**
+ * The manifest grants the folder of the shards only as the limit of what a shard role may
+ * name. A shard names its own files in it, and no job ever gets the folder as a whole.
+ */
+const jobPaths = (granted: string[]): string[] => granted.filter((entry) => entry !== TRIAGE_SHARDS_DIR);
+
 export function resolveShardReadScope(
   workspaceDir: string,
   role: RoleSpec,
   ctx: { area?: string; date?: string; scope?: 'area' | 'triage' } = {},
 ): ShardReadScope {
-  const reads = resolveRoleReads(role, ctx);
+  const reads = jobPaths(resolveRoleReads(role, ctx));
   const regularReads = reads.filter((read) => read !== 'e2e/web/<specs-from-area-mapping>');
   const expanded = expandWorkspaceTargets(workspaceDir, regularReads);
-  const ownWrites = expandWorkspaceTargets(workspaceDir, resolveRoleWrites(role, ctx), true);
+  const ownWrites = expandWorkspaceTargets(workspaceDir, jobPaths(resolveRoleWrites(role, ctx)), true);
   const mappedSpecs =
     role.id === 'auditor' && ctx.area && ctx.area !== 'triage'
       ? mappingSpecPaths(workspaceDir, ctx.area)
@@ -931,7 +940,7 @@ export function resolveShardWriteScope(
   role: RoleSpec,
   ctx: { area?: string; date?: string } = {},
 ): { writeSubpaths: string[]; writeLiterals: string[] } {
-  const expanded = expandWorkspaceTargets(workspaceDir, resolveRoleWrites(role, ctx), true);
+  const expanded = expandWorkspaceTargets(workspaceDir, jobPaths(resolveRoleWrites(role, ctx)), true);
   return { writeSubpaths: expanded.subpaths, writeLiterals: expanded.literals };
 }
 
@@ -957,7 +966,7 @@ export function buildOpenCodePermissions(
   scope?: { mappedSpecs?: string[]; mappedHelpers?: string[] },
 ): { permission: Record<string, unknown>; mcp?: Record<string, unknown> } {
   const writeRules: Record<string, 'allow' | 'deny'> = { '*': 'deny' };
-  for (const w of resolveRoleWrites(role, { area })) {
+  for (const w of jobPaths(resolveRoleWrites(role, { area }))) {
     const resolved = w.replaceAll('<area>', '*');
     const pattern = resolved.endsWith('/') ? `${resolved}**` : resolved;
     writeRules[pattern] = 'allow';
@@ -974,7 +983,7 @@ export function buildOpenCodePermissions(
     '*.env.*': 'deny',
     'node_modules/**': 'deny',
   };
-  for (const read of resolveRoleReads(role, { area })) {
+  for (const read of jobPaths(resolveRoleReads(role, { area }))) {
     if (read === 'e2e/web/<specs-from-area-mapping>') {
       for (const spec of [...(scope?.mappedSpecs ?? []), ...(scope?.mappedHelpers ?? [])]) {
         readRules[spec] = 'allow';
@@ -989,7 +998,7 @@ export function buildOpenCodePermissions(
       readRules[resolved] = 'allow';
     }
   }
-  for (const write of resolveRoleWrites(role, { area })) {
+  for (const write of jobPaths(resolveRoleWrites(role, { area }))) {
     const resolved = write.replaceAll('<area>', area ?? '*');
     if (resolved.endsWith('/')) {
       readRules[resolved.slice(0, -1)] = 'allow';

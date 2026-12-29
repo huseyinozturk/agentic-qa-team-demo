@@ -1135,11 +1135,11 @@ const MAX_ERROR_CONTEXT_BYTES = 4 * 1024 * 1024;
 const MAX_ARIA_EXCERPTS_PER_CALL = 4;
 
 /**
- * The page a failed spec ended on, read from the run's own new evidence before
- * that folder goes away. Spec code can write there, so a link, a special file
- * or an oversized file is skipped, never followed or cut.
+ * What Playwright wrote about the failures of a run, read from the run's own new
+ * evidence. Spec code can write there, so a link, a special file or an oversized
+ * file is skipped, never followed or cut.
  */
-function failedPage(results: string, evidenceRefs: readonly string[], secrets: readonly string[]): { aria_excerpt?: AriaExcerpt } {
+export function* errorContexts(results: string, evidenceRefs: readonly string[]): Generator<string> {
   for (const ref of evidenceRefs) {
     if (path.posix.basename(ref) !== 'error-context.md') continue;
     let bytes: Buffer | null;
@@ -1148,7 +1148,14 @@ function failedPage(results: string, evidenceRefs: readonly string[], secrets: r
     } catch {
       continue;
     }
-    const excerpt = bytes === null ? null : failureAriaExcerpt(bytes.toString('utf8'), secrets);
+    if (bytes !== null) yield bytes.toString('utf8');
+  }
+}
+
+/** The page a failed spec ended on, read before the folder of the run goes away. */
+function failedPage(results: string, evidenceRefs: readonly string[], secrets: readonly string[]): { aria_excerpt?: AriaExcerpt } {
+  for (const text of errorContexts(results, evidenceRefs)) {
+    const excerpt = failureAriaExcerpt(text, secrets);
     if (excerpt !== null) return { aria_excerpt: excerpt };
   }
   return {};

@@ -759,7 +759,7 @@ test('atlas pages: a page that is an error or a redirect hides no whole view of 
   for (const over of [{ health: 'unreachable' }, { alias_of: '/help' }] as Array<Partial<AtlasState>>) assert.deepEqual(pagesFor(orders, 128_000, damaged(over, ['clerk', 'manager', 'auditor'])).shown, ['manager /orders']);
 });
 
-test('author prompt: a web author learns to look up paraphrased texts, to guess no sign, class or status, and what CSS does to casing, and an API author does not', () => {
+test('author prompt: a web author learns to locate paraphrased texts, to guess no sign, class or status, and what CSS does to casing, and an API author does not', () => {
   const profile = profileOf();
   const promptOf = (kind: 'api' | 'web', testCase: TestCase): string => {
     const [packet] = planAreaPackets({ area: areaOf([testCase]), kind, profile }).packets;
@@ -767,7 +767,8 @@ test('author prompt: a web author learns to look up paraphrased texts, to guess 
   };
   const [web, api] = [promptOf('web', caseOf('jobs-001')), promptOf('api', CREATE)];
   const rules = [
-    /A text that a case quotes is asserted as it stands there\. When the case only paraphrases a text, look up in "observed" how the screen words it and assert that wording/,
+    // The wording of the screen may lead to a text; it is never what a test expects (stage5-package2-visibility.test.ts has the whole rule).
+    /A text that a case quotes is asserted as it stands there\. When the case only paraphrases a text, a page tells you where it stands and never what to expect/,
     /visual or passing cue without its markup .*guess none: no Unicode sign for an icon, no CSS class, and not role="status" alone/,
     /CSS `text-transform` changes the casing that `innerText` returns: read labels and table headers with `textContent`, or compare them without regard to case, unless the case states the exact visual casing/,
   ];

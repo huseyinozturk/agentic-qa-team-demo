@@ -335,6 +335,63 @@ unchanged:
   saved per case, so a run that stopped at a cap goes on at the case where it stopped
   (`v2/orchestrator/stage5/driver.ts`, `v2/orchestrator/stage5/verify.ts`,
   `v2/test/stage5-track-b2.test.ts`, Track B of `docs/adr/stage5-packet-decomposition.md`).
+- **Real:** Stage 7 runs in shards when more than 20 cases failed. Each area gets its own
+  triage job, in parts of at most 20 failing cases, and a decision that spans areas gets one
+  more. The role of a shard names the exact files it may open, so its jail and its gate
+  refuse the evidence of another area. Code merges the answers, the merged output passes
+  the full gate, and only then is there a `work/triage.json`. A repair reopens the shards
+  of its area and no other. Up to 20 failures run as the one job of before, with the same
+  prompt. In both modes a draft may quote the page text of a testability decision, and a
+  clarification without a failing case may quote the record of its question; a bug may not.
+  So a shard without a failing case can hand in its drafts. The number of failures decides,
+  never the target. The effect on cost and triage quality is
+  `[not measured: pending owner approval]`
+  (`v2/orchestrator/triage-shards.ts`, `v2/test/stage7-triage-sharding.test.ts`, Package 1
+  of `docs/adr/stage5-95pct-visibility-and-stage7-sharding.md`).
+- **Real, with `automation.mode: packets`:** the page atlas of Stage 5 also knows the named
+  parts of a page with a test id, its form fields, what only a phone or only a desktop
+  shows, what opens behind up to three menu or dialog buttons, and which names a locator
+  cannot tell apart. It records roles and names only: no value, no option of a list, no text
+  of an overlay, no computed style. The phone and the clicks run under a network quarantine
+  that lets only reading requests pass, and whatever fails there costs that look and never
+  the page. The author prompt no longer takes the expected text from the page. An atlas of
+  the first version is captured again once, so packets that were finished are written again
+  once. The effect on clean stability and on found bugs is
+  `[not measured: pending owner approval]` (`v2/broker/page-probes.ts`,
+  `v2/orchestrator/stage5/atlas-structure.ts`, `v2/test/stage5-package2-visibility.test.ts`,
+  Package 2 of `docs/adr/stage5-95pct-visibility-and-stage7-sharding.md`).
+- **Real, with `automation.mode: packets`:** a draft that calls a matcher or a locator
+  method that Playwright does not have fails in `spec_lint`, and a closed table says what to
+  write instead. After the first check of an outcome four causes in the script get a draft
+  fix where they went to triage before: such a call, an action on the wrong kind of element,
+  a hidden control of which the atlas saw a visible twin in another part of the page, and a
+  refused call of the setup. When no fix gets past them the case has failed and goes to
+  triage as before, also when the run was paused between two rounds. In return a fix may do
+  less: a name that the case states stays in every check, `.first()` stands only in a check
+  that something is there, and a dialog has to be known to the case or to the atlas. When drafts fail together, two of them lead one after
+  the other, and then each of the others gets a fix of its own while the area has turns. The
+  effect on clean stability, on found bugs and on cost is
+  `[not measured: pending owner approval]` (`v2/orchestrator/stage5/classify.ts`,
+  `v2/orchestrator/stage5/action-repair.ts`, `v2/orchestrator/stage5/page-facts.ts`,
+  `v2/test/stage5-package3-guards.test.ts`, Package 3 of
+  `docs/adr/stage5-95pct-visibility-and-stage7-sharding.md`).
+- **Real, with `automation.mode: packets`:** a customer may say in the profile where an
+  actor belongs (`actors.<id>.attributes`, such as a tenant), and an author sees it next to
+  the role. When the application refuses a setup call with 401 or 403, a fix may sign in
+  another actor, but only for a session that neither the event nor a check of an outcome can
+  reach, and only an actor whom the documents allow and whose tags are the same. A draft
+  that passes with and without its event, on the web or of an API, gets one round for up to
+  three more checks, also when the profile turns the draft fix off. A web check looks at an
+  element and an API check at a field of an answer that the draft already holds, each with a
+  value that its own item states. The new text counts only when it passes twice and then
+  notices that the event is gone. Otherwise the draft of the author stays, without a result.
+  A missing capability that the runner has is asked about once more; a claim that stays is marked
+  `missing_need_contested`, and the report lists it as a failure. How often a round starts,
+  and the effect on clean stability, on found bugs and on cost, are
+  `[not measured: pending owner approval]` (`v2/orchestrator/stage5/setup-actor.ts`,
+  `v2/orchestrator/stage5/strengthen-guard.ts`, `v2/orchestrator/stage5/capabilities.ts`,
+  `v2/test/stage5-package4-grounding.test.ts`, Package 4 of
+  `docs/adr/stage5-95pct-visibility-and-stage7-sharding.md`).
 - **Bench-only:** three more planted audit defects leave out the event a spec should test.
   They are opt-in (`v2/evals/audit-defects/missing-stimulus.ts`); the default stays the
   twelve of December 2026. Not run against a live auditor yet.

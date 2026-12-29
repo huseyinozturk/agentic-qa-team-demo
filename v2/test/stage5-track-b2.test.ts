@@ -755,21 +755,22 @@ test('barrier: no draft is fixed before every packet of the area is checked', as
   assert.ok(Object.values(statesOf(r.manifest('web', 'jobs'))).every((state) => state === 'verified'));
 });
 
-test('clusters: three cases at one missing element cost no fix, the finding is recorded, and a case with another cause is still fixed', async (t) => {
+test('clusters: three cases at one missing element each get their fix, the finding is recorded, and a case with another cause is fixed', async (t) => {
   const r = rig(t, { jobs: [1, 2, 3, 4].map((n) => caseOf(`jobs-00${n}`)) }, { automation: { max_cases_per_packet: 2 } });
   r.answers.author = (testCase) => specOf(testCase, { button: testCase.id === 'jobs-004' ? 'Other name' : 'Create job' });
-  r.answers.fix = (testCase) => ({ result: 'patched', spec_source: specOf(testCase) });
+  let round = 0;
+  r.answers.fix = (testCase) => ({ result: 'patched', spec_source: specOf(testCase, testCase.id === 'jobs-004' ? {} : { button: `Create job ${round += 1}` }) });
   const outcome = await r.run(authoring);
   assert.equal(outcome.status, 'completed', outcome.message);
-  assert.deepEqual(r.fixes().map(caseOfJob), ['jobs-004']);
+  assert.deepEqual([...new Set(r.fixes().map(caseOfJob))].toSorted(), ['jobs-001', 'jobs-002', 'jobs-003', 'jobs-004']);
   const manifest = r.manifest('web', 'jobs');
   assert.deepEqual(statesOf(manifest), { 'jobs-001': 'unverified', 'jobs-002': 'unverified', 'jobs-003': 'unverified', 'jobs-004': 'verified' });
   assert.deepEqual(manifest.drift_findings, [{
     actor: 'guest', route: '/jobs', role: 'button', designed: 'Create job',
     observed: "3 cases fail at this locator: getByRole('button', { name: 'Create job' })", case_ids: ['jobs-001', 'jobs-002', 'jobs-003'],
   }]);
-  assert.match(r.entry('jobs-001')!.unverified_reason!, /3 cases fail at the same locator \(getByRole\('button', \{ name: 'Create job' \}\)\), so the cause is not this draft/);
-  assert.equal(r.entry('jobs-001')!.draft_fix_rounds, 0);
+  assert.match(r.entry('jobs-001')!.unverified_reason!, /no accepted run after \d round\(s\) of the draft fix/);
+  assert.notEqual(r.entry('jobs-001')!.draft_fix_rounds, 0, 'nobody gives up on a draft before its first fix');
   assert.match(renderRunReportMarkdown(buildRunReport(r.ws)), /## Differences between the design and the pages: 1\n[\s\S]*\| \/jobs \| guest \| button \| Create job \|/);
 
   // The same for an accepted build does not ask a model again.
@@ -2110,6 +2111,7 @@ test('live: a spec that does not notice that its stimulus is gone is not accepte
   const shared = await application(t);
   const r = enforcedRig(t, [stimulusCase('jobs-001'), stimulusCase('jobs-002')], shared.url);
   r.answers.author = (testCase) => stimulusSpec(testCase, testCase.id === 'jobs-002');
+  r.answers.any = (req) => (req.jobId === 'strengthen:api:jobs:jobs-002' ? { parsed: { case_id: 'jobs-002', result: 'finding', finding: 'Nothing to add.' } } : undefined);
   const fresh: Array<{ app: Application; request: FreshInstanceRequest }> = [];
   const provider: EphemeralTargetProvider = async (request) => {
     const app = await application(t);
@@ -2128,6 +2130,30 @@ test('live: a spec that does not notice that its stimulus is gone is not accepte
     ['jobs-002', 'verify', 1], ['jobs-002', 'verify', 1], ['jobs-002', 'stimulus-deletion', 0],
   ]);
   assert.equal(shared.created(), 0);
+});
+
+test('live: a blind draft of an API gets checks of an answer it already holds, and the real runner sees them notice that the event is gone', async (t) => {
+  const shared = await application(t);
+  const r = enforcedRig(t, [stimulusCase('jobs-001')], shared.url);
+  const blind = stimulusSpec(r.areas[0].cases[0], true);
+  const strong = blind.replace(/\}\);\n$/, "  expect(after.body.last, 'jobs-001.1.a').toBe('Boiler repair');\n});\n");
+  assert.notEqual(strong, blind);
+  r.answers.author = () => blind;
+  r.answers.any = (req) => (req.jobId === 'strengthen:api:jobs:jobs-001' ? { parsed: { case_id: 'jobs-001', result: 'patched', spec_source: strong } } : undefined);
+  const purposes: string[] = [];
+  const outcome = await r.run({
+    ...LIVE, ...authoring,
+    ephemeralTargetProvider: async ({ purpose }) => {
+      const app = await application(t);
+      purposes.push(purpose);
+      return { apiUrl: app.url, webUrl: app.url, stop: app.stop };
+    },
+  });
+  assert.equal(outcome.status, 'completed', outcome.message);
+  const entry = r.entry('jobs-001')!;
+  assert.deepEqual([entry.status, entry.verification_mode, entry.deletion_verdict, entry.draft_fix_rounds], ['verified', 'fresh+repeat', 'sensitive', 0], entry.unverified_reason ?? '');
+  assert.equal(r.read(r.specPath('jobs-001')), strong);
+  assert.deepEqual(purposes, ['verify', 'verify', 'stimulus-deletion', 'verify', 'verify', 'stimulus-deletion', 'stimulus-deletion'], 'the draft of the author, then the new text with its control run');
 });
 
 test('infra: an instance for the deletion check that does not start is no result either', async (t) => {

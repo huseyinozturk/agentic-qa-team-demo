@@ -31,6 +31,7 @@ import type { RunRecord } from '../orchestrator/runner.ts';
 import { loadRunState } from '../orchestrator/state.ts';
 import { classifyFailure, detectFailureClusters, mayFix, type ClusterContext, type FailedSpec, type FailureInput, type FailureVerdict } from '../orchestrator/stage5/classify.ts';
 import { applyRewrites, locatorRewrites } from '../orchestrator/stage5/cluster-repair.ts';
+import { noStructure } from '../orchestrator/stage5/atlas-structure.ts';
 import { buildContractSlice, loadContractIndex, MAX_ENDPOINT_INDEX_TOKENS, type ContractSlice } from '../orchestrator/stage5/contract-slice.ts';
 import { formatPooledShapes, MAX_POOLED_SHAPES_BYTES, maskTexts, pooledShapes, receivedTexts, type DiagnosticCall, type DiagnosticRun, type ValueShape } from '../orchestrator/stage5/diagnostic-recorder.ts';
 import { payloadChangeProblem, refusedFields } from '../orchestrator/stage5/doc-bound.ts';
@@ -38,6 +39,7 @@ import { checkDraftFix, type DraftFixInput, type DraftFixVerdict } from '../orch
 import { CallGate, MAX_DRAFT_FIX_TURNS, NOT_REACHED_FILE, writeNotReached } from '../orchestrator/stage5/driver.ts';
 import { loadDraft } from '../orchestrator/stage5/drafts.ts';
 import { ledgerEntry, loadLedger, type LedgerEntry } from '../orchestrator/stage5/ledger.ts';
+import type { PageFacts } from '../orchestrator/stage5/page-facts.ts';
 import { pinnedSpecPaths, planAreaPackets, TURN1_WINDOW_SHARE } from '../orchestrator/stage5/plan.ts';
 import { buildPacketAuthorPrompt, MAX_DRAFT_FIX_PROMPT_BYTES, packetPromptOverheadTokens } from '../orchestrator/stage5/prompts.ts';
 import { byteLength, estimateTokens } from '../orchestrator/stage5/shared.ts';
@@ -480,7 +482,12 @@ test('classify: a refusal that the case is about, and one that the page asked fo
 // ================================================================ 3. one cause behind many failures
 
 test('clusters: only an element that no page of the area shows is drift, and everything a draft may have caused is not', () => {
-  const failures = (message: (n: number) => string, over: Partial<FailedSpec> = {}): FailedSpec[] => [1, 2, 3].map((n) => ({ case_id: `jobs-00${n}`, spec_path: `e2e/web/jobs-00${n}.spec.ts`, error: message(n), step: { phase: 'in-stimulus', itemKind: null }, ...over }));
+  // The cases ask for the button, and the atlas looked at their page as a whole: also behind its controls and on a phone.
+  const seen: PageFacts = { ...noStructure(), actor: null, route: '/jobs', health: 'ok', observed: null, controls: [], overlays: [], responsive: 'captured' };
+  const failures = (message: (n: number) => string, over: Partial<FailedSpec> = {}): FailedSpec[] => [1, 2, 3].map((n) => ({
+    case_id: `jobs-00${n}`, spec_path: `e2e/web/jobs-00${n}.spec.ts`, error: message(n), step: { phase: 'in-stimulus', itemKind: null },
+    test_case: caseOf(`jobs-00${n}`, { ui_targets: [{ role: 'button', name: 'Archive' }] }), pages: [seen], ...over,
+  }));
   const page = (...names: string[]): ClusterContext['pages'][number] => ({ nodes: names.map((name) => ({ role: 'button', name })), truncated: false });
   const none: ClusterContext = { pages: [page('Save'), page('Cancel')], not_seen_when_opened: [] };
   const causeOf = (list: FailedSpec[], context: ClusterContext = none): string | undefined => {
@@ -493,6 +500,11 @@ test('clusters: only an element that no page of the area shows is drift, and eve
   assert.equal(detectFailureClusters(missing)[0].cause, undefined, 'without the pages nobody says why');
   assert.equal(detectFailureClusters(missing.slice(0, 2), 3, none).length, 0);
 
+  assert.equal(causeOf(failures(() => noControl('Archive'), { test_case: caseOf('jobs-001') })), 'repairable', 'no case asks for it, so a draft may have made it up');
+  assert.equal(causeOf(failures(() => noControl('Archive'), { pages: [{ ...seen, overlays: 'discarded' }] })), 'repairable', 'nobody looked behind the controls');
+  assert.equal(causeOf(failures(() => noControl('Archive'), { pages: [{ ...seen, responsive: 'not-captured' }] })), 'repairable', 'nobody looked at a phone');
+  assert.equal(causeOf(failures(() => noControl('Archive'), { pages: [] })), 'repairable', 'the atlas has no page of these cases');
+
   assert.equal(causeOf(failures(() => strictMode('Save'))), 'repairable', 'the element is there twice');
   assert.equal(causeOf(missing, { ...none, pages: [...none.pages, page('Archive job')] }), 'repairable', 'another run ended on a page that has it');
   assert.equal(causeOf(missing, { ...none, not_seen_when_opened: [{ role: 'button', name: 'Archive' }] }), 'repairable', 'a dialog may hold what the atlas has not seen');
@@ -502,8 +514,10 @@ test('clusters: only an element that no page of the area shows is drift, and eve
   assert.equal(causeOf(failures(() => noControl('Archive'), { step: { phase: 'before-oracle', itemKind: null } })), 'repairable', 'the drafts may not have come that far');
   assert.equal(causeOf(failures(() => noControl('Archive'), { step: { phase: 'unknown', itemKind: 'setup' } })), 'repairable');
   assert.equal(causeOf(failures(() => "Error: jobs-001.3.a\n\nexpect(locator).toHaveText(expected) failed\n\nLocator:  getByRole('status')\nExpected: \"a\"\nReceived: \"b\"\n")), 'symptom', 'a value was read');
-  assert.equal(causeOf(failures((n) => `Error: page.goto: net::ERR_ABORTED at ${local(4010)}/jobs/${n}`)), 'drift');
-  assert.equal(causeOf(failures((n) => `Error: page.goto: net::ERR_ABORTED at ${local(4010)}/jobs/${n}`, { step: { phase: 'before-oracle', itemKind: null } })), 'symptom');
+  const down: ClusterContext = { ...none, states: [{ route: '/jobs/{jobId}', health: 'error-page' }] };
+  assert.equal(causeOf(failures((n) => `Error: page.goto: net::ERR_ABORTED at ${local(4010)}/jobs/${n}`), down), 'drift');
+  assert.equal(causeOf(failures((n) => `Error: page.goto: net::ERR_ABORTED at ${local(4010)}/jobs/${n}`)), 'symptom', 'the atlas never opened that route');
+  assert.equal(causeOf(failures((n) => `Error: page.goto: net::ERR_ABORTED at ${local(4010)}/jobs/${n}`, { step: { phase: 'before-oracle', itemKind: null } }), down), 'symptom');
 });
 
 // ================================================================ 4. comparing two specs
@@ -2034,11 +2048,11 @@ test('engine: what repaired one draft is no proof for the next one', async (t) =
   const r = rig(t, fourCases());
   // The second draft needs another scope, and behind the third one the application is wrong.
   r.world = (caseId, source) => {
-    if (!isScoped(source) && !source.includes("getByRole('dialog')")) return failedWith(caseId, TWO_BUTTONS);
+    if (!isScoped(source) && !source.includes("getByRole('region')")) return failedWith(caseId, TWO_BUTTONS);
     if (caseId === 'jobs-002' && isScoped(source)) return failedWith(caseId, noControl('New job'));
     return caseId === 'jobs-003' ? failedWith(caseId, wrongText(caseId)) : passed(caseId);
   };
-  r.answers.fix = (testCase) => ({ result: 'patched', spec_source: webSpec(testCase, { scope: testCase.id === 'jobs-002' ? ".getByRole('dialog')" : ".getByRole('main')" }) });
+  r.answers.fix = (testCase) => ({ result: 'patched', spec_source: webSpec(testCase, { scope: testCase.id === 'jobs-002' ? ".getByRole('region')" : ".getByRole('main')" }) });
   assert.equal((await r.run()).status, 'completed');
   assert.deepEqual(r.fixes().map((req) => req.jobId.split(':')[2]), ['jobs-001', 'jobs-002'], 'the one that was not helped gets a fix of its own');
   assert.deepEqual(statusesOf(r), ['verified-shared', 'verified-shared', 'failed', 'verified-shared']);
@@ -2046,14 +2060,16 @@ test('engine: what repaired one draft is no proof for the next one', async (t) =
   assert.match(r.entry('jobs-003').evidence_refs.join('\n'), /finding of the draft fix, which no check confirms: with a fixed draft the run failed in the application/);
 });
 
-test('engine: a cluster whose lead nobody can repair is given up with it, and the finding is recorded', async (t) => {
+test('engine: a cluster that nobody can repair costs every draft its own fix, and the finding is recorded', async (t) => {
   const r = rig(t, fourCases());
   r.world = (caseId) => failedWith(caseId, TWO_BUTTONS);
   r.answers.fix = (testCase) => ({ result: 'patched', spec_source: webSpec(testCase, { scope: ".getByRole('main')" }) });
   assert.equal((await r.run()).status, 'completed');
-  assert.deepEqual([...new Set(r.fixes().map((req) => req.jobId.split(':')[2]))], ['jobs-001']);
+  const asked = [...new Set(r.fixes().map((req) => req.jobId.split(':')[2]))];
+  assert.deepEqual(asked.slice(0, 2), ['jobs-001', 'jobs-002'], 'two leads, one after the other');
+  assert.deepEqual(asked.toSorted(), ['jobs-001', 'jobs-002', 'jobs-003', 'jobs-004'], 'what they could not do says nothing about the others');
   assert.deepEqual(statusesOf(r), Array(4).fill('unverified'));
-  assert.match(r.entry('jobs-004').unverified_reason!, /4 cases fail at the same locator .*, and no fix of jobs-001 repaired it/);
+  assert.match(r.entry('jobs-004').unverified_reason!, /no accepted run after \d round\(s\) of the draft fix/);
   for (const testCase of r.area.cases) assert.equal(r.read(r.specPath(testCase.id)), webSpec(testCase), 'the drafts of the author stay');
   assert.deepEqual(r.manifest('web').drift_findings!.map((entry) => entry.case_ids), [['jobs-001', 'jobs-002', 'jobs-003', 'jobs-004']]);
 });
@@ -2560,7 +2576,7 @@ test('author prompt: a relative date is computed when the test runs, on both sur
   const rule = /When a case tests a relative date \(today, tomorrow or another future date, N days ago\) and not a fixed historical one, compute it at run time from the current UTC date, for example `new Date\(Date\.now\(\) \+ 86_400_000\)\.toISOString\(\)\.slice\(0, 10\)`, unless the case explicitly requires an exact literal date string\./;
   for (const [kind, cases] of [['api', Array.from({ length: 5 }, (_, n) => setupCase(`jobs-00${n + 1}`))], ['web', fourCases()]] as const) {
     const role = { id: `automation-${kind}`, purpose: 'Write the spec.' };
-    const { packets } = planAreaPackets({ area: { area: 'jobs', rules: [], cases, clarifications: [] } as unknown as AreaCasesOutput, kind, profile, contextWindowTokens: 32_000 });
+    const { packets } = planAreaPackets({ area: { area: 'jobs', rules: [], cases, clarifications: [] } as unknown as AreaCasesOutput, kind, profile, contextWindowTokens: 32_000, grounding: [] });
     assert.equal(packets.flatMap((packet) => packet.cases).length, cases.length);
     for (const packet of packets) {
       const prompt = buildPacketAuthorPrompt({ role, packet, profile, atlas: null, helpers: null, outputPath: 'work/x.json' });

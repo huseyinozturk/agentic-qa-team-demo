@@ -16,8 +16,8 @@ import { caseKind, caseSha256 } from './case-facts.ts';
 import { isAccepted, ledgerEntry, type LedgerEntry, type Stage5Ledger } from './ledger.ts';
 import { byText, safeLine, sha256 } from './shared.ts';
 
-/** A case whose author named a technical need, so there is no spec. */
-export type BlockedCase = { case_id: string; missing_need: string };
+/** A case whose author named a technical need, so there is no spec. `contested`: the runner can do what it names (`contestedNeed`). */
+export type BlockedCase = { case_id: string; missing_need: string; contested?: boolean };
 
 export type AssembleInput = {
   workspaceDir: string;
@@ -87,12 +87,13 @@ export function assembleArea(input: AssembleInput): AssembledArea {
   const ready = area.cases.filter((testCase) => testCase.status === 'ready' && caseKind(testCase) === kind).sort((a, b) => byText(a.id, b.id));
   const readyIds = new Set(ready.map((testCase) => testCase.id));
   if (readyIds.size !== ready.length) problems.push('two ready cases have one id');
-  const blocked = new Map<string, string>();
-  for (const { case_id, missing_need } of input.blocked ?? []) {
+  const blocked = new Map<string, BlockedCase>();
+  for (const entry of input.blocked ?? []) {
+    const { case_id, missing_need } = entry;
     if (!readyIds.has(case_id)) problems.push(`blocked case ${case_id} is no ready ${kind} case of this area`);
     if (blocked.has(case_id)) problems.push(`case ${case_id} is blocked twice`);
     if (missing_need.trim() === '' || EXCUSE_RE.test(missing_need)) problems.push(`case ${case_id}: ${JSON.stringify(safeLine(missing_need, 80))} is no technical need`);
-    blocked.set(case_id, missing_need);
+    blocked.set(case_id, entry);
   }
 
   const results: LedgerEntry[] = [];
@@ -101,7 +102,7 @@ export function assembleArea(input: AssembleInput): AssembledArea {
     const result = ledgerEntry(ledger, testCase.id);
     const need = blocked.get(testCase.id);
     if (need !== undefined && result) problems.push(`case ${testCase.id} is blocked and has a result, too`);
-    else if (need !== undefined) specs.push({ case_id: testCase.id, spec_path: null, state: 'not-automated', evidence: 'No spec was written: a capability is missing.', missing_need: safeLine(need), checked_rules: [] });
+    else if (need !== undefined) specs.push({ case_id: testCase.id, spec_path: null, state: 'not-automated', evidence: 'No spec was written: a capability is missing.', missing_need: safeLine(need.missing_need), ...(need.contested ? { missing_need_contested: true as const } : {}), checked_rules: [] });
     else if (!result) problems.push(`ready case ${testCase.id} has no result`);
     else {
       const entry = entryFor(testCase, result, input);

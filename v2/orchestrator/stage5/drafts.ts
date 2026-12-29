@@ -12,6 +12,13 @@ import { byteLength, CASE_ID_RE, isPlainObject, SHA256_RE, SPEC_FILE_RE } from '
 export const DRAFTS_DIR = 'stage5-drafts';
 export const MAX_DRAFT_BYTES = 4 * 1024 * 1024;
 
+/**
+ * A failure that triage hears of when no fix is accepted, because the application may be
+ * at fault. A later round fails somewhere else and says nothing of it, and a run that is
+ * paused in between would forget it. `event_refused`: the application refused the event.
+ */
+export type KeptFailure = { reason: string; event_refused?: true };
+
 /** What a round of the draft fix leaves for the next one. */
 export type RoundOutcome = {
   /** The fix moved the failure to a later step. */
@@ -24,6 +31,8 @@ export type RoundOutcome = {
   drift_notes?: string[];
   /** How often code changed the draft without a round: an import it forgot, or a locator that repaired another draft. */
   code_fixes?: number;
+  /** Stays from the round that met it until the draft has no round left. */
+  kept_failure?: KeptFailure;
 };
 
 /** The outcome in it is that of the last closed round. */
@@ -37,6 +46,8 @@ export type DraftRecord = RoundOutcome & {
   author_sha256: string;
   /** The technical need the author named instead of a spec. */
   missing_need: string | null;
+  /** Set when the author stood by a need that the runner meets (`contestedNeed`). */
+  missing_need_contested?: true;
   /** The spec as the author left it, with the import it forgot; null when there was no file. A fix that leads nowhere goes back to it. */
   source: string | null;
   warning_opt_outs: WarningOptOut[];
@@ -46,7 +57,19 @@ export type DraftRecord = RoundOutcome & {
    * `shown_sha256` is the hash of the error, the page and the answers that its fix was shown.
    */
   pending: { round: number; source: string; shown_sha256?: string; outcome?: RoundOutcome } | null;
+  /**
+   * The one round that adds checks to a draft which passed without its event. `outcome`
+   * is null while it is open: then the file may hold the new text, and only the ledger
+   * says whether it was accepted. It is written last.
+   */
+  strengthening?: { outcome: string | null };
 };
+
+/** The record once its open round came to its end. A failure that the outcome does not keep is not kept. */
+export const closedBy = (draft: DraftRecord, outcome: RoundOutcome): DraftRecord => ({ ...draft, kept_failure: undefined, ...outcome, pending: null });
+
+/** How the record names a round of that kind whose text was accepted. */
+export const STRENGTHENED = 'accepted';
 
 const fileOf = (caseId: string): string => {
   if (!CASE_ID_RE.test(caseId)) throw new Error(`case id ${JSON.stringify(caseId.slice(0, 120))} cannot be part of a file name`);
@@ -56,7 +79,11 @@ const fileOf = (caseId: string): string => {
 const isTexts = (value: unknown): value is string[] => Array.isArray(value) && value.every((entry) => typeof entry === 'string');
 const textOrNull = (value: unknown): boolean => value === null || typeof value === 'string';
 
+const isKeptFailure = (value: unknown): value is KeptFailure => isPlainObject(value) && typeof value.reason === 'string' && value.reason !== ''
+  && (value.event_refused === undefined || value.event_refused === true);
+
 const isOutcome = (value: Record<string, unknown>): boolean => typeof value.advanced === 'boolean' && isTexts(value.feedback)
+  && (value.kept_failure === undefined || isKeptFailure(value.kept_failure))
   && (value.drift_notes === undefined || isTexts(value.drift_notes)) && (value.code_fixes === undefined || Number.isSafeInteger(value.code_fixes))
   && (value.finding === null || (isPlainObject(value.finding) && typeof value.finding.spec_sha256 === 'string' && textOrNull(value.finding.app_build_sha256) && typeof value.finding.text === 'string'));
 
@@ -64,11 +91,12 @@ function isDraft(value: unknown, caseId: string): value is DraftRecord {
   return isPlainObject(value) && value.version === 1 && value.case_id === caseId && typeof value.area === 'string'
     && (value.kind === 'api' || value.kind === 'web') && typeof value.spec_path === 'string' && SPEC_FILE_RE.test(value.spec_path)
     && typeof value.author_sha256 === 'string' && SHA256_RE.test(value.author_sha256)
-    && textOrNull(value.missing_need) && textOrNull(value.source) && isOutcome(value)
+    && textOrNull(value.missing_need) && (value.missing_need_contested === undefined || (value.missing_need_contested === true && value.missing_need !== null)) && textOrNull(value.source) && isOutcome(value)
     && Array.isArray(value.warning_opt_outs) && warningOptOutProblems(value.warning_opt_outs).length === 0
     && (value.pending === null || (isPlainObject(value.pending) && Number.isSafeInteger(value.pending.round) && (value.pending.round as number) > 0 && typeof value.pending.source === 'string'
       && (value.pending.shown_sha256 === undefined || (typeof value.pending.shown_sha256 === 'string' && SHA256_RE.test(value.pending.shown_sha256)))
-      && (value.pending.outcome === undefined || (isPlainObject(value.pending.outcome) && isOutcome(value.pending.outcome)))));
+      && (value.pending.outcome === undefined || (isPlainObject(value.pending.outcome) && isOutcome(value.pending.outcome)))))
+    && (value.strengthening === undefined || (isPlainObject(value.strengthening) && textOrNull(value.strengthening.outcome)));
 }
 
 /** The record of a case, or null. A damaged one is an error: it may hold the only copy of a draft that a fix was changing. */

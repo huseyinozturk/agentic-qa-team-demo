@@ -28,6 +28,38 @@ function leadingComment(source: string, node: ts.Node): string {
 const isExported = (node: ts.Node): boolean =>
   ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
 
+/** The functions a module exports by name, as declarations or as constants. A name with several signatures has several. */
+export function exportedFunctions(sf: ts.SourceFile): Map<string, ts.SignatureDeclaration[]> {
+  const out = new Map<string, ts.SignatureDeclaration[]>();
+  const add = (name: string, node: ts.SignatureDeclaration): void => void out.set(name, [...(out.get(name) ?? []), node]);
+  for (const statement of sf.statements) {
+    if (!isExported(statement)) continue;
+    if (ts.isFunctionDeclaration(statement) && statement.name) add(statement.name.text, statement);
+    else if (ts.isVariableStatement(statement)) for (const { name, initializer } of statement.declarationList.declarations) {
+      if (ts.isIdentifier(name) && initializer && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer))) add(name.text, initializer);
+    }
+  }
+  return out;
+}
+
+/**
+ * Whether a parameter takes the key of a declared actor: it is typed `ActorKey`, or as a
+ * union of declared keys. One that takes a user name or an e-mail address as a text does
+ * not, whatever it is called.
+ */
+export function takesActorKey({ type, dotDotDotToken: rest }: ts.ParameterDeclaration, actors: readonly string[]): boolean {
+  if (type === undefined || rest !== undefined) return false;
+  if (ts.isTypeReferenceNode(type)) return ts.isIdentifier(type.typeName) && type.typeName.text === 'ActorKey' && type.typeArguments === undefined;
+  return ts.isUnionTypeNode(type) && type.types.every((part) => ts.isLiteralTypeNode(part) && ts.isStringLiteral(part.literal) && actors.includes(part.literal.text));
+}
+
+/** By exported function, the places of its parameters that take the key of an actor. */
+export function actorParameters(source: string, actors: readonly string[]): Map<string, number[]> {
+  const sf = ts.createSourceFile('support.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const placesOf = (fn: ts.SignatureDeclaration): number[] => fn.parameters.flatMap((parameter, i) => (takesActorKey(parameter, actors) ? [i] : []));
+  return new Map([...exportedFunctions(sf)].map(([name, all]) => [name, all.map(placesOf).reduce((left, right) => left.filter((at) => right.includes(at)))]));
+}
+
 /**
  * Reads the exports of a support module. Functions, constants, types and
  * interfaces are listed as they are declared; a value is never shown, only that

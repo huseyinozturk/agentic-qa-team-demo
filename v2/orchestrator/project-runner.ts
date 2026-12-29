@@ -154,17 +154,28 @@ function lineInSpec(error: PlaywrightError, specName: string): number | null {
   return null;
 }
 
+/** Whether the code of the spec itself called something that is no function: the first frame of the stack is in the spec, and not in a helper, a library or the page. */
+function isThrownInSpec(error: PlaywrightError, specName: string): boolean {
+  if (!/^TypeError: [^\n]* is not a function(?:\n|$)/.test(stripAnsi(String(error.message)))) return false;
+  if (typeof error.stack !== 'string') return typeof error.location?.file === 'string' && path.basename(error.location.file) === specName;
+  const top = stripAnsi(error.stack).split('\n').find((line) => /^\s*at /.test(line)) ?? '';
+  return path.basename(/^\s*at (?:.*\()?([^()]+):\d+:\d+\)?\s*$/.exec(top)?.[1] ?? '') === specName;
+}
+
 function summarizePlaywrightReport(report: PlaywrightReport, specName: string): {
   count: number;
   ok: boolean;
   errors: string[];
   /** For each of `errors`, the line of the spec. */
   lines: Array<number | null>;
+  /** For each of `errors`, whether `isThrownInSpec`. */
+  thrown: boolean[];
 } {
   let count = 0;
   let ok = true;
   const errors: string[] = [];
   const lines: Array<number | null> = [];
+  const thrown: boolean[] = [];
   const visit = (suites: unknown): void => {
     if (!Array.isArray(suites)) return;
     for (const rawSuite of suites) {
@@ -185,10 +196,12 @@ function summarizePlaywrightReport(report: PlaywrightReport, specName: string): 
               if (!error?.message) continue;
               errors.push(stripAnsi(String(error.message)));
               lines.push(lineInSpec(error, specName));
+              thrown.push(isThrownInSpec(error, specName));
             }
             if (all.length === 0 && result.status) {
               errors.push(`test ${result.status}`);
               lines.push(null);
+              thrown.push(false);
             }
           }
         }
@@ -201,8 +214,9 @@ function summarizePlaywrightReport(report: PlaywrightReport, specName: string): 
     if (!error?.message) continue;
     errors.push(stripAnsi(String(error.message)));
     lines.push(lineInSpec(error, specName));
+    thrown.push(isThrownInSpec(error, specName));
   }
-  return { count, ok, errors, lines };
+  return { count, ok, errors, lines, thrown };
 }
 
 function isInside(parent: string, child: string): boolean {
@@ -377,6 +391,7 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
         let ok = false;
         let errors: string[] = [];
         let errorLines: Array<number | null> = [];
+        let errorsThrownInSpec: boolean[] = [];
         let reportBytes: Buffer | null = null;
         let reportError: string | null = null;
         if (refusal.length === 0) {
@@ -397,6 +412,7 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
             const report = JSON.parse(reportBytes.toString('utf8')) as PlaywrightReport;
             const summary = summarizePlaywrightReport(report, path.basename(spec.relative));
             errorLines = summary.lines;
+            errorsThrownInSpec = summary.thrown;
             if (summary.count === 0) {
               infraCode = 'driver';
               errors = summary.errors.length > 0
@@ -487,7 +503,7 @@ export async function runProjectSpecs(opts: ProjectRunnerOptions): Promise<RunRe
             resetBefore: false,
             resetReason: 'project-mode',
             ...(opts.failureDetails === true && !ok
-              ? { errors: scrubbedErrors.map((message, index) => ({ message, line: errorLines[index] ?? null })) }
+              ? { errors: scrubbedErrors.map((message, index) => ({ message, line: errorLines[index] ?? null, ...(errorsThrownInSpec[index] === true ? { thrown_in_spec: true as const } : {}) })) }
               : {}),
             ...(infraCode && !ok
               ? {

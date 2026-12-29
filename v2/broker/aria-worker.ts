@@ -1,6 +1,7 @@
 import { chromium, type Page } from 'playwright';
 import { newCustomer, newOrder, routeUrl } from '../../runner/src/pagetext.ts';
-import { inPage, runSignedInCapture, surfaceUrl, takeBrowserProxy } from './capture-auth.ts';
+import { inPage, lockToOrigin, openLockedView, runSignedInCapture, surfaceUrl, takeBrowserProxy } from './capture-auth.ts';
+import type { CloserLook } from './page-probes.ts';
 
 const webUrl = (process.env.WEB_URL ?? `http://127.0.0.1:${process.env.WEB_PORT ?? '5173'}`).replace(/\/+$/, '');
 
@@ -16,6 +17,17 @@ const origin = new URL(webUrl).origin;
 let route = input.route ?? '/';
 
 const MAX_SNAPSHOT_CHARS = 60_000;
+
+/**
+ * The closer look for the Stage 5 atlas: test ids with their roles, form controls,
+ * the page on a phone and what opens behind its controls. The host asks for it in
+ * a variable of its own, so no request of an agent can. Loaded only then, because
+ * only then the jail lets the worker read these files.
+ */
+const probes = process.env.ARIA_ATLAS === '1' ? await import('./page-probes.ts') : null;
+const ownOrigins = [origin, ...(process.env.API_URL ? [new URL(process.env.API_URL).origin] : [])];
+
+type SignedInSnapshot = { route: string; final_url: string; snapshot: string; testids: string[]; look?: CloserLook; untrusted: true };
 
 const testIds = (page: Page): Promise<string[]> =>
   inPage('reading the test ids', page.$$eval('[data-testid]', (els) => [...new Set(els.map((e) => e.getAttribute('data-testid') ?? ''))].sort()));
@@ -43,8 +55,10 @@ async function guestOrBenchSnapshot(): Promise<void> {
     ...(proxy ? { proxy } : {}),
   });
   try {
-    const page = await browser.newPage();
-    const c = input.as === 'customer' ? await newCustomer() : null;
+    // A service worker would answer requests that no route of this context sees.
+    const context = await browser.newContext({ serviceWorkers: 'block', acceptDownloads: false });
+    const page = await context.newPage();
+    const c =input.as === 'customer' ? await newCustomer() : null;
     if (c) await page.addInitScript((value: { email: string; token: string }) => {
       localStorage.setItem('tm-token', value.token);
       localStorage.setItem('tm-email', value.email);
@@ -90,13 +104,34 @@ async function guestOrBenchSnapshot(): Promise<void> {
     }
     const snapshot = (await page.locator('body').ariaSnapshot()).slice(0, MAX_SNAPSHOT_CHARS);
     const testids = await testIds(page);
+    const first = await probes?.firstLook(context, page);
     // Re-check origin after taking the snapshot in case a script navigated during capture.
     const finalUrl = page.url();
     if (new URL(finalUrl).origin !== origin) {
       console.log(JSON.stringify({ ok: false, error: `origin mismatch: expected ${origin}, got ${new URL(finalUrl).origin}` }));
       return;
     }
-    console.log(JSON.stringify({ ok: true, value: { route, final_url: finalUrl, snapshot, testids, ...(input.collect_text ? { text: await page.locator('body').innerText() } : {}), untrusted: true } }));
+    const text = input.collect_text ? { text: await page.locator('body').innerText() } : {};
+    let look = first;
+    if (probes && first) {
+      try {
+        // A guest page is not locked while it loads, so the lock comes before the first click and its quarantine.
+        const lock = await lockToOrigin(context, page, origin, { underWay: () => false, origins: [] }, (request) => request.continue());
+        look = await probes.closerLook(first, {
+          browser,
+          context,
+          page,
+          targetUrl: requested,
+          ownOrigins,
+          open: async () => openLockedView(browser, { ...probes.mobileOptions(browser), storageState: await context.storageState() }, origin),
+          unchanged: async () => lock.violation() === null,
+        });
+      } catch {
+        // The page is captured; only the closer look is missing.
+      }
+      look = probes.boundLook(look, MAX_SNAPSHOT_CHARS);
+    }
+    console.log(JSON.stringify({ ok: true, value: { route, final_url: finalUrl, snapshot, testids, ...text, ...(look ? { look } : {}), untrusted: true } }));
   } catch (e) {
     console.log(JSON.stringify({ ok: false, error: (e as Error).message }));
   } finally {
@@ -111,16 +146,37 @@ if (input.actor === undefined && process.env.CAPTURE_SESSION_INPUT === undefined
   if (!requested) {
     console.log(JSON.stringify({ ok: false, error: `not an app route: ${route}`, session_values: [] }));
   } else {
-    await runSignedInCapture({
+    await runSignedInCapture<SignedInSnapshot>({
       targetUrl: requested,
-      capture: async ({ page }) => ({
+      capture: async ({ context, page }) => ({
         route,
         final_url: page.url(),
         snapshot: await page.locator('body').ariaSnapshot(),
         testids: await testIds(page),
+        ...(probes ? { look: await probes.firstLook(context, page) } : {}),
         untrusted: true,
       }),
-      bound: (value) => ({ ...value, snapshot: value.snapshot.slice(0, MAX_SNAPSHOT_CHARS) }),
+      ...(probes ? {
+        extend: async ({ context, page, stillSignedIn, secondView }, value) => {
+          const browser = context.browser();
+          if (!browser || !value.look) return value;
+          const look = await probes.closerLook(value.look, {
+            browser,
+            context,
+            page,
+            targetUrl: requested,
+            ownOrigins,
+            open: () => secondView(probes.mobileOptions(browser)),
+            unchanged: stillSignedIn,
+          });
+          return { ...value, look };
+        },
+      } : {}),
+      bound: (value) => ({
+        ...value,
+        snapshot: value.snapshot.slice(0, MAX_SNAPSHOT_CHARS),
+        ...(probes && value.look ? { look: probes.boundLook(value.look, MAX_SNAPSHOT_CHARS) } : {}),
+      }),
     });
   }
 }

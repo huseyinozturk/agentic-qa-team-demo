@@ -20,7 +20,19 @@ export type AriaWorkerOptions = {
   jobTmpRoot?: string;
   webUrl?: string;
   apiUrl?: string;
+  /**
+   * Also look at the structure of the page, at the page on a phone and at what opens
+   * behind its controls (`look` in the answer). For the Stage 5 atlas. It is no
+   * argument of the `aria_snapshot` tool, because it loads the page again and clicks.
+   */
+  closerLook?: boolean;
 };
+
+/** What the worker loads for the closer look, and may read only then. */
+const CLOSER_LOOK_FILES: readonly string[] = [
+  path.join(ROOT, 'v2', 'broker', 'page-probes.ts'),
+  path.join(ROOT, 'v2', 'broker', 'page-structure.ts'),
+];
 
 const MAX_SNAPSHOT_CHARS = 60_000;
 const PROJECT_REQUEST_KEYS = new Set(['as', 'route', 'new_order', 'collect_text', 'actor']);
@@ -57,6 +69,8 @@ export async function runAriaWorker(
   opts: AriaWorkerOptions = {},
 ): Promise<unknown> {
   const root = fs.mkdtempSync(path.join(opts.jobTmpRoot ?? os.tmpdir(), 'qa-broker-aria-'));
+  const closerLookEnv: Record<string, string> = opts.closerLook ? { ARIA_ATLAS: '1' } : {};
+  const closerLookFiles = opts.closerLook ? CLOSER_LOOK_FILES : [];
   let targetProxy: Awaited<ReturnType<typeof startTargetProxy>> = null;
   try {
     let backend;
@@ -129,7 +143,8 @@ export async function runAriaWorker(
           profile,
           actor: signInAs,
           worker,
-          workerEnv: { ARIA_INPUT: input, ARIA_ROUTE_STYLE: 'path' },
+          workerEnv: { ARIA_INPUT: input, ARIA_ROUTE_STYLE: 'path', ...closerLookEnv },
+          extraRead: [...closerLookFiles],
           workspaceDir: job.workspaceDir,
           ...(job.controlDir ? { controlDir: job.controlDir } : {}),
           webUrl: webUrl!,
@@ -150,6 +165,7 @@ export async function runAriaWorker(
       ...(apiUrl !== undefined ? { API_URL: apiUrl } : {}),
       ARIA_INPUT: input,
       ARIA_ROUTE_STYLE: profile.project === 'tokenmart' ? 'hash' : 'path',
+      ...closerLookEnv,
       // A project's guest snapshot signs nobody in, so its worker gets no credentials.
       ...(profile.project === 'tokenmart' ? actor.env : {}),
       ...(targetProxy?.env ?? {}),
@@ -160,7 +176,7 @@ export async function runAriaWorker(
     // repository, so it gets the same jail as a spec run plus its own files.
     const jail = runnerJailSpec(job.workspaceDir, root, workerEnv, {
       controlDir: job.controlDir,
-      extraRead: [worker, ...CAPTURE_WORKER_FILES].filter((file) => fs.existsSync(file)),
+      extraRead: [worker, ...CAPTURE_WORKER_FILES, ...closerLookFiles].filter((file) => fs.existsSync(file)),
       profile,
     });
     const res = await runSandboxedCommand(backend, jail, process.execPath, [worker], workerEnv, { timeoutMs: 120_000 });

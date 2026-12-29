@@ -11,7 +11,10 @@
 import { signInActors, type TargetProfile } from '../../profile.ts';
 import type { AutomationDriftFinding, TestCase } from '../../schemas.ts';
 import { readOptionalRegularFileBytes, writeRegularFileAtomic } from '../safe-fs.ts';
+import type { CloserLook } from '../../broker/page-probes.ts';
+import { locatorPolicy, policyAllowsTestId } from '../locator-policy.ts';
 import { namedNodes, printedErrorStatus } from './aria-page.ts';
+import { fittedSections, isStructure, mentionsViewport, noStructure, SECTION_NAMES, structureOf, type AtlasStructure, type SectionName } from './atlas-structure.ts';
 import { designedControls, seesAsVisitor, webScreens, type PageFocus } from './case-facts.ts';
 import { stemsOf, textsOf } from './contract-slice.ts';
 import type { Packet } from './plan.ts';
@@ -34,8 +37,16 @@ const SNAPSHOT_LIMIT_CHARS = 60_000;
 export type AtlasPair = { actor: string | null; route: string };
 
 /** What a capture answers. It throws when the page could not be opened. */
-export type AtlasPage = { snapshot: string; final_url?: string; /** HTTP status of the document, when the capture knows it. */ status?: number };
-export type AtlasCapture = (pair: AtlasPair) => Promise<AtlasPage>;
+export type AtlasPage = {
+  snapshot: string;
+  final_url?: string;
+  /** HTTP status of the document, when the capture knows it. */
+  status?: number;
+  /** What the capture saw beside the page: its parts, the page on a phone, what opens behind its controls. */
+  look?: Partial<CloserLook>;
+};
+/** `closer`: also look at the structure. Not asked for a page that others are only compared with. */
+export type AtlasCapture = (pair: AtlasPair, opts: { closer: boolean }) => Promise<AtlasPage>;
 
 export type AtlasHealth = 'ok' | 'error-page' | 'login-redirect' | 'unreachable';
 export type AtlasControl = { role: string; name: string; count: number };
@@ -54,15 +65,19 @@ export type AtlasState = AtlasPair & {
   controls: AtlasControl[];
   /** Elements for which role and name alone find more than one. */
   non_unique_controls: AtlasControl[];
-  /** Hash of the normalized page. Equal hashes are the same page. */
+  /**
+   * Hash of the normalized page. Equal hashes are the same page. Only the page as it
+   * opened counts: nothing of its structure below goes into the hash.
+   */
   page_sha256: string | null;
-};
+} & AtlasStructure;
 
 /** A page that is no route of the packet work but tells another page apart: the sign-in, the start page, an address that does not exist. */
 type AtlasReference = AtlasPair & { purpose: 'sign-in' | 'root' | 'unknown'; page_sha256: string };
 
 export type Stage5Atlas = {
-  version: 1;
+  /** 1 had no structure of a page. Such a file is not read again, so the pages are captured anew. */
+  version: 2;
   /** Null when the build is not known. Such an atlas is never used a second time. */
   app_build_sha256: string | null;
   profile_sha256: string;
@@ -125,12 +140,12 @@ function normalizedPage(snapshot: string, route: string): string {
 
 // ---------------------------------------------------------------- one state
 
-type Judge = { baseUrl?: string; loginPath?: string; secrets: readonly string[] };
+type Judge = { baseUrl?: string; loginPath?: string; secrets: readonly string[]; allowsTestId: (testid: string) => boolean };
 
 function unreachable(pair: AtlasPair, reason: string, secrets: readonly string[]): AtlasState {
   return {
     ...pair, health: 'unreachable', problem: safeLine(reason, 300, secrets) || 'the page could not be opened',
-    redirected_to: null, alias_of: null, observed: null, controls: [], non_unique_controls: [], page_sha256: null,
+    redirected_to: null, alias_of: null, observed: null, controls: [], non_unique_controls: [], page_sha256: null, ...noStructure(),
   };
 }
 
@@ -162,6 +177,7 @@ function stateOf(pair: AtlasPair, page: AtlasPage, judge: Judge): AtlasState {
     controls: fault ? [] : controls.slice(0, MAX_CONTROLS),
     non_unique_controls: fault ? [] : controls.filter((control) => control.count > 1).slice(0, MAX_NON_UNIQUE),
     page_sha256: clean.trim() === '' ? null : sha256(normalizedPage(clean, pair.route)),
+    ...(fault ? noStructure() : structureOf(clean, page.look, judge, SNAPSHOT_LIMIT_CHARS)),
   };
 }
 
@@ -185,7 +201,7 @@ function compared(states: readonly AtlasState[], references: readonly AtlasRefer
   const reference = (purpose: AtlasReference['purpose'], actor: string | null, route?: string): string | undefined =>
     references.find((entry) => entry.purpose === purpose && entry.actor === actor && (route === undefined || entry.route === route))?.page_sha256;
   const faulty = (state: AtlasState, health: AtlasHealth, problem: string): AtlasState =>
-    ({ ...state, health, problem, alias_of: null, observed: null, controls: [], non_unique_controls: [] });
+    ({ ...state, health, problem, alias_of: null, observed: null, controls: [], non_unique_controls: [], ...noStructure() });
   const judged = states.map((state): AtlasState => {
     if (state.health !== 'ok' || state.page_sha256 === null) return { ...state, alias_of: null };
     if (state.actor !== null && !(judge.loginPath !== undefined && sameRoute(state.route, judge.loginPath)) && state.page_sha256 === reference('sign-in', null)) {
@@ -227,6 +243,7 @@ function isState(value: unknown): value is AtlasState {
     && isControls(value.controls) && isControls(value.non_unique_controls)
     && (value.observed === null || (isPlainObject(value.observed) && value.observed.untrusted === true && typeof value.observed.text === 'string'
       && byteLength(value.observed.text) <= MAX_ATLAS_STATE_BYTES && typeof value.observed.truncated === 'boolean'))
+    && isStructure(value)
     // A page that is not the one of its route may not be shown.
     && (value.health === 'ok') === (value.observed !== null);
 }
@@ -249,7 +266,7 @@ export function loadAtlas(controlDir: string, key: { appBuildSha256: string | nu
   } catch {
     return null;
   }
-  if (!isPlainObject(value) || value.version !== 1 || value.app_build_sha256 !== key.appBuildSha256 || value.profile_sha256 !== key.profileSha256) return null;
+  if (!isPlainObject(value) || value.version !== 2 || value.app_build_sha256 !== key.appBuildSha256 || value.profile_sha256 !== key.profileSha256) return null;
   if (!Array.isArray(value.states) || !value.states.every(isState) || !Array.isArray(value.references) || !value.references.every(isReference)) return null;
   return value as Stage5Atlas;
 }
@@ -297,7 +314,8 @@ export type BuildAtlasOptions = {
  */
 export async function buildAtlas(options: BuildAtlasOptions): Promise<Stage5Atlas> {
   const { profile, capture, controlDir } = options;
-  const judge: Judge = { baseUrl: options.webUrl ?? profile.surfaces.web.base_url, loginPath: profile.auth?.login_path, secrets: options.secrets ?? [] };
+  const policy = locatorPolicy(profile);
+  const judge: Judge = { baseUrl: options.webUrl ?? profile.surfaces.web.base_url, loginPath: profile.auth?.login_path, secrets: options.secrets ?? [], allowsTestId: (testid) => policyAllowsTestId(policy, testid) };
   const pairs = options.pairs ?? declaredPairs(profile);
   const cached = loadAtlas(controlDir, options);
   const states = new Map((cached?.states ?? []).filter((state) => state.health !== 'unreachable').map((state) => [pairKey(state), state]));
@@ -312,18 +330,18 @@ export async function buildAtlas(options: BuildAtlasOptions): Promise<Stage5Atla
   };
   if (cached && missing.length === 0 && missingReferences().length === 0) return cached;
 
-  const open = async (pair: AtlasPair): Promise<AtlasState> => {
+  const open = async (pair: AtlasPair, closer: boolean): Promise<AtlasState> => {
     try {
-      return stateOf(pair, await capture({ ...pair }), judge);
+      return stateOf(pair, await capture({ ...pair }, { closer }), judge);
     } catch (error) {
       return unreachable(pair, error instanceof Error ? error.message : String(error), judge.secrets);
     }
   };
-  for (const pair of missing) states.set(pairKey(pair), await open(pair));
+  for (const pair of missing) states.set(pairKey(pair), await open(pair, true));
 
   // One look per page, however many routes are compared with it.
   for (const [key, { purpose, actor, route }] of new Map(missingReferences().map((entry) => [`${entry.purpose}${pairKey(entry)}`, entry]))) {
-    const hash = (states.get(pairKey({ actor, route })) ?? await open({ actor, route })).page_sha256;
+    const hash = (states.get(pairKey({ actor, route })) ?? await open({ actor, route }, false)).page_sha256;
     if (hash !== null) references.set(key, { purpose, actor, route, page_sha256: hash });
   }
 
@@ -335,7 +353,7 @@ export async function buildAtlas(options: BuildAtlasOptions): Promise<Stage5Atla
     || order(routes, a.route) - order(routes, b.route) || byText(a.route, b.route));
   const known = sorted(references.values());
   const atlas: Stage5Atlas = {
-    version: 1,
+    version: 2,
     app_build_sha256: options.appBuildSha256,
     profile_sha256: options.profileSha256,
     states: compared(sorted(states.values()), known, judge),
@@ -492,9 +510,13 @@ export type AtlasSlice = {
   sha256: string;
   /** Pages that had no room at all. For a case that names no route also those that seemed to be about something else. */
   omitted_states: number;
+  /** Parts of the structure of a shown page for which there was no room, as `<actor> <route>: <part>`. */
+  omitted_sections: string[];
 };
 
 const MAX_LISTED = 25;
+/** What the structure of a page may take of the room that its facts leave. The rest is for the page itself. */
+const STRUCTURE_SHARE = 0.4;
 
 /**
  * What the atlas says about the pages that the cases of one packet are about, in at
@@ -511,9 +533,14 @@ export function atlasSliceForPacket(
   const shownRoutes = new Set(all.map(({ state }) => state.route));
   const lines: string[] = [];
   const notCaptured = packet.kind === 'web' ? packet.routes.filter((route) => !shownRoutes.has(route)) : [];
-  const note = (omitted: number): string => JSON.stringify({ omitted_pages: omitted });
-  let left = maxBytes - byteLength(note(all.length)) - 1;
+  const note = (omitted: number, sections: string[] | number): string =>
+    JSON.stringify({ omitted_pages: omitted || undefined, omitted_sections: (Array.isArray(sections) ? sections.length : sections) > 0 ? sections : undefined });
+  // Room for the note with the number of parts; their names stand there only when something is left for them.
+  const noteRoom = byteLength(note(all.length, all.length * SECTION_NAMES.length));
+  let left = maxBytes - noteRoom - 1;
   let omitted = cut;
+  const omittedSections: string[] = [];
+  const viewport = mentionsViewport(packet.cases);
   const put = (line: string): boolean => {
     const size = byteLength(line) + 1;
     if (size > left) return false;
@@ -541,16 +568,23 @@ export function atlasSliceForPacket(
     };
     const pages = comparisons.length - index;
     const room = Math.floor(index === 0 ? (left * 2) / (pages + 1) : left / pages);
-    const line = (text: string, truncated: boolean): string => JSON.stringify({ ...facts, observed: { untrusted: true, truncated, text } });
     if (state.observed === null || sameAsShown) {
       if (!put(JSON.stringify(facts))) omitted += 1;
       return;
     }
+    // Which names collide and what opens where comes before the text of the page, but never takes the place of a fact above.
+    const { shown, omitted: unfit } = fittedSections(state, { designed, viewport }, Math.floor((room - 1 - byteLength(JSON.stringify(facts))) * STRUCTURE_SHARE));
     const { text, truncated } = state.observed;
+    const line = (part: string, isCut: boolean): string => JSON.stringify({ ...facts, ...shown, observed: { untrusted: true, truncated: isCut, text: part } });
     const full = fitText(text, room - 1, (part, cut) => line(part, cut || truncated));
     // Without room for any page text, the warnings alone may still fit.
-    if (!put(full ?? JSON.stringify({ ...facts, designed: undefined, not_seen_when_opened: undefined }))) omitted += 1;
+    if (put(full ?? JSON.stringify({ ...facts, designed: undefined, not_seen_when_opened: undefined }))) {
+      const missing: SectionName[] = full === null ? [...(Object.keys(shown) as SectionName[]), ...unfit] : unfit;
+      omittedSections.push(...missing.map((name) => `${state.actor ?? 'guest'} ${state.route}: ${name}`));
+    } else omitted += 1;
   });
-  const text = [...lines, ...(omitted > 0 ? [note(omitted)] : [])].join('\n');
-  return { text, sha256: sha256(text), omitted_states: omitted };
+  const listed = note(omitted, omittedSections);
+  const last = byteLength(listed) <= left + noteRoom ? listed : note(omitted, omittedSections.length);
+  const text = [...lines, ...(omitted > 0 || omittedSections.length > 0 ? [last] : [])].join('\n');
+  return { text, sha256: sha256(text), omitted_states: omitted, omitted_sections: omittedSections };
 }

@@ -8,6 +8,8 @@ import { signInActors, type TargetProfile } from '../../profile.ts';
 import type { AtomicRule, TestCase } from '../../schemas.ts';
 import type { RbacDesign } from '../../schemas-v3.ts';
 import type { UiTarget } from '../../ui-targets.ts';
+import { collectCaseItems } from '../mapping.ts';
+import { textsOf } from './contract-slice.ts';
 import { hashOf } from './shared.ts';
 
 /** Whether a packet looks at pages without signing in: nobody can sign in, or its main actor cannot. */
@@ -26,7 +28,7 @@ function profileActor(name: unknown, profile: TargetProfile): string | null {
 }
 
 /** The actors of the permission rules of a case: those its design targets name, then those that a rule it covers allows. */
-function permittedActors(testCase: TestCase, rules: ReadonlyMap<string, AtomicRule>, profile: TargetProfile): { targeted: string[]; all: string[] } {
+export function permittedActors(testCase: Pick<TestCase, 'covers_rules' | 'design_targets'>, rules: ReadonlyMap<string, AtomicRule>, profile: TargetProfile): { targeted: string[]; all: string[] } {
   const permission = (ruleId: string): RbacDesign | null => {
     const rule = rules.get(ruleId);
     return rule?.rule_kind === 'rbac' && rule.design ? rule.design as RbacDesign : null;
@@ -55,9 +57,9 @@ export function actorsOf(testCase: TestCase, rules: ReadonlyMap<string, AtomicRu
 
 const escaped = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** The actors that can sign in and whose name or role stands in a text as words: "a finance manager approves". The longest name takes its words. */
-function actorsNamedIn(text: string, profile: TargetProfile): string[] {
-  const names = signInActors(profile).flatMap((actor) => [actor, profile.actors[actor].role ?? ''].map((name) => ({ actor, words: name.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').split(/[^\p{L}\p{N}]+/u).filter(Boolean) })))
+/** The actors, of those that can sign in, whose name or role stands in a text as words: "a finance manager approves". The longest name takes its words. */
+export function actorsNamedIn(text: string, profile: TargetProfile, among: readonly string[] = signInActors(profile)): string[] {
+  const names = among.flatMap((actor) => [actor, profile.actors[actor].role ?? ''].map((name) => ({ actor, words: name.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').split(/[^\p{L}\p{N}]+/u).filter(Boolean) })))
     .filter(({ words }) => words.join('').length > 1).sort((a, b) => b.words.join('').length - a.words.join('').length);
   const found = new Map<string, number>();
   let rest = text;
@@ -180,6 +182,48 @@ export function designedControls(testCase: TestCase, declared: readonly string[]
     ...testCase.steps.flatMap((step) => (step.ui_targets ?? []).flatMap((target) => entry(target, step.route))),
   ];
 }
+
+// ---------------------------------------------------------------- what a case says by name
+
+const foldedText = (text: string): string => text.replace(/\s+/g, ' ').trim().toLowerCase();
+/** Whether a text has a name in it as words of their own: "Save" in "Press Save", and not in "saved". */
+const hasWords = (text: string, name: string): boolean => new RegExp(`(?<![\\p{L}\\p{N}_])${escaped(foldedText(name))}(?![\\p{L}\\p{N}_])`, 'u').test(foldedText(text));
+
+/** The steps that a check is about. A check that names no item could belong to any of them. */
+function stepsOfItems(testCase: TestCase, itemIds: ReadonlySet<string>): TestCase['steps'] {
+  const own = testCase.steps.filter((step) => (step.items ?? []).some((item) => itemIds.has(item.id)));
+  return own.length > 0 ? own : testCase.steps;
+}
+const targetNames = (targets: readonly UiTarget[] | undefined): string[] => (targets ?? []).flatMap(({ name, label }) => [name, label]).filter((name) => name !== undefined);
+
+/**
+ * Whether a case states the name of a control for a check: in the items the check names,
+ * in the expected result of their step, or in the controls that the step or the case
+ * designs. Such a name is a requirement, and another one on the page is a finding.
+ */
+export function statesControlName(testCase: TestCase, itemIds: readonly string[], name: string): boolean {
+  const [ids, wanted] = [new Set(itemIds), foldedText(name)];
+  const steps = stepsOfItems(testCase, ids);
+  const ofItems = collectCaseItems(testCase).filter((item) => ids.has(item.id)).flatMap((item) => [item.text, ...(item.expected_value === undefined ? [] : [String(item.expected_value)])]);
+  // A part of a word is enough in an item, which is one short sentence about this very check. A whole result names many things.
+  return ofItems.some((text) => foldedText(text).includes(wanted))
+    || steps.some((step) => typeof step.expected === 'string' && hasWords(step.expected, name))
+    || [...targetNames(testCase.ui_targets), ...steps.flatMap((step) => targetNames(step.ui_targets))].some((target) => foldedText(target) === wanted || hasWords(target, name));
+}
+
+/** Whether the steps that a check is about, or the controls the case designs, have a name in their words. Without an item every step counts. */
+export function statesName(testCase: TestCase, itemIds: readonly string[], name: string): boolean {
+  if (foldedText(name) === '') return false;
+  const steps = stepsOfItems(testCase, new Set(itemIds));
+  return [
+    ...steps.flatMap((step) => [step.action, step.expected, ...(step.items ?? []).map((item) => item.text), ...targetNames(step.ui_targets)]), ...targetNames(testCase.ui_targets),
+  ].some((text) => typeof text === 'string' && hasWords(text, name));
+}
+
+const DIALOG_WORD_RE = /\b(?:dialog(?:ue)?|modal|drawer|pop-?up)s?\b/i;
+/** Whether a case speaks of something that opens over the page. */
+export const mentionsDialog = (testCase: TestCase): boolean => textsOf(testCase).some((text) => DIALOG_WORD_RE.test(text))
+  || [...(testCase.ui_targets ?? []), ...testCase.steps.flatMap((step) => step.ui_targets ?? [])].some(({ role, name = '', label = '' }) => role === 'dialog' || role === 'alertdialog' || DIALOG_WORD_RE.test(`${name} ${label}`));
 
 /** The case without what only earlier stages use. The hash of a packet still covers the whole case. */
 export function compactCase(testCase: TestCase): Record<string, unknown> {
