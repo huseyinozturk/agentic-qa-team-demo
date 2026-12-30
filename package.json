@@ -9,7 +9,10 @@
   },
   "scripts": {
     "test": "node --test \"runner/test/*.test.ts\" \"control/test/*.test.ts\" \"be/test/*.test.ts\" \"integrations/payment/test/*.test.ts\" \"integrations/sellers/test/*.test.ts\" \"integrations/shipping/test/*.test.ts\" \"scripts/test/*.test.ts\" \"web/test/*.test.ts\" \"v2/test/*.test.ts\"",
-    "privacy": "./scripts/privacy-check.sh"
+    "privacy": "./scripts/privacy-check.sh",
+    "test:smoke": "node scripts/test-tiers.ts --run smoke",
+    "test:critical": "node scripts/test-tiers.ts --run critical",
+    "test:regression": "node scripts/test-tiers.ts --run regression"
   },
   "dependencies": {
     "yaml": "^2.9.1"

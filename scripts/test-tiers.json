@@ -1,0 +1,565 @@
+{
+  "version": 1,
+  "retired": [],
+  "tiers": {
+    "smoke": {
+      "title": "Smoke",
+      "question": "Çekirdek ayakta mı?",
+      "scope": "Yalnızca Smoke senaryoları koşar."
+    },
+    "critical": {
+      "title": "Critical",
+      "question": "Asla bozulmaması gerekenler sağlam mı?",
+      "scope": "Smoke + Critical birlikte koşar."
+    },
+    "regression": {
+      "title": "Regression",
+      "question": "Her şey sağlam mı?",
+      "scope": "Smoke + Critical + Regression koşar; ClearLedger (kurgusal demo uygulaması) testleri de dahildir."
+    }
+  },
+  "cases": [
+    {
+      "id": "TC-CORE-SMK-01",
+      "tier": "smoke",
+      "label": "real",
+      "title": "Rol, bütçe ve sözleşmeler",
+      "verifies": "Rol tanımları ve bütçe sınırları geçerlidir; üretilen sözleşmeler elle değiştirilemez.",
+      "breaks": "Koşu başlamaz veya bir rol fazla yetki ya da bütçe alır.",
+      "why": "Yetki ve harcama sınırları her koşunun temelidir.",
+      "files": [
+        "v2/test/phase0.test.ts",
+        "v2/test/day1-ci-budget-contracts.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-SMK-02",
+      "tier": "smoke",
+      "label": "real",
+      "title": "Model adapter",
+      "verifies": "Model cevabı doğru okunur ve API key'leri environment'tan silinir.",
+      "breaks": "Cevap okunamaz veya harcama yanlış hesaba yazılır.",
+      "why": "Her rol modele bu katmandan ulaşır.",
+      "files": [
+        "v2/test/phase1.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-SMK-03",
+      "tier": "smoke",
+      "label": "real",
+      "title": "Temiz workspace ve temel gate'ler",
+      "verifies": "Workspace ipucu içermeden kurulur ve temel gate'ler hatalı çıktıyı geri çevirir.",
+      "breaks": "Agent cevap ipucu görür veya hatalı bir plan geçer.",
+      "why": "İpucu gören agent'ın sonucu hiçbir şeyi kanıtlamaz.",
+      "files": [
+        "v2/test/phase2.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-SMK-04",
+      "tier": "smoke",
+      "label": "real",
+      "title": "Uçtan uca pipeline (sahte model)",
+      "verifies": "Pipeline sahte modelle baştan sona yürür, insan onayında durur ve kaldığı yerden devam eder.",
+      "breaks": "Koşu yarıda kalır veya onay beklemeden ilerler.",
+      "why": "Pipeline yürümüyorsa hiçbir gerçek koşu güvenilir değildir.",
+      "files": [
+        "v2/test/phase3.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-SMK-05",
+      "tier": "smoke",
+      "label": "real",
+      "title": "Hedef profili",
+      "verifies": "Hedef uygulamanın profili yüklenir; bilinmeyen veya güvensiz ayar reddedilir.",
+      "breaks": "Yanlış ayarla test yapılır veya bir uygulamanın bilgisi diğerine karışır.",
+      "why": "Entologiq'in farklı uygulamalara uyarlanması bu profile dayanır.",
+      "note": "TokenMart parity kontrolleri bench-only'dir.",
+      "files": [
+        "v2/test/profile-tokenmart-parity.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-SMK-06",
+      "tier": "smoke",
+      "label": "real",
+      "title": "Preflight",
+      "verifies": "Bozuk veya değişmiş bir hedef, model çağrılmadan önce durdurulur.",
+      "breaks": "Bozuk environment bug sanılır; para ve zaman boşa gider.",
+      "why": "Altyapı hatası ile ürün hatası baştan ayrılmalıdır.",
+      "note": "Kill-matrix kontrolleri bench-only'dir.",
+      "files": [
+        "v2/test/preflight.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-SMK-07",
+      "tier": "smoke",
+      "label": "real",
+      "title": "Katalog ile testler uyumlu",
+      "verifies": "Bu katalog, tier komutları ve test dosyaları birbiriyle birebir tutar.",
+      "breaks": "Yeni veya silinen bir test fark edilmez; liste gerçeği göstermez.",
+      "why": "Sahip eksik bir listeye güvenmemelidir.",
+      "files": [
+        "scripts/test/test-tiers.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-CRT-01",
+      "tier": "critical",
+      "label": "real",
+      "title": "Sandbox jail",
+      "verifies": "Sandbox jail içinden özel dosyalara, ağa veya başka bir oturuma erişilemez.",
+      "breaks": "Agent makinedeki özel veriye veya secret'lara ulaşır.",
+      "why": "Güvenilmeyen metin okuyan bir agent'ın son savunma hattı budur.",
+      "note": "Linux backend senaryoları macOS'ta skip edilir; CI'daki Linux job'ında koşar.",
+      "files": [
+        "v2/test/jail-escape.test.ts",
+        "v2/test/jail-contract.test.ts",
+        "v2/test/phase5-benchmark-readiness.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-CRT-02",
+      "tier": "critical",
+      "label": "real",
+      "title": "Symlink ve harness koruması",
+      "verifies": "Symlink ile korunan dosyalara ulaşılamaz ve test harness'i değiştirilemez.",
+      "breaks": "Agent kendi hakemini değiştirebilir veya izinsiz dosya okur.",
+      "why": "Hakemi değiştirilebilen bir testin sonucu geçersizdir.",
+      "files": [
+        "v2/test/midpoint-hardening.test.ts",
+        "v2/test/cleanup-hardening.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-CRT-03",
+      "tier": "critical",
+      "label": "real",
+      "title": "Broker yetkileri ve audit kaydı",
+      "verifies": "Broker her role yalnızca izinli tool'ları verir ve çağrıları kaydeder.",
+      "breaks": "Bir rol kapsam dışı veri okur ve iz kalmaz.",
+      "why": "Kimin neye eriştiği sınırlı ve denetlenebilir olmalıdır.",
+      "files": [
+        "v2/test/day3-broker.test.ts",
+        "v2/test/day5-mcp-connectors.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-CRT-04",
+      "tier": "critical",
+      "label": "real",
+      "title": "Ağ çıkışı ve secret izolasyonu",
+      "verifies": "Ağ çıkışı izinli adreslerle sınırlıdır; key'ler roller arasında geçmez ve loglara düşmez.",
+      "breaks": "Secret sızar veya fatura yanlış hesaba yazılır.",
+      "why": "Secret sızıntısı geri alınamaz.",
+      "files": [
+        "v2/test/day4-egress-mcp-scopes.test.ts",
+        "v2/test/native-multi-provider.test.ts",
+        "v2/test/native-provider-hardening.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-CRT-05",
+      "tier": "critical",
+      "label": "real",
+      "title": "Assertion kalitesi (AST mapping)",
+      "verifies": "Boş veya her zaman geçen assertion reddedilir ve her beklenti bir teste bağlanır.",
+      "breaks": "Hiçbir şey kontrol etmeyen bir test yeşil görünür.",
+      "why": "Sahte yeşil, test olmamasından daha tehlikelidir.",
+      "files": [
+        "v2/test/day7-ast-mapping.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-CRT-06",
+      "tier": "critical",
+      "label": "real",
+      "title": "Stimulus gate",
+      "verifies": "Testin, kontrol ettiği olayı gerçekten tetiklediği kanıtlanır.",
+      "breaks": "Olay hiç olmadan test geçer.",
+      "why": "Olayı tetiklemeyen test bug yakalayamaz.",
+      "files": [
+        "v2/test/stimulus-gate-step2.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-CRT-07",
+      "tier": "critical",
+      "label": "real",
+      "title": "Repair koruması (anti self-healing)",
+      "verifies": "Repair, assertion'ı veya beklenen değeri değiştirerek bir testi geçiremez.",
+      "breaks": "Ürün hatası \"düzeltilmiş test\" diye kaybolur.",
+      "why": "Kendini yeşile boyayan bir sistem bug'ı saklar.",
+      "files": [
+        "v2/test/stage5-package3-guards.test.ts",
+        "v2/test/stage5-v2-part-b.test.ts",
+        "v2/test/day10-repair-fresh-triage.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-CRT-08",
+      "tier": "critical",
+      "label": "bench-only",
+      "title": "ClearLedger kill-matrix (kurgusal demo)",
+      "verifies": "Seeded bug'lar agent'lardan gizli kalır; koşu sırasında altyapı bozulursa sonuç geçersiz sayılır.",
+      "breaks": "Altyapı sorunu veya sızan cevap, yakalanmış bug gibi ölçülür.",
+      "why": "Yanlış ölçülen başarı yanlış karar verdirir.",
+      "files": [
+        "v2/test/clearledger-kill-matrix.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-CRT-09",
+      "tier": "critical",
+      "label": "real",
+      "title": "Flaky ayrımı ve tekrar koşular",
+      "verifies": "Tekrar koşular flaky testi ayırır; ilk sonuç silinmez ve bug flag'leri geri alınır.",
+      "breaks": "Flaky test bug yakalamış görünür veya hedef bozuk halde kalır.",
+      "why": "Gerçek hata ile rastlantı ayrılmalıdır.",
+      "note": "Kill-matrix kısmı bench-only'dir.",
+      "files": [
+        "v2/test/day8-kill-matrix-reruns.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-CRT-10",
+      "tier": "critical",
+      "label": "real",
+      "title": "CI exit code",
+      "verifies": "Bekleyen karar ve test hatası CI'a doğru exit code ile bildirilir.",
+      "breaks": "Müşteri CI'ı hatalı sürümü yeşil geçirir.",
+      "why": "Release kararı bu koda bakılarak verilir.",
+      "files": [
+        "v2/test/exit-codes.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-01",
+      "tier": "regression",
+      "label": "real",
+      "title": "Requirement okuma ve faithfulness",
+      "verifies": "Dokümanlardaki her madde eksiksiz okunur, kaynağına bağlanır ve eskimiş kaynak işaretlenir.",
+      "breaks": "Requirement atlanır veya test, kaynakta olmayan bir beklentiye dayanır.",
+      "why": "1-to-1 traceability buradan başlar.",
+      "files": [
+        "v2/test/day6-prd-analysis.test.ts",
+        "v2/test/requirements-intake.test.ts",
+        "v2/test/onboarding-phase1c.test.ts",
+        "v2/test/faithfulness-multi-source.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-02",
+      "tier": "regression",
+      "label": "real",
+      "title": "Test design, test data ve rework",
+      "verifies": "Test case'ler doğru tekniklerle tasarlanır, test data ayrımı korunur ve eksikler yazara geri döner.",
+      "breaks": "Boundary, yetki veya state geçişi senaryoları eksik kalır.",
+      "why": "Tasarlanmayan senaryo hiç test edilmez.",
+      "files": [
+        "v2/test/test-case-design-skill.test.ts",
+        "v2/test/open-world-design-phase1b.test.ts",
+        "v2/test/v3-triggers-step4.test.ts",
+        "v2/test/case-suggestions.test.ts",
+        "v2/test/test-data-kinds.test.ts",
+        "v2/test/warning-routing-step1.test.ts",
+        "v2/test/audit-rework-step3.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-03",
+      "tier": "regression",
+      "label": "real",
+      "title": "Discovery, signed-in capture, locator policy",
+      "verifies": "Uygulama keşfi salt okunur kalır, session bilgisi saklanmaz ve locator kuralı her yerde aynıdır.",
+      "breaks": "Keşif veri değiştirir, credential sızar veya kırılgan locator kabul edilir.",
+      "why": "Gerçek bir müşteri uygulamasına zarar vermeden bağlanmak gerekir.",
+      "files": [
+        "v2/test/discovery-phase3.test.ts",
+        "v2/test/signed-in-capture-phase1d.test.ts",
+        "v2/test/locator-policy-phase1a.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-04",
+      "tier": "regression",
+      "label": "real",
+      "title": "Test otomasyonu yazımı",
+      "verifies": "Automation testleri sayfada gerçekten görülene dayanarak parça parça yazılır ve doğrulanır.",
+      "breaks": "Var olmayan elemana yazılan veya doğrulanamayan test sayısı artar.",
+      "why": "Yazılamayan veya güvenilmeyen test coverage kaybıdır.",
+      "files": [
+        "v2/test/stage5-package2-visibility.test.ts",
+        "v2/test/stage5-package4-grounding.test.ts",
+        "v2/test/stage5-round2.test.ts",
+        "v2/test/stage5-track-a.test.ts",
+        "v2/test/stage5-track-b1.test.ts",
+        "v2/test/stage5-track-b2.test.ts",
+        "v2/test/stage5-v2-part-a.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-05",
+      "tier": "regression",
+      "label": "real",
+      "title": "Repair paketi ve triage bölme",
+      "verifies": "Repair paketi boyut sınırında kalır ve çok sayıda hata triage için parçalara bölünür.",
+      "breaks": "Model context'i taşar; hata analizi yarıda kalır.",
+      "why": "Büyük koşular da analiz edilebilmelidir.",
+      "files": [
+        "v2/test/day11-repair-prompt-packet-cap.test.ts",
+        "v2/test/stage7-triage-sharding.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-06",
+      "tier": "regression",
+      "label": "real",
+      "title": "Koşu kimliği, kısmi koşu, suite seçimi",
+      "verifies": "Build değişince testler yeniden koşar, tek aşama koşulabilir ve doğru suite seçilir.",
+      "breaks": "Eski sonuç yeni build'e aitmiş gibi görünür veya gerekli test seçilmez.",
+      "why": "Sonuç hangi build'e ait olduğu bilinirse değerlidir.",
+      "files": [
+        "v2/test/run-identity-app-build.test.ts",
+        "v2/test/stage-limited-runs.test.ts",
+        "v2/test/suite-selection.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-07",
+      "tier": "regression",
+      "label": "real",
+      "title": "Rapor, karar iletimi, spec yayını, export",
+      "verifies": "Rapor doğru üretilir, bekleyen kararlar ilgili kanala gider ve yalnızca onaylı testler yayınlanır.",
+      "breaks": "İnsan kararı kaybolur veya onaysız test repo'ya girer.",
+      "why": "Son söz insanda kalmalıdır.",
+      "files": [
+        "v2/test/day12-reports-audit-gate.test.ts",
+        "v2/test/decision-delivery.test.ts",
+        "v2/test/spec-publish.test.ts",
+        "v2/test/phase4.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-08",
+      "tier": "regression",
+      "label": "bench-only",
+      "title": "Eval protokolü ve judge kalibrasyonu",
+      "verifies": "Ölçüm kuralları, judge kalibrasyonu ve ClearLedger (kurgusal demo) uçtan uca akışı tutarlıdır.",
+      "breaks": "Eval sonuçları karşılaştırılamaz veya güvenilmez olur.",
+      "why": "Yayınlanan her sayı bu kurallara dayanır.",
+      "note": "Spec güvenlik kuralları ve rol koşusu kontrolleri gerçek kullanımda da geçerlidir.",
+      "files": [
+        "v2/test/day13-judges-calibration.test.ts",
+        "v2/test/day14-eval-protocol.test.ts",
+        "v2/test/day14-live-eval-runners.test.ts",
+        "v2/test/variance-funnel.test.ts",
+        "v2/test/clearledger-fake-e2e.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-09",
+      "tier": "regression",
+      "label": "real",
+      "title": "Visual test",
+      "verifies": "Ekran görüntüsü kontrolleri ve tasarım karşılaştırması güvenli ve bütçe sınırında çalışır.",
+      "breaks": "Görsel hata kaçar veya karşılaştırma gereksiz harcama yapar.",
+      "why": "Ekrandaki bozulma fonksiyonel testte görünmeyebilir.",
+      "note": "Visual bench kısmı bench-only'dir.",
+      "files": [
+        "v2/test/visual-bench.test.ts",
+        "v2/test/visual-check.test.ts",
+        "v2/test/visual-compare.test.ts",
+        "v2/test/visual-v2-phase2.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-10",
+      "tier": "regression",
+      "label": "real",
+      "title": "Performance test",
+      "verifies": "Performance profili çıkarılır, load script'i kontrol edilir ve yalnızca insan onayıyla sınır içinde koşar.",
+      "breaks": "Onaysız veya sınırsız yük hedef sisteme gider.",
+      "why": "Yanlış bir load test canlı sistemi durdurabilir.",
+      "note": "k6 kurulu değilse ilgili testler skip edilir.",
+      "files": [
+        "v2/test/perf-profile-phase4a.test.ts",
+        "v2/test/perf-run-phase4c.test.ts",
+        "v2/test/perf-synth-phase4b.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-11",
+      "tier": "regression",
+      "label": "real",
+      "title": "Doküman doğruluğu",
+      "verifies": "Belgelerdeki iddia, dosya yolu ve komutlar gerçek kodla uyuşur.",
+      "breaks": "Belge olmayan bir özelliği veya ölçülmemiş bir sayıyı anlatır.",
+      "why": "Dürüst kanıt ürünün parçasıdır.",
+      "files": [
+        "v2/test/day16-portfolio-docs.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-12",
+      "tier": "regression",
+      "label": "real",
+      "title": "Test runner",
+      "verifies": "Runner testleri kontrol eder, koşar, hatayı sınıflandırır ve değiştirdiği ayarları geri alır.",
+      "breaks": "Sonuç yanlış sınıflanır veya bir test sonraki testi bozar.",
+      "why": "Her test sonucu runner'dan geçer.",
+      "note": "Payment, shipping ve sellers modları TokenMart'a özeldir (bench-only).",
+      "files": [
+        "runner/test/classify.test.ts",
+        "runner/test/host.test.ts",
+        "runner/test/mobile.test.ts",
+        "runner/test/pagetext.test.ts",
+        "runner/test/payment-modes.test.ts",
+        "runner/test/shipping-modes.test.ts",
+        "runner/test/show.test.ts",
+        "runner/test/unreachable.test.ts",
+        "runner/test/web.test.ts",
+        "runner/test/workspace-runner.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-13",
+      "tier": "regression",
+      "label": "bench-only",
+      "title": "Bench control ve stack",
+      "verifies": "Bench senaryoları tutarlı kurulur ve stack temiz açılıp kapanır.",
+      "breaks": "Ölçüm yanlış senaryoda veya kirli environment'ta yapılır.",
+      "why": "Bench sonucu ancak kontrollü ortamda anlamlıdır.",
+      "files": [
+        "control/test/control.test.ts",
+        "control/test/expected.test.ts",
+        "control/test/sources.test.ts",
+        "control/test/stack.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-14",
+      "tier": "regression",
+      "label": "bench-only",
+      "title": "TokenMart bench uygulaması",
+      "verifies": "Bench uygulaması ve sahte servisleri, bug'lar kapalıyken dokümana uygun çalışır.",
+      "breaks": "Temiz sürümdeki gerçek bir hata, ekibin yakalaması gereken bug ile karışır.",
+      "why": "Temiz baseline olmadan ölçüm yapılamaz.",
+      "files": [
+        "be/test/api-spec.test.ts",
+        "be/test/be.test.ts",
+        "be/test/checkout.test.ts",
+        "be/test/cors.test.ts",
+        "be/test/late-approval.test.ts",
+        "be/test/shipping.test.ts",
+        "be/test/sync.test.ts",
+        "be/test/webflags.test.ts",
+        "web/test/api.test.ts",
+        "web/test/flags.test.ts",
+        "web/test/format.test.ts",
+        "integrations/payment/test/payment.test.ts",
+        "integrations/sellers/test/sellers.test.ts",
+        "integrations/shipping/test/shipping.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-15",
+      "tier": "regression",
+      "label": "bench-only",
+      "title": "Bench skorlama ve yardımcı script'ler",
+      "verifies": "Skorlama doğru puan verir ve cevap anahtarı ekibe sızmaz.",
+      "breaks": "Ekip olduğundan iyi veya kötü ölçülür.",
+      "why": "Skorlayıcı hatası bütün karşılaştırmaları bozar.",
+      "files": [
+        "scripts/test/answer-key.test.ts",
+        "scripts/test/app-facts.test.ts",
+        "scripts/test/case-bug-draft.test.ts",
+        "scripts/test/change-registry.test.ts",
+        "scripts/test/change-scenario.test.ts",
+        "scripts/test/change-score.test.ts",
+        "scripts/test/change-ticket.test.ts",
+        "scripts/test/observe.test.ts",
+        "scripts/test/score-bundle-default.test.ts",
+        "scripts/test/score.test.ts",
+        "scripts/test/score4c.test.ts",
+        "scripts/test/source-coverage.test.ts",
+        "scripts/test/strategy-score.test.ts",
+        "scripts/test/ticket-ready.test.ts"
+      ]
+    },
+    {
+      "id": "TC-CORE-REG-16",
+      "tier": "regression",
+      "label": "bench-only",
+      "title": "ClearLedger demo uygulaması (kurgusal)",
+      "verifies": "Demo uygulamasının yetki, limit ve ekran akışları beklendiği gibi çalışır.",
+      "breaks": "Demo hedefi bozuk olduğu için üzerindeki ölçüm yanıltıcı olur.",
+      "why": "Hedef uygulama doğru değilse bug kill ölçülemez.",
+      "files": [
+        "demo-app/test/adversarial.test.ts",
+        "demo-app/test/smoke.test.ts",
+        "demo-app/test/ui.e2e.test.ts"
+      ]
+    }
+  ],
+  "other_checks": [
+    {
+      "name": "Type-check",
+      "command": "npx tsc -p v2/tsconfig.json --noEmit",
+      "verifies": "Core kodunda type hatası yoktur."
+    },
+    {
+      "name": "Sözleşme kontrolü",
+      "command": "node v2/contracts.ts --check",
+      "verifies": "Üretilen rol sözleşmeleri günceldir."
+    },
+    {
+      "name": "Skill render kontrolü",
+      "command": "node v2/skills/test-case-design/render.ts --check",
+      "verifies": "Test design skill çıktısı günceldir."
+    },
+    {
+      "name": "Privacy check",
+      "command": "./scripts/privacy-check.sh",
+      "verifies": "Repo'da özel bilgi veya secret yoktur."
+    },
+    {
+      "name": "ClearLedger validity koşusu",
+      "command": "node v2/evals/clearledger/kill-matrix.ts --mode validity --out-dir <temp-dir>",
+      "verifies": "Kurgusal demo üzerindeki seeded bug ölçümü geçerlidir (GitHub CI adımı)."
+    },
+    {
+      "name": "Linux jail job",
+      "command": "GitHub CI: linux-jail-contract",
+      "verifies": "Linux sandbox backend'leri contract testlerini skip etmeden geçer."
+    }
+  ],
+  "text": {
+    "heading": "Entologiq Core — Test Case Kataloğu",
+    "generated": "Bu klasör otomatik üretilir, elle düzenlenmez. Kaynak: `scripts/test-tiers.json`. Üretmek için: `node scripts/test-tiers.ts --write`.",
+    "intro": "Entologiq Core'un kendi testlerinin neyi garanti ettiğini kod bilmeden okumak için hazırlanmıştır. Test edilen müşteri uygulamasının case'leri burada değildir.",
+    "commands_heading": "Komutlar",
+    "command_column": "Komut",
+    "question_column": "Hangi soruyu cevaplar?",
+    "scope_column": "Ne koşar?",
+    "cost_note": "Hiçbir komut model çağırmaz ve ücret doğurmaz. Canlı bir eval koşarken `test:regression`, `npm test` veya `./scripts/ci.sh` çalıştırılmaz: ek yük timeout üretip ölçümü bozabilir.",
+    "skip_note": "Skip edilen test \"geçti\" sayılmaz. Her komut sonunda skip sayısını ve nedenini yazar; bir dosyanın tüm testleri skip edildiyse \"doğrulanmadı\" der.",
+    "label_note": "real: gerçek kullanımda çalışan mekanizma. bench-only: yalnızca QA agent ekibini ölçmek için var. ClearLedger kurgusal bir demo uygulamasıdır.",
+    "scenario_count": "senaryo",
+    "file_count": "test dosyası",
+    "id_column": "Senaryo",
+    "verifies_column": "Ne doğrular?",
+    "breaks_column": "Bozulursa ne olur / neden kritik?",
+    "files_column": "Test dosyaları",
+    "note_label": "Not",
+    "other_checks_heading": "Test dosyası olmayan CI kontrolleri",
+    "check_column": "Kontrol",
+    "check_command_column": "Nasıl koşulur?",
+    "retired_heading": "Emekli ID'ler (yeniden kullanılmaz)",
+    "adding_heading": "Yeni test eklerken",
+    "adding": "Yeni test dosyasını `scripts/test-tiers.json` içinde tek bir senaryoya ekle ve kataloğu yeniden üret; aksi halde CI kırmızı olur. Bir dosyayı Critical'dan Regression'a taşımak sahip onayı ister."
+  }
+}

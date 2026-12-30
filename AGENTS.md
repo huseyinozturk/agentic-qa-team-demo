@@ -17,6 +17,7 @@ Load heavier docs **only on demand**:
 - Chat with the owner in **Turkish**.
 - In Turkish chat, **keep standard software/QA technical terms in English** — never awkwardly Turkify them (use `stack`, `environment`, `build`/`bundle`, `spec`, `bug kill`, `kill-matrix`, `pipeline`, `gate`, `flaky`, `staging`, `branch`, `commit`, `prompt`, etc. — not "yığın", "ortam", "derleme", "betik", "kapı", "tespit").
 - Write all repository code, docs, decision records, prompts, and commit messages in **English**.
+- **One exception (Owner decision 2026-12-30):** `docs/test-cases/` is the owner-readable **Turkish** test catalog (standard software/QA terms stay in English). It is generated from `scripts/test-tiers.json`, so only the catalog strings in that manifest are Turkish too; field names, code, comments and every other repository doc stay English.
 - **Plain-language reporting to the owner (Owner decision 2026-12-28):** Lead with clear decisions, real-world product impact, and what improved vs regressed in simple, low-jargon Turkish (still keeping standard software/QA terms in English). Put internal file/module names, raw counters, and low-level plumbing only when asked or in a brief footnote.
 - When asked to publish a standalone HTML visual outside chat, use `node ~/artifacts/publish.mjs <file.html>` (supports `--lock`, `--unlisted`, `lock`, `unlock`, `list`).
 
@@ -33,9 +34,10 @@ Load heavier docs **only on demand**:
 - **Frozen / protected paths:** Never edit `.claude/`, `bugs/`, `scenarios/`, `be/`, `web/`, `integrations/`, `e2e/`, or pre-existing untracked local docs (`docs/*.html`, `docs/v2-interview-guide.md`). Owner-approved exception (2026-12-21): `v2/prompts.ts` lines 2–7 and target-app lines 66/104/153/175 moved into `v2/profiles/tokenmart.yaml` behind `TargetProfile.harness.prompt_facts`, guarded by byte-for-byte parity tests (`v2/test/profile-tokenmart-parity.test.ts`); all other frozen paths stay intact.
 - **Privacy check:** Every edit must pass `./scripts/privacy-check.sh` (no home-dir usernames, no numbered decision-record tags, no two-digit delta codes, no unallowlisted URLs or secrets).
 
-## 5. Decision Records (project-based, not model-based)
+## 5. Decision Records & Living Wiki (project-based, not model-based)
 - Owner decisions are recorded in this repository, so every model and agent working here shares them. Never keep a decision only in one model's private memory; write it to the relevant repo doc (`docs/real-world-adoption.md` for real-world use and CI/CD, or a `docs/adr/<slug>.md`).
 - Label every mechanism as **bench-only** (exists to measure the QA team) or **real** (how the team works at a company).
+- **Living Wiki sync (`~/vibing/entologiq-wiki`):** Whenever features, architectural gates, CLI commands, or `v2/roles.yaml` contracts change, update `~/vibing/entologiq-wiki` per `internal/living-wiki-rules.md` (`internal/` always; `public/` EN+TR only for real shipped capabilities — never bench-only or private notes) and run `npm run verify` there (run `npm run deploy*` only with explicit owner approval).
 
 ## 6. Product Positioning (Entologiq — Surface-Agnostic QA)
 - **Never frame Entologiq as a "Web & API test tool."** Entologiq is a **surface-agnostic autonomous QA methodology and verification platform** centered on deterministic gates, 1-to-1 requirement traceability, isolated execution, and independent cross-family auditing.

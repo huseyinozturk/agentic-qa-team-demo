@@ -53,6 +53,8 @@ cd agentic-qa-team-demo
 - Checks generated role contracts and the threat-model matrix byte-for-byte (`node v2/contracts.ts --check`)
 - Runs the privacy and secret scanner (`./scripts/privacy-check.sh`)
 
+Smaller slices of the same tests, also `$0`, are cumulative: `npm run test:smoke` (is the core up?), `npm run test:critical` (smoke plus what must never break) and `npm run test:regression` (everything, including the ClearLedger demo app). The [test case catalog](docs/test-cases/README.md) (in Turkish) says what each scenario guarantees. It is generated from `scripts/test-tiers.json`; a test file that no scenario lists fails `npm test`.
+
 ---
 
 ## Verified Controls & December 2026 Live Evaluation
