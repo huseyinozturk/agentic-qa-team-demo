@@ -184,13 +184,14 @@ function refusalOf(call: SpecHttpCall, { old, now, testCase, contract, trace, al
   const sent = same(old).flatMap((other) => payloadFields(other, old.facts));
   const read = (answer: DiagnosticCall): ReturnType<typeof refusedFields> => {
     const found = refusedFields(answer, documented, new Set(sent.map(({ field }) => field)));
-    // Keep unique error-code stem matching symmetric with case prose: if the case names the stem, drop that stem-only match.
+    // Keep unique error-code stem matching symmetric with case prose: if the case names the stem, drop that match and recompute `together` cardinality.
     for (const [plain, stem] of found.stemOnly) {
       if (!namesStem(testCase, stem)) continue;
       for (const field of [...found.named]) if (plainField(field) === plain) found.named.delete(field);
       for (const field of [...found.exact]) if (plainField(field) === plain) found.exact.delete(field);
       for (const field of [...found.together]) if (plainField(field) === plain) found.together.delete(field);
     }
+    if (found.together.size < 2) found.together.clear();
     return found;
   };
   const said = refusals.map(read);

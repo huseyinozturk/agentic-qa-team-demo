@@ -22,7 +22,7 @@ import { ATLAS_FILE, buildAtlas, loadAtlas, type AtlasPage } from '../orchestrat
 import { classifyFailure } from '../orchestrator/stage5/classify.ts';
 import { buildContractSlice, documentedBodyFields, loadContractIndex, type ContractSlice } from '../orchestrator/stage5/contract-slice.ts';
 import { formatDiagnosticSummary, isDiagnosticRun, startDiagnosticRecorder, type DiagnosticCall, type DiagnosticRun, type DiagnosticTrace } from '../orchestrator/stage5/diagnostic-recorder.ts';
-import { payloadChangeProblem, refusedFields } from '../orchestrator/stage5/doc-bound.ts';
+import { namesField, payloadChangeProblem, refusedFields } from '../orchestrator/stage5/doc-bound.ts';
 import { checkDraftFix, type DraftFixVerdict } from '../orchestrator/stage5/draft-guard.ts';
 import { planAreaPackets, type Packet } from '../orchestrator/stage5/plan.ts';
 import { buildDraftFixPrompt, buildPacketAuthorPrompt, conditionalPromptTokens, draftFixPromptLimitBytes, MAX_DRAFT_FIX_PROMPT_BYTES, MAX_DRAFT_FIX_PROMPT_BYTES_LARGE, packetPromptOverheadTokens, PromptTooLargeError } from '../orchestrator/stage5/prompts.ts';
@@ -767,18 +767,31 @@ test('chained setup: standard abbreviation expansion, unique error-code stem, sy
     { what: 'unique stem in machine error_code', to: { record: WITH_RECEIPT }, calls: byCodeOnly },
   ]));
 
-  // 2. Symmetric safety: if the case itself writes "receipt reference" OR the bare stem "receipt" when matched via stem-only error_code, block modifying receiptRef!
+  // 2. Symmetric safety: if the case itself writes "receipt reference" OR the bare stem "receipt" (even when message ALSO has the full phrase!), block modifying receiptRef!
+  const byBoth = [MADE, saying(2, 'POST /records/{id}/submit', 'RECEIPT_REQUIRED', 'A receipt reference is required to submit this record.')];
   nonePasses(judgeRecords([
     { what: 'case names expanded abbreviation "receipt reference"', to: { record: WITH_RECEIPT }, calls: byPhrase, testCase: recordCase({ action: 'something without a receipt reference was handed in' }), problem: /the case speaks of receiptRef/ },
     { what: 'stem-only error_code RECEIPT_REQUIRED blocked when case says "without a receipt"', to: { record: WITH_RECEIPT }, calls: byCodeOnly, testCase: recordCase({ action: 'something without a receipt was handed in' }) },
+    { what: 'RECEIPT_REQUIRED + full message still blocked when case says "without a receipt"', to: { record: WITH_RECEIPT }, calls: byBoth, testCase: recordCase({ action: 'something without a receipt was handed in' }) },
     { what: 'single-word error code DATE_INVALID does not unlock single-word field date', to: { record: "{ title: 'Harbour plan', date: '2026-12-20' }" }, calls: [MADE, saying(2, 'POST /records/{id}/submit', 'DATE_INVALID', 'Submission refused.')] },
   ]));
 
-  // 3. Carbon MUST-FIX-3 & MUST-FIX-4: single-word sibling collision, state/non-contiguous error codes, bidirectional abbreviation ambiguity, and symmetric phrase deduplication.
+  // 3. Carbon & DeepSeek adversarial regressions: prototype safety, bidirectional case prose, generic/state/auth stems, sibling collisions, and phrase deduplication.
+  assert.doesNotThrow(() => refusedFields({ response_shape: null, error_code: 'CONSTRUCTOR_INVALID', validation_fields: [] }, new Set(['title', 'constructor']), new Set()), 'prototype key "constructor" must never throw');
+  assert.equal(namesField(recordCase({ action: 'a record with acct number is submitted' }), 'accountNumber'), true, 'reverse abbreviation in case prose (acct -> accountNumber)');
   assert.deepEqual([...refusedFields({ response_shape: null, error_code: 'RECEIPT_REQUIRED', validation_fields: [] }, new Set(['title', 'receipt', 'receiptRef']), new Set(['title'])).exact], [], 'single-word sibling "receipt" makes RECEIPT_REQUIRED ambiguous');
   assert.deepEqual([...refusedFields({ response_shape: null, error_code: 'EXPENSE_STATE_INVALID', validation_fields: [] }, new Set(['amount', 'expenseDate', 'costCenter']), new Set()).exact], [], 'state error code must not match expenseDate');
   assert.deepEqual([...refusedFields({ response_shape: null, error_code: 'EXPENSE_FORMAT_DATE', validation_fields: [] }, new Set(['amount', 'expenseDate', 'costCenter']), new Set()).exact], [], 'non-contiguous middle qualifier must not match expenseDate');
   assert.deepEqual([...refusedFields({ response_shape: null, error_code: 'ACCT_REQUIRED', validation_fields: [] }, new Set(['acctId', 'accountNumber']), new Set()).exact], [], 'bidirectional abbreviation ambiguity between acctId and accountNumber');
+  for (const [code, fields] of [
+    ['INVALID_REQUEST', ['requestId']],
+    ['BAD_REQUEST', ['requestId']],
+    ['INVALID_ACCOUNT', ['accountId']],
+    ['STATE_INVALID', ['stateCode']],
+    ['AUTH_INVALID', ['authToken']],
+  ] as const) {
+    assert.deepEqual([...refusedFields({ response_shape: null, error_code: code, validation_fields: [] }, new Set(fields), new Set()).exact], [], `generic/state/auth code ${code} must not unlock ${fields[0]}`);
+  }
   assert.deepEqual(
     [...refusedFields({ response_shape: null, error_code: 'VALIDATION_FAILED', validation_fields: [{ field: null, message: 'the total amount cents are too much' }] }, new Set(['amtCents', 'totalAmountCents']), new Set()).together],
     [],
@@ -814,14 +827,16 @@ test('chained setup: standard abbreviation expansion, unique error-code stem, sy
     fs.rmSync(ws, { recursive: true, force: true });
   }
 
-  // 4. Draft-fix prompt byte limit stays 24,000 B at <=32k (and NaN/Infinity) and scales up to 48,000 B at 128k+.
+  // 4. Draft-fix prompt byte limit stays 24,000 B at <=32k (and NaN/Infinity) and scales up to 48,000 B at 64k+.
   assert.equal(draftFixPromptLimitBytes(undefined), MAX_DRAFT_FIX_PROMPT_BYTES);
   assert.equal(draftFixPromptLimitBytes(Number.NaN), MAX_DRAFT_FIX_PROMPT_BYTES);
   assert.equal(draftFixPromptLimitBytes(Number.POSITIVE_INFINITY), MAX_DRAFT_FIX_PROMPT_BYTES);
   assert.equal(draftFixPromptLimitBytes(32_000), MAX_DRAFT_FIX_PROMPT_BYTES);
+  assert.equal(draftFixPromptLimitBytes(64_000), MAX_DRAFT_FIX_PROMPT_BYTES_LARGE);
   assert.equal(draftFixPromptLimitBytes(128_000), MAX_DRAFT_FIX_PROMPT_BYTES_LARGE);
   const largeSpec = `// ${'x'.repeat(21_000)}\n`;
   assert.throws(() => fixPrompt(recordCase(), { specSource: largeSpec }), PromptTooLargeError);
+  assert.throws(() => fixPrompt(recordCase(), { specSource: largeSpec, maxPromptBytes: Number.NaN }), PromptTooLargeError);
   const built128k = fixPrompt(recordCase(), { specSource: largeSpec, maxPromptBytes: draftFixPromptLimitBytes(128_000), contract: () => slice });
   assert.ok(byteLength(built128k) > MAX_DRAFT_FIX_PROMPT_BYTES && byteLength(built128k) <= MAX_DRAFT_FIX_PROMPT_BYTES_LARGE);
   assert.match(built128k, /write a short literal value that keeps every documented rule/);

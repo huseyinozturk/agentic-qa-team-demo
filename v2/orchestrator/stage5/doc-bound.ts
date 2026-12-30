@@ -87,15 +87,26 @@ export function isStated(testCase: TestCase, value: Constant): boolean {
 const wordsOfField = (field: string): string[] =>
   (field.replace(/\[\]|\d+/g, '').split('.').filter(Boolean).at(-1) ?? field).replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[\s_-]+/).filter(Boolean);
 
-/** Standard technical abbreviations expanded symmetrically in case/error matching (domain-neutral). */
-const FIELD_WORD_EXPANSIONS: Readonly<Record<string, readonly string[]>> = {
-  acct: ['account'], addr: ['address'], amt: ['amount'], auth: ['authentication', 'authorization'],
-  cat: ['category'], cfg: ['config', 'configuration'], cust: ['customer'],
-  dept: ['department'], desc: ['description'], doc: ['document'], dt: ['date'],
-  id: ['identifier'], max: ['maximum'], min: ['minimum'], msg: ['message'],
-  num: ['number'], org: ['organization'], pct: ['percent', 'percentage'],
-  qty: ['quantity'], ref: ['reference'], ts: ['timestamp'],
-};
+/** Standard domain-neutral technical abbreviation groups, indexed symmetrically in a Map (prototype-safe). */
+const FIELD_WORD_GROUPS: ReadonlyArray<readonly string[]> = [
+  ['acct', 'account'], ['addr', 'address'], ['amt', 'amount'], ['auth', 'authentication', 'authorization'],
+  ['cat', 'category'], ['cfg', 'config', 'configuration'], ['cust', 'customer'],
+  ['dept', 'department'], ['desc', 'description'], ['doc', 'document'], ['dt', 'date'],
+  ['id', 'identifier'], ['max', 'maximum'], ['min', 'minimum'], ['msg', 'message'],
+  ['num', 'number'], ['org', 'organization'], ['pct', 'percent', 'percentage'],
+  ['qty', 'quantity'], ['ref', 'reference'], ['ts', 'timestamp'],
+];
+const FIELD_WORD_EXPANSIONS: ReadonlyMap<string, readonly string[]> = new Map(
+  FIELD_WORD_GROUPS.flatMap((group) => group.map((word) => [word, group] as const)),
+);
+
+/** Generic/state/auth single-token stems that must never be misattributed to a field via error_code prefix matching. */
+const GENERIC_ERROR_STEMS: ReadonlySet<string> = new Set([
+  'access', 'account', 'acct', 'auth', 'authentication', 'authorization', 'body', 'client', 'data',
+  'entity', 'error', 'field', 'input', 'item', 'limit', 'network', 'payload', 'permission', 'rate',
+  'record', 'request', 'resource', 'response', 'role', 'server', 'session', 'state', 'status',
+  'system', 'timeout', 'token', 'user', 'validation', 'value',
+]);
 
 /** Leading validation qualifiers stripped from the start of structured machine error codes. */
 const CODE_LEAD_QUALIFIERS: ReadonlySet<string> = new Set(['missing', 'invalid', 'empty', 'blank', 'malformed', 'bad', 'required']);
@@ -106,11 +117,10 @@ const CODE_TAIL_PHRASES: ReadonlyArray<readonly string[]> = [
   ['required'], ['missing'], ['invalid'], ['empty'], ['blank'], ['malformed'], ['format'], ['mismatch'], ['exceeded'],
 ];
 
-/** Canonical lowercase forms of a single field/error word (both abbreviation and expansion). */
-const wordForms = (word: string): string[] => {
+/** Canonical lowercase forms of a single field/error word (bidirectional abbreviation <-> expansion, prototype-safe). */
+const wordForms = (word: string): readonly string[] => {
   const low = word.toLowerCase();
-  const expanded = FIELD_WORD_EXPANSIONS[low];
-  return expanded ? [low, ...expanded] : [low];
+  return FIELD_WORD_EXPANSIONS.get(low) ?? [low];
 };
 
 /** Symmetric word equality across standard technical abbreviations (e.g., `acct` <-> `account`, `ref` <-> `reference`). */
@@ -128,7 +138,7 @@ const containsWords = (haystack: readonly string[], needle: readonly string[]): 
   return false;
 };
 
-/** Regex fragment matching a field word or its standard technical expansion. */
+/** Regex fragment matching a field word or its standard technical expansion (bidirectional). */
 const wordPattern = (word: string): string => {
   const forms = wordForms(word);
   return forms.length > 1 ? `(?:${forms.map(escaped).join('|')})` : escaped(word);
@@ -147,9 +157,9 @@ export const namesStem = (testCase: TestCase, stem: readonly string[]): boolean 
 
 /**
  * When a structured machine error code (`RECEIPT_REQUIRED`, `MISSING_POSTAL`) strips
- * leading/trailing field-validation qualifiers to a contiguous stem that uniquely prefixes
- * one documented field (and that field is multi-word), return `{ field, stem }`; null
- * when ambiguous, single-word, non-validation (state/auth), or unstripped.
+ * leading/trailing field-validation qualifiers to a contiguous non-generic stem that uniquely
+ * prefixes one documented field (and that field is multi-word), return `{ field, stem }`;
+ * null when ambiguous, single-word, generic/state/auth, or unstripped.
  */
 function uniqueErrorCodeField(errorCode: string | null, documented: ReadonlySet<string>): { field: string; stem: string[] } | null {
   if (!errorCode) return null;
@@ -172,6 +182,7 @@ function uniqueErrorCodeField(errorCode: string | null, documented: ReadonlySet<
     }
   }
   if (stripped === 0 || tokens.length === 0 || !tokens.some((t) => t.length >= 3)) return null;
+  if (tokens.length === 1 && GENERIC_ERROR_STEMS.has(tokens[0])) return null;
   // Check uniqueness across ALL documented fields (including single-word fields) BEFORE requiring multi-word target.
   const matches = [...documented].filter((field) => {
     const words = wordsOfField(field);
@@ -309,7 +320,8 @@ export function refusedFields(answer: Pick<DiagnosticCall, 'response_shape' | 'e
   const directSaid = [...documented].filter((field) => texts.some((text) => textNames(text, field) === true));
   const codeHit = uniqueErrorCodeField(answer.error_code, documented);
   const stemOnly = new Map<string, readonly string[]>();
-  if (codeHit !== null && !keys.has(codeHit.field) && !directSaid.includes(codeHit.field)) {
+  // Record the error-code stem whenever keys did not explicitly name the field (even if message prose also expands the field), so case prose naming the stem ("without a receipt") stays protected.
+  if (codeHit !== null && !keys.has(codeHit.field)) {
     stemOnly.set(plainField(codeHit.field), codeHit.stem);
   }
   const said = codeHit === null || directSaid.includes(codeHit.field) ? directSaid : [...directSaid, codeHit.field];

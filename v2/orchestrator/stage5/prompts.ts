@@ -233,15 +233,18 @@ export function buildPacketAuthorPrompt(input: PacketPromptInput): string {
 
 /** Longest prompt of a draft fix on a 32k context window, in UTF-8 bytes. */
 export const MAX_DRAFT_FIX_PROMPT_BYTES = 24_000;
-/** Cap on larger context windows (128k+), so rich multi-step specs still fit with room for diagnostics. */
+/** Cap on larger context windows (64k+, reaching 48 KB at 64k and keeping 12.5% share at 128k). */
 export const MAX_DRAFT_FIX_PROMPT_BYTES_LARGE = 48_000;
 const MAX_ERROR_BYTES = 6_000;
 
-/** Prompt byte limit for 5.4b/5.4c: 24,000 B at <=32k, scaling safely up to 48,000 B on 128k+ windows. */
+/** Prompt byte limit for 5.4b/5.4c: 24,000 B at <=32k, scaling safely up to 48,000 B at 64k+ windows. */
 export function draftFixPromptLimitBytes(contextWindowTokens?: number): number {
   if (contextWindowTokens === undefined || !Number.isFinite(contextWindowTokens) || contextWindowTokens <= 32_000) return MAX_DRAFT_FIX_PROMPT_BYTES;
   return Math.min(MAX_DRAFT_FIX_PROMPT_BYTES_LARGE, Math.max(MAX_DRAFT_FIX_PROMPT_BYTES, Math.floor(contextWindowTokens * 0.25) * BYTES_PER_TOKEN));
 }
+
+const normalizePromptLimit = (value?: number): number =>
+  (value !== undefined && Number.isFinite(value) && value > 0 ? Math.floor(value) : MAX_DRAFT_FIX_PROMPT_BYTES);
 
 export type DraftFixPromptInput = {
   role: PromptRole;
@@ -311,7 +314,8 @@ export type StrengthenPromptInput = {
  * nothing that the application did: no page, no answer and no error. What the event brings
  * about is the case's to say.
  */
-export function buildStrengthenPrompt({ role, testCase, specPath, specSource, items, profile, outputPath, maxPromptBytes = MAX_DRAFT_FIX_PROMPT_BYTES }: StrengthenPromptInput): string {
+export function buildStrengthenPrompt({ role, testCase, specPath, specSource, items, profile, outputPath, maxPromptBytes }: StrengthenPromptInput): string {
+  const maxBytes = normalizePromptLimit(maxPromptBytes);
   const forbidden = profilePromptFacts(profile).spec_forbidden_line;
   const isApi = caseKind(testCase) === 'api';
   const valued = items.filter(({ statesValue }) => statesValue).map(({ id }) => id);
@@ -353,7 +357,7 @@ export function buildStrengthenPrompt({ role, testCase, specPath, specSource, it
     ...SAFETY,
     '',
   ].join('\n');
-  if (byteLength(text) > maxPromptBytes) throw new PromptTooLargeError(`the strengthening of case ${testCase.id}`, byteLength(text), maxPromptBytes, 'bytes');
+  if (byteLength(text) > maxBytes) throw new PromptTooLargeError(`the strengthening of case ${testCase.id}`, byteLength(text), maxBytes, 'bytes');
   return text;
 }
 
@@ -370,7 +374,7 @@ const MAX_FIX_CONTRACT_TOKENS = 1_500;
  */
 export function buildDraftFixPrompt(input: DraftFixPromptInput): string {
   const { role, testCase, specPath, profile } = input;
-  const maxBytes = input.maxPromptBytes ?? MAX_DRAFT_FIX_PROMPT_BYTES;
+  const maxBytes = normalizePromptLimit(input.maxPromptBytes);
   const secrets = input.secrets ?? [];
   const drift = (input.drift ?? []).slice(0, 10).map(({ role: ariaRole, designed, observed }) => ({ role: ariaRole, designed, observed: safeLine(observed, 200, secrets) }));
   const forbidden = profilePromptFacts(profile).spec_forbidden_line;
