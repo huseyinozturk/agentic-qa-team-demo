@@ -132,6 +132,74 @@ export function sourceOf(root: ts.Node, facts: SpecFacts): ValueSource {
   return { calls, values, open };
 }
 
+/**
+ * Every HTTP call directly reachable from `root` (including inside bracket indices,
+ * callback bodies, and wrapper arguments), stopping at the boundary of `stopAt` calls
+ * so their URL/body arguments are not traversed. Returns null when an open/rest
+ * parameter makes direct reachability statically undecidable (fail-closed).
+ */
+export function directReachableCalls(root: ts.Node, stopAt: ReadonlySet<ts.CallExpression>, facts: SpecFacts): ReadonlySet<ts.CallExpression> | null {
+  const seen = new Set<ts.Node>();
+  const out = new Set<ts.CallExpression>();
+  let open = false;
+  const visit = (node: ts.Node): void => {
+    if (open || seen.has(node)) return;
+    seen.add(node);
+    if (ts.isCallExpression(node)) {
+      if (httpCallOf(node, facts)) out.add(node);
+      if (stopAt.has(node)) return;
+    }
+    if (ts.isIdentifier(node) && isReference(node)) {
+      valuesOf(node, facts).forEach(visit);
+    } else if (ts.isBindingElement(node)) {
+      const owner = ts.findAncestor(node, (part) => ts.isParameter(part) || ts.isVariableDeclaration(part));
+      if (owner && ts.isParameter(owner)) visit(owner);
+    } else if (ts.isParameter(node) && !callbackCall(node.parent)) {
+      const uses = callsOf(facts.sf, node.parent);
+      if (uses === null || node.dotDotDotToken) {
+        open = true;
+        return;
+      }
+      const at = node.parent.parameters.indexOf(node);
+      for (const use of uses) if (use.arguments[at]) visit(use.arguments[at]);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(root);
+  return open ? null : out;
+}
+
+/**
+ * HTTP calls reached exclusively through the arguments of `directCalls` (never any
+ * call in `directCalls` itself). Used with `directReachableCalls` so an assertion's
+ * runtime baseline (`sent.body.count`) can stay aligned with an earlier setup call
+ * (`created`) that only fed `sent`'s URL/body, without ever relaxing direct reads.
+ */
+export function transitiveCallsOf(directCalls: ReadonlySet<ts.CallExpression>, facts: SpecFacts): ReadonlySet<ts.CallExpression> {
+  const seen = new Set<ts.Node>();
+  const out = new Set<ts.CallExpression>();
+  const visit = (node: ts.Node): void => {
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (ts.isCallExpression(node) && !directCalls.has(node) && httpCallOf(node, facts)) out.add(node);
+    if (ts.isIdentifier(node) && isReference(node)) {
+      valuesOf(node, facts).forEach(visit);
+    } else if (ts.isBindingElement(node)) {
+      const owner = ts.findAncestor(node, (part) => ts.isParameter(part) || ts.isVariableDeclaration(part));
+      if (owner && ts.isParameter(owner)) visit(owner);
+    } else if (ts.isParameter(node) && !callbackCall(node.parent)) {
+      const uses = callsOf(facts.sf, node.parent);
+      if (uses !== null && !node.dotDotDotToken) {
+        const at = node.parent.parameters.indexOf(node);
+        for (const use of uses) if (use.arguments[at]) visit(use.arguments[at]);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const call of directCalls) for (const arg of call.arguments) visit(arg);
+  return out;
+}
+
 // ---------------------------------------------------------------- where something runs
 
 /** Methods that run a callback at once, where they stand. */

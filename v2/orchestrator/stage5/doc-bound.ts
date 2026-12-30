@@ -152,8 +152,11 @@ function textNamesWords(text: string, words: readonly string[]): boolean | null 
 /** Whether a text names a field, as one word or as its words (including standard abbreviations). Null for a name without any. */
 const textNames = (text: string, field: string): boolean | null => textNamesWords(text, wordsOfField(field));
 
-/** Whether the case names a stem word sequence (used to keep unique error-code stem matching symmetric with `namesField`). */
+/** Whether the case names a stem word sequence anywhere in its text (keeps stem-only error-code matching symmetric with `namesField`). */
 export const namesStem = (testCase: TestCase, stem: readonly string[]): boolean => textsOf(testCase).some((text) => textNamesWords(text, stem) ?? true);
+
+/** Whether the case names a stem word sequence in its setup texts (protects setup intent without false-blocking on stimulus prose like a reject reason). */
+export const namesStemInSetup = (testCase: TestCase, stem: readonly string[]): boolean => setupTexts(testCase).some((text) => textNamesWords(text, stem) ?? true);
 
 /**
  * When a structured machine error code (`RECEIPT_REQUIRED`, `MISSING_POSTAL`) strips
@@ -301,9 +304,14 @@ const MIN_ECHO_FIELDS = 3;
  * `exact` are those that nobody could take for a common word: the fields that the answer
  * states, or else the keys and the names of several words.
  */
-export function refusedFields(answer: Pick<DiagnosticCall, 'response_shape' | 'error_code' | 'validation_fields'>, documented: ReadonlySet<string>, sent: ReadonlySet<string>): { named: Set<string>; together: Set<string>; exact: Set<string>; stemOnly: Map<string, readonly string[]> } {
+export function refusedFields(
+  answer: Pick<DiagnosticCall, 'response_shape' | 'error_code' | 'validation_fields'>,
+  documented: ReadonlySet<string>,
+  sent: ReadonlySet<string>,
+  isStemAllowed?: (plain: string, stem: readonly string[], isStemOnly: boolean) => boolean,
+): { named: Set<string>; together: Set<string>; exact: Set<string>; stemOnly: Map<string, readonly string[]>; codeStem: Map<string, readonly string[]> } {
   const stated = answer.validation_fields.flatMap(({ field }) => (field === null ? [] : [plainField(field)]));
-  if (stated.length > 0) return { named: new Set(stated), together: new Set(), exact: new Set(stated), stemOnly: new Map() };
+  if (stated.length > 0) return { named: new Set(stated), together: new Set(), exact: new Set(stated), stemOnly: new Map(), codeStem: new Map() };
   const keys = new Set<string>();
   const visit = (shape: ValueShape | null, at: string | null, depth: number): void => {
     if (!isPlainObject(shape) || depth > 4) return;
@@ -320,11 +328,21 @@ export function refusedFields(answer: Pick<DiagnosticCall, 'response_shape' | 'e
   const directSaid = [...documented].filter((field) => texts.some((text) => textNames(text, field) === true));
   const codeHit = uniqueErrorCodeField(answer.error_code, documented);
   const stemOnly = new Map<string, readonly string[]>();
-  // Record the error-code stem whenever keys did not explicitly name the field (even if message prose also expands the field), so case prose naming the stem ("without a receipt") stays protected.
+  const codeStem = new Map<string, readonly string[]>();
+  const blockedPlains = new Set<string>();
   if (codeHit !== null && !keys.has(codeHit.field)) {
-    stemOnly.set(plainField(codeHit.field), codeHit.stem);
+    const plain = plainField(codeHit.field);
+    const isOnly = !directSaid.includes(codeHit.field);
+    if (isStemAllowed && !isStemAllowed(plain, codeHit.stem, isOnly)) {
+      blockedPlains.add(plain);
+    } else if (isOnly) {
+      stemOnly.set(plain, codeHit.stem);
+    } else {
+      codeStem.set(plain, codeHit.stem);
+    }
   }
-  const said = codeHit === null || directSaid.includes(codeHit.field) ? directSaid : [...directSaid, codeHit.field];
+  const unfilteredSaid = codeHit === null || directSaid.includes(codeHit.field) ? directSaid : [...directSaid, codeHit.field];
+  const said = blockedPlains.size === 0 ? unfilteredSaid : unfilteredSaid.filter((field) => !blockedPlains.has(plainField(field)));
   const sure = new Set([...keys, ...said.filter((field) => wordsOfField(field).length > 1)]);
   // `address` and `address.city` are one place.
   const places = [...sure].filter((field) => ![...sure].some((other) => other.startsWith(`${field}.`) || other.startsWith(`${field}[`)));
@@ -337,7 +355,7 @@ export function refusedFields(answer: Pick<DiagnosticCall, 'response_shape' | 'e
     if (!nonKeyWords.some((existing) => existing.length === words.length && containsWords(existing, words))) nonKeyWords.push(words);
   }
   const more = nonKeyWords.filter((words) => ![...byKeyWords, ...nonKeyWords.filter((other) => other !== words)].some((other) => containsWords(other, words)));
-  return { named: new Set([...keys, ...said]), together: new Set(byKey.length + more.length > 1 ? sure : []), exact: sure, stemOnly };
+  return { named: new Set([...keys, ...said]), together: new Set(byKey.length + more.length > 1 ? sure : []), exact: sure, stemOnly, codeStem };
 }
 
 /** What a setup change may not touch: a value the case states, in any piece of it. */

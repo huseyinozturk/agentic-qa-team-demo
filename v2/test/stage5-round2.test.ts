@@ -767,13 +767,82 @@ test('chained setup: standard abbreviation expansion, unique error-code stem, sy
     { what: 'unique stem in machine error_code', to: { record: WITH_RECEIPT }, calls: byCodeOnly },
   ]));
 
-  // 2. Symmetric safety: if the case itself writes "receipt reference" OR the bare stem "receipt" (even when message ALSO has the full phrase!), block modifying receiptRef!
+  // 2. Symmetric safety: if the case itself writes "receipt reference" OR the bare stem "receipt" in setup (even when message ALSO has the full phrase!), block modifying receiptRef;
+  //    but a bare stem appearing ONLY in a later stimulus/check step (e.g. a reject reason) does not false-block a full-phrase refusal ("receipt reference").
   const byBoth = [MADE, saying(2, 'POST /records/{id}/submit', 'RECEIPT_REQUIRED', 'A receipt reference is required to submit this record.')];
+  const stimulusMentionsReceipt = recordCase({}, {
+    steps: [
+      recordCase().steps[0],
+      step('check', 'reject with reason "Missing itemized receipt" and send GET /totals', [item('rec-001.2.a', 'expectation', 'it is counted', { expected_value: 1 })]),
+    ],
+  });
+  const refusal422MentionsReceipt = recordCase({}, {
+    steps: [
+      recordCase().steps[0],
+      step('check', 'send POST /records/{id}/submit and confirm 422 without a receipt', [item('rec-001.2.a', 'expectation', 'refused with 422 when without a receipt', { expected_value: 422 })], { is_refusal: true }),
+    ],
+  });
+  const refusalStatuslessMentionsReceipt = recordCase({}, {
+    steps: [
+      recordCase().steps[0],
+      step('check', 'send POST /records/{id}/submit and confirm refusal', [item('rec-001.2.a', 'expectation', 'submission without a receipt is refused')], { is_refusal: true }),
+    ],
+  });
+  const refusal403MentionsReceipt = recordCase({}, {
+    steps: [
+      recordCase().steps[0],
+      step('check', 'employee tries to reject with reason "Missing itemized receipt" and gets 403', [item('rec-001.2.a', 'expectation', 'forbidden with 403', { expected_value: 403 })], { is_refusal: true }),
+    ],
+  });
+  const submitAndBaseline = "const sent = await apiCall('POST', `/records/${created.body.id}/submit`, { comment: 'please' });\n  expect(sent.status, 'rec-001.1.b').toBe(200);\n  const baselineCount = sent.body.count;";
+  allPass(judgeRecords([
+    { what: 'full-phrase refusal allowed when bare stem appears only in stimulus prose', to: { record: WITH_RECEIPT }, calls: byBoth, testCase: stimulusMentionsReceipt },
+    { what: 'full-phrase refusal allowed on 403 role-refusal case with bare stem in stimulus', to: { record: WITH_RECEIPT }, calls: byBoth, testCase: refusal403MentionsReceipt },
+    {
+      what: 'transitive earlier setup call stays aligned when an assertion compares a later setup call baseline',
+      from: { between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(baselineCount);` },
+      to: { record: WITH_RECEIPT, between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(baselineCount);` },
+    },
+  ]));
   nonePasses(judgeRecords([
     { what: 'case names expanded abbreviation "receipt reference"', to: { record: WITH_RECEIPT }, calls: byPhrase, testCase: recordCase({ action: 'something without a receipt reference was handed in' }), problem: /the case speaks of receiptRef/ },
     { what: 'stem-only error_code RECEIPT_REQUIRED blocked when case says "without a receipt"', to: { record: WITH_RECEIPT }, calls: byCodeOnly, testCase: recordCase({ action: 'something without a receipt was handed in' }) },
-    { what: 'RECEIPT_REQUIRED + full message still blocked when case says "without a receipt"', to: { record: WITH_RECEIPT }, calls: byBoth, testCase: recordCase({ action: 'something without a receipt was handed in' }) },
+    { what: 'stem-only error_code RECEIPT_REQUIRED blocked even when bare stem is in stimulus prose', to: { record: WITH_RECEIPT }, calls: byCodeOnly, testCase: stimulusMentionsReceipt },
+    { what: 'RECEIPT_REQUIRED + full message still blocked when setup says "without a receipt"', to: { record: WITH_RECEIPT }, calls: byBoth, testCase: recordCase({ action: 'something without a receipt was handed in' }) },
+    { what: 'RECEIPT_REQUIRED + full message blocked on 422 refusal case mentioning bare stem in expected', to: { record: WITH_RECEIPT }, calls: byBoth, testCase: refusal422MentionsReceipt },
+    { what: 'RECEIPT_REQUIRED + full message blocked on statusless refusal case mentioning bare stem in expected', to: { record: WITH_RECEIPT }, calls: byBoth, testCase: refusalStatuslessMentionsReceipt },
     { what: 'single-word error code DATE_INVALID does not unlock single-word field date', to: { record: "{ title: 'Harbour plan', date: '2026-12-20' }" }, calls: [MADE, saying(2, 'POST /records/{id}/submit', 'DATE_INVALID', 'Submission refused.')] },
+    // Consensus MUST-FIX-1: direct, bracket-indexed, callback-filtered, imported-wrapped, compound, and open-rest expected expressions MUST stay strict!
+    {
+      what: 'direct read of earlier setup call in assertion expected value stays refused',
+      from: { between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(created.body.count);` },
+      to: { record: WITH_RECEIPT, between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(created.body.count);` },
+    },
+    {
+      what: 'bracket-indexed lookup using earlier setup call stays refused',
+      from: { top: 'const LIMITS: Record<string, number> = { standard: 1 };', between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(LIMITS[created.body.tier]);` },
+      to: { top: 'const LIMITS: Record<string, number> = { standard: 1 };', record: WITH_RECEIPT, between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(LIMITS[created.body.tier]);` },
+    },
+    {
+      what: 'callback predicate reading earlier setup call stays refused',
+      from: { top: "const PLANS = [{ tier: 'a', limit: 1 }];", between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(PLANS.find((p) => p.tier === created.body.tier)?.limit);` },
+      to: { top: "const PLANS = [{ tier: 'a', limit: 1 }];", record: WITH_RECEIPT, between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(PLANS.find((p) => p.tier === created.body.tier)?.limit);` },
+    },
+    {
+      what: 'awaited unresolved/imported wrapper reading earlier setup call stays refused',
+      from: { top: 'declare function keep<T>(v: T): Promise<T>;', between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(await keep(created.body.count));` },
+      to: { top: 'declare function keep<T>(v: T): Promise<T>;', record: WITH_RECEIPT, between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(await keep(created.body.count));` },
+    },
+    {
+      what: 'compound baseline + bracket-indexed earlier setup call stays refused',
+      from: { top: 'const LIMITS: Record<string, number> = { standard: 1 };', between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(baselineCount + LIMITS[created.body.tier]);` },
+      to: { top: 'const LIMITS: Record<string, number> = { standard: 1 };', record: WITH_RECEIPT, between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(baselineCount + LIMITS[created.body.tier]);` },
+    },
+    {
+      what: 'open rest-parameter expected value stays refused',
+      from: { top: 'const pick = (...rest: number[]) => rest[0];', between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(pick(baselineCount, created.body.count));` },
+      to: { top: 'const pick = (...rest: number[]) => rest[0];', record: WITH_RECEIPT, between: '', submit: `${submitAndBaseline}\n  expect(1, 'rec-001.1.b').toBe(pick(baselineCount, created.body.count));` },
+    },
   ]));
 
   // 3. Carbon & DeepSeek adversarial regressions: prototype safety, bidirectional case prose, generic/state/auth stems, sibling collisions, and phrase deduplication.
@@ -796,6 +865,17 @@ test('chained setup: standard abbreviation expansion, unique error-code stem, sy
     [...refusedFields({ response_shape: null, error_code: 'VALIDATION_FAILED', validation_fields: [{ field: null, message: 'the total amount cents are too much' }] }, new Set(['amtCents', 'totalAmountCents']), new Set()).together],
     [],
     'abbreviated sub-phrase amtCents inside totalAmountCents must not create false together/shares',
+  );
+  // Carbon SHOULD-FIX-1: when a stem-matched field is blocked by isStemAllowed, overlapping remaining phrases must recompute distinct cardinality and clear together.
+  assert.deepEqual(
+    [...refusedFields(
+      { response_shape: null, error_code: 'RECEIPT_REQUIRED', validation_fields: [{ field: null, message: 'the total amount cents are too much' }] },
+      new Set(['amtCents', 'totalAmountCents', 'receiptRef']),
+      new Set(),
+      (plain) => plain !== 'receiptRef',
+    ).together],
+    [],
+    'blocking a stem-matched field must recompute distinct phrase cardinality for together',
   );
 
   // 3b. Ambiguous error_code stem (two documented fields share the prefix "receipt") must be refused.

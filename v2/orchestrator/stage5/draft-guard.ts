@@ -45,11 +45,11 @@ import { mentionsDialog, statesControlName, statesName } from './case-facts.ts';
 import type { FailureZone } from './classify.ts';
 import { documentedBodyFields, type ContractSlice } from './contract-slice.ts';
 import type { DiagnosticCall, DiagnosticTrace } from './diagnostic-recorder.ts';
-import { isDocumentedAddition, isDocumentedKey, isDocumentedSpelling, isDocumentedValid, keepsRule, namesField, namesStem, payloadChangeProblem, plainBodyFields, plainField, refusedFields, rulesOfField, setupChangeProblem, type SentValue, type SetupRefusal } from './doc-bound.ts';
+import { isDocumentedAddition, isDocumentedKey, isDocumentedSpelling, isDocumentedValid, keepsRule, namesField, namesStem, namesStemInSetup, payloadChangeProblem, plainBodyFields, plainField, refusalsOf, refusedFields, rulesOfField, setupChangeProblem, type SentValue, type SetupRefusal } from './doc-bound.ts';
 import { confirmsDrift, DIALOG_ROLES, hasDialog, hasLandmark, LANDMARK_ROLES, spansScopes, testIdSpansScopes, viewsOfCase, visibleTwinScopes, type PageFacts } from './page-facts.ts';
 import { actorSwapProblem, signInOf, type AreaRules, type SetupActorInput } from './setup-actor.ts';
 import { handedTo, isSentBySetupAlone, joined, localFunctionOf } from './setup-argument.ts';
-import { reachableFrom, runsBefore, setupAnswerLimit, setupCallsOf, sourceOf } from './setup-call.ts';
+import { directReachableCalls, reachableFrom, runsBefore, setupAnswerLimit, setupCallsOf, sourceOf, transitiveCallsOf } from './setup-call.ts';
 import { movedNameProblem, setupPathVerdict } from './setup-path.ts';
 import { addressOf, bodyOf, constantOf, httpCallOf, httpCallsIn, isMadeUp, literalOf, payloadFields, piecesOf, recordedCallsOf, sendsNoBody, type Constant, type SpecHttpCall } from './spec-calls.ts';
 import { difference, folded, isFixture, isReference, isWordForWord, knownText, locatorChain, MAX_COMPARE_STEPS, optionsOf, payloadProperties, specFacts, targetProblem, valuesOf, type CompareOptions, type KnownText, type LocatorChain, type PayloadJudge, type PayloadProperty, type Segment, type SpecFacts } from './spec-compare.ts';
@@ -168,6 +168,17 @@ const isInputRefusal = ({ status }: DiagnosticCall): boolean => status === 400 |
 /** A page asks the same endpoints on its own, and what it was told says nothing about a request of the spec. */
 const isOfSpec = ({ client }: DiagnosticCall): boolean => client !== 'browser';
 
+/** Keep error-code stem matching symmetric with case prose: stem-only matches check all case texts; full-phrase matches with a code stem check setup texts and any 400/422/statusless refusal case. */
+function stemAllowedForCase(testCase: TestCase): (plain: string, stem: readonly string[], isStemOnly: boolean) => boolean {
+  const { statuses, is_about_one: isAboutOne } = refusalsOf(testCase);
+  const isInputRefusalCase = isAboutOne && (statuses.size === 0 || statuses.has(400) || statuses.has(422));
+  return (_plain, stem, isStemOnly) => {
+    if (isStemOnly) return !namesStem(testCase, stem);
+    if (namesStemInSetup(testCase, stem)) return false;
+    return !(isInputRefusalCase && namesStem(testCase, stem));
+  };
+}
+
 /**
  * Whether the application refused a setup call, and which fields it named. An earlier
  * fix that was allowed counts as well: its call works now, so the trace no longer
@@ -182,18 +193,8 @@ function refusalOf(call: SpecHttpCall, { old, now, testCase, contract, trace, al
   if (refusals.length === 0 && (allowed === null || !same(allowed).some((other) => isSetup(allowed, other.node)))) return null;
   const documented = documentedBodyFields(contract, call.method, call.path);
   const sent = same(old).flatMap((other) => payloadFields(other, old.facts));
-  const read = (answer: DiagnosticCall): ReturnType<typeof refusedFields> => {
-    const found = refusedFields(answer, documented, new Set(sent.map(({ field }) => field)));
-    // Keep unique error-code stem matching symmetric with case prose: if the case names the stem, drop that match and recompute `together` cardinality.
-    for (const [plain, stem] of found.stemOnly) {
-      if (!namesStem(testCase, stem)) continue;
-      for (const field of [...found.named]) if (plainField(field) === plain) found.named.delete(field);
-      for (const field of [...found.exact]) if (plainField(field) === plain) found.exact.delete(field);
-      for (const field of [...found.together]) if (plainField(field) === plain) found.together.delete(field);
-    }
-    if (found.together.size < 2) found.together.clear();
-    return found;
-  };
+  const allowStem = stemAllowedForCase(testCase);
+  const read = (answer: DiagnosticCall): ReturnType<typeof refusedFields> => refusedFields(answer, documented, new Set(sent.map(({ field }) => field)), allowStem);
   const said = refusals.map(read);
   const own = answers.filter(isOfSpec).slice(0, limit ?? undefined).filter(isInputRefusal);
   const exact = new Set(own.flatMap((answer) => [...read(answer).exact].map(plainField)));
@@ -325,13 +326,8 @@ function chainedRefusalOf(was: SpecHttpCall, call: SpecHttpCall, { now, old, all
     if (!feeding || !ranFeeding || !feeding.some(({ node }) => node === call.node) || !ranFeeding.some(({ node }) => node === ranEarlier.node)) return [];
     const [own, others] = [plainBodyFields(contract, later), plainBodyFields(contract, call)];
     const sent = new Set(ranCalls.filter((other) => isSame(other, later)).flatMap((other) => payloadFields(other, ran.facts)).map(({ field }) => field));
-    const named = new Set(answers.flatMap((answer) => {
-      const found = refusedFields(answer, new Set([...own, ...others]), sent);
-      return [...found.exact].map(plainField).filter((plain) => {
-        const stem = found.stemOnly.get(plain);
-        return stem === undefined || !namesStem(testCase, stem);
-      });
-    }));
+    const allowStem = stemAllowedForCase(testCase);
+    const named = new Set(answers.flatMap((answer) => [...refusedFields(answer, new Set([...own, ...others]), sent, allowStem).exact].map(plainField)));
     return [{ later, feeding, ranFeeding, own, named }];
   });
   if (refused.length === 0) return null;
@@ -881,11 +877,36 @@ function assertionDifference(before: SpecEvent, after: SpecEvent, judge: Judge):
   if (was.soft !== is.soft || was.poll !== is.poll) return `expect became ${is.soft ? 'expect.soft' : is.poll ? 'expect.poll' : 'a plain expect'}`;
 
   // What a check expects is never the news of a document, also not through a value that the test sends.
+  // One narrow exception: when a runtime expected expression reads a later call's answer (`baselineAuditLength + 1`),
+  // an earlier setup HTTP call reached EXCLUSIVELY transitively through that later call's arguments (never directly
+  // read, indexed, filtered, wrapped, or open) stays aligned when that earlier setup call gets an approved setup repair.
   const strict = optionsFor(judge, STRICT);
+  const transitiveAllowed = (oldArg: ts.Expression, nowArg: ts.Expression): { old: ReadonlySet<ts.CallExpression>; now: ReadonlySet<ts.CallExpression> } | null => {
+    if (constantOf(oldArg, judge.old.facts) !== undefined || literalOf(oldArg, judge.old.facts) !== null) return null;
+    if (constantOf(nowArg, judge.now.facts) !== undefined || literalOf(nowArg, judge.now.facts) !== null) return null;
+    const [oldSrc, nowSrc] = [sourceOf(oldArg, judge.old.facts), sourceOf(nowArg, judge.now.facts)];
+    if (oldSrc.open || oldSrc.calls.size === 0 || nowSrc.open || nowSrc.calls.size === 0) return null;
+    const [oldDirect, nowDirect] = [
+      directReachableCalls(oldArg, oldSrc.calls, judge.old.facts),
+      directReachableCalls(nowArg, nowSrc.calls, judge.now.facts),
+    ];
+    if (oldDirect === null || nowDirect === null) return null;
+    const oldAllowed = new Set([...transitiveCallsOf(oldSrc.calls, judge.old.facts)].filter((call) => !oldDirect.has(call)));
+    const nowAllowed = new Set([...transitiveCallsOf(nowSrc.calls, judge.now.facts)].filter((call) => !nowDirect.has(call)));
+    return oldAllowed.size > 0 && nowAllowed.size > 0 ? { old: oldAllowed, now: nowAllowed } : null;
+  };
   if (replaced === null) {
     if (b.arguments.length !== a.arguments.length) return 'the expected value or the options of the matcher changed';
     for (const [i, arg] of b.arguments.entries()) {
-      const reason = difference(arg, a.arguments[i], strict);
+      const allowedCalls = transitiveAllowed(arg, a.arguments[i]);
+      const opts = allowedCalls === null ? strict : optionsFor(judge, {
+        ...STRICT,
+        payloadOf: (bc, ac) => (ts.isCallExpression(bc) && ts.isCallExpression(ac)
+          && allowedCalls.old.has(bc) && allowedCalls.now.has(ac)
+          && judge.isSetup(judge.old, bc) && judge.isSetup(judge.now, ac)
+          ? payloadJudgeOf(bc, ac, judge) : null),
+      });
+      const reason = difference(arg, a.arguments[i], opts);
       if (reason) return `the expected value or the options of the matcher changed: ${reason}`;
     }
   } else if (judge.allowed === null && !isWordForWord(was.expectCall, is.expectCall, judge.old.facts, judge.now.facts)) {
