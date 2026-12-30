@@ -318,7 +318,7 @@ test('leak scan: a planted leak is found on every surface', async () => {
     const findings = scanSources(bugs, await serverSources(appDir, profile));
     has(findings, 'bug-id', 'dept-read', 'http');
     has(findings, 'bug-id', 'meals-cap', 'http');
-    assert.equal(findings.filter((entry) => /to the sign-in of/.test(entry.label)).length, 3, 'one sign-in per demo account');
+    assert.equal(findings.filter((entry) => /to the sign-in of/.test(entry.label)).length, 5, 'one sign-in per demo account');
   });
 
   // The log, with an id that is otherwise one of ClearLedger's own words.

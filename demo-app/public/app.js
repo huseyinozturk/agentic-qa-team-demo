@@ -39,7 +39,7 @@ const AUDIT_LABELS = {
   updated: "Updated",
   submitted: "Submitted",
   withdrawn: "Withdrawn",
-  escalated: "Escalated to finance",
+  escalated: "Escalated to Finance",
   approved: "Approved",
   rejected: "Rejected",
   reopened: "Reopened",
@@ -59,6 +59,8 @@ const ROLE_TIPS = {
 const RECEIPT_THRESHOLD_CENTS = 5000;
 const FINANCE_ESCALATION_THRESHOLD_CENTS = 100000;
 const EXPENSE_PAGE_LIMIT = 10;
+const API_MAX_PAGE_LIMIT = 100;
+const CORRECT_FIELDS_MESSAGE = "Please correct the highlighted fields.";
 const AUTH_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const state = {
@@ -81,7 +83,7 @@ const ICONS = {
   chevron:
     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>',
   inbox:
-    '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13.5 6.3 5.8A1.5 1.5 0 0 1 7.7 4.7h8.6a1.5 1.5 0 0 1 1.4 1.1L20 13.5v4A1.5 1.5 0 0 1 18.5 19h-13A1.5 1.5 0 0 1 4 17.5v-4Z"/><path d="M4 13.5h4.5l1 2h5l1-2H20"/></svg>',
+    '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13.5 6.3 5.8A1.5 1.5 0 0 1 7.7 4.7h8.6a1.5 1.5 0 0 1 1.4 1.1L20 13.5v4A1.5 1.5 0 0 1 18.5 19h-13A1.5 1.5 0 0 1 4 17.5v-4Z"/><path d="M4 13.5h4.5l1 2h5l1-2H20"/></svg>',
   file:
     '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3.5h7l4 4V19a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 19V5A1.5 1.5 0 0 1 7.5 3.5Z"/><path d="M14 3.5V8h4.5M9 12.5h6M9 16h4"/></svg>',
   clock:
@@ -91,7 +93,7 @@ const ICONS = {
   bank:
     '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/><path d="M6.5 12h.01M17.5 12h.01"/></svg>',
   plus:
-    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
+    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
 };
 
 /* --------------------------------------------------------------------------
@@ -289,11 +291,46 @@ async function apiFetch(path, options = {}) {
   return data;
 }
 
+/**
+ * Every expense that matches the query. The API returns at most 100 rows per
+ * page, so counts, sums, and queues must read all pages to be correct.
+ */
+async function fetchAllExpenses(query = {}) {
+  const fetchPage = (page) =>
+    apiFetch(`/api/expenses?${new URLSearchParams({ ...query, page: String(page), limit: String(API_MAX_PAGE_LIMIT) })}`);
+  const first = await fetchPage(1);
+  const pageCount = Math.ceil(first.total / first.limit);
+  const rest = await Promise.all(
+    Array.from({ length: Math.max(0, pageCount - 1) }, (_, index) => fetchPage(index + 2)),
+  );
+  // An expense created between two requests can push a row onto the next page.
+  const byId = new Map();
+  for (const data of [first, ...rest]) {
+    for (const expense of data.items) byId.set(expense.id, expense);
+  }
+  return [...byId.values()];
+}
+
 /* --------------------------------------------------------------------------
    Toasts, alerts, dialogs
    -------------------------------------------------------------------------- */
 
+const dialogStack = [];
+
+/**
+ * An open modal dialog is drawn above the rest of the page and makes it inert.
+ * The toast region therefore lives inside the topmost open dialog, and returns
+ * to the page when the last one closes.
+ */
+function mountToastRegion() {
+  while (dialogStack.length > 0 && !dialogStack[dialogStack.length - 1].open) dialogStack.pop();
+  const host = dialogStack[dialogStack.length - 1] || document.body;
+  const region = $("toast-region");
+  if (region.parentElement !== host) host.appendChild(region);
+}
+
 function toast(message, variant = "success", title = "") {
+  mountToastRegion();
   const region = $("toast-region");
   const node = document.createElement("div");
   node.className = `toast toast-${variant}`;
@@ -326,8 +363,16 @@ function emptyStateHtml({ title, text, actionHtml = "", icon = ICONS.inbox }) {
   </div>`;
 }
 
+function openDialog(dialog) {
+  if (dialog.open) return;
+  dialog.showModal();
+  dialogStack.push(dialog);
+  mountToastRegion();
+}
+
 function closeDialog(dialog) {
   if (dialog && dialog.open) dialog.close();
+  mountToastRegion();
 }
 
 function markFieldInvalid(input, errorElement, message) {
@@ -368,16 +413,18 @@ function switchAuthTab(tab) {
   clearFieldErrors($("register-form"));
 }
 
-function showAuthScreen(message = "") {
+function showAuthScreen(message = "", { keepHash = false } = {}) {
   closeAllDialogs();
   state.user = null;
   state.drawerExpenseId = null;
   state.drawerExpense = null;
+  navBadgesRequestSeq += 1;
+  resetNavBadges();
   $("app-shell").hidden = true;
   $("auth-screen").hidden = false;
   switchAuthTab("login");
   showBanner("auth-error", message);
-  if (window.location.hash) {
+  if (window.location.hash && !keepHash) {
     window.history.replaceState(null, "", window.location.pathname);
   }
   document.title = "Sign in · ClearLedger";
@@ -417,7 +464,7 @@ async function handleLoginSubmit(event) {
   else if (!AUTH_EMAIL_PATTERN.test(email)) fields.email = "Enter a valid email address.";
   if (!password) fields.password = "Enter your password.";
   if (Object.keys(fields).length > 0) {
-    showAuthError("Please correct the highlighted fields.", fields, "login");
+    showAuthError(CORRECT_FIELDS_MESSAGE, fields, "login");
     return;
   }
   const submit = $("login-submit");
@@ -455,7 +502,7 @@ async function handleRegisterSubmit(event) {
   }
   if (password.length < 10) fields.password = "Password must be at least 10 characters.";
   if (Object.keys(fields).length > 0) {
-    showAuthError("Please correct the highlighted fields.", fields, "register");
+    showAuthError(CORRECT_FIELDS_MESSAGE, fields, "register");
     return;
   }
   const submit = $("register-submit");
@@ -542,6 +589,7 @@ function configureChrome() {
 
   $("nav-approvals").hidden = user.role !== "manager";
   $("nav-finance").hidden = user.role !== "finance";
+  resetNavBadges();
 
   $("sidebar-avatar").textContent = initials(user.name);
   $("sidebar-user-name").textContent = user.name;
@@ -594,12 +642,17 @@ function enterApp(user) {
   });
 
   const hashView = (window.location.hash || "").replace(/^#\/?/, "");
-  const initialView = allowedViews().includes(hashView) ? hashView : "dashboard";
-  navigate(initialView, { updateHash: false });
-  window.history.replaceState(null, "", `#/${initialView}`);
+  navigate(hashView);
 }
 
-function navigate(view, options = {}) {
+function setViewHash(view) {
+  const desired = `#/${view}`;
+  if (window.location.hash !== desired) {
+    window.history.replaceState(null, "", desired);
+  }
+}
+
+function navigate(view) {
   if (!state.user) return;
   const target = allowedViews().includes(view) ? view : "dashboard";
   state.view = target;
@@ -623,12 +676,7 @@ function navigate(view, options = {}) {
   $("topbar-subtitle").textContent = meta.subtitle;
   document.title = `${meta.title} · ClearLedger`;
 
-  if (options.updateHash !== false) {
-    const desired = `#/${target}`;
-    if (window.location.hash !== desired) {
-      window.history.replaceState(null, "", desired);
-    }
-  }
+  setViewHash(target);
 
   closeMobileSidebar();
   $("global-error").hidden = true;
@@ -653,21 +701,37 @@ function closeMobileSidebar() {
   $("menu-toggle").setAttribute("aria-expanded", "false");
 }
 
+let navBadgesRequestSeq = 0;
+
+function resetNavBadges() {
+  for (const id of ["nav-approvals-badge", "nav-finance-badge"]) {
+    const badge = $(id);
+    if (!badge) continue;
+    badge.textContent = "0";
+    badge.hidden = true;
+  }
+}
+
 async function refreshNavBadges() {
   if (!state.user) return;
+  const seq = ++navBadgesRequestSeq;
+  const expectedUserId = state.user.id;
+  const expectedRole = state.user.role;
   try {
-    if (state.user.role === "manager") {
-      const data = await apiFetch("/api/expenses?status=submitted&limit=100");
-      const count = data.items.filter((expense) => expense.ownerId !== state.user.id).length;
+    if (expectedRole === "manager") {
+      const submitted = await fetchAllExpenses({ status: "submitted" });
+      if (seq !== navBadgesRequestSeq || !state.user || state.user.id !== expectedUserId) return;
+      const count = submitted.filter((expense) => expense.ownerId !== expectedUserId).length;
       const badge = $("nav-approvals-badge");
       badge.textContent = String(count);
       badge.hidden = count === 0;
-    } else if (state.user.role === "finance") {
+    } else if (expectedRole === "finance") {
       const [pending, approved] = await Promise.all([
-        apiFetch("/api/expenses?status=pending_finance&limit=100"),
-        apiFetch("/api/expenses?status=approved&limit=100"),
+        apiFetch("/api/expenses?status=pending_finance&limit=1"),
+        apiFetch("/api/expenses?status=approved&limit=1"),
       ]);
-      const count = pending.items.length + approved.items.length;
+      if (seq !== navBadgesRequestSeq || !state.user || state.user.id !== expectedUserId) return;
+      const count = pending.total + approved.total;
       const badge = $("nav-finance-badge");
       badge.textContent = String(count);
       badge.hidden = count === 0;
@@ -779,12 +843,11 @@ async function loadDashboard() {
 
   const month = state.budgetMonth || currentUtcMonth();
   try {
-    const [expensesData, budgetsData] = await Promise.all([
-      apiFetch("/api/expenses?limit=100"),
+    const [items, budgetsData] = await Promise.all([
+      fetchAllExpenses(),
       apiFetch(`/api/budgets?month=${encodeURIComponent(month)}`),
     ]);
     if (seq !== dashboardRequestSeq) return;
-    const items = expensesData.items || [];
     renderKpis(items);
     renderBudgets(budgetsData);
     renderDashboardQueue(items);
@@ -1160,17 +1223,16 @@ async function loadApprovals() {
   $("approvals-stats").innerHTML = loadingHtml("Loading summary...");
 
   try {
-    const [submittedData, pendingData] = await Promise.all([
-      apiFetch("/api/expenses?status=submitted&limit=100"),
-      apiFetch("/api/expenses?status=pending_finance&limit=100"),
+    const [submitted, withFinance] = await Promise.all([
+      fetchAllExpenses({ status: "submitted" }),
+      fetchAllExpenses({ status: "pending_finance" }),
     ]);
     if (seq !== approvalsRequestSeq) return;
 
-    const waiting = submittedData.items.filter((expense) => expense.ownerId !== state.user.id);
+    const waiting = submitted.filter((expense) => expense.ownerId !== state.user.id);
     const highValue = waiting.filter(
       (expense) => expense.amountCents > FINANCE_ESCALATION_THRESHOLD_CENTS,
     );
-    const withFinance = pendingData.items;
     const waitingTotal = waiting.reduce((sum, expense) => sum + expense.amountCents, 0);
     const highValueTotal = highValue.reduce((sum, expense) => sum + expense.amountCents, 0);
     const financeTotal = withFinance.reduce((sum, expense) => sum + expense.amountCents, 0);
@@ -1230,7 +1292,7 @@ async function loadApprovals() {
     if (withFinance.length === 0) {
       $("approvals-finance-wrap").innerHTML = emptyStateHtml({
         title: "Nothing with Finance",
-        text: "Expenses you approve over $1,000.00 will appear here while Finance reviews them.",
+        text: `Manager-approved ${state.user.department} expenses over $1,000.00 will appear here while Finance reviews them.`,
         icon: ICONS.clock,
       });
     } else {
@@ -1264,16 +1326,13 @@ async function loadFinance() {
   $("finance-stats").innerHTML = loadingHtml("Loading summary...");
 
   try {
-    const [pendingData, approvedData, reimbursedData] = await Promise.all([
-      apiFetch("/api/expenses?status=pending_finance&limit=100"),
-      apiFetch("/api/expenses?status=approved&limit=100"),
-      apiFetch("/api/expenses?status=reimbursed&limit=100"),
+    const [pending, approved, reimbursed] = await Promise.all([
+      fetchAllExpenses({ status: "pending_finance" }),
+      fetchAllExpenses({ status: "approved" }),
+      fetchAllExpenses({ status: "reimbursed" }),
     ]);
     if (seq !== financeRequestSeq) return;
 
-    const pending = pendingData.items;
-    const approved = approvedData.items;
-    const reimbursed = reimbursedData.items;
     const sum = (list) => list.reduce((total, expense) => total + expense.amountCents, 0);
 
     $("finance-stats").innerHTML = [
@@ -1474,8 +1533,7 @@ function openExpenseModal(expense = null) {
   updateDateWindowHint();
   updateNotesCount();
 
-  const modal = $("expense-modal");
-  if (!modal.open) modal.showModal();
+  openDialog($("expense-modal"));
   window.setTimeout(() => $("expense-title").focus(), 30);
 }
 
@@ -1562,6 +1620,7 @@ async function handleExpenseSubmit(event) {
   const { errors, payload } = validateExpenseForm();
   const errorKeys = Object.keys(errors);
   if (errorKeys.length > 0) {
+    showBanner("expense-form-error", CORRECT_FIELDS_MESSAGE);
     for (const key of errorKeys) setExpenseFieldError(key, errors[key]);
     const first = errorKeys[0];
     const firstInput =
@@ -1827,6 +1886,7 @@ function bindDrawerEvents() {
     if (count) count.textContent = `${commentInput.value.length} / 500`;
     const error = container.querySelector("#comment-error");
     if (error) error.textContent = "";
+    commentInput.removeAttribute("aria-invalid");
   });
   commentForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1834,6 +1894,7 @@ function bindDrawerEvents() {
     const errorNode = container.querySelector("#comment-error");
     if (!body) {
       if (errorNode) errorNode.textContent = "Write a comment before posting.";
+      commentInput.setAttribute("aria-invalid", "true");
       commentInput.focus();
       return;
     }
@@ -1875,11 +1936,10 @@ async function openExpenseDrawer(id) {
   state.drawerExpenseId = id;
   state.drawerExpense = null;
   state.drawerError = "";
-  const drawer = $("expense-drawer");
   $("drawer-eyebrow").textContent = "Expense";
   $("drawer-title").textContent = "Loading...";
   $("drawer-content").innerHTML = loadingHtml("Loading expense details...");
-  if (!drawer.open) drawer.showModal();
+  openDialog($("expense-drawer"));
   await refreshDrawer();
 }
 
@@ -1995,8 +2055,7 @@ function openRejectModal(expenseId, title) {
   showBanner("reject-error", "");
   $("reject-char-count").textContent = "0 / 500";
   $("reject-context").textContent = `Rejecting "${title}". Explain what needs to change before this can be approved.`;
-  const modal = $("reject-modal");
-  if (!modal.open) modal.showModal();
+  openDialog($("reject-modal"));
   window.setTimeout(() => $("reject-reason").focus(), 30);
 }
 
@@ -2011,6 +2070,7 @@ async function handleRejectSubmit(event) {
       reason.length === 0
         ? "Enter a reason of at least 10 characters."
         : `Reason must be at least 10 characters (currently ${reason.length}).`;
+    showBanner("reject-error", CORRECT_FIELDS_MESSAGE);
     markFieldInvalid($("reject-reason"), $("err-reject-reason"), message);
     $("reject-reason").focus();
     return;
@@ -2057,8 +2117,7 @@ function confirmAction({ title, message, confirmLabel = "Confirm", danger = true
     const ok = $("confirm-ok-btn");
     ok.textContent = confirmLabel;
     ok.className = danger ? "btn btn-danger" : "btn btn-primary";
-    const modal = $("confirm-modal");
-    if (!modal.open) modal.showModal();
+    openDialog($("confirm-modal"));
     window.setTimeout(() => ok.focus(), 30);
   });
 }
@@ -2071,6 +2130,7 @@ function settleConfirm(value) {
 
 function closeAllDialogs() {
   document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
+  mountToastRegion();
   settleConfirm(false);
 }
 
@@ -2167,7 +2227,9 @@ function bindEvents() {
     if (!state.user) return;
     const view = (window.location.hash || "").replace(/^#\/?/, "");
     const target = allowedViews().includes(view) ? view : "dashboard";
-    if (target !== state.view) navigate(target, { updateHash: false });
+    if (target !== state.view) navigate(target);
+    // An unknown or disallowed hash must not stay in the address bar.
+    else setViewHash(target);
   });
 
   // Dashboard month picker
@@ -2228,7 +2290,10 @@ function bindEvents() {
     $("err-reject-reason").textContent = "";
   });
 
-  // Dialog close events
+  // Dialog close events (Escape closes a dialog without going through closeDialog)
+  document.querySelectorAll("dialog").forEach((dialog) => {
+    dialog.addEventListener("close", mountToastRegion);
+  });
   $("expense-drawer").addEventListener("close", () => {
     state.drawerExpenseId = null;
     state.drawerExpense = null;
@@ -2326,7 +2391,8 @@ async function boot() {
     const data = await apiFetch("/api/auth/me", { noAuthRedirect: true });
     enterApp(data.user);
   } catch {
-    showAuthScreen("");
+    // Keep the requested view in the URL so that signing in continues to it.
+    showAuthScreen("", { keepHash: true });
   }
 }
 

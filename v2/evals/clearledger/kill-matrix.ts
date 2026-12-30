@@ -40,14 +40,14 @@ const INVALID_FILE = 'kill-matrix.invalid.json';
 const DEFAULT_REPEAT_CLEAN = 3;
 const NOTE = 'Detection of seeded ClearLedger bugs by the generated specs of one workspace.';
 
-/** The seeded test accounts, as documented in demo-app/README.md. No real person has them. */
+/** The seeded test accounts, one actor per line, as documented in demo-app/README.md.
+ * No real person has them. */
 const DEMO_ACCOUNTS = {
-  QA_TEST_CRED_EMPLOYEE_USER: 'alice@example.test',
-  QA_TEST_CRED_EMPLOYEE_PASS: 'EmployeePass123!',
-  QA_TEST_CRED_MANAGER_USER: 'bob@example.test',
-  QA_TEST_CRED_MANAGER_PASS: 'ManagerPass123!',
-  QA_TEST_CRED_FINANCE_USER: 'carol@example.test',
-  QA_TEST_CRED_FINANCE_PASS: 'FinancePass123!',
+  QA_TEST_CRED_EMPLOYEE_USER: 'alice@example.test', QA_TEST_CRED_EMPLOYEE_PASS: 'EmployeePass123!',
+  QA_TEST_CRED_MANAGER_USER: 'bob@example.test', QA_TEST_CRED_MANAGER_PASS: 'ManagerPass123!',
+  QA_TEST_CRED_MANAGER_SECOND_USER: 'noah@example.test', QA_TEST_CRED_MANAGER_SECOND_PASS: 'EngineeringPass123!',
+  QA_TEST_CRED_MANAGER_OPERATIONS_USER: 'nadia@example.test', QA_TEST_CRED_MANAGER_OPERATIONS_PASS: 'OperationsPass123!',
+  QA_TEST_CRED_FINANCE_USER: 'carol@example.test', QA_TEST_CRED_FINANCE_PASS: 'FinancePass123!',
 } as const;
 
 /** The request never got an answer. That is no assertion about the application. */

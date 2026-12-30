@@ -44,14 +44,32 @@ actors:
     user_env: QA_TEST_CRED_EMPLOYEE_USER
     secret_env: QA_TEST_CRED_EMPLOYEE_PASS
     role: employee
+    attributes:
+      department: engineering
   manager:
     user_env: QA_TEST_CRED_MANAGER_USER
     secret_env: QA_TEST_CRED_MANAGER_PASS
     role: manager
+    attributes:
+      department: engineering
+  manager_second:
+    user_env: QA_TEST_CRED_MANAGER_SECOND_USER
+    secret_env: QA_TEST_CRED_MANAGER_SECOND_PASS
+    role: manager
+    attributes:
+      department: engineering
+  manager_operations:
+    user_env: QA_TEST_CRED_MANAGER_OPERATIONS_USER
+    secret_env: QA_TEST_CRED_MANAGER_OPERATIONS_PASS
+    role: manager
+    attributes:
+      department: operations
   finance:
     user_env: QA_TEST_CRED_FINANCE_USER
     secret_env: QA_TEST_CRED_FINANCE_PASS
     role: finance
+    attributes:
+      department: operations
   anonymous:
     role: anonymous
 auth:

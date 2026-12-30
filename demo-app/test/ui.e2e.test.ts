@@ -800,6 +800,370 @@ test("mobile 390x844: hamburger drawer opens and closes, and no view overflows h
   }
 });
 
+// ---------------------------------------------------------------- documented behavior (docs/DESIGN.md)
+
+const NOAH = ["Noah Bennett", "noah@example.test", "EngineeringPass123!"] as const;
+const BOB = ["Bob Patel", "bob@example.test", "ManagerPass123!"] as const;
+const CAROL = ["Carol Rivera", "carol@example.test", "FinancePass123!"] as const;
+const ALICE = ["Alice Chen", "alice@example.test", "EmployeePass123!"] as const;
+type Account = readonly [name: string, email: string, password: string];
+
+/** Runs the steps in a browser session of their own, so no cookie or hash comes from another test. */
+async function inOwnSession(
+  steps: (target: Page) => Promise<void>,
+  options: { width?: number; height?: number; motion?: boolean } = {},
+): Promise<void> {
+  const own = await browser.newContext({
+    viewport: { width: options.width ?? 1366, height: options.height ?? 900 },
+    reducedMotion: options.motion ? "no-preference" : "reduce",
+  });
+  try {
+    const target = await own.newPage();
+    watch(target);
+    await steps(target);
+  } finally {
+    await own.close();
+  }
+}
+
+/** Signs in through the form, for accounts without a row in the demo card. */
+async function signInWithForm(target: Page, [name, email, password]: Account): Promise<void> {
+  await target.getByTestId("login-screen").waitFor({ state: "visible" });
+  await target.locator("#login-email").fill(email);
+  await target.locator("#login-password").fill(password);
+  await target.getByRole("button", { name: "Sign in", exact: true }).click();
+  await target.getByTestId("app-shell").waitFor({ state: "visible" });
+  assert.equal(await textOf(target.locator("#sidebar-user-name")), name);
+}
+
+const hashOf = (target: Page): Promise<string> => target.evaluate(() => window.location.hash);
+
+/** Whether the middle of the element is what a user sees there, and not something drawn above it. */
+async function isOnTop(locator: Locator): Promise<boolean> {
+  return locator.evaluate((element) => {
+    // Toasts let clicks through, so the hit test needs them to take part for a moment.
+    (element as HTMLElement).style.pointerEvents = "auto";
+    const box = element.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    (element as HTMLElement).style.pointerEvents = "";
+    return hit !== null && element.contains(hit);
+  });
+}
+
+/** WCAG contrast ratio of two opaque CSS colors. */
+function contrast(first: string, second: string): number {
+  const luminance = (color: string): number => {
+    const channels = color.startsWith("#")
+      ? [1, 3, 5].map((at) => Number.parseInt(color.slice(at, at + 2), 16))
+      : (color.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
+    const [r, g, b] = channels.map((channel) => {
+      const value = channel / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const [light, dark] = [luminance(first), luminance(second)].sort((a, b) => b - a);
+  return (light + 0.05) / (dark + 0.05);
+}
+
+test("routing: an unknown or disallowed hash is reset to #/dashboard", { timeout: TEST_TIMEOUT }, async () => {
+  for (const [account, disallowed] of [
+    [ALICE, ["#/approvals", "#/finance", "#/nope"]],
+    [CAROL, ["#/approvals", "#/nope"]],
+    [NOAH, ["#/finance", "#/nope"]],
+  ] as const) {
+    await inOwnSession(async (target) => {
+      await target.goto(baseUrl);
+      await signInWithForm(target, account);
+      assert.equal(await hashOf(target), "#/dashboard");
+      for (const hash of disallowed) {
+        for (const from of ["#/dashboard", "#/expenses"]) {
+          await target.evaluate((value) => { window.location.hash = value; }, from);
+          await target.getByTestId(from === "#/dashboard" ? "dashboard-view" : "expenses-view").waitFor({ state: "visible" });
+          await target.evaluate((value) => { window.location.hash = value; }, hash);
+          await eventually(async () => (await hashOf(target)) === "#/dashboard", `${account[0]}: ${hash} from ${from} becomes #/dashboard`);
+          await target.getByTestId("dashboard-view").waitFor({ state: "visible" });
+        }
+      }
+    });
+  }
+});
+
+test("routing: a hash opened before sign-in is kept, and falls back to the dashboard", { timeout: TEST_TIMEOUT }, async () => {
+  for (const [account, hash, view, expected] of [
+    [ALICE, "#/expenses", "expenses-view", "#/expenses"],
+    [NOAH, "#/approvals", "approval-queue-view", "#/approvals"],
+    [CAROL, "#/finance", "finance-queue-view", "#/finance"],
+    [ALICE, "#/finance", "dashboard-view", "#/dashboard"],
+    [CAROL, "#/approvals", "dashboard-view", "#/dashboard"],
+  ] as const) {
+    await inOwnSession(async (target) => {
+      await target.goto(`${baseUrl}/${hash}`);
+      await target.getByTestId("login-screen").waitFor({ state: "visible" });
+      assert.equal(await hashOf(target), hash, "the sign-in screen keeps the requested hash");
+      await signInWithForm(target, account);
+      await target.getByTestId(view).waitFor({ state: "visible" });
+      assert.equal(await hashOf(target), expected, `${account[0]} opened ${hash}`);
+      await signOut(target);
+      assert.equal(await hashOf(target), "", "signing out removes the hash");
+    });
+  }
+});
+
+test("layout: KPI cards stack at 720 px, and the drawer fills a narrow screen", { timeout: TEST_TIMEOUT }, async () => {
+  const kpiColumns = (target: Page): Promise<number> =>
+    target.locator("#kpi-grid .kpi-card").evaluateAll((cards) => new Set(cards.map((card) => Math.round(card.getBoundingClientRect().x))).size);
+  await apiExpense(await apiToken(ALICE[1], ALICE[2]), { title: "Drawer width check", amountCents: 1_800 }, false);
+  await inOwnSession(async (target) => {
+    await target.goto(baseUrl);
+    await signInWithForm(target, ALICE);
+    await target.locator("#kpi-grid .kpi-card").first().waitFor();
+    for (const [width, columns] of [[1181, 4], [1180, 2], [721, 2], [720, 1], [521, 1], [390, 1]] as const) {
+      await target.setViewportSize({ width, height: 844 });
+      assert.equal(await kpiColumns(target), columns, `KPI columns at ${width} px`);
+    }
+    await target.goto(`${baseUrl}/#/expenses`);
+    const view = target.getByTestId("expenses-view");
+    for (const [width, expected] of [[390, 390], [539, 539], [540, 540], [1366, 540]] as const) {
+      await target.setViewportSize({ width, height: 844 });
+      await openDrawer(view, "Drawer width check");
+      const box = await drawer(target).boundingBox();
+      assert.ok(box);
+      assert.equal(Math.round(box.width), expected, `drawer width at ${width} px`);
+      assert.equal(Math.round(box.x + box.width), width, `drawer is flush right at ${width} px`);
+      await closeDrawer(target);
+    }
+  });
+});
+
+test("forms: a client-side failure shows an alert, and every inline error is an alert", { timeout: TEST_TIMEOUT }, async () => {
+  const bob = await apiToken(BOB[1], BOB[2]);
+  await apiExpense(bob, { title: "Form alert check", amountCents: 1_900 });
+  await inOwnSession(async (target) => {
+    await target.goto(baseUrl);
+    assert.equal(await target.locator(".field-error").count(), 14, "inline errors of the auth, expense, and reject forms");
+    assert.equal(await target.locator('.field-error:not([role="alert"])').count(), 0);
+
+    await signInWithForm(target, NOAH);
+    const view = await goTo(target, /^Approval Queue/, "approval-queue-view");
+    await target.evaluate(() => { window.location.hash = "#/expenses"; });
+    await target.getByTestId("expenses-view").getByRole("button", { name: "New expense", exact: true }).click();
+    const modal = target.getByTestId("expense-modal");
+    const banner = modal.locator("#expense-form-error");
+    assert.equal(await banner.isVisible(), false);
+    await modal.getByRole("button", { name: "Save draft" }).click();
+    assert.equal(await banner.isVisible(), true);
+    assert.equal(await banner.getAttribute("role"), "alert");
+    assert.equal(await textOf(banner), "Please correct the highlighted fields.");
+    await target.keyboard.press("Escape");
+    await modal.waitFor({ state: "hidden" });
+
+    await goTo(target, /^Approval Queue/, "approval-queue-view");
+    await view.getByRole("button", { name: "Reject: Form alert check" }).click();
+    const reject = target.locator("#reject-modal");
+    await reject.getByRole("button", { name: "Reject expense" }).click();
+    assert.equal(await textOf(reject.getByRole("alert").first()), "Please correct the highlighted fields.");
+    assert.equal(await textOf(reject.locator("#err-reject-reason")), "Enter a reason of at least 10 characters.");
+    await reject.getByRole("button", { name: "Cancel" }).click();
+
+    const panel = await openDrawer(view, "Form alert check");
+    const comment = panel.getByLabel("Add a comment");
+    await panel.getByRole("button", { name: "Post comment" }).click();
+    assert.equal(await textOf(panel.getByRole("alert")), "Write a comment before posting.");
+    assert.equal(await comment.getAttribute("aria-invalid"), "true");
+    await comment.fill("Looks fine");
+    assert.equal(await comment.getAttribute("aria-invalid"), null);
+  });
+});
+
+test("toasts: visible above an open dialog, and back on the page after it closes", { timeout: TEST_TIMEOUT }, async () => {
+  const alice = await apiToken(ALICE[1], ALICE[2]);
+  await apiExpense(alice, { title: "Toast above drawer", amountCents: 1_700 }, false);
+  await inOwnSession(async (target) => {
+    const host = (): Promise<string> => target.locator("#toast-region").evaluate((region) => region.parentElement?.id || region.parentElement?.tagName || "");
+    await target.goto(baseUrl);
+    await signInWithForm(target, ALICE);
+    const view = await goTo(target, /^My Expenses/, "expenses-view");
+    assert.equal(await host(), "BODY");
+    const panel = await openDrawer(view, "Toast above drawer");
+    assert.equal(await host(), "expense-drawer");
+
+    const submitted = await expectToast(target, "Expense submitted", () => panel.getByRole("button", { name: "Submit for approval" }).click());
+    await eventually(() => isOnTop(submitted), "the toast is drawn above the open drawer");
+    const inViewport = await submitted.boundingBox();
+    assert.ok(inViewport && inViewport.x >= 0 && inViewport.x + inViewport.width <= 1366 && inViewport.y + inViewport.height <= 900, "the toast is inside the window");
+    await closeDrawer(target);
+    await eventually(async () => (await host()) === "BODY", "the toast region returns to the page");
+    assert.equal(await submitted.count(), 1, "closing the drawer keeps the toast");
+    await eventually(() => isOnTop(submitted), "the toast is still visible on the page");
+
+    // Two dialogs at once: the region follows the topmost one, also when Escape closes it.
+    await openDrawer(view, "Toast above drawer");
+    await expectToast(target, "Expense withdrawn", () => panel.getByRole("button", { name: "Withdraw to draft" }).click());
+    await panel.getByRole("button", { name: "Delete draft" }).click();
+    await target.locator("#confirm-modal").waitFor({ state: "visible" });
+    assert.equal(await host(), "confirm-modal");
+    await target.keyboard.press("Escape");
+    await eventually(async () => (await host()) === "expense-drawer", "the region returns to the drawer below");
+    await target.keyboard.press("Escape");
+    await eventually(async () => (await host()) === "BODY", "the region returns to the page after Escape");
+
+    // A toast raised right after its dialog closed appears on the page.
+    await openDrawer(view, "Toast above drawer");
+    await panel.getByRole("button", { name: "Delete draft" }).click();
+    const deleted = await expectToast(target, "Draft deleted", () => target.locator("#confirm-ok-btn").click());
+    assert.equal(await host(), "BODY");
+    await eventually(() => isOnTop(deleted), "the toast is visible after the drawer closed");
+  }, { motion: true });
+});
+
+test("visual rules: search icon, focus outline, contrast, control height, and audit labels", { timeout: TEST_TIMEOUT }, async () => {
+  const [alice, noah] = [await apiToken(ALICE[1], ALICE[2]), await apiToken(NOAH[1], NOAH[2])];
+  const escalated = await apiExpense(alice, { title: "Escalated label check", category: "travel", amountCents: 100_001 });
+  assert.equal((await api("POST", `/api/expenses/${escalated.id}/approve`, { token: noah })).json.status, "pending_finance");
+  await inOwnSession(async (target) => {
+    await target.goto(baseUrl);
+    await signInWithForm(target, CAROL);
+    const tooSmall = (): Promise<string[]> =>
+      target.locator("button:visible:not(.row-title)").evaluateAll((buttons) =>
+        buttons
+          .filter((button) => button.getBoundingClientRect().height < 34 || button.getBoundingClientRect().width < 34)
+          .map((button) => `${button.textContent?.trim()} ${button.getBoundingClientRect().width}x${button.getBoundingClientRect().height}`));
+    await target.locator("#nav-finance-badge").waitFor({ state: "visible" });
+    assert.deepEqual(await tooSmall(), [], "dashboard buttons");
+
+    const view = await goTo(target, /^All Expenses/, "expenses-view");
+    const search = view.getByLabel("Search title or merchant");
+    const icon = await view.locator(".filter-search svg").boundingBox();
+    const input = await search.boundingBox();
+    const textStart = await search.evaluate((element) => Number.parseFloat(getComputedStyle(element).paddingLeft));
+    assert.ok(icon && input && input.x + textStart >= icon.x + icon.width + 4, "the placeholder starts after the search icon");
+    assert.deepEqual(await tooSmall(), [], "expenses buttons");
+
+    const colors = await target.evaluate(() => {
+      const style = (selector: string, pseudo?: string) => getComputedStyle(document.querySelector(selector)!, pseudo);
+      return {
+        placeholder: [style("#filter-search", "::placeholder").color, style("#filter-search").backgroundColor],
+        badge: [style("#nav-finance-badge").color, style("#nav-finance-badge").backgroundColor],
+        label: style(".nav-label").color,
+        sidebar: style("#sidebar").backgroundImage.match(/rgb\([^)]*\)/g) ?? [],
+      };
+    });
+    assert.ok(contrast(colors.placeholder[0], colors.placeholder[1]) >= 4.5, `placeholder contrast ${colors.placeholder}`);
+    assert.ok(contrast(colors.badge[0], colors.badge[1]) >= 4.5, `badge contrast ${colors.badge}`);
+    assert.equal(colors.sidebar.length, 2, "the sidebar is a gradient of two colors");
+    for (const stop of colors.sidebar) assert.ok(contrast(colors.label, stop) >= 4.5, `section label contrast on ${stop}`);
+
+    await view.getByRole("button", { name: "New expense", exact: true }).click();
+    const modal = target.getByTestId("expense-modal");
+    for (const label of ["Title", "Amount (USD)", "Notes optional"]) {
+      const field = modal.getByLabel(label, { exact: true });
+      await field.focus();
+      assert.deepEqual(
+        await field.evaluate((element) => {
+          const { outlineStyle, outlineWidth, outlineColor, outlineOffset } = getComputedStyle(element);
+          return [outlineStyle, outlineWidth, outlineColor, outlineOffset];
+        }),
+        ["solid", "2px", "rgb(99, 102, 241)", "2px"],
+        `focus outline of ${label}`,
+      );
+    }
+    assert.deepEqual(await tooSmall(), [], "expense modal buttons");
+    await modal.getByRole("button", { name: "Cancel" }).click();
+
+    const panel = await openDrawer(view, "Escalated label check");
+    assert.deepEqual(await tooSmall(), [], "drawer buttons");
+    assert.equal(await panel.locator(".timeline-title strong").first().innerText(), "Escalated to Finance");
+    await closeDrawer(target);
+    await goTo(target, /^Finance Queue/, "finance-queue-view");
+    assert.deepEqual(await tooSmall(), [], "Finance Queue buttons");
+  });
+});
+
+test("managers: Noah decides on Bob's expense, Bob reopens it, and Carol cannot approve an own escalated expense", { timeout: TEST_TIMEOUT }, async () => {
+  const [bob, carol, nadia] = [
+    await apiToken(BOB[1], BOB[2]),
+    await apiToken(CAROL[1], CAROL[2]),
+    await apiToken("nadia@example.test", "OperationsPass123!"),
+  ];
+  await apiExpense(bob, { title: "Bob's own workshop", amountCents: 2_600 });
+  await inOwnSession(async (target) => {
+    await target.goto(baseUrl);
+    await signInWithForm(target, NOAH);
+    const queue = await goTo(target, /^Approval Queue/, "approval-queue-view");
+    await queue.getByText("Approved by a department manager and awaiting final Finance approval").waitFor();
+    await queue.getByRole("button", { name: "Reject: Bob's own workshop" }).click();
+    await target.getByLabel("Reason for rejection").fill("The agenda is missing.");
+    await expectToast(target, "Expense rejected", () => target.locator("#reject-submit").click());
+  });
+  await inOwnSession(async (target) => {
+    await target.goto(baseUrl);
+    await signInWithForm(target, BOB);
+    const list = await goTo(target, /^Team Expenses/, "expenses-view");
+    const panel = await openDrawer(list, "Bob's own workshop");
+    assert.equal(await drawerStatus(panel), "Rejected");
+    await expectToast(target, "Expense reopened", () => panel.getByRole("button", { name: "Reopen as draft" }).click());
+    assert.equal(await drawerStatus(panel), "Draft");
+  });
+
+  const own = await apiExpense(carol, { title: "Carol's audit travel", category: "travel", amountCents: 120_000 });
+  await inOwnSession(async (target) => {
+    await target.goto(baseUrl);
+    await signInWithForm(target, ["Nadia Haddad", "nadia@example.test", "OperationsPass123!"]);
+    assert.equal(await textOf(target.locator("#sidebar-user-meta")), "Manager · Operations");
+    const queue = await goTo(target, /^Approval Queue/, "approval-queue-view");
+    await expectToast(target, "Escalated to Finance", () => queue.getByRole("button", { name: "Approve & escalate: Carol's audit travel" }).click());
+  });
+  assert.equal((await api("GET", `/api/expenses/${own.id}`, { token: nadia })).json.status, "pending_finance");
+  await inOwnSession(async (target) => {
+    await target.goto(baseUrl);
+    await signInWithForm(target, CAROL);
+    const queue = await goTo(target, /^Finance Queue/, "finance-queue-view");
+    const row = rowsOf(queue.locator("#finance-pending-wrap"), "Carol's audit travel");
+    assert.equal(await textOf(row.locator(".row-actions")), "You cannot approve your own expense");
+    const panel = await openDrawer(queue, "Carol's audit travel");
+    assert.equal(await panel.locator(".drawer-actions button").count(), 0);
+    await panel.getByText("You cannot approve your own expense. Another Finance user must review it.").waitFor();
+  });
+});
+
+test("counts: badges, cards, and queues cover more than 100 expenses", { timeout: TEST_TIMEOUT }, async () => {
+  const [alice, noah, carol] = [await apiToken(ALICE[1], ALICE[2]), await apiToken(NOAH[1], NOAH[2]), await apiToken(CAROL[1], CAROL[2])];
+  for (let index = 1; index <= 101; index += 1) {
+    await apiExpense(alice, { title: `Volume submitted ${index}`, amountCents: 100 });
+    const large = await apiExpense(alice, { title: `Volume escalated ${index}`, category: "travel", amountCents: 100_001 });
+    assert.equal((await api("POST", `/api/expenses/${large.id}/approve`, { token: noah })).json.status, "pending_finance");
+  }
+  const total = async (token: string, status: string): Promise<number> => (await api("GET", `/api/expenses?status=${status}&limit=1`, { token })).json.total;
+  const stat = (view: Locator, label: string): Locator => view.locator(".mini-stat").filter({ hasText: label }).locator(".mini-stat-value");
+  const card = (target: Page, label: string): Locator => target.locator("#kpi-grid .kpi-card").filter({ hasText: label });
+
+  await inOwnSession(async (target) => {
+    const [submitted, pending] = [await total(noah, "submitted"), await total(noah, "pending_finance")];
+    assert.ok(submitted > 100 && pending > 100, `precondition: ${submitted} submitted, ${pending} with Finance`);
+    await target.goto(baseUrl);
+    await signInWithForm(target, NOAH);
+    await eventually(async () => (await textOf(target.locator("#nav-approvals-badge"))) === String(submitted), "the Approval Queue badge counts all");
+    assert.equal(await textOf(card(target, "In review").locator(".kpi-value")), String(submitted + pending));
+    assert.equal(await textOf(card(target, "In review").locator(".kpi-sub")), `${submitted} with manager · ${pending} with Finance`);
+    assert.equal(await textOf(target.locator("#dashboard-queue .panel-sub")), `${submitted} submitted · ${pending} with Finance`);
+    const queue = await goTo(target, /^Approval Queue/, "approval-queue-view");
+    assert.equal(await textOf(stat(queue, "Waiting for your decision")), String(submitted));
+    assert.equal(await textOf(stat(queue, "With Finance")), String(pending));
+    assert.equal(await rowsOf(queue.locator("#approvals-table-wrap")).count(), submitted, "every submitted expense can be decided on");
+  });
+  await inOwnSession(async (target) => {
+    const [pending, approved] = [await total(carol, "pending_finance"), await total(carol, "approved")];
+    await target.goto(baseUrl);
+    await signInWithForm(target, CAROL);
+    await eventually(async () => (await textOf(target.locator("#nav-finance-badge"))) === String(pending + approved), "the Finance Queue badge counts all");
+    assert.equal(await textOf(card(target, "Approved").locator(".kpi-value")), String(approved));
+    const queue = await goTo(target, /^Finance Queue/, "finance-queue-view");
+    assert.equal(await textOf(stat(queue, "Pending final approval")), String(pending));
+    assert.equal(await rowsOf(queue.locator("#finance-pending-wrap")).count(), pending);
+  });
+});
+
 // ---------------------------------------------------------------- console hygiene
 
 test("no application console errors, no page errors, and only expected 4xx network logs", (t) => {

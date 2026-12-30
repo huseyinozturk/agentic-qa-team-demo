@@ -206,7 +206,7 @@ function request(base: string, method: string, target: string, opts: { token?: s
 
 const DEMO_LOGINS = [
   ['alice@example.test', 'EmployeePass123!'],
-  ['bob@example.test', 'ManagerPass123!'],
+  ['bob@example.test', 'ManagerPass123!'], ['noah@example.test', 'EngineeringPass123!'], ['nadia@example.test', 'OperationsPass123!'],
   ['carol@example.test', 'FinancePass123!'],
 ] as const;
 

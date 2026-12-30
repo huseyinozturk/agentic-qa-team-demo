@@ -31,6 +31,10 @@ The product is intentionally focused. It is a working web application with a RES
 - Single sign-on, password reset flows, and email notifications.
 - Payment processing or payroll integration. Reimbursement marks an expense as paid and records a reference.
 
+### 1.3 Release note: planned, not in this release
+
+- Bulk reimbursement of approved expenses in the Finance Queue (`CL-107`) is planned and is not part of this release. In this release, Finance reimburses approved expenses one at a time.
+
 ---
 
 ## 2. Personas
@@ -41,13 +45,21 @@ Alice buys team lunches, books travel, and expensifies software and office equip
 
 ### 2.2 Bob Patel — Manager (Engineering)
 
-Bob reviews every submitted expense from the Engineering team. He needs a queue that shows him what is waiting, how much it costs, and who submitted it. He sometimes files his own expenses and must never be able to approve them. He also needs confidence that approving an expense will not silently push the department over its monthly budget.
+Bob reviews submitted expenses from the Engineering team, a task he shares with Noah Bennett, the second Engineering manager. He needs a queue that shows him what is waiting, how much it costs, and who submitted it. He sometimes files his own expenses and must never be able to approve them; Noah decides on those. He also needs confidence that approving an expense will not silently push the department over its monthly budget.
 
 ### 2.3 Carol Rivera — Finance (Operations)
 
 Carol is the final control point. She reviews expenses above $1,000.00 after manager approval, checks them against the department's remaining monthly budget, rejects items with clear reasons, and marks approved expenses as reimbursed. She also needs a CSV export of approved and reimbursed expenses for the accounting team, filtered by month when closing the books.
 
-### 2.4 Secondary persona — New employee
+### 2.4 Noah Bennett — Manager (Engineering)
+
+Noah is the second Engineering manager. Noah sees the same submitted Engineering expenses as Bob, and either of them can decide on a submitted expense from the team. Noah decides on the expenses that Bob files, and Bob decides on the expenses that Noah files.
+
+### 2.5 Nadia Haddad — Manager (Operations)
+
+Nadia manages the Operations department and decides on its submitted expenses, including the ones Carol files. Engineering and Design expenses are not visible to Nadia.
+
+### 2.6 Secondary persona — New employee
 
 A new employee registers with their name, work email, department, and a password of at least 10 characters. New accounts always receive the Employee role and are placed in the department chosen at registration.
 
@@ -69,7 +81,7 @@ ClearLedger has three roles: `employee`, `manager`, and `finance`.
 | Approve a `pending_finance` expense | No | No | Yes, not own |
 | Reject a `submitted` expense | No | Same department, not own | No |
 | Reject a `pending_finance` expense | No | No | Yes, not own |
-| Mark an `approved` expense as reimbursed | No | No | Yes |
+| Mark an `approved` expense as reimbursed | No | No | Yes, including own |
 | Comment on an expense | If it is readable | If it is readable | If it is readable |
 | View department budget summaries | Yes | Yes | Yes |
 | Export CSV of approved and reimbursed expenses | No | No | Yes |
@@ -101,7 +113,7 @@ Every expense is stored with the following fields. All monetary values are integ
 | `currency` | string | Always `"USD"`. Any other currency is rejected. |
 | `expenseDate` | string | Calendar date in `YYYY-MM-DD` format, validated against the date window. |
 | `receiptRef` | string or null | Optional reference such as `RCPT-2041`; up to 80 characters; required to submit expenses of $50.00 or more. |
-| `notes` | string | Optional context for the approver; up to 500 characters. |
+| `notes` | string | Optional context for the approver; up to 500 characters, stored without trimming. |
 | `department` | enum | Inherited from the creator: `Engineering`, `Design`, or `Operations`. |
 | `ownerId`, `ownerName`, `ownerEmail` | string | Snapshot of the creator at the time of creation. |
 | `status` | enum | `draft`, `submitted`, `pending_finance`, `approved`, `rejected`, or `reimbursed`. |
@@ -115,18 +127,15 @@ Every expense is stored with the following fields. All monetary values are integ
 ### 4.1 Expense lifecycle
 
 ```
-                 submit                   approve (> $1,000.00)
-   draft ─────────────────► submitted ─────────────────────────► pending_finance
-     ▲                         │  │                                     │
-     │      withdraw           │  │ approve (≤ $1,000.00,               │ approve (Finance,
-     └─────────────────────────┘  │ within budget)                      │ within budget)
-     ▲                            ▼                                     ▼
-     │ reopen                  approved ◄────────────────────────────────┘
-   rejected ◄────────────────────┘  │
-     ▲           reject              │ reimburse (Finance)
-     │                               ▼
-     └──────────────────────────  reimbursed
-        (reject also applies to pending_finance)
+   draft            ── submit ───────────────────────────────► submitted
+   submitted        ── withdraw ─────────────────────────────► draft
+   submitted        ── approve (≤ $1,000.00, within budget) ─► approved
+   submitted        ── approve (> $1,000.00) ────────────────► pending_finance
+   submitted        ── reject ───────────────────────────────► rejected
+   pending_finance  ── approve (Finance, within budget) ─────► approved
+   pending_finance  ── reject (Finance) ─────────────────────► rejected
+   rejected         ── reopen ───────────────────────────────► draft
+   approved         ── reimburse (Finance) ──────────────────► reimbursed
 ```
 
 | From | Action | Actor | To | Notes |
@@ -156,7 +165,7 @@ These rules are enforced on the server for every create, update, and transition 
 
 - The minimum expense amount is **$0.01** (`1` cent).
 - The maximum expense amount is **$10,000.00** (`1,000,000` cents), independent of category.
-- `amountCents` must be a JSON integer. Zero, negative values, decimals, numeric strings, and values above `1,000,000` cents are rejected with `400 INVALID_AMOUNT`.
+- `amountCents` must be a JSON integer. A missing value, zero, negative values, decimals, numeric strings, and values above `1,000,000` cents are rejected with `400 INVALID_AMOUNT`.
 
 ### 5.2 Category caps
 
@@ -192,7 +201,7 @@ Each category has a per-expense cap. A cap applies on create, on update, and aga
 
 Expense dates are interpreted as calendar days in UTC.
 
-- `expenseDate` must be a real calendar date in `YYYY-MM-DD` format (for example, `2026-02-30` is rejected with `400 INVALID_DATE`).
+- `expenseDate` must be a real calendar date in `YYYY-MM-DD` format (for example, `2026-02-30` is rejected with `400 INVALID_DATE`). A missing date is rejected with the same code.
 - A date after the current UTC date is rejected with `400 FUTURE_DATE_NOT_ALLOWED`.
 - A date earlier than 90 days before the current UTC date is rejected with `400 EXPENSE_TOO_OLD`. The boundary is inclusive: 90 days ago is allowed, 91 days ago is rejected.
 - The window is enforced on create, on update, and again on submit. A draft created today that is submitted 91 days later fails with `EXPENSE_TOO_OLD`.
@@ -229,6 +238,7 @@ For a given department and month:
 - `search`: case-insensitive substring match against `title` or `merchant`.
 - `minAmountCents` and `maxAmountCents`: inclusive bounds on `amountCents`. A minimum greater than the maximum is rejected with `400 VALIDATION_ERROR`.
 - `page` (integer of at least 1, default 1) and `limit` (integer from 1 to 100, default 20). Invalid pagination values such as `limit=0`, `limit=101`, or a non-numeric value are rejected with `400 INVALID_PAGINATION`.
+- A parameter with an empty value is treated as if it was not sent.
 - Results are sorted by `createdAt` descending, then by `id` descending for deterministic ordering.
 
 ### 6.2 Department budget summaries
@@ -275,7 +285,7 @@ For a given department and month:
 - **Correctness:** All monetary calculations use integer cents. All date-window and budget-month calculations use UTC.
 - **Persistence:** Application data is stored in `DATA_DIR/store.json` and written atomically (temporary file followed by rename) on every mutation. Missing stores are seeded automatically on first start.
 - **Portability:** The server uses only Node.js built-in modules and runs directly from TypeScript source with no external runtime dependencies. The browser interface uses only local HTML, CSS, and JavaScript, with no fonts, scripts, or images loaded from external hosts.
-- **Usability:** Every form field has a visible label. Errors are displayed both inline and in an accessible alert banner. Status is communicated with text as well as color. Destructive and irreversible actions require confirmation.
+- **Usability:** Every form field has a label. Labels are visible, except for the expense search field and the comment field, whose labels are available to screen readers only. Form errors are displayed both inline and in an accessible alert banner; the comment form has a single field and shows its error inline only, as an accessible alert. Status is communicated with text as well as color. Deleting a draft requires confirmation, and rejecting an expense requires a written reason. Approving and reimbursing act immediately, without a confirmation step.
 - **Responsiveness:** The interface is usable on desktop widths and collapses to an off-canvas navigation drawer on smaller screens, with horizontally scrollable data tables.
 - **Accessibility:** Dialogs use native `<dialog>` elements with focus management, navigation marks the current page, tables use proper headers, and budget bars expose progressbar semantics.
 

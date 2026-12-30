@@ -252,6 +252,7 @@ svg {
 }
 
 .btn-sm {
+  min-height: 34px;
   padding: 6px 10px;
   font-size: 12.5px;
   border-radius: 7px;
@@ -945,7 +946,7 @@ svg {
   font-weight: 700;
   letter-spacing: 0.09em;
   text-transform: uppercase;
-  color: #64748b;
+  color: #94a3b8;
 }
 
 .nav-item {
@@ -995,7 +996,7 @@ svg {
   height: 20px;
   padding: 0 6px;
   border-radius: 999px;
-  background: var(--indigo-500);
+  background: var(--indigo-600);
   color: #ffffff;
   font-size: 11px;
   font-weight: 700;
@@ -1546,7 +1547,7 @@ button.queue-item:hover {
   pointer-events: none;
 }
 
-.filter-search input {
+.filter-search input[type="search"] {
   width: 100%;
   height: 38px;
   padding: 0 12px 0 36px;
@@ -1582,7 +1583,6 @@ button.queue-item:hover {
 input:focus,
 select:focus,
 textarea:focus {
-  outline: none;
   border-color: var(--indigo-500);
   box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.18);
 }
@@ -1905,7 +1905,8 @@ textarea {
 
 input::placeholder,
 textarea::placeholder {
-  color: #98a2b3;
+  color: var(--text-muted);
+  opacity: 1;
 }
 
 input:disabled,
@@ -2033,7 +2034,8 @@ dialog::backdrop {
 }
 
 .modal[open] {
-  animation: modal-in 0.18s ease both;
+  /* No fill mode: a kept transform would position the toast region inside the dialog. */
+  animation: modal-in 0.18s ease;
 }
 
 .modal-small {
@@ -2091,6 +2093,7 @@ dialog::backdrop {
   border: none;
   padding: 0;
   width: min(540px, 100vw);
+  max-width: 100vw;
   height: 100vh;
   max-height: 100vh;
   box-shadow: -16px 0 48px rgba(15, 23, 42, 0.22);
@@ -2098,7 +2101,7 @@ dialog::backdrop {
 }
 
 .drawer[open] {
-  animation: drawer-in 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: drawer-in 0.22s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 @keyframes drawer-in {
@@ -2233,7 +2236,7 @@ dialog::backdrop {
   padding: 12px 14px;
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: var(--surface);
+  background: var(--surface-2);
   font-size: 13.5px;
   line-height: 1.55;
   color: var(--text-secondary);
@@ -2425,7 +2428,6 @@ dialog::backdrop {
 .timeline-title strong {
   font-size: 12.5px;
   font-weight: 600;
-  text-transform: capitalize;
 }
 
 .timeline-title time {
@@ -2471,7 +2473,6 @@ dialog::backdrop {
   line-height: 1.45;
   color: var(--text);
   animation: toast-in 0.2s ease both;
-  pointer-events: auto;
 }
 
 .toast-success {
@@ -2572,6 +2573,7 @@ dialog::backdrop {
 }
 
 @media (max-width: 720px) {
+  .kpi-grid,
   .mini-stats {
     grid-template-columns: 1fr;
   }
@@ -2631,10 +2633,6 @@ dialog::backdrop {
   .auth-card {
     padding: 20px;
     border-radius: var(--radius-lg);
-  }
-
-  .kpi-grid {
-    grid-template-columns: 1fr;
   }
 
   .view-intro h2 {

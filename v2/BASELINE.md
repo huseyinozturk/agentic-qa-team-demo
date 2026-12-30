@@ -251,6 +251,16 @@ unchanged:
   that voids the run without a kill rate. A leak scan keeps the bug list out of the application,
   a new workspace, the prompts, and what the server answers and logs
   (`v2/evals/clearledger/leak-scan.ts`, `v2/test/clearledger-kill-matrix.test.ts`).
+- **Bench-only:** ClearLedger v2 is a new clean baseline: its documents and its
+  application were compared and brought into line, in the application where it was
+  wrong and in the document where that was unclear. v1 is ClearLedger as of commit
+  `5e37317`. v2 changes the input of every role: 668 document statements instead of
+  628, two more seeded managers (a second one in Engineering and one in Operations, no
+  new seeded expense), and five actors that sign in, each with its department, instead
+  of three without one. The 15 seeded bugs and their patches are unchanged and all 15
+  are valid on v2. A result measured on v1 is therefore not directly comparable with
+  one measured on v2; label every ClearLedger result with its version. No model run on
+  v2 is recorded here.
 - A run checks its target before the first model turn, at `$0`: the profile and
   addresses, the health of the services, which API the served web build calls, and
   one request as a browser would send it. A failure stops the run as an

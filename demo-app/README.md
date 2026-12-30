@@ -39,7 +39,7 @@ The server logs the address it is listening on, for example:
 ClearLedger listening on http://127.0.0.1:3100
 ```
 
-Delete `DATA_DIR/store.json` (or the whole data directory) to reset to the seeded state. The default `.data/` directory is git-ignored.
+Delete `DATA_DIR/store.json` (or the whole data directory) to reset to the seeded state. An existing store is never re-seeded, so a store from an earlier version does not contain demo accounts that were added later. The default `.data/` directory is git-ignored.
 
 ### Using `createServer` in tests
 
@@ -69,8 +69,10 @@ All demo accounts use the `@example.test` domain. Passwords are stored hashed wi
 | Alice Chen | Employee | Engineering | `alice@example.test` | `EmployeePass123!` | Create and submit her own expenses; see only her own records; comment on her own expenses. |
 | Bob Patel | Manager | Engineering | `bob@example.test` | `ManagerPass123!` | Review Engineering submissions, approve or reject them, and view own + Engineering expenses. Cannot approve his own expenses. |
 | Carol Rivera | Finance | Operations | `carol@example.test` | `FinancePass123!` | See all expenses, give final approval to escalated expenses over $1,000.00, issue reimbursements, view budgets, and export CSV. |
+| Noah Bennett | Manager | Engineering | `noah@example.test` | `EngineeringPass123!` | Second Engineering manager: same access as Bob, and can decide on the expenses Bob files. Cannot approve own expenses. |
+| Nadia Haddad | Manager | Operations | `nadia@example.test` | `OperationsPass123!` | Review Operations submissions, including those Carol files. Cannot see Engineering or Design expenses, and cannot approve own expenses. |
 
-The sign-in screen includes a demo account helper card that fills the form for any of these accounts with one click.
+The sign-in screen includes a demo account helper card that fills the form for Alice, Bob, or Carol with one click. Noah and Nadia sign in with the credentials above.
 
 ### Seeded Departments and Sample Data
 
@@ -80,7 +82,7 @@ The sign-in screen includes a demo account helper card that fills the form for a
 | Design | $3,000.00 (`300000` cents) |
 | Operations | $4,000.00 (`400000` cents) |
 
-The seed also includes seven realistic expenses dated in the current month: an Alice draft, a submitted software expense, an escalated pending-finance travel expense, an approved office expense, a reimbursed meals expense, a Bob draft, and a Carol draft. That gives the dashboard, budget bars, manager queue, Finance queue, and CSV export live data immediately after first boot.
+The seed also includes seven realistic expenses dated in the current month: an Alice draft, a submitted software expense, an escalated pending-finance travel expense, an approved office expense, a reimbursed meals expense, a Bob draft, and a Carol draft. That gives the dashboard, budget bars, manager queue, Finance queue, and CSV export live data immediately after first boot. Noah and Nadia start without expenses of their own.
 
 ---
 
@@ -156,7 +158,7 @@ The browser application is served from `demo-app/public/`:
 
 - **Sign in / Create account:** split-screen auth with role-specific demo accounts helper card and inline validation.
 - **Dashboard:** KPI cards (drafts, in review, approved, reimbursed), department budget bars with committed/pending segments and a month picker, role-specific queue panel, and recent expenses.
-- **Expenses:** searchable, filterable, paginated list with role-aware columns and a New Expense flow. Title adapts to role ("My Expenses", "Team Expenses", "All Expenses").
+- **Expenses:** searchable, filterable, paginated list with role-aware columns and a New expense flow. Title adapts to role ("My Expenses", "Team Expenses", "All Expenses").
 - **Approval Queue (manager):** submitted department expenses awaiting decision, with Approve / Approve & escalate / Reject actions and a read-only "With Finance" section.
 - **Finance Queue (finance):** pending final approvals, approved expenses ready to reimburse, summary stats, and CSV export with an optional month.
 - **New / Edit Expense modal:** title, merchant, category with live cap hint, dollar amount, date with 90-day window bounds, receipt reference, notes with counter, inline and server error mapping.
@@ -172,6 +174,7 @@ The interface uses semantic HTML, native `<dialog>` elements, `role="alert"` ban
 ```
 demo-app/
 ├── README.md
+├── qa-project.yaml           # target profile for the QA pipeline: docs, surfaces, actors, locators
 ├── server.ts                 # HTTP server, routing, RBAC, and createServer factory
 ├── lib/
 │   ├── auth.ts               # scrypt password hashing and HMAC-SHA256 session tokens
@@ -182,6 +185,8 @@ demo-app/
 │   ├── index.html            # single-page app shell, auth screen, dialogs
 │   ├── styles.css            # slate/indigo design system and responsive layout
 │   └── app.js                # client-side state, routing, rendering, and API calls
+├── qa/
+│   └── support.ts            # sign-in and API helpers for the generated tests
 ├── test/
 │   ├── smoke.test.ts         # node:test end-to-end API smoke suite
 │   ├── adversarial.test.ts   # node:test state matrix, security, policy boundaries, persistence, intake
@@ -217,11 +222,11 @@ node --test demo-app/test/*.test.ts
 ./scripts/privacy-check.sh
 ```
 
-The smoke suite covers server boot and static assets, registration/login/logout with cookie and Bearer sessions, RBAC visibility and self-approval blocking, amount and category boundaries, receipt and dual-approval thresholds, the 90-day/future date window, monthly budget enforcement (including the exact-fit boundary), withdraw/reject/reopen/edit/resubmit/reimburse transitions, comments and audit log, filtering/pagination, budget summaries, and RFC 4180 CSV export.
+The smoke suite covers server boot and static assets, registration/login/logout with cookie and Bearer sessions, RBAC visibility and self-approval blocking, amount and category boundaries, receipt and dual-approval thresholds, the 90-day/future date window, monthly budget enforcement (including the exact-fit boundary), withdraw/reject/reopen/edit/resubmit/reimburse transitions, comments and audit log, filtering/pagination, budget summaries, RFC 4180 CSV export, the workflows of the second Engineering manager and the Operations manager, and the documented request details (blank query parameters, untrimmed notes, currency-only updates, `405` on `/favicon.ico`).
 
 The adversarial suite drives every lifecycle action from every status and checks that invalid moves return `409`/`403` and leave the stored record untouched. It also covers wrong-actor and cross-department access (read access is checked before lifecycle state, so `409` never leaks the status of an expense the caller cannot read), token expiry and revocation, `Authorization`-header precedence over the cookie, malformed and oversized bodies (the `413` response leaves the keep-alive connection usable), prototype-pollution keys, stored hostile text, exact budget/amount/date boundaries, `PATCH` null-versus-omitted semantics, RFC 4180 CSV quoting, persistence across a restart, and ingestion of `docs/` plus `docs/tickets.json` by the repository's requirements intake with zero warnings.
 
-The browser suite needs the root dev dependencies (`npm install`) and the Playwright Chromium build (`npx playwright install chromium`). It boots `server.ts` as a child process with `PORT=0` and a temporary `DATA_DIR`, then signs in as each demo account and a newly registered employee. It covers login validation, demo-account fill, sign out and registration; draft creation with client-side validation and category cap hints; the receipt rule, edit, submit, withdraw, resubmit and delete with confirmation; manager approval, escalation and two rejections in a row; Finance final approval, the budget-exceeded banner, reimbursement and CSV download; drawer `404`/`403` error states; session expiry during export; hostile text rendered as text; search, filters, empty state and pagination; and the 390×844 mobile navigation without horizontal overflow. The run fails on any page error or application `console.error`. Chromium's own "Failed to load resource" log lines for intentional `4xx` API responses are allowed only when they are `4xx` responses from `/api/` routes.
+The browser suite needs the root dev dependencies (`npm install`) and the Playwright Chromium build (`npx playwright install chromium`). It boots `server.ts` as a child process with `PORT=0` and a temporary `DATA_DIR`, then signs in as each demo account and a newly registered employee. It covers login validation, demo-account fill, sign out and registration; draft creation with client-side validation and category cap hints; the receipt rule, edit, submit, withdraw, resubmit and delete with confirmation; manager approval, escalation and two rejections in a row; Finance final approval, the budget-exceeded banner, reimbursement and CSV download; drawer `404`/`403` error states; session expiry during export; hostile text rendered as text; search, filters, empty state and pagination; and the 390×844 mobile navigation without horizontal overflow. It also checks that an unknown or disallowed URL hash resets to the dashboard, that a requested view survives sign-in, that validation errors are announced, that toasts stay visible above an open dialog, that badges and queues count more than 100 expenses, and the documented layout, contrast, and focus rules. The run fails on any page error or application `console.error`. Chromium's own "Failed to load resource" log lines for intentional `4xx` API responses are allowed only when they are `4xx` responses from `/api/` routes.
 
 ---
 

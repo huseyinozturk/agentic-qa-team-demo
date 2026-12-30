@@ -405,6 +405,10 @@ export function createServer(opts: CreateServerOptions = {}): http.Server {
 
     // ---------- Static assets ----------
     if (pathname === "/favicon.ico") {
+      if (method !== "GET" && method !== "HEAD") {
+        methodNotAllowed(res, ["GET", "HEAD"]);
+        return;
+      }
       res.writeHead(204);
       res.end();
       return;

@@ -435,6 +435,16 @@ function buildClearLedgerArea(inventory: StatementEntry[], opts: { includeWebCas
       text: 'manager reimbursement is refused',
       statusCode: 403,
     }),
+    refusalCase('policy-021', 'The second Engineering manager may not reimburse', rbacRule, 'manager_second', st.rbac.id, {
+      expected: '403 FORBIDDEN',
+      text: 'manager_second reimbursement is refused',
+      statusCode: 403,
+    }),
+    refusalCase('policy-022', 'The Operations manager may not reimburse', rbacRule, 'manager_operations', st.rbac.id, {
+      expected: '403 FORBIDDEN',
+      text: 'manager_operations reimbursement is refused',
+      statusCode: 403,
+    }),
     positiveCase('policy-014', 'Draft submits to submitted', transitionRule, 'draft->submit->submitted', st.transition.id, {
       expected: 'submitted',
       text: 'draft submit succeeds',
@@ -572,7 +582,7 @@ function connectRawProxy(port: number, target: string, auth?: string): Promise<s
 
 // ---------------------------------------------------------------- DoD 1: workspace initialization
 
-test('project init builds a clean ClearLedger workspace with all 628 statements and 8 tickets', async () => {
+test('project init builds a clean ClearLedger workspace with all 668 statements and 8 tickets', async () => {
   const root = tmpDir('cl-init-');
   const ws = path.join(root, 'ws');
   const meta = initProjectWorkspace({ projectPath: CLEARLEDGER_PROJECT, workspaceDir: ws });
@@ -588,7 +598,7 @@ test('project init builds a clean ClearLedger workspace with all 628 statements 
   ]);
 
   const inventory = inventoryOf(ws);
-  assert.equal(inventory.length, 628);
+  assert.equal(inventory.length, 668);
   assert.equal(inventory.filter((entry) => entry.id.startsWith('CL-')).length, 48);
   assert.equal(new Set(inventory.filter((entry) => entry.id.startsWith('CL-')).map((entry) => entry.id.split(' ')[0])).size, 8);
   const byPrefix = new Map<string, number>();
@@ -596,9 +606,9 @@ test('project init builds a clean ClearLedger workspace with all 628 statements 
     const prefix = entry.id.split(' ')[0];
     byPrefix.set(prefix, (byPrefix.get(prefix) ?? 0) + 1);
   }
-  assert.equal(byPrefix.get('PRD'), 157);
-  assert.equal(byPrefix.get('API'), 205);
-  assert.equal(byPrefix.get('DESIGN'), 218);
+  assert.equal(byPrefix.get('PRD'), 161);
+  assert.equal(byPrefix.get('API'), 209);
+  assert.equal(byPrefix.get('DESIGN'), 250);
   assert.equal(byPrefix.get('CL-101'), 6);
   const tracker = readJson<{ tickets: Array<{ key: string }>; active_sprints: string[] }>(
     path.join(ws, 'inputs', 'tracker', 'all-tickets.json'),
@@ -617,7 +627,7 @@ test('project init builds a clean ClearLedger workspace with all 628 statements 
 
   // Profile-derived facts and clean harness files; no TokenMart facts or /admin helpers.
   const envCap = readJson<Record<string, any>>(path.join(ws, 'inputs', 'env-capabilities.json'));
-  assert.deepEqual(envCap.actors, ['employee', 'manager', 'finance', 'anonymous']);
+  assert.deepEqual(envCap.actors, ['employee', 'manager', 'manager_second', 'manager_operations', 'finance', 'anonymous']);
   assert.equal(envCap.locator_strategy, 'semantic-first');
   assert.equal(envCap.support_module, 'qa/support.ts');
   assert.equal(JSON.stringify(envCap).includes('QA_TEST_CRED_EMPLOYEE_USER'), false, 'credential env names stay out of env-capabilities');
@@ -676,7 +686,7 @@ test('project init builds a clean ClearLedger workspace with all 628 statements 
   const init = await captureCli(['init', '--project', CLEARLEDGER_PROJECT, '--workspace', cliWs]);
   assert.equal(init.code, 0, init.stderr || init.stdout);
   assert.match(init.stdout, /project: clearledger \| mode: project/);
-  assert.equal(inventoryOf(cliWs).length, 628);
+  assert.equal(inventoryOf(cliWs).length, 668);
   const both = await captureCli(['init', '--scenario', 'baseline-clean', '--project', CLEARLEDGER_PROJECT, '--workspace', path.join(cliRoot, 'other')]);
   assert.equal(both.code, 3);
   const neither = await captureCli(['init', '--workspace', path.join(cliRoot, 'other2')]);
@@ -740,6 +750,8 @@ test('standalone strategist -> analyst produces Schema v3 cases, design coverage
     'employee',
     'finance',
     'manager',
+    'manager_second',
+    'manager_operations',
     'draft->withdraw',
     'submitted->submit',
     '409 BUDGET_EXCEEDED',
@@ -2484,6 +2496,7 @@ test('disabled-surface automation files are not written when the automation stag
     adapters: { opencode: fake, fake },
     profile,
     onlyStage: 'execution',
+    preflight: false, // No live target: the run must not depend on a server on the profile's port.
   });
   assert.equal(out.status, 'failed');
   const automationDir = path.join(ws, 'work', 'automation');

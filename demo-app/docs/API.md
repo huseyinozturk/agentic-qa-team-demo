@@ -32,6 +32,7 @@ Endpoints marked **Auth: required** return `401 UNAUTHENTICATED` when no valid s
 - `currency` is always `"USD"`.
 - `expenseDate` is a calendar date string in `YYYY-MM-DD` format, evaluated in UTC.
 - `month` query parameters use `YYYY-MM`.
+- A query parameter with an empty value (for example `?status=&month=`) is treated as if it was not sent. `search` is trimmed first, so a value of only spaces is also treated as not sent.
 - All timestamps (`createdAt`, `updatedAt`, `reimbursedAt`, comment and audit timestamps) are ISO 8601 strings in UTC.
 
 ### 1.3 Error format
@@ -86,8 +87,8 @@ All errors use the same JSON envelope:
 | Code | HTTP | When it occurs |
 | --- | --- | --- |
 | `INVALID_JSON` | 400 | Body is not valid JSON, is not an object, or cannot be read. |
-| `VALIDATION_ERROR` | 400 | Required fields are missing/invalid, an unknown filter value or an inverted amount range was supplied, a comment/notes/reason value is too long, or no updatable fields were sent. |
-| `INVALID_AMOUNT` | 400 | `amountCents` is not an integer between `1` and `1000000`. |
+| `VALIDATION_ERROR` | 400 | Required fields other than `amountCents` and `expenseDate` are missing/invalid (those two return their own codes), an unknown filter value or an inverted amount range was supplied, a comment/notes/reason value is too long, or no updatable fields were sent. |
+| `INVALID_AMOUNT` | 400 | `amountCents` is missing or is not an integer between `1` and `1000000`. |
 | `INVALID_CURRENCY` | 400 | `currency` was supplied and is not `"USD"`. |
 | `CATEGORY_CAP_EXCEEDED` | 400 | Amount exceeds the cap for its category. |
 | `RECEIPT_REQUIRED` | 400 | Submitting an expense of $50.00 or more without a non-empty `receiptRef`. |
@@ -324,11 +325,11 @@ Results are sorted by `createdAt` descending, then `id` descending.
 | `title` | string | Yes | 3–120 characters after trimming. |
 | `merchant` | string | Yes | 2–80 characters after trimming. |
 | `category` | enum | Yes | `meals`, `software`, `office`, `travel`, or `other`. |
-| `amountCents` | integer | Yes | `1` to `1000000`, and no more than the category cap. |
+| `amountCents` | integer | Yes | `1` to `1000000`, and no more than the category cap. A missing value returns `400 INVALID_AMOUNT`. |
 | `currency` | string | No | Defaults to `"USD"`; any other value returns `400 INVALID_CURRENCY`. |
-| `expenseDate` | string | Yes | Valid `YYYY-MM-DD`, not in the future, not older than 90 days. |
+| `expenseDate` | string | Yes | Valid `YYYY-MM-DD`, not in the future, not older than 90 days. A missing value returns `400 INVALID_DATE`. |
 | `receiptRef` | string or null | No | Trimmed; empty/whitespace becomes `null`; maximum 80 characters. Not required for drafts. |
-| `notes` | string | No | Maximum 500 characters; defaults to `""`. |
+| `notes` | string or null | No | Maximum 500 characters. Stored exactly as sent, without trimming; `null` or a missing value becomes `""`. |
 
 The server sets `id`, `currency: "USD"`, `department` (caller's department), `ownerId`, `ownerName`, `ownerEmail`, `status: "draft"`, `rejectionReason: null`, `reimbursedAt: null`, `reimbursementRef: null`, `createdAt`, `updatedAt`, `comments: []`, and the initial `auditLog` entry (`action: "created"`). Client-supplied values for these server-managed fields are ignored.
 
@@ -354,13 +355,15 @@ The server sets `id`, `currency: "USD"`, `department` (caller's department), `ow
 
 **Auth: required.** Owner only, and only while `status === "draft"`.
 
-**Request body:** any non-empty subset of `title`, `merchant`, `category`, `amountCents`, `expenseDate`, `receiptRef`, `notes`. `currency` may be sent as `"USD"` (no-op); any other value returns `400 INVALID_CURRENCY`. Other fields (for example `status`, `department`, `ownerId`) are not updatable. If no updatable field is present, the request fails with `400 VALIDATION_ERROR`.
+**Request body:** any non-empty subset of `title`, `merchant`, `category`, `amountCents`, `expenseDate`, `receiptRef`, `notes`. `currency` is not an updatable field: next to an updatable field, `"USD"` is accepted and changes nothing; any other value returns `400 INVALID_CURRENCY`. Other fields (for example `status`, `department`, `ownerId`) are not updatable. If no updatable field is present, the request fails with `400 VALIDATION_ERROR`, also when the body contains only `currency: "USD"`. Sending `receiptRef: null` or `notes: null` clears that field.
+
+Ownership and the `draft` status are checked before the body is read, so a caller who may not edit the expense receives `403` or `409` even when the JSON is malformed.
 
 The merged resulting expense is re-validated in full: amount bounds, field lengths, date window (even if `expenseDate` was not changed), and category cap against the resulting category and amount. Validation precedence is the same as for `POST /api/expenses` (for example, an invalid `amountCents` is reported before an invalid `currency`).
 
 **Response `200`:** the updated Expense object; an `updated` audit entry is appended listing the updated fields.
 
-**Errors:** `401 UNAUTHENTICATED`, `403 FORBIDDEN` (not owner), `404 NOT_FOUND`, `409 INVALID_STATE` (not a draft), `400 INVALID_AMOUNT`, `400 INVALID_CURRENCY`, `400 VALIDATION_ERROR`, `400 CATEGORY_CAP_EXCEEDED`, `400 INVALID_DATE`, `400 FUTURE_DATE_NOT_ALLOWED`, `400 EXPENSE_TOO_OLD`.
+**Errors:** `401 UNAUTHENTICATED`, `403 FORBIDDEN` (not owner), `404 NOT_FOUND`, `409 INVALID_STATE` (not a draft), `400 INVALID_JSON`, `400 INVALID_AMOUNT`, `400 INVALID_CURRENCY`, `400 VALIDATION_ERROR`, `400 CATEGORY_CAP_EXCEEDED`, `400 INVALID_DATE`, `400 FUTURE_DATE_NOT_ALLOWED`, `400 EXPENSE_TOO_OLD`.
 
 ---
 
@@ -440,11 +443,14 @@ Evaluation order:
 
 **Request body:** `{ "reason": "Missing itemized receipt" }`
 
-- A caller without read access receives `403 FORBIDDEN` before any other check (the status is not disclosed).
-- `status` must be `submitted` or `pending_finance`; otherwise `409 INVALID_STATE`.
-- Self-rejection returns `403 FORBIDDEN`.
-- On `submitted`: caller must be a `manager` in the same department. On `pending_finance`: caller must be `finance`.
-- `reason` is trimmed and must be between 10 and 500 characters. Missing or shorter values return `400 REJECTION_REASON_TOO_SHORT`; values over 500 characters return `400 VALIDATION_ERROR`.
+Evaluation order:
+
+1. A caller without read access receives `403 FORBIDDEN` before any other check (the status is not disclosed).
+2. The body must be valid JSON; otherwise `400 INVALID_JSON`, whatever the status of the expense is.
+3. `status` must be `submitted` or `pending_finance`; otherwise `409 INVALID_STATE`.
+4. Self-rejection returns `403 FORBIDDEN`.
+5. On `submitted`: caller must be a `manager` in the same department. On `pending_finance`: caller must be `finance`. Otherwise `403 FORBIDDEN`.
+6. `reason` is trimmed and must be between 10 and 500 characters. Missing or shorter values return `400 REJECTION_REASON_TOO_SHORT`; values over 500 characters return `400 VALIDATION_ERROR`.
 
 On success, `status` becomes `rejected`, `rejectionReason` stores the trimmed reason, and a `rejected` audit entry is appended.
 
@@ -458,7 +464,7 @@ On success, `status` becomes `rejected`, `rejectionReason` stores the trimmed re
 
 **Auth: required.** No request body required.
 
-- Caller must have the `finance` role; otherwise `403 FORBIDDEN`.
+- Caller must have the `finance` role; otherwise `403 FORBIDDEN`. Finance can reimburse every approved expense, including one it owns.
 - Expense must be `approved`; otherwise `409 INVALID_STATE`.
 
 On success:
@@ -480,7 +486,7 @@ On success:
 
 **Request body:** `{ "body": "Approved for the client engagement." }`
 
-`body` is trimmed and must be 1 to 500 characters.
+`body` is trimmed and must be 1 to 500 characters. Read access is checked first, then the JSON body (`400 INVALID_JSON`), then the comment text (`400 VALIDATION_ERROR`). An expense accepts comments in every status.
 
 **Response `201`:**
 
@@ -599,7 +605,7 @@ exp_2d9e1f0a3b4c5d6e,"Lunch, ""client"" review","Cafe ""Ola"", Downtown",meals,E
 | `GET` / `HEAD` | `/` or `/index.html` | `200` `text/html; charset=utf-8` — single-page ClearLedger application. |
 | `GET` / `HEAD` | `/styles.css` | `200` `text/css; charset=utf-8` — application styles. |
 | `GET` / `HEAD` | `/app.js` | `200` `text/javascript; charset=utf-8` — application logic (ES module). |
-| `GET` | `/favicon.ico` | `204` no body. |
+| `GET` / `HEAD` | `/favicon.ico` | `204` no body. |
 
 Other methods on these paths return `405 METHOD_NOT_ALLOWED`. All responses include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and a Content-Security-Policy that restricts resources to the same origin.
 
@@ -618,7 +624,7 @@ Other methods on these paths return `405 METHOD_NOT_ALLOWED`. All responses incl
 | Approve `pending_finance` | `403` | `403` | Not owner, else `403 SELF_APPROVAL_FORBIDDEN` |
 | Reject `submitted` | `403` | Same department and not owner, else `403` | `403` |
 | Reject `pending_finance` | `403` | `403` | Not owner, else `403` |
-| Reimburse `approved` | `403` | `403` | Yes |
+| Reimburse `approved` | `403` | `403` | Yes, including own |
 | Comment | Readable expenses only | Readable expenses only | Any expense |
 | View budgets | Yes | Yes | Yes |
 | Export CSV | `403` | `403` | Yes |

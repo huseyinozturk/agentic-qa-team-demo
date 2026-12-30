@@ -88,7 +88,7 @@
       "labels": ["frontend", "forms", "validation"],
       "description": "The New Expense form currently waits for the server to reject invalid input, which makes simple mistakes feel slow. Add client-side checks with inline error messages, move focus to the first invalid field, show the active category's cap beneath the category selector, and map server-side field errors back to the matching inputs. The server remains the source of truth.",
       "acceptance_criteria": [
-        "Invalid title, merchant, amount, date, receipt reference, or notes show an inline error below the field and highlight the field.",
+        "Invalid title, merchant, amount, date, receipt reference, or notes show an inline error below the field and highlight the field. Text over a maxlength and impossible dates cannot be entered in the browser; server validation still applies.",
         "Amount validation accepts values like 24.50 or 1,250 and rejects zero, negatives, more than two decimals, values over $10,000.00, and amounts over the selected category cap.",
         "The category hint updates immediately when the category changes and states the cap in dollars.",
         "Focus moves to the first invalid field and no API request is sent while client-side errors exist.",

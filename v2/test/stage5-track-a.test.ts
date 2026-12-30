@@ -30,12 +30,16 @@ type Cleanup = { after: (fn: () => void | Promise<void>) => void };
 
 const CLEARLEDGER = path.join(ROOT, 'demo-app', 'qa-project.yaml');
 const HASH_ROUTES = ['/#/dashboard', '/#/expenses', '/#/approvals', '/#/finance'];
-/** The demo accounts, as the sign-in screen of ClearLedger prints them. */
+/** The demo accounts, as demo-app/README.md lists them. */
 const DEMO_ACCOUNTS = {
   QA_TEST_CRED_EMPLOYEE_USER: 'alice@example.test',
   QA_TEST_CRED_EMPLOYEE_PASS: 'EmployeePass123!',
   QA_TEST_CRED_MANAGER_USER: 'bob@example.test',
   QA_TEST_CRED_MANAGER_PASS: 'ManagerPass123!',
+  QA_TEST_CRED_MANAGER_SECOND_USER: 'noah@example.test',
+  QA_TEST_CRED_MANAGER_SECOND_PASS: 'EngineeringPass123!',
+  QA_TEST_CRED_MANAGER_OPERATIONS_USER: 'nadia@example.test',
+  QA_TEST_CRED_MANAGER_OPERATIONS_PASS: 'OperationsPass123!',
   QA_TEST_CRED_FINANCE_USER: 'carol@example.test',
   QA_TEST_CRED_FINANCE_PASS: 'FinancePass123!',
 };
@@ -153,7 +157,18 @@ test('A.1: the ClearLedger profile declares its real routes and its own sign-in 
   const profile = loadTargetProfile(CLEARLEDGER);
   assert.deepEqual(profile.target.routes, ['/', ...HASH_ROUTES]);
   assert.equal(profile.auth?.mode, 'form');
-  assert.deepEqual(signInActors(profile), ['employee', 'manager', 'finance']);
+  assert.deepEqual(signInActors(profile), ['employee', 'manager', 'manager_second', 'manager_operations', 'finance']);
+  assert.deepEqual(
+    Object.entries(profile.actors).map(([name, { role, attributes }]) => [name, role, attributes?.department]),
+    [
+      ['employee', 'employee', 'engineering'],
+      ['manager', 'manager', 'engineering'],
+      ['manager_second', 'manager', 'engineering'],
+      ['manager_operations', 'manager', 'operations'],
+      ['finance', 'finance', 'operations'],
+      ['anonymous', 'anonymous', undefined],
+    ],
+  );
 
   const { ws } = clearLedgerWorkspace(t);
   const urls = JSON.parse(fs.readFileSync(path.join(ws, 'app-facts', 'urls.json'), 'utf8')) as { routes: string[] };

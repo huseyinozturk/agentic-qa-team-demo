@@ -1093,3 +1093,108 @@ test("monthly department budget cap blocks approval and leaves expense unchanged
   assert.equal(finalEngineering.committedCents, 500000);
   assert.equal(finalEngineering.remainingCents, 0);
 });
+
+test("second Engineering manager and Operations manager: scope, decisions, and own expenses", async () => {
+  const noah = await login("noah@example.test", "EngineeringPass123!");
+  const nadia = await login("nadia@example.test", "OperationsPass123!");
+  assert.deepEqual([noah.user.role, noah.user.department], ["manager", "Engineering"]);
+  assert.deepEqual([nadia.user.role, nadia.user.department], ["manager", "Operations"]);
+  const act = (session: Session, id: string, action: string, body?: unknown) =>
+    api("POST", `/api/expenses/${id}/${action}`, { token: session.token, body });
+  const submitted = async (session: Session, overrides: Record<string, unknown>): Promise<string> => {
+    const created = await createExpense(session.token, { category: "office", receiptRef: "RCPT-MGR", expenseDate: "2026-11-20", ...overrides });
+    assert.equal(created.status, 201, created.text);
+    assert.equal((await submitExpense(session.token, created.json.id)).status, 200);
+    return created.json.id;
+  };
+
+  // Seed: no expense belongs to the two managers, and each sees one department.
+  for (const [session, department] of [[noah, "Engineering"], [nadia, "Operations"]] as const) {
+    const list = await api("GET", "/api/expenses?limit=100", { token: session.token });
+    assert.ok(list.json.items.length > 0, `${department} has expenses`);
+    assert.deepEqual([...new Set(list.json.items.map((expense: any) => expense.department))], [department]);
+    assert.equal(list.json.items.filter((expense: any) => expense.ownerId === session.user.id).length, 0);
+  }
+
+  // Bob's own expense: Bob cannot decide on it, Noah can; Bob reopens it after the rejection.
+  const bobs = await submitted(bob, { title: "Bob's desk lamp", amountCents: 9_000 });
+  assert.equal((await act(bob, bobs, "approve")).json.error, "SELF_APPROVAL_FORBIDDEN");
+  assert.equal((await act(nadia, bobs, "approve")).status, 403, "another department has no access");
+  const rejected = await act(noah, bobs, "reject", { reason: "Please add the model name." });
+  assert.equal(rejected.status, 200, rejected.text);
+  assert.equal(rejected.json.status, "rejected");
+  assert.equal((await act(noah, bobs, "reopen")).status, 403, "only the owner reopens");
+  const reopened = await act(bob, bobs, "reopen");
+  assert.equal(reopened.status, 200, reopened.text);
+  assert.deepEqual([reopened.json.status, reopened.json.rejectionReason], ["draft", null]);
+  assert.equal((await submitExpense(bob.token, bobs)).status, 200);
+  assert.equal((await act(noah, bobs, "approve")).json.status, "approved");
+  const noahs = await submitted(noah, { title: "Noah's whiteboard", amountCents: 8_000 });
+  assert.equal((await act(noah, noahs, "approve")).json.error, "SELF_APPROVAL_FORBIDDEN");
+  assert.equal((await act(bob, noahs, "approve")).json.status, "approved");
+
+  // Carol's escalated expense: Nadia sends it to Finance, where Carol cannot decide on it.
+  const large = await submitted(carol, { title: "Carol's audit travel", category: "travel", amountCents: 150_000 });
+  assert.equal((await act(noah, large, "approve")).status, 403, "Engineering managers have no access to Operations");
+  const escalated = await act(nadia, large, "approve");
+  assert.equal(escalated.json.status, "pending_finance");
+  const selfApproval = await act(carol, large, "approve");
+  assert.deepEqual([selfApproval.status, selfApproval.json.error], [403, "SELF_APPROVAL_FORBIDDEN"]);
+  const selfRejection = await act(carol, large, "reject", { reason: "Rejecting my own expense." });
+  assert.deepEqual([selfRejection.status, selfRejection.json.error], [403, "FORBIDDEN"]);
+  assert.deepEqual((await api("GET", `/api/expenses/${large}`, { token: carol.token })).json, escalated.json, "nothing changed");
+
+  // Reimbursement is not an approval: Finance may reimburse an own approved expense.
+  const small = await submitted(carol, { title: "Carol's binders", amountCents: 6_000 });
+  assert.equal((await act(nadia, small, "approve")).json.status, "approved");
+  assert.equal((await act(carol, small, "reimburse")).json.status, "reimbursed");
+});
+
+test("documented request details: favicon methods, blank parameters, notes, currency-only PATCH, and check order", async () => {
+  for (const method of ["GET", "HEAD"]) assert.equal((await api(method, "/favicon.ico")).status, 204, method);
+  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+    const refused = await api(method, "/favicon.ico");
+    assert.deepEqual([refused.status, refused.json.error, refused.headers.get("allow")], [405, "METHOD_NOT_ALLOWED", "GET, HEAD"], method);
+  }
+
+  const all = await api("GET", "/api/expenses", { token: carol.token });
+  const blank = await api("GET", "/api/expenses?status=&category=&department=&search=%20&minAmountCents=&maxAmountCents=&page=&limit=", { token: carol.token });
+  assert.deepEqual(blank.json, all.json, "empty query parameters count as not sent");
+  assert.equal((await api("GET", "/api/budgets?month=", { token: carol.token })).json.month, TODAY.slice(0, 7));
+
+  for (const [field, code] of [["amountCents", "INVALID_AMOUNT"], ["expenseDate", "INVALID_DATE"]] as const) {
+    const missing = await createExpense(alice.token, { [field]: undefined });
+    assert.deepEqual([missing.status, missing.json.error], [400, code], `missing ${field}`);
+  }
+
+  const created = await createExpense(alice.token, { notes: "  keep the spaces  " });
+  assert.equal(created.json.notes, "  keep the spaces  ", "notes are stored without trimming");
+  const route = `/api/expenses/${created.json.id}`;
+  const currencyOnly = await api("PATCH", route, { token: alice.token, body: { currency: "USD" } });
+  assert.deepEqual([currencyOnly.status, currencyOnly.json.error], [400, "VALIDATION_ERROR"]);
+  assert.equal((await api("PATCH", route, { token: alice.token, body: { currency: "USD", notes: null } })).json.notes, "");
+
+  const malformed = async (method: string, target: string, session: Session) => {
+    const response = await fetch(`${baseUrl}${target}`, {
+      method,
+      headers: { authorization: `Bearer ${session.token}`, "content-type": "application/json" },
+      body: "{",
+    });
+    return [response.status, ((await response.json()) as { error: string }).error];
+  };
+  assert.deepEqual(await malformed("PATCH", route, alice), [400, "INVALID_JSON"]);
+  assert.deepEqual(await malformed("PATCH", route, bob), [403, "FORBIDDEN"], "PATCH checks the owner before the body");
+  assert.deepEqual(await malformed("POST", `${route}/reject`, bob), [400, "INVALID_JSON"], "reject checks the body before the status");
+  assert.deepEqual(await malformed("POST", `${route}/comments`, bob), [400, "INVALID_JSON"]);
+  assert.equal((await submitExpense(alice.token, created.json.id)).status, 200);
+  assert.deepEqual(await malformed("PATCH", route, alice), [409, "INVALID_STATE"], "PATCH checks the status before the body");
+});
+
+test("icons use the documented stroke width", async () => {
+  for (const file of ["/", "/app.js"]) {
+    const body = (await api("GET", file)).text.replace(/<link\b[^>]*rel=["']icon["'][^>]*>/gi, "");
+    const widths = [...body.matchAll(/stroke-width=["']([\d.]+)["']/g)].map((match) => Number(match[1]));
+    assert.ok(widths.length > 0, `${file} contains icons`);
+    assert.deepEqual(widths.filter((width) => width < 1.8 || width > 2), [], file);
+  }
+});

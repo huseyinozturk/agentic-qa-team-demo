@@ -185,6 +185,22 @@ export function buildSeedData(now: Date): StoreData {
     "Operations",
     createdAt,
   );
+  const noah = buildSeedUser(
+    "noah@example.test",
+    "EngineeringPass123!",
+    "Noah Bennett",
+    "manager",
+    "Engineering",
+    createdAt,
+  );
+  const nadia = buildSeedUser(
+    "nadia@example.test",
+    "OperationsPass123!",
+    "Nadia Haddad",
+    "manager",
+    "Operations",
+    createdAt,
+  );
 
   const expenses: ExpenseRecord[] = [];
 
@@ -379,7 +395,7 @@ export function buildSeedData(now: Date): StoreData {
       name,
       capCents: DEPARTMENT_CAPS[name],
     })),
-    users: [alice, bob, carol],
+    users: [alice, bob, carol, noah, nadia],
     expenses,
   };
 }
